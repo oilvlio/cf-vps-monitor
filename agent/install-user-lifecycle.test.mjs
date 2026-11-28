@@ -50,6 +50,11 @@ wait_marker() {
   done
   return 1
 }
+process_running() {
+  state=$(ps -o pid=,stat= 2>/dev/null | awk -v target="$1" '$1 == target {print $2}') || return 1
+  case "$state" in ''|*Z*) return 1 ;; esac
+  return 0
+}
 WORK_BIN="$ROOT/old-agent"
 install_user_mode
 old_pid=$(cat "$PID_FILE"); test_pids="$test_pids $old_pid"
@@ -74,7 +79,7 @@ WORK_BIN="$ROOT/new-agent"; TOKEN=new-token
 install_user_mode
 new_pid=$(cat "$PID_FILE"); test_pids="$test_pids $new_pid"
 wait_marker 'new|new-token' || true
-if kill -0 "$old_pid" 2>/dev/null; then old_alive=1; else old_alive=0; fi
+if process_running "$old_pid"; then old_alive=1; else old_alive=0; fi
 printf 'RESULT:%s:%s:%s:%s\\n' "$old_alive" "$old_pid" "$new_pid" "$(cat "$CF_MONITOR_TEST_OUTPUT")"
 `);
   const match = result.output.match(/RESULT:(\d+):(\d+):(\d+):([^\r\n]+)/);
@@ -95,7 +100,7 @@ set -e
 test_pids="$test_pids $(cat "$PID_FILE" 2>/dev/null || true)"
 wait_marker 'old|old-token' || true
 restored_pid=$(cat "$PID_FILE")
-if kill -0 "$restored_pid" 2>/dev/null; then restored_alive=1; else restored_alive=0; fi
+if process_running "$restored_pid"; then restored_alive=1; else restored_alive=0; fi
 printf 'RESULT:%s:%s:%s\\n' "$upgrade_status" "$restored_alive" "$(cat "$CF_MONITOR_TEST_OUTPUT")"
 `);
   const match = result.output.match(/RESULT:(\d+):(\d+):([^\r\n]+)/);
@@ -115,7 +120,7 @@ set +e
 stop_status=$?
 set -e
 sleep 1
-if kill -0 "$foreign_pid" 2>/dev/null; then foreign_alive=1; else foreign_alive=0; fi
+if process_running "$foreign_pid"; then foreign_alive=1; else foreign_alive=0; fi
 printf 'RESULT:%s:%s\\n' "$stop_status" "$foreign_alive"
 `);
   const match = result.output.match(/RESULT:(\d+):(\d+)/);
@@ -140,8 +145,8 @@ printf '%s\\n' "$ROOT/unowned" > "$ROOT/state/cf-vps-monitor/unowned/install-dir
 printf 'unrelated' > "$ROOT/unowned/sentinel"
 KEEP_FILES=${keep}
 uninstall_all_agents
-if kill -0 "$first_pid" 2>/dev/null; then first_alive=1; else first_alive=0; fi
-if kill -0 "$second_pid" 2>/dev/null; then second_alive=1; else second_alive=0; fi
+if process_running "$first_pid"; then first_alive=1; else first_alive=0; fi
+if process_running "$second_pid"; then second_alive=1; else second_alive=0; fi
 if [ -d "$first_dir" ] && [ -d "$second_dir" ]; then kept=1; else kept=0; fi
 if [ -f "$ROOT/unowned/sentinel" ]; then unowned_kept=1; else unowned_kept=0; fi
 printf 'RESULT:%s:%s:%s:%s\\n' "$first_alive" "$second_alive" "$kept" "$unowned_kept"

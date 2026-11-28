@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Activity, Bell, Cloud, Code2, Database, Github, Monitor, RefreshCw, ShieldCheck, Server, Zap } from 'lucide-react';
 import { formatAppVersion } from '../../utils/version';
+import { CF_MONITOR_GITHUB_URL } from '../../utils/projectLinks';
 import { Badge, Button, Card } from '../../components/ui/minimal';
 import { useApi } from '../../contexts/AuthContext';
 
@@ -163,7 +164,7 @@ export default function AdminAbout() {
             </div>
             <Button
               variant="outline"
-              onClick={() => openExternal('https://github.com/kadidalax/cf-vps-monitor')}
+              onClick={() => openExternal(CF_MONITOR_GITHUB_URL)}
               aria-label="在 GitHub 打开项目"
             >
               <Github size={16} /> GitHub

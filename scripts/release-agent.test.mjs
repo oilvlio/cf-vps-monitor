@@ -10,6 +10,26 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const temporaryRoot = join(root, 'worker', '.tmp', 'audit-release-tests');
 const workflow = await readFile(new URL('../.github/workflows/release-agent.yml', import.meta.url), 'utf8');
 
+test('release asset installers pin their binary tag', async () => {
+  const directory = await mkdtemp(join(root, 'agent', '.release-pin-test-'));
+  try {
+    await mkdir(join(directory, 'dist'));
+    await writeFile(join(directory, 'dist/install.sh'), 'CF_MONITOR_RELEASE_TAG=""\n');
+    await writeFile(join(directory, 'dist/install-windows.ps1'), '[string]$ReleaseTag = "",\n');
+    const commands = workflow.split(/\r?\n/).filter(line => line.trimStart().startsWith('sed -i')).map(line => line.trim()).join('\n');
+    const bash = process.platform === 'win32'
+      ? join(dirname(dirname(spawnSync('where.exe', ['git'], { encoding: 'utf8' }).stdout.trim().split(/\r?\n/)[0])), 'bin', 'bash.exe')
+      : 'bash';
+    const result = spawnSync(bash, ['-c', commands], { cwd: directory, encoding: 'utf8',
+      env: { ...process.env, GITHUB_REPOSITORY: 'synthetic/repo', AGENT_VERSION: 'v9.1.0+build.1' } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(await readFile(join(directory, 'dist/install.sh'), 'utf8'), /CF_MONITOR_RELEASE_TAG="v9\.1\.0\+build\.1"/);
+    assert.match(await readFile(join(directory, 'dist/install-windows.ps1'), 'utf8'), /\$ReleaseTag = "v9\.1\.0\+build\.1"/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 function releaseCommands(source) {
   const lines = source.split(/\r?\n/);
   const selected = [];

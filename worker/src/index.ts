@@ -314,7 +314,7 @@ for (const file of ['install.sh', 'install-windows.ps1']) {
   app.get(`/agent/${file}`, (c) => {
     const repository = c.env.CF_MONITOR_AGENT_REPOSITORY || 'oilvlio/cf-vps-monitor';
     if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repository)) return c.text('Invalid Agent repository', 503);
-    return c.redirect(`https://raw.githubusercontent.com/${repository}/main/agent/${file}`, 302);
+    return c.redirect(`https://github.com/${repository}/releases/latest/download/${file}`, 302);
   });
 }
 

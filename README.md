@@ -159,6 +159,9 @@ Agent 通过 `/api/clients/report` 上报、`/api/clients/policy` 获取 HTTP �
 <summary><b>点击展开：与上游 v2.0.3 的差异</b></summary>
 
 - **移除**：网站监控、后台「一键同步更新 / 版本更新」、GPU 历史（节点 GPU 名称和实时读数保留）。
+- **运维功能裁剪**：移除上游面板的备份/恢复、容量估算工具、手动清除记录入口与手动 cron 入口。备份/恢复使用 Supabase/Postgres 工具；当前设置页保留基于实际占用的线性预测，历史数据按保留期自动回收。管理员维护 API 仍可触发当前历史维护流程，不提供上游的任意 cron 执行语义。
+- **安装版本**：默认从 GitHub Release 下载安装脚本与二进制；发布流程将脚本绑定到同一 release tag。指定 `releaseTag` 时两者均固定到该版本；显式 `scriptRef` 仅供开发调试。应用版本由 `app-version.ts` 统一读取 Worker 包版本，与 Agent release 版本分别管理。
+- **兼容 API**：保留外部读接口与旧管理员别名，契约和限制见 [API 兼容说明](API-COMPATIBILITY.md)。旧 `record_clear`/`record_clear_all` 审计标签用于展示已有日志，当前版本不再产生这些事件。
 - **新增**：首页探测点（`/api/ping/home`）；Load5/Load15 上报；第三方 Monitor 主题兼容（兼容 API 与 `/api/ws`）。
 - **Agent 参数**：`--allow-host-load`（默认开，`--no-host-load` 关闭）/ `--host-cpu-cores` 用于容器上报宿主负载；`--enable-gpu`（GPU 探测默认关闭）；`--log-level debug|info|warn|error`（默认 info）。容器磁盘直接按 statfs 上报。
 - **历史保留**：Host、Ping 原始数据默认保留 168 小时（范围 48–720）；共用 30 分钟 rollup 默认保留 2160 小时（范围 168–8760，且须比原始保留期至少多 2 小时）。写入预算依据真实分区树占用，达到预算后暂停新的历史写入，读取不受影响；设置页的占用预测是线性估算，不是容量保证。

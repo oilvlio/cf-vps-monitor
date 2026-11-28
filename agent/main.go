@@ -1170,7 +1170,14 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 					return
 				}
 				logWarnf("HTTP policy fetch failed: %v", err)
-				// Keep current policy but force a short retry.
+				// An expired active policy must not keep installer cadence (3s)
+				// running indefinitely while the control plane is unavailable.
+				currentSampleInterval = 120 * time.Second
+				currentUploadInterval = currentSampleInterval
+				reportInterval = 120
+				nextSampleAt = time.Now()
+				nextUploadAt = nextSampleAt
+				policy.ReportNow = false
 				if policyExpiresAt.IsZero() {
 					policyExpiresAt = time.Now().Add(30 * time.Second)
 				} else {

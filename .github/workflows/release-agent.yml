@@ -103,6 +103,9 @@ jobs:
           cp install-windows.ps1 dist/install-windows.ps1
           # Released installers follow the repository that published them.
           sed -i "s|oilvlio/cf-vps-monitor|${GITHUB_REPOSITORY}|g" dist/install.sh dist/install-windows.ps1
+          # Pin binaries to the installer's release even if latest moves mid-install.
+          sed -i "s|^CF_MONITOR_RELEASE_TAG=\"\"|CF_MONITOR_RELEASE_TAG=\"${AGENT_VERSION}\"|" dist/install.sh
+          sed -i "s|\$ReleaseTag = \"\"|\$ReleaseTag = \"${AGENT_VERSION}\"|" dist/install-windows.ps1
           (cd dist && sha256sum * > SHA256SUMS)
 
       - name: Generate artifact provenance

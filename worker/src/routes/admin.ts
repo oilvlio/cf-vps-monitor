@@ -922,17 +922,6 @@ adminRoutes.get('/clients', async (c) => {
   return c.json(safeClients);
 });
 
-// 获取单个客户端
-adminRoutes.get('/clients/:uuid', async (c) => {
-  const uuid = c.req.param('uuid');
-  const database = getDatabase(c.env);
-  const client = await db.getClient(database, uuid);
-  if (!client) {
-    return c.json({ error: '客户端不存在' }, 404);
-  }
-  return c.json(hideAdminClientToken(client));
-});
-
 // 添加客户端（手动创建）
 adminRoutes.post('/clients/add', async (c) => {
   const metrics: TimingMetric[] = [];
@@ -1123,22 +1112,6 @@ adminRoutes.post('/clients/:uuid/remove', async (c) => {
 });
 
 // 获取客户端 Token。管理列表不常驻下发，按需返回当前可用安装凭据。
-adminRoutes.post('/clients/:uuid/token', async (c) => {
-  const uuid = c.req.param('uuid');
-  const parsed = await readAdminJsonObject(c);
-  if (!parsed.ok) return parsed.response;
-  const database = getDatabase(c.env);
-  const installToken = await getInstallToken(database, uuid);
-  if (!installToken) {
-    return c.json({ error: '客户端不存在' }, 404);
-  }
-  const { token } = installToken;
-  if (!token) {
-    return c.json({ error: 'Token 明文不存在，请手动重置 Token 后再复制安装命令' }, 409);
-  }
-  return c.json({ token });
-});
-
 adminRoutes.post('/clients/:uuid/token/install', async (c) => {
   const uuid = c.req.param('uuid');
   const database = getDatabase(c.env);
@@ -1955,21 +1928,6 @@ async function updateLoadNotificationById(
   return c.json({ success: true, changed: changed ? 1 : 0, noop: !changed });
 }
 
-// 编辑负载通知
-adminRoutes.post('/notification/load/edit', async (c) => {
-  try {
-    const parsed = await readAdminJsonObject(c);
-    if (!parsed.ok) return parsed.response;
-    const id = validLoadNotificationId(parsed.body.id);
-    if (id === null) {
-      return c.json({ error: '负载通知校验失败', details: ['通知规则 ID 无效'] }, 400);
-    }
-    return await updateLoadNotificationById(c, id, parsed.body);
-  } catch {
-    return c.json({ error: '编辑失败' }, 500);
-  }
-});
-
 // 删除负载通知 (DELETE /:id)
 adminRoutes.delete('/notification/load/:id', async (c) => {
   const id = validLoadNotificationId(c.req.param('id'));
@@ -1977,21 +1935,6 @@ adminRoutes.delete('/notification/load/:id', async (c) => {
     return c.json({ error: '负载通知 ID 无效' }, 400);
   }
   return deleteLoadNotificationById(c, id);
-});
-
-// 删除负载通知 (legacy)：body 里带 id，薄转发到同一份删除实现。
-adminRoutes.post('/notification/load/delete', async (c) => {
-  try {
-    const parsed = await readAdminJsonObject(c);
-    if (!parsed.ok) return parsed.response;
-    const id = validLoadNotificationId(parsed.body.id);
-    if (id === null) {
-      return c.json({ error: '负载通知 ID 无效' }, 400);
-    }
-    return await deleteLoadNotificationById(c, id);
-  } catch {
-    return c.json({ error: '删除失败' }, 500);
-  }
 });
 
 // 编辑负载通知 (POST /:id)

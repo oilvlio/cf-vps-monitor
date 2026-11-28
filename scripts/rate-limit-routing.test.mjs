@@ -17,8 +17,7 @@ test('sensitive low-frequency routes are the only ones using the rate limit DO',
   const expectations = [
     ['public.ts', 'admin-recovery', 1],
     ['client.ts', 'agent-auth-failure', 1],
-    // setup.ts 另一个 DO 调用是只读 /health 探针。
-    ['setup.ts', 'setup-init', 2],
+    ['setup.ts', 'setup-init', 1],
   ];
 
   for (const [file, bucket, calls] of expectations) {
@@ -29,7 +28,7 @@ test('sensitive low-frequency routes are the only ones using the rate limit DO',
       `${file}: 限流 DO 调用点数量不对（预期包含 ${bucket}）`,
     );
     assert.ok(text.includes(`'${bucket}'`), `${file}: 限流 DO 桶应是 ${bucket}`);
-    assert.ok(text.includes('checkNativeRateLimit'), `${file}: 高频路径应使用原生限流绑定`);
+    if (file !== 'setup.ts') assert.ok(text.includes('checkNativeRateLimit'), `${file}: 高频路径应使用原生限流绑定`);
   }
 });
 
@@ -39,6 +38,5 @@ test('high-frequency routes do not import the rate limit DO helper', async () =>
   assert.match(websocket, /checkNativeRateLimit/, 'WebSocket 建连限流应使用原生绑定或本地降级');
 
   const setup = await source('setup.ts');
-  assert.match(setup, /setupStatusRateLimit/, 'setup 状态查询应保留独立的高频限流入口');
   assert.match(setup, /setupInitRateLimit/, 'setup 初始化应保留 DO 限流');
 });

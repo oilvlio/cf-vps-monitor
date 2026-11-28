@@ -1,36 +1,17 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
-import {
-  DatabaseConfigurationError,
-  getDatabase,
-  type AppDatabase,
-} from '../db/provider';
-import * as db from '../db/queries';
 import { sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
 import { getCloudflareClientIp } from '../utils/request-ip';
-import { readLiveSnapshot, readRateLimitResult } from '../utils/do-response';
-import { liveDataStub } from '../utils/live-data-object';
-import { checkNativeRateLimit, NATIVE_RATE_LIMIT_BINDINGS } from '../utils/native-rate-limit';
-import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
+import { readRateLimitResult } from '../utils/do-response';
+import { rateLimitStub } from '../utils/rate-limit-object';
 import { BUNDLED_SUPABASE_MIGRATIONS, type BundledMigration } from '../generated/supabase-migrations';
-
-type SetupCheckStatus = 'ok' | 'warning' | 'error' | 'pending' | 'disabled';
-
-type SetupCheck = {
-  key: string;
-  status: SetupCheckStatus;
-  detail: string;
-};
 
 const setupRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 type SetupContext = Context<{ Bindings: Bindings; Variables: Variables }>;
-const SETUP_STATUS_RATE_LIMIT_WINDOW_MS = 60_000;
-const SETUP_STATUS_RATE_LIMIT_MAX = 30;
 const SETUP_INIT_RATE_LIMIT_WINDOW_MS = 60 * 60_000;
 const SETUP_INIT_RATE_LIMIT_MAX = 5;
 const SETUP_DO_FETCH_TIMEOUT_MS = 1_000;
-const SETUP_ADMIN_CHECK_TIMEOUT_MS = 1_000;
 const localSetupRateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
 const SUPABASE_MANAGEMENT_API = 'https://api.supabase.com/v1';
 
@@ -38,28 +19,10 @@ function requestIp(c: SetupContext): string {
   return getCloudflareClientIp(c);
 }
 
-function setupCheck(key: string, status: SetupCheckStatus, detail: string): SetupCheck {
-  return { key, status, detail };
-}
-
-function envFlag(value: string | undefined): boolean | null {
-  const normalized = value?.trim().toLowerCase();
-  if (!normalized) return null;
-  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
-  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
-  return null;
-}
-
-function shouldReturnFullDiagnostics(env: Bindings, adminStatus: 'present' | 'absent' | 'unknown'): boolean {
-  const flag = envFlag(env.SETUP_DIAGNOSTICS_ENABLED);
-  if (flag === false) return false;
-  return flag === true && adminStatus !== 'present';
-}
-
 function rateLimitResponse(c: SetupContext, retryAfter: number): Response {
   c.header('Retry-After', String(retryAfter));
   c.header('Cache-Control', 'no-store');
-  return c.json({ error: `Setup status requests are too frequent. Retry after ${retryAfter} seconds.` }, 429);
+  return c.json({ error: `Setup initialization requests are too frequent. Retry after ${retryAfter} seconds.` }, 429);
 }
 
 async function fetchDurableObjectWithTimeout(
@@ -135,110 +98,6 @@ async function setupInitRateLimit(c: SetupContext): Promise<Response | null> {
     return rateLimitResponse(c, result.retryAfter);
   } catch {
     return localSetupRateLimit(c, ip, bucket, SETUP_INIT_RATE_LIMIT_MAX, SETUP_INIT_RATE_LIMIT_WINDOW_MS);
-  }
-}
-
-/**
- * setup 状态查询是低频读；用原生绑定（或本地计数）即可，不需要 DO 往返。
- */
-async function setupStatusRateLimit(c: SetupContext): Promise<Response | null> {
-  const bucket = 'setup-status';
-  const ip = requestIp(c);
-  const check = await checkNativeRateLimit(c.env, bucket, ip, SETUP_STATUS_RATE_LIMIT_MAX);
-  if (check.outcome === 'allowed') return null;
-  if (check.outcome === 'limited') {
-    return rateLimitResponse(c, Math.ceil(SETUP_STATUS_RATE_LIMIT_WINDOW_MS / 1000));
-  }
-  return localSetupRateLimit(c, ip, bucket, SETUP_STATUS_RATE_LIMIT_MAX, SETUP_STATUS_RATE_LIMIT_WINDOW_MS);
-}
-
-function databaseConfigCheck(): SetupCheck {
-  return setupCheck('database_config', 'ok', 'Supabase HTTP API/RPC is configured');
-}
-
-async function databaseConnectionCheck(database: AppDatabase): Promise<SetupCheck> {
-  try {
-    await withTimeout(db.getSettingsByKeys(database, ['site_title']), SETUP_ADMIN_CHECK_TIMEOUT_MS, 'Supabase RPC probe timed out');
-    return setupCheck('database_connect', 'ok', 'Supabase RPC responded');
-  } catch (error) {
-    return setupCheck('database_connect', 'error', sanitizeSetupDiagnosticDetail(error));
-  }
-}
-
-function secretsCheck(env: Bindings): SetupCheck {
-  const missing: string[] = [];
-  if (new TextEncoder().encode(env.JWT_SECRET?.trim() || '').byteLength < 32) {
-    missing.push('JWT_SECRET must be at least 32 bytes');
-  }
-  if (!(env.SUPABASE_SECRET_KEY?.trim() || env.SUPABASE_SERVICE_ROLE_KEY?.trim())) {
-    missing.push('SUPABASE_SECRET_KEY is required');
-  }
-  return missing.length > 0
-    ? setupCheck('secrets', 'error', missing.join('; '))
-    : setupCheck('secrets', 'ok', 'Required runtime secrets are configured');
-}
-
-async function durableObjectsCheck(env: Bindings): Promise<SetupCheck> {
-  try {
-    const stub = liveDataStub(env.LIVE_DATA);
-    const response = await fetchDurableObjectWithTimeout(stub, new Request('https://do/live', { method: 'GET' }));
-    if (!response.ok) {
-      return setupCheck('durable_objects', 'error', `LIVE_DATA returned HTTP ${response.status}`);
-    }
-    const snapshot = await readLiveSnapshot(response);
-    if (!snapshot) {
-      return setupCheck('durable_objects', 'error', 'LIVE_DATA returned an invalid live snapshot');
-    }
-    return setupCheck('durable_objects', 'ok', 'LIVE_DATA responded');
-  } catch (error) {
-    return setupCheck('durable_objects', 'error', `LIVE_DATA probe failed: ${sanitizeSetupDiagnosticDetail(error)}`);
-  }
-}
-
-async function rateLimitBindingCheck(env: Bindings): Promise<SetupCheck> {
-  const namespace = env.RATE_LIMIT;
-  if (!namespace) {
-    return setupCheck('rate_limit', 'error', 'RATE_LIMIT binding is missing; sensitive low-frequency routes will use per-isolate fallback limits');
-  }
-  try {
-    // 只读探针：不写入限流计数，避免健康检查本身消耗 DO 额度。
-    const stub = rateLimitStub(namespace, RATE_LIMIT_OBJECT_NAMES.healthProbe);
-    const response = await fetchDurableObjectWithTimeout(stub, new Request('https://do/health', { method: 'GET' }));
-    return response.ok
-      ? setupCheck('rate_limit', 'ok', 'RATE_LIMIT responded')
-      : setupCheck('rate_limit', 'error', `RATE_LIMIT returned HTTP ${response.status}`);
-  } catch (error) {
-    return setupCheck('rate_limit', 'error', `RATE_LIMIT probe failed: ${sanitizeSetupDiagnosticDetail(error)}`);
-  }
-}
-
-/** 高频入口依赖原生绑定；缺失时仍能工作，但会退化成 per-isolate 计数。 */
-function nativeRateLimitBindingsCheck(env: Bindings): SetupCheck {
-  const bindings = env as unknown as Record<string, { limit?: unknown } | undefined>;
-  const missing = NATIVE_RATE_LIMIT_BINDINGS.filter(name => typeof bindings[name]?.limit !== 'function');
-  return missing.length === 0
-    ? setupCheck('rate_limit_bindings', 'ok', 'Native rate limit bindings are configured')
-    : setupCheck(
-      'rate_limit_bindings',
-      'warning',
-      `Missing native rate limit bindings: ${missing.join(', ')}; high-frequency routes will use per-isolate fallback limits`,
-    );
-}
-
-function queryLayerCheck(): SetupCheck {
-  return setupCheck('query_layer', 'ok', 'Supabase HTTP RPC query layer is active');
-}
-
-async function adminAccountStatus(database: AppDatabase): Promise<'present' | 'absent' | 'unknown'> {
-  try {
-    const count = await withTimeout(
-      db.countUsers(database),
-      SETUP_ADMIN_CHECK_TIMEOUT_MS,
-      'admin account check timed out',
-    );
-    return count > 0 ? 'present' : 'absent';
-  } catch {
-    return 'unknown';
   }
 }
 
@@ -376,106 +235,6 @@ async function applyBundledMigrations(projectRef: string, accessToken: string) {
     results,
   };
 }
-
-function limitedSetupResponse(
-  c: SetupContext,
-  ok: boolean,
-  setupComplete: boolean,
-  provider: AppDatabase['provider'] | 'unknown',
-  status: 200 | 503 = ok ? 200 : 503,
-): Response {
-  return c.json({
-    ok,
-    provider,
-    diagnostics: 'limited',
-    setup_complete: setupComplete,
-    checked_at: new Date().toISOString(),
-    checks: [
-      setupCheck(
-        'setup',
-        ok ? 'ok' : 'error',
-        setupComplete ? 'Setup is complete. Sign in to view detailed health.' : 'Setup is not ready.',
-      ),
-    ],
-  }, status);
-}
-
-setupRoutes.get('/status', async (c) => {
-  const limited = await setupStatusRateLimit(c);
-  if (limited) return limited;
-
-  const checks: SetupCheck[] = [];
-  let provider: AppDatabase['provider'] | 'unknown' = 'unknown';
-  let database: AppDatabase | null = null;
-
-  try {
-    database = getDatabase(c.env);
-    provider = database.provider;
-    checks.push(databaseConfigCheck());
-  } catch (error) {
-    const detail = error instanceof DatabaseConfigurationError ? error.message : sanitizeSetupDiagnosticDetail(error);
-    checks.push(setupCheck('database_config', 'error', detail));
-  }
-
-  const adminStatus = database ? await adminAccountStatus(database) : 'unknown';
-  const fullDiagnostics = shouldReturnFullDiagnostics(c.env, adminStatus);
-  if (database && !fullDiagnostics) {
-    if (adminStatus === 'present') {
-      return limitedSetupResponse(c, true, true, provider);
-    }
-    if (adminStatus === 'unknown' || envFlag(c.env.SETUP_DIAGNOSTICS_ENABLED) === false) {
-      return limitedSetupResponse(c, false, false, provider, 503);
-    }
-  }
-
-  if (!database && !fullDiagnostics && envFlag(c.env.SETUP_DIAGNOSTICS_ENABLED) === false) {
-    return limitedSetupResponse(c, false, false, provider, 503);
-  }
-
-  if (database) {
-    const connectionCheck = await databaseConnectionCheck(database);
-    checks.push(connectionCheck);
-    if (connectionCheck.status === 'ok') {
-      checks.push(setupCheck('database_role', 'disabled', 'Direct database role probe is not used in Supabase HTTP API mode'));
-      checks.push(setupCheck('schema', 'disabled', 'Schema probe is handled by Supabase migrations, not Worker runtime bootstrap'));
-      checks.push(queryLayerCheck());
-      checks.push(setupCheck(
-        'admin_account',
-        adminStatus === 'present' ? 'ok' : adminStatus === 'absent' ? 'pending' : 'error',
-        adminStatus === 'present'
-          ? 'Initial admin account exists'
-          : adminStatus === 'absent'
-            ? 'Create the initial admin account on the login page'
-            : 'Admin account check could not be completed',
-      ));
-    } else {
-      checks.push(setupCheck('database_role', 'pending', 'Database connection must succeed first'));
-      checks.push(setupCheck('schema', 'pending', 'Database connection must succeed first'));
-      checks.push(setupCheck('query_layer', 'pending', 'Database connection must succeed first'));
-      checks.push(setupCheck('admin_account', 'pending', 'Database connection must succeed first'));
-    }
-  } else {
-    checks.push(setupCheck('database_connect', 'pending', 'Database configuration must be fixed first'));
-    checks.push(setupCheck('database_role', 'pending', 'Database configuration must be fixed first'));
-    checks.push(setupCheck('schema', 'pending', 'Database configuration must be fixed first'));
-    checks.push(setupCheck('query_layer', 'pending', 'Database configuration must be fixed first'));
-    checks.push(setupCheck('admin_account', 'pending', 'Database configuration must be fixed first'));
-  }
-
-  checks.push(secretsCheck(c.env));
-  checks.push(await durableObjectsCheck(c.env));
-  checks.push(await rateLimitBindingCheck(c.env));
-  checks.push(nativeRateLimitBindingsCheck(c.env));
-
-  const ok = checks.every(check => check.status === 'ok' || check.status === 'disabled');
-  return c.json({
-    ok,
-    provider,
-    diagnostics: fullDiagnostics ? 'full' : 'auto',
-    checked_at: new Date().toISOString(),
-    checks,
-  }, ok ? 200 : 503);
-});
 
 setupRoutes.get('/database/init', (c) => {
   const projectRef = supabaseProjectRef(c.env);

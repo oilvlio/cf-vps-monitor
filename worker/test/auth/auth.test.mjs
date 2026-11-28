@@ -57,7 +57,6 @@ import { sign } from 'hono/jwt';
     ['POST', '/api/admin/account/chpasswd'],
     ['POST', '/api/admin/clients/node-1/remove'],
     ['POST', '/api/admin/clients/batch-remove'],
-    ['POST', '/api/admin/clients/node-1/token'],
     ['POST', '/api/admin/clients/node-1/token/install'],
     ['POST', '/api/admin/clients/node-1/token/rotate'],
     ['POST', '/api/admin/account/mfa/setup'],

@@ -57,7 +57,6 @@ type RuntimeBindings = {
   SUPABASE_SECRET_KEY?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
   JWT_SECRET?: string;
-  SETUP_DIAGNOSTICS_ENABLED?: string;
   CURRENT_GIT_COMMIT?: string;
   CF_MONITOR_AGENT_REPOSITORY?: string;
 };
@@ -148,7 +147,6 @@ function canServeWithoutDatabaseStartup(pathname: string): boolean {
     pathname === '/apple-touch-icon.png' ||
     pathname === '/app-icon.webp' ||
     pathname === '/ping' ||
-    pathname === '/api/setup/status' ||
     pathname === '/api/setup/database/init' ||
     pathname === '/api/version' ||
     pathname === '/agent/install.sh' ||
@@ -165,10 +163,8 @@ function canServeWithoutDatabaseStartup(pathname: string): boolean {
     pathname === '/api/site-logo' ||
     pathname === '/api/task/ping' ||
     pathname.startsWith('/api/records/') ||
-    pathname.startsWith('/api/recent/') ||
     pathname === '/api/theme/active.css' ||
     pathname.startsWith('/api/theme/assets/') ||
-    pathname.startsWith('/api/theme/manifest/') ||
     pathname === '/api/live' ||
     pathname === '/api/live/clients' ||
     pathname === '/api/ws/live' ||

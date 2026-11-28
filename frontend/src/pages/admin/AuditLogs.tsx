@@ -39,9 +39,6 @@ const actionLabels: Record<string, { label: string; variant: BadgeVariant }> = {
   load_notification_add: { label: '负载通知', variant: 'info' },
   load_notification_edit: { label: '编辑负载', variant: 'info' },
   load_notification_delete: { label: '删除负载', variant: 'danger' },
-  // Legacy events remain readable in audit history after the cleanup UI was removed.
-  record_clear: { label: '清除记录', variant: 'danger' },
-  record_clear_all: { label: '清除全部', variant: 'danger' },
   maintenance_cleanup: { label: '手动维护清理', variant: 'secondary' },
   maintenance_cleanup_error: { label: '手动维护清理失败', variant: 'danger' },
   cron_cleanup: { label: '定时清理', variant: 'secondary' },
@@ -108,7 +105,7 @@ function actionInfo(action?: string | null) {
 function SummaryCards({ logs }: { logs: AuditLogEntry[] }) {
   const userCount = new Set(logs.map((log) => log.user).filter(Boolean)).size;
   const highRiskCount = logs.filter((log) =>
-    ['client_remove', 'record_clear', 'record_clear_all', 'ping_delete'].includes(log.action || ''),
+    ['client_remove', 'ping_delete'].includes(log.action || ''),
   ).length;
   const todayCount = logs.filter((log) => {
     const now = new Date();

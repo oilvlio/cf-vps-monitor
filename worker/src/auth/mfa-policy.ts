@@ -15,7 +15,7 @@ const EXACT_PROTECTED_PATHS = new Set([
   '/api/admin/themes/delete',
 ]);
 
-const CLIENT_SECRET_PATH = /^\/api\/admin\/clients\/[^/]+\/(?:remove|token(?:\/install|\/rotate)?)$/;
+const CLIENT_SECRET_PATH = /^\/api\/admin\/clients\/[^/]+\/(?:remove|token\/(?:install|rotate))$/;
 
 export function isMfaStepUpProtectedRequest(method: string, pathname: string): boolean {
   if (method.toUpperCase() === 'PUT') return /^\/api\/themes\/[^/]+\/config$/.test(pathname);

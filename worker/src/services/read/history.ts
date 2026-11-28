@@ -2,9 +2,8 @@
  * 历史查询的统一入口。
  *
  * 原生读 API（`/api/records/load`、`/api/records/ping`、`/api/records/ping/batch`、
- * `/api/records/ping/stats`）与 monitor 的 `/api/nodes/:id/metrics` 之前各自写了一遍
- * “按窗口选 raw / rollup，再挑对应 RPC”。同一份 `resolveHistoryPlan` 被复制四次，
- * 任何一次漏改都会让两条读路径对同一窗口给出不同的源或步长。
+ * `/api/records/ping/window`）与 monitor 的 `/api/nodes/:id/metrics` 共用
+ * “按窗口选 raw / rollup，再挑对应 RPC”，避免不同读路径给出不同的源或步长。
  *
  * 这里只放“plan → RPC”的选择与调用；参数解析、可见性、缓存、响应包络仍在路由里。
  */

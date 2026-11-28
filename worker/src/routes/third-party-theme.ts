@@ -76,7 +76,7 @@ type ActiveTheme = { theme: ParsedTheme };
 
 function activeTheme(settings: ThirdPartyThemeSettings): ActiveTheme | null {
   if (!settings.enabled) return null;
-  const theme = parseThemeUrl(settings.theme_url);
+  const theme = parseThemeUrl(settings.theme_url, settings.sha256);
   if (!theme) return null;
   return { theme };
 }

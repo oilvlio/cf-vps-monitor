@@ -80,6 +80,13 @@ test('AUD-01/AUD-05: actual workerd, middleware and PostgreSQL enforce complete 
     const csrf = /(?:^|; )cf_monitor_csrf=([^;]+)/.exec(cookies)[1];
     const headers = { Cookie: cookies, 'X-CSRF-Token': csrf };
     assert.equal((await post('/api/admin/clients/batch-remove', {}, headers)).status, 428);
+    for (const path of ['/api/admin/settings', '/api/admin/third-party-theme', '/api/admin/third-party-theme/refresh',
+      '/api/admin/themes/upload', '/api/admin/themes/set', '/api/admin/themes/settings', '/api/admin/themes/delete']) {
+      assert.equal((await post(path, {}, headers)).status, 428, path);
+    }
+    assert.equal((await f.fetch('/api/themes/monitor/config', {
+      method: 'PUT', headers: { ...headers, Origin: 'https://fixture.test', 'Content-Type': 'application/json' }, body: '{}',
+    })).status, 428);
     const stepUp = await generateMfaToken({ ...identity, purpose: 'mfa-step-up' }, runtimeSecrets);
     const allowed = await post('/api/admin/clients/batch-remove', {}, { ...headers, Cookie: `${cookies}; cf_monitor_mfa_stepup=${stepUp}` });
     assert.equal(allowed.status, 400, await allowed.clone().text());
@@ -90,5 +97,18 @@ test('AUD-01/AUD-05: actual workerd, middleware and PostgreSQL enforce complete 
     const body = { challenge: next.challenge, method: 'recovery_code', code: recovery.codes[0] };
     assert.equal((await post('/api/login/mfa', body)).status, 200);
     assert.equal((await post('/api/login/mfa', body)).status, 401);
+  });
+
+  await t.test('password rotation immediately rejects the old session in the same edge cache', async () => {
+    assert.equal((await f.fetch('/api/me', { headers: { Cookie: cookies } })).status, 200);
+    const csrf = /(?:^|; )cf_monitor_csrf=([^;]+)/.exec(cookies)[1];
+    const stepUp = await generateMfaToken({ ...identity, purpose: 'mfa-step-up' }, runtimeSecrets);
+    const response = await post('/api/admin/account/chpasswd', {
+      old_password: credentials.password, new_password: 'new-synthetic-password-938',
+    }, { Cookie: `${cookies}; cf_monitor_mfa_stepup=${stepUp}`, 'X-CSRF-Token': csrf });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal((await f.fetch('/api/admin/clients', { headers: { Cookie: cookies } })).status, 401);
+    const me = await (await f.fetch('/api/me', { headers: { Cookie: cookies } })).json();
+    assert.equal(me.authed, false);
   });
 });

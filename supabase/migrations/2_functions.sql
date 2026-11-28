@@ -1227,6 +1227,15 @@ begin
             'create table if not exists public.%I partition of %s for values from (%L) to (%L)',
             child_name, policy.parent, cursor_ts, cursor_ts + step
           );
+          execute format('alter table public.%I enable row level security', child_name);
+          execute format('alter table public.%I force row level security', child_name);
+          execute format('revoke all on table public.%I from public, anon, authenticated', child_name);
+          execute format('grant select, insert, update, delete on table public.%I to cf_monitor_app, service_role', child_name);
+          execute format('grant truncate on table public.%I to service_role', child_name);
+          if not exists (select 1 from pg_policy where polrelid = to_regclass(format('public.%I', child_name))
+            and polname = 'cf_monitor_app_all') then
+            execute format('create policy cf_monitor_app_all on public.%I for all to cf_monitor_app using (true) with check (true)', child_name);
+          end if;
           created := created + 1;
         exception when duplicate_table then
           null;

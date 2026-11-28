@@ -2343,6 +2343,7 @@ adminRoutes.post('/account/chpasswd', async (c) => {
       return c.json({ error: '用户不存在' }, 404);
     }
     invalidateAdminSessionCache(userId);
+    await deleteAdminSessionEdgeCache(c, userId, user.session_version);
 
     let token: string;
     try {
@@ -2493,12 +2494,13 @@ async function getThirdPartyThemeSettings(database: AppDatabase) {
 adminRoutes.get('/third-party-theme', async (c) => {
   const database = getDatabase(c.env);
   const settings = await getThirdPartyThemeSettings(database);
-  const theme = settings.theme_url ? parseThemeUrl(settings.theme_url) : null;
+  const theme = settings.theme_url ? parseThemeUrl(settings.theme_url, settings.sha256) : null;
   // 上游取不到 index.html 时首页会静默回落到内置主题，这里主动探活让后台能看出地址填错了。
-  const probe = settings.enabled && settings.theme_url ? await probeTheme(settings.theme_url) : null;
+  const probe = settings.theme_url ? await probeTheme(settings.theme_url, settings.sha256) : null;
   return c.json({
     enabled: settings.enabled,
     theme_url: settings.theme_url,
+    sha256: settings.sha256 || '',
     raw_base: theme?.rawBase || '',
     is_commit: theme?.isCommit || false,
     probe,
@@ -2511,12 +2513,15 @@ adminRoutes.post('/third-party-theme', async (c) => {
 
   const enabled = parsed.body.enabled === true;
   const themeUrl = normalizeThemeUrl(parsed.body.theme_url);
-  if (enabled && !themeUrl) {
-    return c.json({ error: '主题地址必须是 GitHub 仓库，例如 https://github.com/owner/repo' }, 400);
+  const sha256 = typeof parsed.body.sha256 === 'string' ? parsed.body.sha256.trim().toLowerCase() : '';
+  const pinned = parseThemeUrl(themeUrl);
+  if (enabled && (!pinned || !(pinned.isCommit || (pinned.repository && pinned.ref !== 'latest')))) {
+    return c.json({ error: '主题地址必须固定到 release tag 或完整 commit，不能跟随 latest 或分支' }, 400);
   }
+  if (sha256 && (!/^[a-f0-9]{64}$/.test(sha256) || !pinned?.repository)) return c.json({ error: 'SHA-256 必须是 release 归档的 64 位十六进制校验和' }, 400);
 
   const database = getDatabase(c.env);
-  const settings = { enabled, theme_url: themeUrl };
+  const settings = { enabled, theme_url: themeUrl, sha256 };
   await db.setSetting(database, THIRD_PARTY_THEME_SETTING_KEY, serializeThirdPartyThemeSettings(settings));
   invalidateThirdPartyThemeCache();
   await db.insertAuditLog(
@@ -2526,10 +2531,10 @@ adminRoutes.post('/third-party-theme', async (c) => {
     `${enabled ? '启用' : '停用'} Monitor 第三方主题: ${themeUrl || '(未设置)'}`,
   );
 
-  const theme = themeUrl ? parseThemeUrl(themeUrl) : null;
+  const theme = themeUrl ? parseThemeUrl(themeUrl, sha256) : null;
   if (theme?.repository) await clearPublishedThemeCache(theme);
   // 保存后立刻探活：地址写错（例如把分支名当成目录）时能马上提示，而不是等访客发现首页没变。
-  const probe = enabled && themeUrl ? await probeTheme(themeUrl) : null;
+  const probe = enabled && themeUrl ? await probeTheme(themeUrl, sha256) : null;
   return c.json({
     success: true,
     ...settings,
@@ -2544,7 +2549,7 @@ adminRoutes.post('/third-party-theme/refresh', async (c) => {
   const settings = await getThirdPartyThemeSettings(database);
   invalidateThirdPartyThemeCache();
 
-  const theme = settings.theme_url ? parseThemeUrl(settings.theme_url) : null;
+  const theme = settings.theme_url ? parseThemeUrl(settings.theme_url, settings.sha256) : null;
   if (theme) {
     if (theme.repository) await clearPublishedThemeCache(theme);
     try {
@@ -2556,7 +2561,7 @@ adminRoutes.post('/third-party-theme/refresh', async (c) => {
       // Cache API 不可用时只清内存缓存。
     }
   }
-  const probe = settings.theme_url ? await probeTheme(settings.theme_url) : null;
+  const probe = settings.theme_url ? await probeTheme(settings.theme_url, settings.sha256) : null;
   return c.json({ success: true, probe });
 });
 

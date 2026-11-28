@@ -319,6 +319,21 @@ for (const file of ['install.sh', 'install-windows.ps1']) {
 }
 
 // 公开 API，无认证
+// Monitor theme writes are mounted before the admin middleware, so apply their
+// authentication and MFA gate here before handing control to that router.
+app.use('/api/themes/:short/config', async (c, next) => {
+  if (!isMfaStepUpProtectedRequest(c.req.method, c.req.path)) return next();
+  const token = getAdminSessionToken(c);
+  const payload = token ? await verifyAdminToken(token, c.env) : null;
+  if (!payload) return c.json({ error: 'Unauthorized' }, 401);
+  return withDatabase(c.env, async database => {
+    if (!await validateAdminSession(database, payload, { fresh: true })) return c.json({ error: 'Unauthorized' }, 401);
+    const denied = await requireMfaStepUp(c, database, payload);
+    if (denied) return denied;
+    await next();
+    return undefined;
+  });
+});
 app.route('/api/setup', setupRoutes);
 app.route('/api/theme', publicThemeRoutes);
 // monitor 主题契约（/api/nodes、/api/nodes/:id/metrics、/api/themes/:short/config）

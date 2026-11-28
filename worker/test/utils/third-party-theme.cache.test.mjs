@@ -55,3 +55,21 @@ test('tag URLs fetch and cache the requested release independently from latest',
   assert.equal(await (await fetchPublishedThemeFile(theme, 'index.html', 'text/html', 60)).text(), 'pinned');
   assert.deepEqual(urls, ['https://github.com/o/r/releases/download/v1.2.3/theme.tar.gz']);
 });
+
+test('checksum identity prevents a previously cached unchecked file from bypassing verification', async () => {
+  const bytes = archive({ 'index.html': 'verified' });
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const sha256 = Buffer.from(digest).toString('hex');
+  const cache = new Map();
+  const api = createWorkerLoader({ globals: {
+    fetch: async () => new Response(bytes),
+    caches: { default: {
+      match: async key => cache.get(key.url)?.clone(),
+      put: async (key, response) => cache.set(key.url, response.clone()),
+    } },
+  } }).load('worker/src/utils/third-party-theme.ts');
+  const url = 'https://github.com/o/r/releases/tag/v1';
+  assert.equal((await api.fetchPublishedThemeFile(api.parseThemeUrl(url), 'index.html', 'text/html', 60)).status, 200);
+  assert.equal((await api.fetchPublishedThemeFile(api.parseThemeUrl(url, '0'.repeat(64)), 'index.html', 'text/html', 60)).status, 502);
+  assert.equal(await (await api.fetchPublishedThemeFile(api.parseThemeUrl(url, sha256), 'index.html', 'text/html', 60)).text(), 'verified');
+});

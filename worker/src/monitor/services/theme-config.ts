@@ -19,7 +19,7 @@ export async function isConfigurableTheme(database: db.QueryDatabase, short: str
   if (short === 'monitor' || short === 'aurora') return true;
   if (await db.getTheme(database, short)) return true;
   const settings = parseThirdPartyThemeSettings(await db.getSetting(database, THIRD_PARTY_THEME_SETTING_KEY));
-  const theme = settings.enabled ? parseThemeUrl(settings.theme_url) : null;
+  const theme = settings.enabled ? parseThemeUrl(settings.theme_url, settings.sha256) : null;
   if (!theme) return false;
   const response = theme.repository
     ? await fetchPublishedThemeFile(theme, 'theme.json', 'application/json', 60)

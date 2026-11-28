@@ -54,10 +54,10 @@ test('Ping stats are computed server-side and buckets keep an unrounded median',
   const get = (path) => f.fetch(`/api/records/ping/${path}`, { headers });
   const iso = (ms) => encodeURIComponent(new Date(ms).toISOString());
 
-  // ---- 统计：只覆盖数据集 A 的窗口 ----
-  response = await get(`stats?uuid=node-s&task_ids=${taskId},9999&start=${iso(now - 30 * 60_000)}&end=${iso(now)}&include_hidden=1`);
+  // 当前图表入口在一小时窗口内只覆盖数据集 A，并返回整窗统计。
+  response = await get('window?uuid=node-s&hours=1&points=60&include_hidden=1');
   assert.equal(response.status, 200, await response.clone().text());
-  const stats = await response.json();
+  const { stats } = await response.json();
   assert.deepEqual(Object.keys(stats), [String(taskId)], '没有数据的任务不出现');
   const s = stats[taskId];
   const ok = a.filter(v => v >= 0);
@@ -73,11 +73,8 @@ test('Ping stats are computed server-side and buckets keep an unrounded median',
   near(s.p75_latency, pct(ok, 0.75), 'p75');
   near(s.jitter, Math.sqrt(ok.reduce((x, y) => x + (y - mean) ** 2, 0) / (ok.length - 1)), 'jitter(stddev_samp)');
 
-  // 窗口外的数据不计入；参数校验
-  response = await get(`stats?uuid=node-s&task_ids=${taskId}&start=${iso(now - 5 * 3600_000)}&end=${iso(now - 4 * 3600_000)}&include_hidden=1`);
-  assert.deepEqual(await response.json(), {});
-  assert.equal((await get(`stats?uuid=node-s&start=${iso(now - 60_000)}&end=${iso(now)}&include_hidden=1`)).status, 400, '缺 task_ids');
-  assert.equal((await get(`stats?uuid=node-s&task_ids=${taskId}&start=${iso(now)}&end=${iso(now - 60_000)}&include_hidden=1`)).status, 400, '区间反了');
+  assert.equal((await get('window?hours=1')).status, 400, '缺 uuid');
+  assert.equal((await get(`stats?uuid=node-s&task_ids=${taskId}&start=${iso(now - 30 * 60_000)}&end=${iso(now)}`)).status, 404, '独立统计入口已删除');
 
   // ---- 24h 窗口：按 360s 分桶，代表值是不取整的中位数 ----
   const batch = async (startMs, endMs) => {

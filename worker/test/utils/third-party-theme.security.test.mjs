@@ -44,3 +44,13 @@ test('pinned settings, checksum verification and same-origin CSP fail closed', a
   const csp = api.buildThemeCsp(["'sha256-fixture'"]);
   assert.equal(csp.split('; ').find(part => part.startsWith('connect-src')), "connect-src 'self'");
 });
+
+for (const type of ['x', 'g', 'L', 'K']) test(`tar extension ${type} fails explicitly instead of returning a missing-file 404`, async () => {
+  const tar = new Uint8Array(1536);
+  tar[0] = 97;
+  tar[156] = type.charCodeAt(0);
+  const api = createWorkerLoader({ globals: { fetch: async () => new Response(gzipSync(tar)) } }).load('worker/src/utils/third-party-theme.ts');
+  const response = await api.fetchPublishedThemeFile(api.parseThemeUrl('https://github.com/o/r/releases/tag/v1'), 'index.html', 'text/html', 60);
+  assert.equal(response.status, 422);
+  assert.match(await response.text(), /PAX\/GNU/);
+});

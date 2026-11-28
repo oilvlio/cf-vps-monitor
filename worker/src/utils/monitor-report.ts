@@ -86,6 +86,12 @@ function measuredTemperature(value: unknown): number | null {
     : null;
 }
 
+function measuredNumber(min: number, max: number, primary: unknown, ...fallbacks: unknown[]): number | null {
+  if (primary === null) return null;
+  const value = [primary, ...fallbacks].map(numberFrom).find(value => value !== undefined);
+  return value === undefined ? null : Math.min(max, Math.max(min, value));
+}
+
 function boundedString(value: unknown, maxLength: number): string {
   return String(value || '').trim().slice(0, maxLength);
 }
@@ -133,11 +139,11 @@ export function normalizeMonitorReport(input: unknown): MonitorReportPayload {
     swap: boundedNumber(0, MAX_COUNTER_VALUE, report.swap, swap.used),
     swap_total: boundedNumber(0, MAX_COUNTER_VALUE, report.swap_total, swap.total),
     load: boundedNullableNumber(0, MAX_LOAD_VALUE, report.load, load.load1),
-    load5: boundedNullableNumber(0, MAX_LOAD_VALUE, report.load5),
-    load15: boundedNullableNumber(0, MAX_LOAD_VALUE, report.load15),
+    load5: measuredNumber(0, MAX_LOAD_VALUE, report.load5),
+    load15: measuredNumber(0, MAX_LOAD_VALUE, report.load15),
     temp: measuredTemperature(report.temp),
-    disk: boundedNullableNumber(0, MAX_COUNTER_VALUE, report.disk, disk.used),
-    disk_total: boundedNullableNumber(0, MAX_COUNTER_VALUE, report.disk_total, disk.total),
+    disk: measuredNumber(0, MAX_COUNTER_VALUE, report.disk, disk.used),
+    disk_total: measuredNumber(0, MAX_COUNTER_VALUE, report.disk_total, disk.total),
     net_in: boundedNumber(0, MAX_COUNTER_VALUE, report.net_in, network.down),
     net_out: boundedNumber(0, MAX_COUNTER_VALUE, report.net_out, network.up),
     net_total_up: boundedNumber(0, MAX_COUNTER_VALUE, report.net_total_up, network.totalUp),

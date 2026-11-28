@@ -9,7 +9,7 @@ export interface PublicMonitorRecord {
   disk_total: number | null;
   // null = 探针报告本机负载不可取信（容器内 /proc/loadavg 透传宿主机），不是 0。
   load: number | null;
-  // load5/load15 与 load 同语义，缺字段按 0（老数据兼容），显式 null 保留。
+  // load5/load15 缺失表示不可用；load 保留旧探针缺失按 0 的兼容行为。
   load5: number | null;
   load15: number | null;
   temp: number | null;
@@ -59,9 +59,9 @@ function optionalMetric(record: Record<string, unknown>, key: string): number | 
 // numberField 把 null 当作「字段非法」，会让 allNumbers 判否而**整条记录被丢弃**——
 // 后果是那台节点的历史图表整段消失，而不是负载一项缺失。
 // 返回 undefined 表示字段真的非法，整条丢弃。
-// load5/load15 与 load 同规则（缺字段按 0，老数据兼容）。
+// 仅 load 保留缺失按 0 的兼容行为。
 function loadField(record: Record<string, unknown>, key = 'load'): number | null | undefined {
-  if (!(key in record) || record[key] === undefined) return 0;
+  if (!(key in record) || record[key] === undefined) return key === 'load' ? 0 : null;
   if (record[key] === null) return null;
   return typeof record[key] === 'number' && Number.isFinite(record[key]) ? record[key] : undefined;
 }

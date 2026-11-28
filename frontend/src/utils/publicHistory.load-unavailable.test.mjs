@@ -23,7 +23,7 @@ assert.equal(unavailable.cpu, 10, '其余字段照常解析');
 assert.equal(normalizePublicMonitorRecord({ ...base, load: 1.5 }).load, 1.5);
 assert.equal(normalizePublicMonitorRecord(base).load, 0, '缺字段仍按 0');
 
-// 三元组 load5/load15 与 load 同规则：显式 null 保留、缺字段按 0、非法丢整条
+// load5/load15 显式 null 和缺失均保留为 null；非法值丢整条。
 const triple = normalizePublicMonitorRecord({ ...base, load: 1.5, load5: 0.75, load15: 0.5 });
 assert.notEqual(triple, null);
 assert.equal(triple.load5, 0.75);
@@ -32,8 +32,8 @@ const tripleNull = normalizePublicMonitorRecord({ ...base, load: null, load5: nu
 assert.notEqual(tripleNull, null, '三元组全 null 时整条记录必须保留');
 assert.equal(tripleNull.load5, null);
 assert.equal(tripleNull.load15, null);
-assert.equal(normalizePublicMonitorRecord(base).load5, 0, 'load5 缺字段仍按 0');
-assert.equal(normalizePublicMonitorRecord(base).load15, 0, 'load15 缺字段仍按 0');
+assert.equal(normalizePublicMonitorRecord(base).load5, null, 'load5 缺字段表示不可用');
+assert.equal(normalizePublicMonitorRecord(base).load15, null, 'load15 缺字段表示不可用');
 assert.equal(normalizePublicMonitorRecord({ ...base, load5: 'high' }), null, '非法 load5 应丢弃整条');
 assert.equal(normalizePublicMonitorRecord({ ...base, load15: 'high' }), null, '非法 load15 应丢弃整条');
 

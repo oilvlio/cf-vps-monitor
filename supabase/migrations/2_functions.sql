@@ -3638,10 +3638,8 @@ begin
     coalesce((input_record->>'swap_total')::double precision, 0),
     case when jsonb_typeof(input_record->'load') = 'null' then null
       else coalesce((input_record->>'load')::double precision, 0) end,
-    case when jsonb_typeof(input_record->'load5') = 'null' then null
-      else coalesce((input_record->>'load5')::double precision, 0) end,
-    case when jsonb_typeof(input_record->'load15') = 'null' then null
-      else coalesce((input_record->>'load15')::double precision, 0) end,
+    (input_record->>'load5')::double precision,
+    (input_record->>'load15')::double precision,
     (input_record->>'temp')::double precision,
     (input_record->>'disk')::double precision,
     (input_record->>'disk_total')::double precision,

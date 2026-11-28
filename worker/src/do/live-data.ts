@@ -398,6 +398,7 @@ interface SessionAttachment {
   viewerExpiresAt?: number;
   /** 防止同一连接的 close/error 回调重复开启宽限期，也用于休眠恢复。 */
   viewerDisconnected?: boolean;
+  reportRetry?: boolean;
   sourceIp?: string;
   region?: string;
   lastReport?: MonitorReportPayload;
@@ -626,6 +627,7 @@ export class LiveDataDO {
         ? value.viewerExpiresAt
         : undefined,
       viewerDisconnected: value.viewerDisconnected === true,
+      reportRetry: value.reportRetry === true,
       sourceIp: typeof value.sourceIp === 'string' && value.sourceIp.trim() !== ''
         ? value.sourceIp.trim()
         : undefined,
@@ -1322,6 +1324,7 @@ export class LiveDataDO {
       clientId,
       clientName: clientName.slice(0, 256),
       hidden,
+      ...(previous?.reportRetry ? { reportRetry: true } : {}),
       ...(previous?.sourceIp ? { sourceIp: previous.sourceIp } : {}),
       ...(previous?.region ? { region: previous.region } : {}),
       lastReport: compactLiveReport(report),
@@ -2559,6 +2562,7 @@ export class LiveDataDO {
         clientId,
         clientName,
         hidden,
+        ...(role === 'agent' && request.headers.get('X-CF-Monitor-Report-Retry') === '1' ? { reportRetry: true } : {}),
         ...((role === 'viewer' || role === 'monitor') && viewerIp ? { viewerIp } : {}),
         ...(role === 'viewer' && (url.searchParams.get('include_hidden') === '1' || url.searchParams.get('include_hidden') === 'true') ? { includeHidden: true } : {}),
         ...(role === 'agent' && sourceIp && isPublicIpAddress(sourceIp) ? { sourceIp } : {}),
@@ -2689,15 +2693,29 @@ export class LiveDataDO {
       }
       return;
     }
+    let data: unknown;
+    try { data = JSON.parse(typeof message === 'string' ? message : new TextDecoder().decode(message)); }
+    catch { data = null; }
+    const valid = isObjectPayload(data) && (
+      (data.type === 'report' && (data.data === undefined || isObjectPayload(data.data))) ||
+      (data.type === 'reports' && Array.isArray(data.reports) && data.reports.length > 0
+        && data.reports.length <= AGENT_REPORT_MAX_BATCH && data.reports.every(isObjectPayload))
+    );
+    if (!valid) {
+      try { ws.send(JSON.stringify({ type: 'error', code: 'REPORT_REJECTED', retryable: false, error: 'Invalid or unsupported Agent report' })); } catch { /* Best effort. */ }
+      return;
+    }
     try {
-      const data = JSON.parse(typeof message === 'string' ? message : new TextDecoder().decode(message));
-      if (!isObjectPayload(data)) return;
-      await this.handleMessage(attachment.clientId, attachment.clientName, attachment.hidden, data, ws);
+      await this.handleMessage(attachment.clientId, attachment.clientName, attachment.hidden, data as Record<string, unknown>, ws);
     } catch {
-      // A rejected report must be observable by the Agent rather than looking
-      // like a successfully accepted message with missing history.
       if (ws.readyState === WebSocket.READY_STATE_OPEN) {
-        try { ws.send(JSON.stringify({ type: 'error', code: 'REPORT_REJECTED', error: 'Invalid or unsupported Agent report' })); } catch { /* The connection may already be gone; the Agent will retry. */ }
+        try {
+          ws.send(JSON.stringify({ type: 'error', code: 'REPORT_TEMPORARY_FAILURE', retryable: true, retry_after_ms: 1000,
+            error: 'Report temporarily unavailable; retry the unacknowledged batch' }));
+          // Older Agents ignore unknown error codes; 1013 uses their existing
+          // reconnect backoff and retained unacknowledged batch instead of stalling.
+          if (!attachment.reportRetry) ws.close(1013, 'Report temporarily unavailable');
+        } catch { /* Best effort. */ }
       }
     }
   }

@@ -381,6 +381,9 @@ function parseThemeArchive(bytes: Uint8Array): ThemeArchiveIndex {
   while (offset + 512 <= bytes.length) {
     const header = bytes.subarray(offset, offset + 512);
     if (header.every(byte => byte === 0)) break;
+    if ([120, 103, 76, 75].includes(header[156]!)) {
+      throw new Error('Theme archive PAX/GNU extended paths are unsupported; use USTAR paths');
+    }
     const readString = (start: number, length: number) => new TextDecoder().decode(header.subarray(start, start + length)).replace(/\0.*$/, '').trim();
     const name = readString(0, 100);
     const prefix = readString(345, 155);
@@ -472,7 +475,8 @@ export async function fetchPublishedThemeFile(
       return new Response('Theme archive is invalid or too large', { status: error instanceof ThemeSizeError ? 413 : 502 });
     }
     if (bytes.byteLength > 32 * 1024 * 1024) return new Response('Theme archive too large', { status: 413 });
-    index = parseThemeArchive(bytes);
+    try { index = parseThemeArchive(bytes); }
+    catch { return new Response('Theme archive uses unsupported PAX/GNU headers', { status: 422 }); }
     decompressMs = Date.now() - startedAt;
     rememberArchiveIndex(archiveIndexKey, index);
   }
@@ -713,6 +717,7 @@ export async function probeTheme(themeUrl: string, sha256?: string): Promise<The
         version: '',
         error: response.status === 404
           ? '最新 release 未提供 theme.tar.gz 或包内没有 dist/index.html'
+          : response.status === 422 ? '主题归档含不支持的 PAX/GNU 扩展头，请使用 USTAR 格式'
           : `GitHub 返回 HTTP ${response.status}`,
       };
       const html = await response.text();

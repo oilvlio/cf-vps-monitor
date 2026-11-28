@@ -41,7 +41,7 @@ function fixture({ initial = [], controls = [node], dbOverrides = {} } = {}) {
     get now() { return now; }, advance(ms) { now += ms; },
     cold: () => new LiveDataDO(storage.state, {}),
     agent(uuid = 'node') {
-      const socket = createSocket({ role: 'agent', clientId: uuid, clientName: 'Agent supplied name', hidden: false });
+      const socket = createSocket({ role: 'agent', clientId: uuid, clientName: 'Agent supplied name', hidden: false, reportRetry: true });
       object.registerSession(socket.ws, socket.ws.deserializeAttachment());
       storage.sockets.push(socket.ws);
       return socket;

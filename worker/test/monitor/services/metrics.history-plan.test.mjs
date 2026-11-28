@@ -3,6 +3,10 @@ import test from 'node:test';
 import { createWorkerLoader } from '../../../test-support/worker-module.mjs';
 
 const DAY = 86_400_000;
+// Keep the 7d window off the raw-cutoff overlap: wall-clock execution can
+// otherwise land within the retained half-hour bucket and select raw instead.
+const NOW = Date.parse('2026-11-27T12:17:23.456Z');
+class FixedDate extends Date { static now() { return NOW; } }
 
 test('Host-only metrics do not depend on the Ping task catalog', async () => {
   let pingReads = 0;
@@ -35,7 +39,7 @@ for (const [days, requestedStep, hostRetentionHours, pingRetentionHours, expecte
   test(`Monitor ${days}d host retention=${hostRetentionHours}h Ping retention=${pingRetentionHours}h uses one grid`, async () => {
     const calls = [];
     const statsCalls = [];
-    const loader = createWorkerLoader({ db: {
+    const loader = createWorkerLoader({ globals: { Date: FixedDate }, db: {
       listPingTasks: async () => [{ id: 1, name: 'probe', clients: ['node'], all_clients: false }],
       getSettingsByKeys: async () => ({ record_persist_interval_sec: '120', record_preserve_time: String(hostRetentionHours), ping_record_preserve_time: String(pingRetentionHours) }),
       getRecordsByTimeRangeAggregated: async (...args) => { calls.push(['host', args[4], args[2], args[3]]); return []; },
@@ -45,7 +49,7 @@ for (const [days, requestedStep, hostRetentionHours, pingRetentionHours, expecte
       getPingStatsForTasksRange: async (...args) => { statsCalls.push(['raw', args[3], args[4]]); return {}; },
     } });
     const { loadMonitorMetrics } = loader.load('worker/src/monitor/services/metrics.ts');
-    const end = Date.now();
+    const end = NOW;
     // Grid alignment can extend the actual window by almost one output step.
     const result = await loadMonitorMetrics({}, 'node', {
       start: new Date(end - days * DAY - requestedStep * 1000).toISOString(),

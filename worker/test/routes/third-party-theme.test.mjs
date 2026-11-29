@@ -53,6 +53,7 @@ const fetchStub = async (input) => {
 
 let settingsRaw = JSON.stringify({ enabled: true, theme_url: THEME_URL });
 
+const cacheStore = new Map();
 const loader = createWorkerLoader({
   db: {
     getSetting: async (_database, key) => key === 'third_party_theme' ? settingsRaw : null,
@@ -63,7 +64,14 @@ const loader = createWorkerLoader({
       getPublicSettings: async () => ({ site_title: '站点名', site_logo_url: '' }),
     },
   },
-  globals: { fetch: fetchStub },
+  globals: {
+    fetch: fetchStub,
+    caches: { default: {
+      match: async key => cacheStore.get(key.url)?.clone(),
+      put: async (key, response) => { cacheStore.set(key.url, response.clone()); },
+      delete: async key => cacheStore.delete(key.url),
+    } },
+  },
 });
 
 const { thirdPartyThemeRoutes, invalidateThirdPartyThemeCache } = loader.load('worker/src/routes/third-party-theme.ts');
@@ -168,9 +176,9 @@ setSettings({ enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1'
   const css = await get('/style.css');
   assert.equal(css.status, 200);
   assert.equal(await css.text(), 'body{color:red}');
-  assert.match(css.headers.get('Server-Timing') || '', /desc="memory"/, '第二个文件应复用解压后的归档索引');
+  assert.match(css.headers.get('Server-Timing') || '', /desc="stream"/, '归档应按需流式解压');
   const archiveFetches = fetched.filter(url => url === 'https://github.com/o/r/releases/download/v1/theme.tar.gz');
-  assert.equal(archiveFetches.length, 1, '同一归档只应下载并解压一次');
+  assert.equal(archiveFetches.length, 1, '同一归档只应下载一次');
 }
 
 // --- 停用：首页回落内置 SPA，且不能被边缘缓存 ---
@@ -198,6 +206,7 @@ setSettings({ enabled: true, theme_url: THEME_URL });
 {
   const saved = files.get(`${RAW}/index.html`);
   files.delete(`${RAW}/index.html`);
+  cacheStore.clear();
   try {
     const res = await get('/');
     assert.equal(res.status, 200);

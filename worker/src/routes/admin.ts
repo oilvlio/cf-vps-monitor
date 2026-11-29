@@ -2497,9 +2497,6 @@ adminRoutes.post('/third-party-theme/refresh', async (c) => {
     if (theme.repository) await clearPublishedThemeCache(theme);
     try {
       await caches.default.delete(new Request(`${theme.cacheBase}/index.html`));
-      if (theme.repository) {
-        await caches.default.delete(new Request(`https://third-party-theme-cache.local/archive/${theme.owner}/${theme.repo}`));
-      }
     } catch {
       // Cache API 不可用时只清内存缓存。
     }

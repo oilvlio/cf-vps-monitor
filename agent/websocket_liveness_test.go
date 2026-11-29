@@ -89,6 +89,7 @@ func livenessConnection(t *testing.T, mode string) (*safeWebSocketConn, <-chan [
 			<-ctx.Done()
 			return
 		}
+		reportCount := 0
 		for {
 			_, raw, err := peer.ReadMessage()
 			if err != nil {
@@ -98,6 +99,7 @@ func livenessConnection(t *testing.T, mode string) (*safeWebSocketConn, <-chan [
 			if err != nil {
 				return
 			}
+			reportCount++
 			select {
 			case seen <- reports:
 			case <-ctx.Done():
@@ -105,6 +107,12 @@ func livenessConnection(t *testing.T, mode string) (*safeWebSocketConn, <-chan [
 			}
 			if mode == "rejected" {
 				if err := peer.WriteJSON(serverMessage{Type: "error", Code: "REPORT_REJECTED"}); err != nil {
+					return
+				}
+				continue
+			}
+			if mode == "retryable" && reportCount == 1 {
+				if err := peer.WriteJSON(serverMessage{Type: "error", Code: "REPORT_TEMPORARY_FAILURE", Retryable: true, RetryAfterMs: 100}); err != nil {
 					return
 				}
 				continue
@@ -172,7 +180,9 @@ func startLivenessSession(t *testing.T, conn *safeWebSocketConn, state *pingRepo
 	preparer := &reportPreparer{lastBasicInfoAt: time.Now(), collect: func(interval int) Report {
 		report := Report{Timestamp: time.Now().UnixMilli(), ReportInterval: interval, Version: "fixture"}
 		if large {
-			report.GPUs = []GPUInfo{{DeviceName: strings.Repeat("x", 1<<20)}}
+			// net.Pipe blocks any payload; keep JSON encoding below the 50ms
+			// heartbeat budget even with the race detector enabled.
+			report.GPUs = []GPUInfo{{DeviceName: strings.Repeat("x", 16<<10)}}
 		}
 		return report
 	}}
@@ -277,6 +287,36 @@ func TestReportRejectedEndsSessionWithoutWaitingForAckTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTemporaryReportFailureRetriesSameBatchOnSameConnection(t *testing.T) {
+	state := newPingReportState()
+	t.Cleanup(state.close)
+	conn, seen, _, _ := livenessConnection(t, "retryable")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	preparer := &reportPreparer{lastBasicInfoAt: time.Now(), collect: func(interval int) Report {
+		return Report{Timestamp: time.Now().UnixMilli(), ReportInterval: interval, CPU: 17}
+	}}
+	done := make(chan error, 1)
+	go func() { done <- runWebSocketSession(ctx, conn, preparer, state, 10*time.Second, 30*time.Second) }()
+	first := <-seen
+	started := time.Now()
+	select {
+	case retry := <-seen:
+		if time.Since(started) < 800*time.Millisecond {
+			t.Fatal("retry did not back off")
+		}
+		if len(retry) != len(first) || retry[0].Timestamp != first[0].Timestamp {
+			t.Fatal("retry changed batch identity")
+		}
+	case err := <-done:
+		t.Fatalf("retryable error ended connection: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("batch was not retried")
+	}
+	cancel()
+	<-done
 }
 
 func TestAUD24BackpressuredSessionWriteHasDeadline(t *testing.T) {

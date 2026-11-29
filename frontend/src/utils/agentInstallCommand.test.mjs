@@ -24,7 +24,7 @@ const base = {
 
 assert.equal(
   buildAgentInstallCommand({ platform: 'unix', ...base }),
-  `wget -qO- 'https://raw.githubusercontent.com/${CF_MONITOR_REPOSITORY}/refs/heads/main/agent/install.sh' | sh -s -- '-s' 'https://panel.example' '-t' 'token123' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029'`,
+   `wget -qO- 'https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download/install.sh' | sh -s -- '-s' 'https://panel.example' '-t' 'token123' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029'`,
 );
 
 assert.equal(
@@ -33,7 +33,7 @@ assert.equal(
     ...base,
     options: { ...defaultAgentInstallOptions, downloadProxy: '127.0.0.1:10808' },
   }),
-  `wget -qO- 'https://raw.githubusercontent.com/${CF_MONITOR_REPOSITORY}/refs/heads/main/agent/install.sh' | sh -s -- '-s' 'https://panel.example' '-t' 'token123' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029' '--proxy' 'http://127.0.0.1:10808'`,
+   `wget -qO- 'https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download/install.sh' | sh -s -- '-s' 'https://panel.example' '-t' 'token123' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029' '--proxy' 'http://127.0.0.1:10808'`,
 );
 
 assert.equal(
@@ -42,12 +42,12 @@ assert.equal(
     ...base,
     options: { ...defaultAgentInstallOptions, installMode: 'user' },
   }),
-  `wget -qO- 'https://raw.githubusercontent.com/${CF_MONITOR_REPOSITORY}/refs/heads/main/agent/install.sh' | sh -s -- '-s' 'https://panel.example' '-t' 'token123' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029' '--install-mode' 'user'`,
+   `wget -qO- 'https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download/install.sh' | sh -s -- '-s' 'https://panel.example' '-t' 'token123' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029' '--install-mode' 'user'`,
 );
 
 assert.equal(
   buildAgentUninstallAllCommand({ platform: 'unix' }),
-  `wget -qO- 'https://raw.githubusercontent.com/${CF_MONITOR_REPOSITORY}/refs/heads/main/agent/install.sh' | sh -s -- '--uninstall-all' '--yes'`,
+   `wget -qO- 'https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download/install.sh' | sh -s -- '--uninstall-all' '--yes'`,
 );
 
 // 默认值：宿主机负载开、GPU 关、日志 info，命令里不带任何对应参数；流量重置日不再出现在命令里。
@@ -64,6 +64,15 @@ assert.ok(!/host-load|host-cpu-cores/i.test(buildAgentInstallCommand({
   ...base,
   options: { ...defaultAgentInstallOptions, allowHostLoad: false, hostCpuCores: '64' },
 })), 'Windows installer has no host-load option');
+
+for (const platform of ['unix', 'windows']) {
+  const decode = command => platform === 'windows' ? Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le') : command;
+  const command = decode(buildAgentInstallCommand({ platform, ...base }));
+  assert.ok(command.includes('/releases/latest/download/install'), command);
+  const pinned = decode(buildAgentInstallCommand({ platform, ...base, options: { ...defaultAgentInstallOptions, releaseTag: 'v2.1.0' } }));
+  assert.ok(pinned.includes('/releases/download/v2.1.0/install'), pinned);
+  assert.match(pinned, /(?:--release-tag|-ReleaseTag).*v2\.1\.0/);
+}
 
 assert.ok(buildAgentInstallCommand({ platform: 'unix', ...base, options: { ...defaultAgentInstallOptions, logLevel: 'debug' } }).endsWith("'--log-level' 'debug'"));
 assert.ok(!buildAgentInstallCommand({ platform: 'unix', ...base, options: { ...defaultAgentInstallOptions, logLevel: 'bogus' } }).includes('log-level'), 'unknown levels fall back to the default');

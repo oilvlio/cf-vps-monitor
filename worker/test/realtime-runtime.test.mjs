@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { createRuntimeFixture, eventually } from '../test-support/runtime-fixture.mjs';
 
@@ -68,7 +69,86 @@ test('AUD-30/32/35/37: actual Durable Objects preserve bounded reports, all Ping
     assert.equal(sameRound[0].values_json['1000'], 10);
   });
 
+  await t.test('native viewer close events preserve active grace across a Worker restart', async () => {
+    const policyObject = namespace.get(namespace.idFromName('runtime-viewer-policy'));
+    const agentResponse = await policyObject.fetch('https://do/?role=agent&id=runtime-node', { headers: { Upgrade: 'websocket' } });
+    assert.equal(agentResponse.status, 101);
+    const policyAgent = agentResponse.webSocket;
+    t.after(() => { try { policyAgent.close(); } catch {} });
+    const initial = await awaitMessage(policyAgent, 'policy', () => policyAgent.accept());
+    assert.equal(initial.mode, 'idle');
+
+    for (const role of ['monitor', 'viewer']) {
+      const active = awaitMessage(policyAgent, 'policy');
+      const viewerResponse = await policyObject.fetch(`https://do/?role=${role}&id=runtime-${role}`, { headers: { Upgrade: 'websocket' } });
+      assert.equal(viewerResponse.status, 101);
+      const viewer = viewerResponse.webSocket;
+      t.after(() => { try { viewer.close(); } catch {} });
+      viewer.accept();
+      const watching = await active;
+      assert.equal(watching.mode, 'active');
+      assert.equal(watching.viewer_count, 1);
+      const grace = await awaitMessage(policyAgent, 'policy', () => viewer.close());
+      assert.equal(grace.mode, 'active');
+      assert.equal(grace.viewer_count, 0);
+      assert.equal(grace.report_interval_sec, watching.report_interval_sec);
+      assert.equal(grace.viewer_ttl_sec, 120);
+    }
+
+    await f.restart();
+    const restoredNamespace = await f.mf.getDurableObjectNamespace('LIVE_DATA');
+    const restored = restoredNamespace.get(restoredNamespace.idFromName('runtime-viewer-policy'));
+    const grace = await (await restored.fetch('https://do/policy')).json();
+    assert.equal(grace.mode, 'active');
+    assert.equal(grace.viewer_count, 0);
+    assert.equal(grace.viewer_ttl_sec, 120);
+  });
+
+  await t.test('native Monitor alarms merge staggered reports using the configured active interval', async () => {
+    await f.database.query("insert into clients(uuid,name) values ('cadence-node-a','Cadence A'), ('cadence-node-b','Cadence B')");
+    await f.database.query("update settings set value='3' where key='live_poll_active_interval_sec'");
+    const currentNamespace = await f.mf.getDurableObjectNamespace('LIVE_DATA');
+    const monitor = currentNamespace.get(currentNamespace.idFromName('runtime-monitor-cadence'));
+    const response = await monitor.fetch('https://do/?role=monitor&id=cadence-viewer', { headers: { Upgrade: 'websocket' } });
+    assert.equal(response.status, 101);
+    const socket = response.webSocket;
+    t.after(() => { try { socket.close(); } catch {} });
+    const frames = [];
+    const failures = [];
+    socket.addEventListener('message', event => {
+      const frame = JSON.parse(event.data);
+      if (Array.isArray(frame.nodes)) frames.push({ frame, at: performance.now() });
+      else failures.push(frame);
+    });
+    socket.accept();
+    await eventually(() => frames.length >= 1);
+    const report = async (uuid, cpu) => {
+      const response = await monitor.fetch('https://do/client-report', { method: 'POST', body: JSON.stringify({
+        uuid, name: uuid, ttl_ms: 180000, report: { cpu, timestamp: Date.now() },
+      }) });
+      assert.equal(response.status, 200);
+    };
+    await report('cadence-node-a', 41);
+    await eventually(() => frames.some(({ frame }) => frame.nodes.some(node => node.name === 'Cadence A' && node.metrics?.cpu === 41)), 8000);
+    const start = frames.findIndex(({ frame }) => frame.nodes.some(node => node.name === 'Cadence A' && node.metrics?.cpu === 41));
+    const sentAt = frames[start].at;
+    // The one-second delay represents another Agent's different transport latency.
+    await report('cadence-node-a', 42);
+    await eventually(() => performance.now() - sentAt >= 1000);
+    await report('cadence-node-b', 52);
+    await eventually(() => frames.length > start + 1, 8000);
+    const next = frames[start + 1];
+    const gap = next.at - sentAt;
+    assert.ok(gap >= 2700, `configured 3s window flushed early at ${gap}ms`);
+    assert.ok(gap < 6500, `configured 3s window stalled for ${gap}ms`);
+    assert.equal(next.frame.nodes.find(node => node.name === 'Cadence A').metrics.cpu, 42);
+    assert.equal(next.frame.nodes.find(node => node.name === 'Cadence B').metrics.cpu, 52);
+    assert.deepEqual(failures, []);
+    socket.close();
+  });
+
   await t.test('HTTP state survives a native Worker restart when history is disabled', async () => {
+    const namespace = await f.mf.getDurableObjectNamespace('LIVE_DATA');
     await f.database.query("update settings set value='false' where key='record_enabled'");
     const http = namespace.get(namespace.idFromName('runtime-http'));
     const response = await http.fetch('https://do/client-report', { method: 'POST', body: JSON.stringify({

@@ -4,6 +4,8 @@ name = "cf-vps-monitor"
 main = "src/index.ts"
 compatibility_date = "2026-06-21"
 compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = true
 
 [observability]
 enabled = true
@@ -15,6 +17,9 @@ head_sampling_rate = 1
 [observability.logs]
 invocation_logs = false
 head_sampling_rate = 1
+
+[placement]
+mode = "smart"
 
 [triggers]
 crons = ["*/2 * * * *"]

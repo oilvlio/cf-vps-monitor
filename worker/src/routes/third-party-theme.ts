@@ -76,7 +76,7 @@ type ActiveTheme = { theme: ParsedTheme };
 
 function activeTheme(settings: ThirdPartyThemeSettings): ActiveTheme | null {
   if (!settings.enabled) return null;
-  const theme = parseThemeUrl(settings.theme_url);
+  const theme = parseThemeUrl(settings.theme_url, settings.sha256);
   if (!theme) return null;
   return { theme };
 }
@@ -146,7 +146,10 @@ async function serveThemeAsset(
   const settings = await readThemeSettings(c);
   const active = activeTheme(settings);
   if (!active) return c.text('Not Found', 404);
-  return await themeAssetResponse(active, relativePath) ?? c.text('Not Found', 404);
+  return await themeAssetResponse(active, relativePath) ?? new Response('Not Found', {
+    status: 404,
+    headers: { 'Cache-Control': 'public, max-age=60' },
+  });
 }
 
 /**

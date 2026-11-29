@@ -57,7 +57,6 @@ type RuntimeBindings = {
   SUPABASE_SECRET_KEY?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
   JWT_SECRET?: string;
-  SETUP_DIAGNOSTICS_ENABLED?: string;
   CURRENT_GIT_COMMIT?: string;
   CF_MONITOR_AGENT_REPOSITORY?: string;
 };
@@ -148,7 +147,6 @@ function canServeWithoutDatabaseStartup(pathname: string): boolean {
     pathname === '/apple-touch-icon.png' ||
     pathname === '/app-icon.webp' ||
     pathname === '/ping' ||
-    pathname === '/api/setup/status' ||
     pathname === '/api/setup/database/init' ||
     pathname === '/api/version' ||
     pathname === '/agent/install.sh' ||
@@ -165,10 +163,8 @@ function canServeWithoutDatabaseStartup(pathname: string): boolean {
     pathname === '/api/site-logo' ||
     pathname === '/api/task/ping' ||
     pathname.startsWith('/api/records/') ||
-    pathname.startsWith('/api/recent/') ||
     pathname === '/api/theme/active.css' ||
     pathname.startsWith('/api/theme/assets/') ||
-    pathname.startsWith('/api/theme/manifest/') ||
     pathname === '/api/live' ||
     pathname === '/api/live/clients' ||
     pathname === '/api/ws/live' ||
@@ -314,11 +310,26 @@ for (const file of ['install.sh', 'install-windows.ps1']) {
   app.get(`/agent/${file}`, (c) => {
     const repository = c.env.CF_MONITOR_AGENT_REPOSITORY || 'oilvlio/cf-vps-monitor';
     if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repository)) return c.text('Invalid Agent repository', 503);
-    return c.redirect(`https://raw.githubusercontent.com/${repository}/main/agent/${file}`, 302);
+    return c.redirect(`https://github.com/${repository}/releases/latest/download/${file}`, 302);
   });
 }
 
 // 公开 API，无认证
+// Monitor theme writes are mounted before the admin middleware, so apply their
+// authentication and MFA gate here before handing control to that router.
+app.use('/api/themes/:short/config', async (c, next) => {
+  if (!isMfaStepUpProtectedRequest(c.req.method, c.req.path)) return next();
+  const token = getAdminSessionToken(c);
+  const payload = token ? await verifyAdminToken(token, c.env) : null;
+  if (!payload) return c.json({ error: 'Unauthorized' }, 401);
+  return withDatabase(c.env, async database => {
+    if (!await validateAdminSession(database, payload, { fresh: true })) return c.json({ error: 'Unauthorized' }, 401);
+    const denied = await requireMfaStepUp(c, database, payload);
+    if (denied) return denied;
+    await next();
+    return undefined;
+  });
+});
 app.route('/api/setup', setupRoutes);
 app.route('/api/theme', publicThemeRoutes);
 // monitor 主题契约（/api/nodes、/api/nodes/:id/metrics、/api/themes/:short/config）

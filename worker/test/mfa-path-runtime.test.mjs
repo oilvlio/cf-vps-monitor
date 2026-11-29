@@ -39,10 +39,10 @@ test('R-W01: native sensitive routes require MFA on every equivalent path', { ti
   });
 
   const protectedPaths = [
-    '/api/admin/clients/synthetic-node/token',
-    '/api/admin/clients/synthetic-node/%74oken',
-    '/api/%61dmin/clients/synthetic-node/token',
-    '/api/admin/clients/synthetic%2Dnode/%74oken',
+    '/api/admin/clients/synthetic-node/token/install',
+    '/api/admin/clients/synthetic-node/%74oken/install',
+    '/api/%61dmin/clients/synthetic-node/token/install',
+    '/api/admin/clients/synthetic%2Dnode/%74oken/install',
     '/api/admin/account/%75sername',
     '/api/admin/account/%63hpasswd',
     '/api/admin/clients/%62atch-remove',
@@ -63,7 +63,7 @@ test('R-W01: native sensitive routes require MFA on every equivalent path', { ti
   }
 
   await t.test('anonymous and unpaired CSRF are still rejected', async () => {
-    const path = '/api/%61dmin/clients/synthetic-node/%74oken';
+    const path = '/api/%61dmin/clients/synthetic-node/%74oken/install';
     assert.equal((await post(path, {})).status, 401);
     assert.equal((await post(path, { Cookie: cookie })).status, 403);
   });

@@ -103,6 +103,8 @@ const AGENT_REPORT_MAX_BATCH = 300;
 const VIEWER_MIN_TTL_MS = 60_000;
 const VIEWER_MAX_TTL_MS = 60 * 60 * 1000;
 const VIEWER_DEFAULT_TTL_MS = 120 * 1000;
+// 第三方 Monitor 主题的前端我们改不了，只能用更长的服务端兜底寿命。
+const MONITOR_FALLBACK_TTL_MS = 15 * 60 * 1000;
 const VIEWER_MAX_TOTAL_SESSIONS = 128;
 const VIEWER_MAX_SESSIONS_PER_IP = 8;
 const PING_RESULT_STORAGE_PREFIX = 'ping-result:';
@@ -110,12 +112,12 @@ const PING_RESULT_STORAGE_PREFIX = 'ping-result:';
 // 详情页与 Monitor 按 hours/points 和保留期选择 raw/rollup 网格（见 history-bucket.ts），
 // 首页探测点的最新 24 格（utils/home-ping.ts）按落库间隔读取。
 const ADMIN_CLIENTS_SNAPSHOT_KEY = 'admin-clients:snapshot';
-// monitor 主题契约的 /api/ws：帧本身是全量快照，节流只是避免同一轮上报刷屏。
-// 真正的推送节奏跟 agent 上报（3–5s）走，不复制上游 hub 的 2s。
-const MONITOR_FRAME_MIN_INTERVAL_MS = 2_000;
+// monitor 主题契约的 /api/ws：按 active 上报间隔合并各节点的最新值。
+// 使用 DO 自己的推帧时钟，不要求不同网络上的 Agent 同时到达。
+// 推帧/保活状态只留内存：逐帧写 storage 会把每帧变成 1~3 次计费写操作。
 const MONITOR_WS_HEARTBEAT_MS = 15_000;
-const MONITOR_WS_HEARTBEAT_KEY = 'monitor:ws_heartbeat_at';
-const MONITOR_FRAME_PENDING_KEY = 'monitor:frame_pending_at';
+// 最后一个观看连接离开的时间。只在离开时写入，Agent 上报/DO 唤醒不会延长宽限期。
+const VIEWER_LAST_LEFT_AT_KEY = 'viewer:last_left_at';
 // monitor 静态投影与当日/累计流量的自刷新间隔。DO 不再依赖 Worker 推送，
 // 有订阅者时按这个节奏自行从元数据/数据库派生。
 const MONITOR_DATA_REFRESH_MS = 60_000;
@@ -146,7 +148,7 @@ interface LiveSnapshot {
 interface AgentPolicySettings {
   activeIntervalSec: number;
   idleIntervalSec: number;
-  viewerTtlSec: number;
+  viewerHoldSec: number;
   pingIntervalSec: number;
 }
 
@@ -389,7 +391,14 @@ interface SessionAttachment {
   hidden: boolean;
   includeHidden?: boolean;
   viewerIp?: string;
+  /**
+   * 观看连接的服务端兜底寿命（绝对时间）。前端隐藏 45s 后会主动断开；
+   * 这个期限只负责兜住被冻结的标签页和改不了前端的第三方 Monitor 主题。
+   */
   viewerExpiresAt?: number;
+  /** 防止同一连接的 close/error 回调重复开启宽限期，也用于休眠恢复。 */
+  viewerDisconnected?: boolean;
+  reportRetry?: boolean;
   sourceIp?: string;
   region?: string;
   lastReport?: MonitorReportPayload;
@@ -409,6 +418,7 @@ interface MonitorFrameContent {
   gzipBuffer?: ArrayBuffer;
 }
 
+/** 归一化观看连接的兜底寿命，也用于最后离开后的快速上报保持时长。 */
 export function normalizeViewerTtlMs(value: unknown): number {
   const ttlMs = Number(value);
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) return VIEWER_DEFAULT_TTL_MS;
@@ -421,6 +431,7 @@ export class LiveDataDO {
   private sessions: Map<string, WebSocket>; // WebSocket 连接
   private sessionRoles: Map<string, SessionRole>;
   private viewerExpiresAt: Map<string, number>;
+  private lastViewerLeftAt = 0;
   private clients: Map<string, ClientState>; // 在线客户端状态
   private lastKnownClients = new Map<string, ClientState>();
   private clientReportWrites = new Map<string, Promise<unknown>>();
@@ -443,7 +454,7 @@ export class LiveDataDO {
   private policySettings: AgentPolicySettings = {
     activeIntervalSec: 3,
     idleIntervalSec: 120,
-    viewerTtlSec: 120,
+    viewerHoldSec: 120,
     pingIntervalSec: 120,
   };
   private policySettingsCheckedAt: number = 0;
@@ -502,12 +513,11 @@ export class LiveDataDO {
   }
 
   private async hydrateHttpClients(): Promise<void> {
-    await this.readAdminClientsSnapshot();
-    const pendingAt = await this.state.storage.get<number>(MONITOR_FRAME_PENDING_KEY);
-    if (typeof pendingAt === 'number' && Number.isFinite(pendingAt) && pendingAt > 0) {
-      this.monitorFramePendingAt = pendingAt;
-      this.monitorFrameAt = pendingAt - MONITOR_FRAME_MIN_INTERVAL_MS;
+    const lastLeftAt = await this.state.storage.get<number>(VIEWER_LAST_LEFT_AT_KEY);
+    if (typeof lastLeftAt === 'number' && Number.isFinite(lastLeftAt) && lastLeftAt > 0) {
+      this.lastViewerLeftAt = lastLeftAt;
     }
+    await this.readAdminClientsSnapshot();
     const now = Date.now();
     const stored = await this.state.storage.list<ClientState>({ prefix: HTTP_LIVE_STATE_PREFIX });
     const obsolete: string[] = [];
@@ -559,7 +569,7 @@ export class LiveDataDO {
     for (let offset = 0; offset < obsolete.length; offset += 128) {
       await this.state.storage.delete(obsolete.slice(offset, offset + 128));
     }
-    if (stored.size || this.viewerExpiresAt.size) await this.scheduleExpiryAlarm(now);
+    if (stored.size || this.lastViewerLeftAt || this.viewerExpiresAt.size) await this.scheduleExpiryAlarm(now);
   }
 
   private async persistClientSnapshot(client: ClientState): Promise<void> {
@@ -616,6 +626,8 @@ export class LiveDataDO {
       viewerExpiresAt: typeof value.viewerExpiresAt === 'number' && Number.isFinite(value.viewerExpiresAt)
         ? value.viewerExpiresAt
         : undefined,
+      viewerDisconnected: value.viewerDisconnected === true,
+      reportRetry: value.reportRetry === true,
       sourceIp: typeof value.sourceIp === 'string' && value.sourceIp.trim() !== ''
         ? value.sourceIp.trim()
         : undefined,
@@ -636,19 +648,29 @@ export class LiveDataDO {
   }
 
   private registerSession(ws: WebSocket, attachment: SessionAttachment): void {
-    // Older Monitor attachments have no deadline. Assign and persist one once,
-    // so a hibernation wake cannot keep extending their remaining lifetime.
-    if (attachment.role === 'monitor' && !attachment.viewerExpiresAt) {
-      attachment = { ...attachment, viewerExpiresAt: Date.now() + normalizeViewerTtlMs(this.policySettings.viewerTtlSec * 1000) };
+    // 正在观看的连接有绝对兜底寿命；休眠恢复时沿用 attachment 里的原始期限，
+    // 不能在每次唤醒时续期，否则被冻结的标签页永远不会退出观看状态。
+    let session = attachment;
+    if (
+      (attachment.role === 'viewer' || attachment.role === 'monitor') &&
+      (!attachment.viewerExpiresAt || !Number.isFinite(attachment.viewerExpiresAt))
+    ) {
+      session = { ...attachment, viewerExpiresAt: Date.now() + this.viewerSessionTtlMs(attachment.role) };
     }
-    ws.serializeAttachment(attachment);
-    this.sessions.set(attachment.clientId, ws);
-    this.sessionRoles.set(attachment.clientId, attachment.role);
-    if ((attachment.role === 'viewer' || attachment.role === 'monitor') && attachment.viewerExpiresAt) {
-      this.viewerExpiresAt.set(attachment.clientId, attachment.viewerExpiresAt);
+    ws.serializeAttachment(session);
+    this.sessions.set(session.clientId, ws);
+    this.sessionRoles.set(session.clientId, session.role);
+    if ((session.role === 'viewer' || session.role === 'monitor') && session.viewerExpiresAt) {
+      this.viewerExpiresAt.set(session.clientId, session.viewerExpiresAt);
     } else {
-      this.viewerExpiresAt.delete(attachment.clientId);
+      this.viewerExpiresAt.delete(session.clientId);
     }
+  }
+
+  private viewerSessionTtlMs(role: SessionRole): number {
+    const holdMs = normalizeViewerTtlMs(this.policySettings.viewerHoldSec * 1000);
+    // Monitor 主题由第三方前端驱动，给一个明显更长的服务端兜底。
+    return role === 'monitor' ? Math.max(MONITOR_FALLBACK_TTL_MS, holdMs) : holdMs;
   }
 
   private hydrateSessionsFromAcceptedWebSockets(): void {
@@ -656,7 +678,11 @@ export class LiveDataDO {
     for (const ws of this.state.getWebSockets()) {
       const attachment = this.getSessionAttachment(ws);
       if (!attachment) continue;
-      if ((attachment.role === 'viewer' || attachment.role === 'monitor') && attachment.viewerExpiresAt && attachment.viewerExpiresAt <= now) {
+      if (attachment.viewerDisconnected) continue;
+      if (
+        (attachment.role === 'viewer' || attachment.role === 'monitor') &&
+        attachment.viewerExpiresAt && attachment.viewerExpiresAt <= now
+      ) {
         this.expireViewer(attachment.clientId, ws, now);
         continue;
       }
@@ -808,6 +834,7 @@ export class LiveDataDO {
       this.expireViewer(attachment.clientId, ws, Date.now());
       return;
     }
+    if (this.sessions.get(attachment.clientId) !== ws) return;
     if (attachment.includeHidden && !await this.validatePrivateViewer(ws, attachment)) return;
     try { ws.send(payload()); } catch { /* Close/error handlers clean up. */ }
   }
@@ -820,10 +847,10 @@ export class LiveDataDO {
         throw new Error('Admin session expired');
       }
     } catch {
-      this.cleanupSession(ws, attachment);
+      await this.cleanupSession(ws, attachment);
       try { ws.close(1008, 'Admin session expired'); } catch { /* Best effort. */ }
       await this.scheduleExpiryAlarm(Date.now());
-      if (this.activeViewerCount(Date.now()) === 0) await this.broadcastAgentPolicy(Date.now(), false);
+      if (this.activeViewerCount() === 0) await this.broadcastAgentPolicy(Date.now(), false);
       return false;
     }
     if (ws.readyState !== WebSocket.READY_STATE_OPEN || this.sessions.get(attachment.clientId) !== ws) return false;
@@ -909,14 +936,18 @@ export class LiveDataDO {
   private hasOpenMonitorSubscriber(): boolean {
     for (const [id, role] of this.sessionRoles) {
       if (role !== 'monitor') continue;
-      if (this.sessions.get(id)?.readyState === WebSocket.READY_STATE_OPEN) return true;
+      const session = this.sessions.get(id);
+      if (session?.readyState !== WebSocket.READY_STATE_OPEN) continue;
+      const expiresAt = this.viewerExpiresAt.get(id);
+      if (expiresAt && expiresAt <= Date.now()) continue;
+      return true;
     }
     return false;
   }
 
   /**
    * monitor hub 的 WS 帧：`{admin, nodes}`（与 /api/nodes 同形）。
-   * 只用 DO 内存里的静态投影 + 实时报告拼装，**不查库**；节奏跟随 agent 上报。
+   * 只用 DO 内存里的静态投影 + 实时报告拼装，**不查库**；按配置的 active 间隔合帧。
    * `admin` 取该连接建连时的身份，不能存在共享投影里——否则会广播给所有人。
    */
   private buildMonitorFrameText(nowMs: number, admin: boolean): string {
@@ -970,7 +1001,8 @@ export class LiveDataDO {
   ): Promise<void> {
     if (ws.readyState !== WebSocket.READY_STATE_OPEN) return;
     const attachment = this.getSessionAttachment(ws);
-    if (attachment?.viewerExpiresAt && attachment.viewerExpiresAt <= Date.now()) {
+    if (!attachment || this.sessions.get(attachment.clientId) !== ws) return;
+    if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= Date.now()) {
       this.expireViewer(attachment.clientId, ws, Date.now());
       return;
     }
@@ -992,21 +1024,18 @@ export class LiveDataDO {
     // 没有 monitor 订阅者就不刷新也不出帧：totals 的数据库查询只在有观看者时发生。
     if (!this.hasOpenMonitorSubscriber()) return;
     const now = Date.now();
-    if (!force && now - this.monitorFrameAt < MONITOR_FRAME_MIN_INTERVAL_MS) {
-      if (!this.monitorFramePendingAt) {
-        // Persist the trailing edge so hibernation cannot discard a throttled update.
-        this.monitorFramePendingAt = this.monitorFrameAt + MONITOR_FRAME_MIN_INTERVAL_MS;
-        this.state.waitUntil(this.state.storage.put(MONITOR_FRAME_PENDING_KEY, this.monitorFramePendingAt)
-          .then(() => this.scheduleExpiryAlarm(Date.now())));
+    const intervalMs = this.policySettings.activeIntervalSec * 1000;
+    if (!force && now - this.monitorFrameAt < intervalMs) {
+      // 尾帧只记在内存里：DO 休眠后最多丢一次合帧窗口，下一条上报会立即补帧。
+      // 同一个窗口内多条上报只重排一次闹钟，避免每条上报都产生一次写操作。
+      const pendingAt = this.monitorFrameAt + intervalMs;
+      if (pendingAt > now && pendingAt !== this.monitorFramePendingAt) {
+        this.monitorFramePendingAt = pendingAt;
+        this.state.waitUntil(this.scheduleExpiryAlarm(now));
       }
       return;
     }
-    if (this.monitorFramePendingAt) {
-      this.monitorFramePendingAt = 0;
-      this.state.waitUntil(this.state.storage.delete(MONITOR_FRAME_PENDING_KEY));
-    }
-    this.monitorFrameAt = now;
-    // 投影或 totals 过期时先刷新，刷新后再补一帧，让节点增删/流量立刻可见。
+    // 投影或 totals 过期时后台刷新，补帧也遵守合帧窗口。
     const stale = now - this.monitorDataRefreshedAt >= MONITOR_DATA_REFRESH_MS;
     if (this.monitorStaticNodes === null || stale) {
       if (!this.monitorRefreshBroadcastPending) {
@@ -1015,16 +1044,19 @@ export class LiveDataDO {
           this.refreshMonitorData(now)
             .then(() => {
               this.monitorRefreshBroadcastPending = false;
-              this.broadcastMonitorFrame(true);
+              if (this.monitorStaticNodes !== null) this.broadcastMonitorFrame();
             })
             .catch(() => {
               this.monitorRefreshBroadcastPending = false;
             }),
         );
       }
-      // 还没有任何投影时不发空帧：等刷新完成后的补帧。
-      if (this.monitorStaticNodes === null) return;
+      // 首次加载或元数据变更先等新投影；周期 totals 刷新不阻塞已有实时数据。
+      if (this.monitorStaticNodes === null || this.monitorDataRefreshedAt === 0) return;
     }
+    this.monitorFramePendingAt = 0;
+    this.monitorFrameAt = now;
+    // 出帧只更新内存时钟；已有闹钟醒来后再按最后一帧计算 15s 保活期限。
     // 同一轮广播里，管理员帧与公开帧各序列化一次；gzip 也按分组复用。
     const monitorFrames = new Map<boolean, MonitorFrameContent>();
     for (const [id, session] of this.sessions) {
@@ -1292,6 +1324,7 @@ export class LiveDataDO {
       clientId,
       clientName: clientName.slice(0, 256),
       hidden,
+      ...(previous?.reportRetry ? { reportRetry: true } : {}),
       ...(previous?.sourceIp ? { sourceIp: previous.sourceIp } : {}),
       ...(previous?.region ? { region: previous.region } : {}),
       lastReport: compactLiveReport(report),
@@ -1329,13 +1362,21 @@ export class LiveDataDO {
 
     const pending = (async () => {
       const settings = buildAdminSettings(await db.getSettingsByKeys(database, AGENT_POLICY_SETTING_KEYS));
+      const previousIntervalSec = this.policySettings.activeIntervalSec;
       this.policySettings = {
-        activeIntervalSec: this.boundIntegerSetting(settings.live_poll_active_interval_sec, 3, 3, 300),
+        activeIntervalSec: this.boundIntegerSetting(settings.live_poll_active_interval_sec, 3, 2, 300),
         idleIntervalSec: this.boundIntegerSetting(settings.live_poll_idle_interval_sec, 120, 60, 3600),
-        viewerTtlSec: this.boundIntegerSetting(settings.live_poll_active_max_duration_sec, 120, 60, 3600),
+        viewerHoldSec: this.boundIntegerSetting(settings.live_poll_active_max_duration_sec, 120, 60, 3600),
         pingIntervalSec: this.boundIntegerSetting(settings.ping_record_persist_interval_sec, 120, 60, 3600),
       };
       this.policySettingsCheckedAt = now;
+      if (previousIntervalSec !== this.policySettings.activeIntervalSec && this.hasOpenMonitorSubscriber()) {
+        // 尾帧与保活都只存在内存里，改间隔只需重排下一次闹钟。
+        if (this.monitorFramePendingAt) {
+          this.monitorFramePendingAt = this.monitorFrameAt + this.policySettings.activeIntervalSec * 1000;
+        }
+        this.state.waitUntil(this.scheduleExpiryAlarm(Date.now()));
+      }
       return this.policySettings;
     })();
     this.policySettingsPending = pending;
@@ -1393,21 +1434,27 @@ export class LiveDataDO {
     this.pingTasksPending = null;
   }
 
-  private activeViewerCount(now: number): number {
+  private activeViewerCount(now = Date.now()): number {
     let count = 0;
     for (const [id, role] of this.sessionRoles) {
       // Monitor-compatible pages also represent active human viewers. They use
       // their own full-snapshot protocol, but must still activate fast Agent
       // sampling just like the built-in viewer sockets.
       if (role !== 'viewer' && role !== 'monitor') continue;
-      const session = this.sessions.get(id);
       const expiresAt = this.viewerExpiresAt.get(id);
       if (expiresAt && expiresAt <= now) continue;
+      const session = this.sessions.get(id);
       if (session?.readyState === WebSocket.READY_STATE_OPEN) {
         count += 1;
       }
     }
     return count;
+  }
+
+  private viewerHoldDeadline(): number {
+    return this.lastViewerLeftAt > 0
+      ? this.lastViewerLeftAt + normalizeViewerTtlMs(this.policySettings.viewerHoldSec * 1000)
+      : 0;
   }
 
   // 流量统计：Agent 只上报各网卡的累计读数（traffic_sample），不保存任何本地状态。
@@ -1562,9 +1609,13 @@ export class LiveDataDO {
     clientId?: string,
   ): Promise<AgentPolicyMessage> {
     const settings = await this.getAgentPolicySettings(now, forceRefreshSettings);
-    const viewerCount = this.activeViewerCount(now);
-    const mode: AgentPolicyMode = viewerCount > 0 ? 'active' : 'idle';
     const pingTasks = this.pingTasksForClient(await this.getPingTasks(now), clientId);
+    const version = await pingPolicyVersion(pingTasks, settings.pingIntervalSec);
+    const trafficResetDay = await this.trafficResetDayFor(clientId);
+    // 外部查询可能跨过宽限期终点；下发时按当前观看状态决定模式。
+    now = Date.now();
+    const viewerCount = this.activeViewerCount();
+    const mode: AgentPolicyMode = viewerCount > 0 || now < this.viewerHoldDeadline() ? 'active' : 'idle';
     return {
       type: 'policy',
       mode,
@@ -1572,13 +1623,14 @@ export class LiveDataDO {
       report_interval_sec: mode === 'active' ? settings.activeIntervalSec : settings.idleIntervalSec,
       report_now: mode === 'active' && reportNow,
       viewer_count: viewerCount,
-      viewer_ttl_sec: settings.viewerTtlSec,
+      // 兼容 Agent 的原有字段名；语义为无人观看后的保持时长。
+      viewer_ttl_sec: settings.viewerHoldSec,
       ping_interval_sec: settings.pingIntervalSec,
-      ping_policy_version: await pingPolicyVersion(pingTasks, settings.pingIntervalSec),
+      ping_policy_version: version,
       ping_tasks: pingTasks,
       policy_ttl_sec: mode === 'active' ? 30 : 120,
       idle_policy_ttl_sec: 120,
-      traffic_reset_day: await this.trafficResetDayFor(clientId),
+      traffic_reset_day: trafficResetDay,
       timestamp: now,
     };
   }
@@ -1635,6 +1687,11 @@ export class LiveDataDO {
 
   private async scheduleExpiryAlarm(now: number) {
     try {
+      if (this.hasOpenMonitorSubscriber() || (this.lastViewerLeftAt && this.activeViewerCount() === 0)) {
+        await this.getAgentPolicySettings(now);
+      }
+      now = Date.now();
+      this.removeExpiredViewers(now);
       const expiries: number[] = [];
       for (const client of this.clients.values()) {
         const expiresAt = client.expiresAt;
@@ -1642,27 +1699,18 @@ export class LiveDataDO {
           expiries.push(expiresAt);
         }
       }
-      for (const expiresAt of this.viewerExpiresAt.values()) {
-        if (Number.isFinite(expiresAt) && expiresAt > now) {
-          expiries.push(expiresAt);
-        }
-      }
-      const hasMonitorSubscribers = [...this.sessionRoles].some(([id, role]) =>
-        role === 'monitor' && this.sessions.get(id)?.readyState === WebSocket.READY_STATE_OPEN,
-      );
+      const hasMonitorSubscribers = this.hasOpenMonitorSubscriber();
       if (hasMonitorSubscribers) {
         if (this.monitorFramePendingAt) expiries.push(this.monitorFramePendingAt);
-        let heartbeatAt = await this.state.storage.get<number>(MONITOR_WS_HEARTBEAT_KEY);
-        if (typeof heartbeatAt !== 'number' || !Number.isFinite(heartbeatAt)) {
-          heartbeatAt = now + MONITOR_WS_HEARTBEAT_MS;
-          await this.state.storage.put(MONITOR_WS_HEARTBEAT_KEY, heartbeatAt);
-        }
-        expiries.push(heartbeatAt);
+        // 保活固定 15 秒：距上一帧满 15 秒就补一帧，与 active 间隔无关。
+        expiries.push(this.monitorFrameAt > 0 ? this.monitorFrameAt + MONITOR_WS_HEARTBEAT_MS : now + MONITOR_WS_HEARTBEAT_MS);
       } else {
-        await this.state.storage.delete(MONITOR_WS_HEARTBEAT_KEY);
+        this.monitorFrameAt = 0;
         this.monitorFramePendingAt = 0;
-        await this.state.storage.delete(MONITOR_FRAME_PENDING_KEY);
       }
+      for (const expiresAt of this.viewerExpiresAt.values()) expiries.push(expiresAt);
+      const holdUntil = this.viewerHoldDeadline();
+      if (this.activeViewerCount(now) === 0 && holdUntil > now) expiries.push(holdUntil);
       const nextExpiry = expiries.sort((a, b) => a - b)[0];
 
       if (nextExpiry === undefined) {
@@ -1746,8 +1794,7 @@ export class LiveDataDO {
       const attachment = this.getSessionAttachment(ws);
       if (!attachment || (attachment.role !== 'viewer' && attachment.role !== 'monitor')) continue;
       if (ws.readyState !== WebSocket.READY_STATE_OPEN) continue;
-      const expiresAt = this.viewerExpiresAt.get(attachment.clientId) ?? attachment.viewerExpiresAt;
-      if (expiresAt && expiresAt <= now) continue;
+      if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= now) continue;
       total += 1;
       if (viewerIp && attachment.viewerIp === viewerIp) {
         sameIp += 1;
@@ -1781,20 +1828,28 @@ export class LiveDataDO {
     return null;
   }
 
+  /**
+   * 观看连接的兜底到期处理。
+   *
+   * 只给内置 viewer 发 `viewer_expired`（前端据此在隐藏时不再续连）；第三方
+   * Monitor 主题不认这条消息，直接关闭即可，它们会自行重连。
+   * 到期不算“正常离开”：不开启保持宽限期，Agent 应立即回落到 idle。
+   */
   private expireViewer(id: string, session: WebSocket, now: number): void {
-    const monitor = this.getSessionAttachment(session)?.role === 'monitor';
+    const attachment = this.getSessionAttachment(session);
+    const monitor = attachment?.role === 'monitor';
     this.viewerExpiresAt.delete(id);
     if (this.sessions.get(id) === session) {
       this.sessions.delete(id);
       this.sessionRoles.delete(id);
     }
-
+    if (attachment) {
+      // 标记后，随后到达的 close/error 不会再把它当成一次正常离开而开启宽限期。
+      try { session.serializeAttachment({ ...attachment, viewerDisconnected: true }); } catch { /* Best effort. */ }
+    }
     if (session.readyState !== WebSocket.READY_STATE_OPEN) return;
     try {
-      if (!monitor) session.send(JSON.stringify({
-        type: 'viewer_expired',
-        timestamp: now,
-      }));
+      if (!monitor) session.send(JSON.stringify({ type: 'viewer_expired', timestamp: now }));
     } catch {
       // Best effort only; closing below is the enforcement.
     }
@@ -1818,20 +1873,32 @@ export class LiveDataDO {
     }
   }
 
-  private cleanupSession(ws: WebSocket, attachment: SessionAttachment): void {
-    if (this.sessions.get(attachment.clientId) !== ws) return;
+  private async cleanupSession(ws: WebSocket, attachment: SessionAttachment): Promise<boolean> {
+    const current = this.sessions.get(attachment.clientId);
+    if (current && current !== ws) return false;
+    if (attachment.role === 'agent' && current !== ws) return false;
+    if (this.getSessionAttachment(ws)?.viewerDisconnected) return false;
 
     const existing = this.clients.get(attachment.clientId);
     this.sessions.delete(attachment.clientId);
     this.sessionRoles.delete(attachment.clientId);
     this.viewerExpiresAt.delete(attachment.clientId);
-
-    if (attachment.role !== 'agent') return;
+    if (attachment.role !== 'agent') {
+      // close 事件唤醒 DO 时，关闭的 socket 可能已不在 getWebSockets() 中。
+      // attachment 标记让这种最后离开仍被记录，重复 close/error 则不会重置时间。
+      ws.serializeAttachment({ ...attachment, viewerDisconnected: true });
+      if (this.activeViewerCount() === 0) {
+        this.lastViewerLeftAt = Date.now();
+        await this.state.storage.put(VIEWER_LAST_LEFT_AT_KEY, this.lastViewerLeftAt);
+      }
+      return true;
+    }
 
     this.clients.delete(attachment.clientId);
     if (existing) {
       this.broadcastOfflineClient(existing, Date.now());
     }
+    return true;
   }
 
   private async upsertAgentAuthSnapshot(request: Request): Promise<Response> {
@@ -2400,7 +2467,10 @@ export class LiveDataDO {
     }
 
     if (request.method === 'POST' && url.pathname === '/policy-refresh') {
-      await this.broadcastAgentPolicy(Date.now(), false, true);
+      // 即使当前没有 WS Agent，也要加载设置并更新宽限期 alarm，供 HTTP Agent 使用。
+      await this.getAgentPolicySettings(Date.now(), true);
+      await this.broadcastAgentPolicy(Date.now(), false);
+      await this.scheduleExpiryAlarm(Date.now());
       return Response.json({ success: true });
     }
 
@@ -2458,7 +2528,7 @@ export class LiveDataDO {
       const sourceIp = url.searchParams.get('source_ip') || undefined;
       const region = url.searchParams.get('region') || undefined;
       const now = Date.now();
-      const activeViewersBefore = this.activeViewerCount(now);
+      const activeViewersBefore = this.activeViewerCount();
 
       if (role === 'viewer' || role === 'monitor') {
         const limitResponse = this.enforceViewerConnectionLimit(viewerIp);
@@ -2487,21 +2557,13 @@ export class LiveDataDO {
         }
       }
 
-      // viewer 与 Monitor 的窗口由 DO 自己的设置决定（已缓存）。
-      // 显式传参仍然优先，便于覆盖与向后兼容；缺省时才回落到设置项，
-      // 从而消除"对外宣称 X 秒、实际执行写死的 120 秒"这一不一致。
-      const viewerTtlParam = url.searchParams.get('viewer_ttl_ms');
-      const viewerTtlMs = viewerTtlParam !== null
-        ? normalizeViewerTtlMs(viewerTtlParam)
-        : normalizeViewerTtlMs(this.policySettings.viewerTtlSec * 1000);
-
       const attachment: SessionAttachment = {
         role,
         clientId,
         clientName,
         hidden,
+        ...(role === 'agent' && request.headers.get('X-CF-Monitor-Report-Retry') === '1' ? { reportRetry: true } : {}),
         ...((role === 'viewer' || role === 'monitor') && viewerIp ? { viewerIp } : {}),
-        ...((role === 'viewer' || role === 'monitor') ? { viewerExpiresAt: now + viewerTtlMs } : {}),
         ...(role === 'viewer' && (url.searchParams.get('include_hidden') === '1' || url.searchParams.get('include_hidden') === 'true') ? { includeHidden: true } : {}),
         ...(role === 'agent' && sourceIp && isPublicIpAddress(sourceIp) ? { sourceIp } : {}),
         ...(role === 'agent' && region && this.isUsefulRegion(region) ? { region } : {}),
@@ -2631,15 +2693,29 @@ export class LiveDataDO {
       }
       return;
     }
+    let data: unknown;
+    try { data = JSON.parse(typeof message === 'string' ? message : new TextDecoder().decode(message)); }
+    catch { data = null; }
+    const valid = isObjectPayload(data) && (
+      (data.type === 'report' && (data.data === undefined || isObjectPayload(data.data))) ||
+      (data.type === 'reports' && Array.isArray(data.reports) && data.reports.length > 0
+        && data.reports.length <= AGENT_REPORT_MAX_BATCH && data.reports.every(isObjectPayload))
+    );
+    if (!valid) {
+      try { ws.send(JSON.stringify({ type: 'error', code: 'REPORT_REJECTED', retryable: false, error: 'Invalid or unsupported Agent report' })); } catch { /* Best effort. */ }
+      return;
+    }
     try {
-      const data = JSON.parse(typeof message === 'string' ? message : new TextDecoder().decode(message));
-      if (!isObjectPayload(data)) return;
-      await this.handleMessage(attachment.clientId, attachment.clientName, attachment.hidden, data, ws);
+      await this.handleMessage(attachment.clientId, attachment.clientName, attachment.hidden, data as Record<string, unknown>, ws);
     } catch {
-      // A rejected report must be observable by the Agent rather than looking
-      // like a successfully accepted message with missing history.
       if (ws.readyState === WebSocket.READY_STATE_OPEN) {
-        try { ws.send(JSON.stringify({ type: 'error', code: 'REPORT_REJECTED', error: 'Invalid or unsupported Agent report' })); } catch { /* The connection may already be gone; the Agent will retry. */ }
+        try {
+          ws.send(JSON.stringify({ type: 'error', code: 'REPORT_TEMPORARY_FAILURE', retryable: true, retry_after_ms: 1000,
+            error: 'Report temporarily unavailable; retry the unacknowledged batch' }));
+          // Older Agents ignore unknown error codes; 1013 uses their existing
+          // reconnect backoff and retained unacknowledged batch instead of stalling.
+          if (!attachment.reportRetry) ws.close(1013, 'Report temporarily unavailable');
+        } catch { /* Best effort. */ }
       }
     }
   }
@@ -2648,50 +2724,37 @@ export class LiveDataDO {
     await this.httpClientsReady;
     const attachment = this.getSessionAttachment(ws);
     if (attachment) {
-      this.cleanupSession(ws, attachment);
-      if (attachment.role === 'monitor') await this.scheduleExpiryAlarm(Date.now());
+      if (!await this.cleanupSession(ws, attachment)) return;
       if ((attachment.role === 'viewer' || attachment.role === 'monitor')
-        && this.activeViewerCount(Date.now()) === 0) {
+        && this.activeViewerCount() === 0) {
+        await this.scheduleExpiryAlarm(Date.now());
         await this.broadcastAgentPolicy(Date.now(), false);
+      } else if (attachment.role === 'monitor') {
+        await this.scheduleExpiryAlarm(Date.now());
       }
     }
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
-    await this.httpClientsReady;
-    const attachment = this.getSessionAttachment(ws);
-    if (attachment) {
-      this.cleanupSession(ws, attachment);
-      if (attachment.role === 'monitor') await this.scheduleExpiryAlarm(Date.now());
-      if ((attachment.role === 'viewer' || attachment.role === 'monitor')
-        && this.activeViewerCount(Date.now()) === 0) {
-        await this.broadcastAgentPolicy(Date.now(), false);
-      }
-    }
+    await this.webSocketClose(ws);
   }
 
   async alarm(): Promise<void> {
     await this.httpClientsReady;
+    if (this.hasOpenMonitorSubscriber()) await this.getAgentPolicySettings(Date.now());
     const now = Date.now();
     await this.removeExpiredClients(now);
     this.removeExpiredViewers(now);
-    const hasMonitorSubscribers = [...this.sessionRoles].some(([id, role]) =>
-      role === 'monitor' && this.sessions.get(id)?.readyState === WebSocket.READY_STATE_OPEN,
-    );
-    if (hasMonitorSubscribers) {
-      const heartbeatAt = await this.state.storage.get<number>(MONITOR_WS_HEARTBEAT_KEY);
-      const heartbeatDue = typeof heartbeatAt !== 'number' || !Number.isFinite(heartbeatAt) || heartbeatAt <= now;
-      if (heartbeatDue) {
-        await this.state.storage.put(MONITOR_WS_HEARTBEAT_KEY, now + MONITOR_WS_HEARTBEAT_MS);
-      }
-      if (heartbeatDue || (this.monitorFramePendingAt && this.monitorFramePendingAt <= now)) {
+    if (this.hasOpenMonitorSubscriber()) {
+      const pendingDue = this.monitorFramePendingAt > 0 && this.monitorFramePendingAt <= now;
+      // 固定 15 秒保活：距上一帧满 15 秒就补一帧，与 active 间隔无关。
+      const keepaliveDue = this.monitorFrameAt === 0 || now - this.monitorFrameAt >= MONITOR_WS_HEARTBEAT_MS;
+      if (pendingDue || keepaliveDue) {
         await this.readyMonitorData();
         // An unchanged snapshot still serves as a keepalive for clients that
         // declare the stream timed out when no node happens to report.
-        this.broadcastMonitorFrame(heartbeatDue);
+        this.broadcastMonitorFrame(true);
       }
-    } else {
-      await this.state.storage.delete(MONITOR_WS_HEARTBEAT_KEY);
     }
     await this.broadcastAgentPolicy(now, false);
     await this.scheduleExpiryAlarm(now);

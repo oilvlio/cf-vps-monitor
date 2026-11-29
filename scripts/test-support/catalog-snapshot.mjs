@@ -81,6 +81,8 @@ export async function snapshot(client) {
       cmd, roles::text[] as roles, qual, with_check
     from pg_policies
     where schemaname in ('public', 'cfm_internal')
+      and not exists (select 1 from pg_class c join pg_namespace n on n.oid=c.relnamespace
+        where n.nspname=schemaname and c.relname=tablename and c.relispartition)
     order by schemaname, tablename, policyname
   `)).rows;
 

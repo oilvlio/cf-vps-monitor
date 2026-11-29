@@ -1548,18 +1548,6 @@ publicRoutes.get('/public/bootstrap', async (c) => {
   return includeHidden ? privateJsonResponse(payload) : setPublicMetadataResponse(c, payload, !fresh);
 });
 
-// 获取客户端最近的监控记录
-publicRoutes.get('/recent/:uuid', async (c) => {
-  const uuid = c.req.param('uuid');
-  const limit = readIntParam(c.req.query('limit'), 30, 150);
-  const database = getDatabase(c.env);
-  const prepared = await preparePublicHistoryRequest(c, database, uuid, 'recent');
-  if (prepared.response) return prepared.response;
-  if (!prepared.visible) return publicHistoryResult(c, prepared, []);
-  const records = await db.getRecentRecords(database, uuid, limit);
-  return publicHistoryResult(c, prepared, records);
-});
-
 // 获取系统负载历史记录
 publicRoutes.get('/records/load', async (c) => {
   const uuid = c.req.query('uuid');
@@ -1758,38 +1746,6 @@ publicRoutes.get('/records/ping/window', async (c) => {
     loadPingWindowStats(database, { uuid, taskIds, start, end, source: plan.source }),
   ]);
   return publicHistoryResult(c, prepared, { tasks, records, stats, start, end, step: plan.stepSec });
-});
-
-// 整个时间窗口的 Ping 统计（任务卡片）：短窗口扫描原始样本；长窗口合并 rollup 的可合并统计量。
-publicRoutes.get('/records/ping/stats', async (c) => {
-  const uuid = c.req.query('uuid');
-  const start = c.req.query('start');
-  const end = c.req.query('end');
-  const taskIds = readIntListParam(c.req.query('task_ids'), 16);
-  if (!uuid || !start || !end || taskIds.length === 0) {
-    return c.json({ error: '缺少参数' }, 400);
-  }
-  const rangeError = validatePublicTimeRange(start, end, MAX_PUBLIC_PING_RANGE_MS);
-  if (rangeError) return c.json({ error: rangeError }, 400);
-
-  const database = getDatabase(c.env);
-  const retentionHours = await publicRawRetentionHours(
-    database, 'ping_record_preserve_time', PING_RAW_RETENTION_DEFAULT_HOURS, PING_RAW_RETENTION_MAX_HOURS,
-  );
-  const prepared = await preparePublicHistoryRequest(c, database, uuid, 'records-ping-stats', String(retentionHours));
-  if (prepared.response) return prepared.response;
-  if (!prepared.visible) return publicHistoryResult(c, prepared, {});
-
-  const rangeMs = Date.parse(end) - Date.parse(start);
-  const plan = pingHistoryPlan(rangeMs, {
-    rangeStartMs: Date.parse(start),
-    rawRetentionHours: retentionHours,
-    minimumRollupRangeMs: PING_ROLLUP_RANGE_MS,
-  });
-  const stats = await loadPingWindowStats(database, {
-    uuid, taskIds, start, end, source: plan.source,
-  });
-  return publicHistoryResult(c, prepared, stats);
 });
 
 // 获取 Ping 任务列表（公开）

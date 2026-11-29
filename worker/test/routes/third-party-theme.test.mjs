@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { gzipSync } from 'fflate';
 import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 
-const THEME_URL = 'https://github.com/o/r/tree/main/dist';
-const RAW = 'https://raw.githubusercontent.com/o/r/main/dist';
+const THEME_URL = `https://github.com/o/r/tree/${'a'.repeat(40)}/dist`;
+const RAW = `https://raw.githubusercontent.com/o/r/${'a'.repeat(40)}/dist`;
 const THEME_HTML = [
   '<!doctype html><html lang="zh-CN"><head>',
   '<title>Theme</title>',
@@ -43,7 +43,7 @@ const fetched = [];
 const fetchStub = async (input) => {
   const url = typeof input === 'string' ? input : input.url;
   fetched.push(url);
-  if (url === 'https://github.com/o/r/releases/latest/download/theme.tar.gz') {
+  if (url === 'https://github.com/o/r/releases/download/v1/theme.tar.gz') {
     return new Response(releaseArchive, { status: 200 });
   }
   const body = files.get(url);
@@ -53,6 +53,7 @@ const fetchStub = async (input) => {
 
 let settingsRaw = JSON.stringify({ enabled: true, theme_url: THEME_URL });
 
+const cacheStore = new Map();
 const loader = createWorkerLoader({
   db: {
     getSetting: async (_database, key) => key === 'third_party_theme' ? settingsRaw : null,
@@ -63,7 +64,14 @@ const loader = createWorkerLoader({
       getPublicSettings: async () => ({ site_title: '站点名', site_logo_url: '' }),
     },
   },
-  globals: { fetch: fetchStub },
+  globals: {
+    fetch: fetchStub,
+    caches: { default: {
+      match: async key => cacheStore.get(key.url)?.clone(),
+      put: async (key, response) => { cacheStore.set(key.url, response.clone()); },
+      delete: async key => cacheStore.delete(key.url),
+    } },
+  },
 });
 
 const { thirdPartyThemeRoutes, invalidateThirdPartyThemeCache } = loader.load('worker/src/routes/third-party-theme.ts');
@@ -112,7 +120,7 @@ setSettings({ enabled: true, theme_url: THEME_URL });
   assert.match(res.headers.get('Content-Type') || '', /javascript/);
   assert.equal(await res.text(), 'console.log("theme")');
   // 未哈希的文件仍按分支主题的短缓存，改完主题能及时生效。
-  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=300');
+   assert.equal(res.headers.get('Cache-Control'), 'public, max-age=31536000');
 
   const hashed = await get('/mt/assets/app-abcdefgh.js');
   assert.equal(hashed.status, 200);
@@ -157,20 +165,20 @@ for (const path of ['/nodes', '/node/12', '/me', '/traffic', '/instance/abc', '/
 }
 
 // --- 仓库根地址：按 Monitor 原版约定读取最新 Release 的 theme.tar.gz ---
-setSettings({ enabled: true, theme_url: 'https://github.com/o/r' });
+setSettings({ enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1' });
 {
   const res = await get('/');
   assert.equal(res.headers.get('X-Third-Party-Theme'), 'upstream');
   const html = await res.text();
   assert.match(html, /<title>站点名<\/title>/);
   assert.match(html, /href="\/style\.css"/);
-  assert.ok(fetched.includes('https://github.com/o/r/releases/latest/download/theme.tar.gz'));
+  assert.ok(fetched.includes('https://github.com/o/r/releases/download/v1/theme.tar.gz'));
   const css = await get('/style.css');
   assert.equal(css.status, 200);
   assert.equal(await css.text(), 'body{color:red}');
-  assert.match(css.headers.get('Server-Timing') || '', /desc="memory"/, '第二个文件应复用解压后的归档索引');
-  const archiveFetches = fetched.filter(url => url === 'https://github.com/o/r/releases/latest/download/theme.tar.gz');
-  assert.equal(archiveFetches.length, 1, '同一归档只应下载并解压一次');
+  assert.match(css.headers.get('Server-Timing') || '', /desc="stream"/, '归档应按需流式解压');
+  const archiveFetches = fetched.filter(url => url === 'https://github.com/o/r/releases/download/v1/theme.tar.gz');
+  assert.equal(archiveFetches.length, 1, '同一归档只应下载一次');
 }
 
 // --- 停用：首页回落内置 SPA，且不能被边缘缓存 ---
@@ -198,6 +206,7 @@ setSettings({ enabled: true, theme_url: THEME_URL });
 {
   const saved = files.get(`${RAW}/index.html`);
   files.delete(`${RAW}/index.html`);
+  cacheStore.clear();
   try {
     const res = await get('/');
     assert.equal(res.status, 200);

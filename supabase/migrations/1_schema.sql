@@ -435,7 +435,7 @@ begin
       create role cf_monitor_app nologin;
     exception
       -- Two databases in the same cluster can run this migration at once.
-      when duplicate_object then null;
+      when duplicate_object or unique_violation then null;
     end;
   end if;
 end $$;
@@ -530,7 +530,7 @@ begin
         nocreaterole
         nobypassrls;
     exception
-      when duplicate_object then null;
+      when duplicate_object or unique_violation then null;
     end;
   end if;
 end $$;
@@ -924,6 +924,27 @@ begin
         'create policy cf_monitor_app_all on public.%I for all to cf_monitor_app using (true) with check (true)',
         table_name
       );
+    end if;
+  end loop;
+end $$;
+
+-- Repair existing children as well as the bootstrap runway. Parent RLS and ACLs
+-- do not protect direct access to a partition. Leave unrelated owner defaults alone.
+do $$
+declare child regclass;
+begin
+  for child in
+    select tree.relid from unnest(array['public.records'::regclass, 'public.ping_snapshots'::regclass,
+      'public.host_rollup'::regclass, 'public.ping_rollup'::regclass]) parent
+    cross join lateral pg_partition_tree(parent) tree where tree.level > 0
+  loop
+    execute format('alter table %s enable row level security', child);
+    execute format('alter table %s force row level security', child);
+    execute format('revoke all on table %s from public, anon, authenticated', child);
+    execute format('grant select, insert, update, delete on table %s to cf_monitor_app, service_role', child);
+    execute format('grant truncate on table %s to service_role', child);
+    if not exists (select 1 from pg_policy where polrelid = child and polname = 'cf_monitor_app_all') then
+      execute format('create policy cf_monitor_app_all on %s for all to cf_monitor_app using (true) with check (true)', child);
     end if;
   end loop;
 end $$;

@@ -5,7 +5,7 @@
  * 主题资源挂在 `/mt/` 下，避免与 cf-vps-monitor 自己的 `/assets/*` 冲突。
  */
 
-import { gunzipSync } from 'fflate';
+import { Gunzip } from 'fflate';
 
 export const THIRD_PARTY_THEME_SETTING_KEY = 'third_party_theme';
 /** monitor 主题的静态资源前缀（`/assets`、`/fonts`、`/images`…都被挪到这里）。 */
@@ -17,10 +17,43 @@ export const THIRD_PARTY_THEME_COMMIT_ASSET_CACHE_SECONDS = 31_536_000;
 export type ThirdPartyThemeSettings = {
   enabled: boolean;
   theme_url: string;
+  sha256?: string;
 };
 
 const MAX_THEME_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_THEME_ARCHIVE_BYTES = 16 * 1024 * 1024;
+const MAX_THEME_UNPACKED_BYTES = 32 * 1024 * 1024;
 const THEME_FETCH_TIMEOUT_MS = 15_000;
+
+class ThemeSizeError extends Error {}
+
+/** Bound both network reads and cached bodies before allocating a contiguous buffer. */
+async function readBoundedThemeBody(response: Response, limit: number): Promise<Uint8Array> {
+  if (Number(response.headers.get('Content-Length')) > limit) {
+    await response.body?.cancel();
+    throw new ThemeSizeError('Theme body too large');
+  }
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) throw new ThemeSizeError('Theme body too large');
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally { reader.releaseLock(); }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
 
 const ALLOWED_EXTENSIONS = new Set([
   '.js', '.mjs', '.css', '.json', '.map', '.txt', '.svg', '.png', '.jpg', '.jpeg',
@@ -58,7 +91,12 @@ export type ParsedTheme = {
   repository: boolean;
   owner: string;
   repo: string;
+  sha256?: string;
 };
+
+export function isPinnedTheme(theme: ParsedTheme): boolean {
+  return theme.isCommit || (theme.repository && theme.ref !== 'latest');
+}
 
 export function normalizeThemeUrl(value: unknown): string {
   const raw = String(value ?? '').trim();
@@ -87,7 +125,7 @@ export function normalizeThemeUrl(value: unknown): string {
   }
 }
 
-export function parseThemeUrl(value: unknown): ParsedTheme | null {
+export function parseThemeUrl(value: unknown, sha256?: string): ParsedTheme | null {
   const normalized = normalizeThemeUrl(value);
   if (!normalized) return null;
   const url = new URL(normalized);
@@ -110,6 +148,7 @@ export function parseThemeUrl(value: unknown): ParsedTheme | null {
     repository,
     owner,
     repo,
+    ...(sha256 ? { sha256 } : {}),
   };
 }
 
@@ -127,9 +166,13 @@ export function parseThirdPartyThemeSettings(
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback;
   const record = parsed as Record<string, unknown>;
   const themeUrl = normalizeThemeUrl(record.theme_url);
+  const theme = parseThemeUrl(themeUrl);
+  const checksum = typeof record.sha256 === 'string' ? record.sha256.trim().toLowerCase() : '';
   return {
-    enabled: record.enabled === true && Boolean(themeUrl),
+    enabled: record.enabled === true && Boolean(theme && isPinnedTheme(theme))
+      && (!checksum || /^[a-f0-9]{64}$/.test(checksum)) && (!checksum || theme?.repository === true),
     theme_url: themeUrl,
+    ...(checksum ? { sha256: checksum } : {}),
   };
 }
 
@@ -137,6 +180,7 @@ export function serializeThirdPartyThemeSettings(settings: ThirdPartyThemeSettin
   return JSON.stringify({
     enabled: settings.enabled === true,
     theme_url: normalizeThemeUrl(settings.theme_url),
+    ...(settings.sha256 ? { sha256: settings.sha256.trim().toLowerCase() } : {}),
   });
 }
 
@@ -246,7 +290,9 @@ export async function fetchThemeFile(
     });
   }
 
-  const bytes = await upstream.arrayBuffer();
+  let bytes: Uint8Array;
+  try { bytes = await readBoundedThemeBody(upstream, MAX_THEME_FILE_BYTES); }
+  catch (error) { return new Response('Theme file unavailable or too large', { status: error instanceof ThemeSizeError ? 413 : 502 }); }
   if (bytes.byteLength > MAX_THEME_FILE_BYTES) {
     return new Response('Theme file too large', {
       status: 413,
@@ -255,7 +301,7 @@ export async function fetchThemeFile(
   }
 
   // 只有纯文本资源才做改写；二进制（字体/图片/视频）原样透传。
-  let body: ArrayBuffer | string = bytes;
+  let body: Uint8Array | string = bytes;
   if (transform) {
     const text = new TextDecoder().decode(bytes);
     const rewritten = transform(text);
@@ -278,81 +324,233 @@ export async function fetchThemeFile(
   return response;
 }
 
-/** 解压后的归档索引：同一 isolate 内复用，避免每个静态文件都 gunzip + 全量扫描 tar。 */
-type ThemeArchiveIndex = {
-  bytes: Uint8Array;
-  files: Map<string, { offset: number; size: number }>;
-};
-
-/** 内存索引只保留很短的时间，避免与 `releases/latest` 的更新窗口脱节。 */
-const ARCHIVE_INDEX_TTL_MS = 60_000;
-/** 单个归档解压后的内存上限；超过就退回逐文件解压，保护 isolate 内存。 */
-const ARCHIVE_INDEX_MAX_BYTES = 8 * 1024 * 1024;
-const ARCHIVE_INDEX_MAX_ENTRIES = 2;
-const archiveIndexCache = new Map<string, { expiresAt: number; index: ThemeArchiveIndex }>();
+/** 缺失文件短期负缓存：主题引用不存在的资源时，避免每个请求都重新扫描整包归档。 */
+const MISSING_THEME_FILE_TTL_MS = 30_000;
+const MISSING_THEME_FILE_MAX_ENTRIES = 256;
+const missingThemeFiles = new Map<string, number>();
 
 function publishedThemeFileKey(theme: ParsedTheme, path: string, transformed = false): Request {
-  return new Request(`https://third-party-theme-cache.local/v3/repo/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}/${path}${transformed ? '?rewritten=2' : ''}`);
+  return new Request(`https://third-party-theme-cache.local/v4/repo/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}/${theme.sha256 || 'unchecked'}/${path}${transformed ? '?rewritten=2' : ''}`);
 }
 
 function publishedThemeArchiveKey(theme: ParsedTheme): Request {
-  return new Request(`https://third-party-theme-cache.local/v3/archive/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}`);
+  return new Request(`https://third-party-theme-cache.local/v4/archive/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}/${theme.sha256 || 'unchecked'}`);
+}
+
+function publishedThemeManifestKey(theme: ParsedTheme): Request {
+  return new Request(`https://third-party-theme-cache.local/v4/manifest/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}/${theme.sha256 || 'unchecked'}`);
+}
+
+/** 归档扫描到末尾时顺手记下文件清单，后续缺失路径不必再解压整包。 */
+async function readThemeArchiveManifest(theme: ParsedTheme, cache: Cache | null): Promise<Set<string> | null> {
+  if (!cache) return null;
+  const cached = await cache.match(publishedThemeManifestKey(theme)).catch(() => undefined);
+  if (!cached) return null;
+  try {
+    const parsed = await cached.json() as { complete?: unknown; files?: unknown };
+    if (parsed?.complete !== true || !Array.isArray(parsed.files)) return null;
+    return new Set(parsed.files.filter((file): file is string => typeof file === 'string'));
+  } catch {
+    return null;
+  }
+}
+
+async function writeThemeArchiveManifest(theme: ParsedTheme, cache: Cache | null, files: string[]): Promise<void> {
+  if (!cache) return;
+  const cacheSeconds = theme.ref === 'latest'
+    ? THIRD_PARTY_THEME_HTML_CACHE_SECONDS
+    : THIRD_PARTY_THEME_COMMIT_ASSET_CACHE_SECONDS;
+  const response = new Response(JSON.stringify({ complete: true, files }), {
+    headers: {
+      'Content-Type': 'application/json;charset=UTF-8',
+      'Cache-Control': `public, max-age=${cacheSeconds}`,
+    },
+  });
+  await cache.put(publishedThemeManifestKey(theme), response).catch(() => undefined);
+}
+
+function themeFileNotFound(): Response {
+  return new Response('Theme file not found', {
+    status: 404,
+    headers: {
+      'Content-Type': 'text/plain;charset=UTF-8',
+      // 让浏览器/CDN 也短暂记住 404，避免一个坏资源反复触发归档扫描。
+      'Cache-Control': 'public, max-age=60',
+    },
+  });
+}
+
+function isKnownMissingThemeFile(cacheKey: string): boolean {
+  const expiresAt = missingThemeFiles.get(cacheKey);
+  if (expiresAt === undefined) return false;
+  if (expiresAt > Date.now()) return true;
+  missingThemeFiles.delete(cacheKey);
+  return false;
+}
+
+function rememberMissingThemeFile(cacheKey: string): void {
+  if (missingThemeFiles.size >= MISSING_THEME_FILE_MAX_ENTRIES) {
+    const oldest = missingThemeFiles.keys().next().value;
+    if (oldest !== undefined) missingThemeFiles.delete(oldest);
+  }
+  missingThemeFiles.set(cacheKey, Date.now() + MISSING_THEME_FILE_TTL_MS);
 }
 
 export async function clearPublishedThemeCache(theme: ParsedTheme): Promise<void> {
-  archiveIndexCache.delete(`${theme.owner}/${theme.repo}@${theme.ref}`);
+  const prefix = `https://third-party-theme-cache.local/v4/repo/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}/${theme.sha256 || 'unchecked'}/`;
+  for (const key of missingThemeFiles.keys()) {
+    if (key.startsWith(prefix)) missingThemeFiles.delete(key);
+  }
   const cache = typeof caches !== 'undefined' ? caches.default : null;
   await Promise.all([
     cache?.delete(publishedThemeArchiveKey(theme)),
+    cache?.delete(publishedThemeManifestKey(theme)),
     cache?.delete(publishedThemeFileKey(theme, 'index.html')),
     cache?.delete(publishedThemeFileKey(theme, 'index.html', true)),
   ].map(task => task?.catch(() => false)));
 }
 
-function parseThemeArchive(bytes: Uint8Array): ThemeArchiveIndex {
-  const files = new Map<string, { offset: number; size: number }>();
-  let offset = 0;
-  while (offset + 512 <= bytes.length) {
-    const header = bytes.subarray(offset, offset + 512);
-    if (header.every(byte => byte === 0)) break;
-    const readString = (start: number, length: number) => new TextDecoder().decode(header.subarray(start, start + length)).replace(/\0.*$/, '').trim();
-    const name = readString(0, 100);
-    const prefix = readString(345, 155);
-    const fullName = `${prefix ? `${prefix}/` : ''}${name}`;
-    const sizeText = readString(124, 12).replace(/\0.*$/, '').trim();
-    const size = Number.parseInt(sizeText || '0', 8);
-    if (!Number.isFinite(size) || size < 0 || offset + 512 + size > bytes.length) break;
-    const normalized = fullName.replace(/^\.\//, '').replace(/^dist\//, '');
-    if (normalized && (header[156] === 0 || header[156] === 48)) {
-      files.set(normalized, { offset: offset + 512, size });
+const TAR_BLOCK_SIZE = 512;
+const TAR_UNSUPPORTED_TYPES = new Set([120, 103, 76, 75]); // x, g, L, K
+
+type ThemeArchiveEntry =
+  | { status: 'found'; data: Uint8Array }
+  | { status: 'missing'; files: string[] }
+  | { status: 'too-large' }
+  | { status: 'unsupported' }
+  | { status: 'invalid' };
+
+const THEME_ARCHIVE_STOP = Symbol('theme-archive-stop');
+
+function isZeroTarBlock(block: Uint8Array): boolean {
+  for (let index = 0; index < block.length; index += 1) {
+    if (block[index] !== 0) return false;
+  }
+  return true;
+}
+
+function readTarString(block: Uint8Array, start: number, length: number, decoder: TextDecoder): string {
+  const end = Math.min(start + length, block.length);
+  let stop = start;
+  while (stop < end && block[stop] !== 0) stop += 1;
+  return decoder.decode(block.subarray(start, stop)).trim();
+}
+
+/**
+ * 边解压边解析 tar，命中目标文件后立刻停止；目标不存在时才扫描到归档末尾。
+ * 每次只向 Gunzip 推 1 KiB，避免高压缩比归档一次性展开到内存。
+ */
+function extractThemeArchiveEntry(compressed: Uint8Array, relativePath: string): ThemeArchiveEntry {
+  // gzip 尾部的 ISIZE 是解压后大小的低 32 位；先用它挡掉高压缩比归档，
+  // 真正的上限仍由解压过程中的 totalBytes 兜底。
+  if (compressed.length >= 18) {
+    const end = compressed.length - 4;
+    const isize = (compressed[end]! | (compressed[end + 1]! << 8) | (compressed[end + 2]! << 16) | (compressed[end + 3]! << 24)) >>> 0;
+    if (isize > MAX_THEME_UNPACKED_BYTES) return { status: 'too-large' };
+  }
+  const decoder = new TextDecoder();
+  let header = new Uint8Array(TAR_BLOCK_SIZE);
+  let headerLength = 0;
+  let mode: 'header' | 'skip' | 'collect' = 'header';
+  let skipRemaining = 0;
+  let collectRemaining = 0;
+  let targetSize = 0;
+  let totalBytes = 0;
+  let terminal: ThemeArchiveEntry | null = null;
+  const chunks: Uint8Array[] = [];
+  const files = new Set<string>();
+
+  const finish = (entry: ThemeArchiveEntry): never => {
+    terminal = entry;
+    throw THEME_ARCHIVE_STOP;
+  };
+
+  const feed = (value: Uint8Array): void => {
+    let offset = 0;
+    while (offset < value.byteLength) {
+      if (mode === 'header') {
+        const take = Math.min(TAR_BLOCK_SIZE - headerLength, value.byteLength - offset);
+        header.set(value.subarray(offset, offset + take), headerLength);
+        headerLength += take;
+        offset += take;
+        if (headerLength < TAR_BLOCK_SIZE) continue;
+
+        if (isZeroTarBlock(header)) finish({ status: 'missing', files: [...files] });
+
+        const name = readTarString(header, 0, 100, decoder);
+        const prefix = readTarString(header, 345, 155, decoder);
+        const fullName = prefix ? `${prefix}/${name}` : name;
+        const size = Number.parseInt(readTarString(header, 124, 12, decoder) || '0', 8);
+        const type = header[156]!;
+        header = new Uint8Array(TAR_BLOCK_SIZE);
+        headerLength = 0;
+
+        if (!Number.isFinite(size) || size < 0) finish({ status: 'invalid' });
+        if (TAR_UNSUPPORTED_TYPES.has(type)) finish({ status: 'unsupported' });
+
+        const normalized = fullName.replace(/^\.\//, '').replace(/^dist\//, '');
+        if (normalized && (type === 0 || type === 48)) files.add(normalized);
+        if ((type === 0 || type === 48) && normalized === relativePath) {
+          if (size > MAX_THEME_FILE_BYTES) finish({ status: 'too-large' });
+          targetSize = size;
+          collectRemaining = size;
+          mode = 'collect';
+          if (size === 0) finish({ status: 'found', data: new Uint8Array(0) });
+        } else {
+          mode = 'skip';
+          skipRemaining = Math.ceil(size / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
+        }
+      } else if (mode === 'skip') {
+        const take = Math.min(skipRemaining, value.byteLength - offset);
+        offset += take;
+        skipRemaining -= take;
+        if (skipRemaining === 0) mode = 'header';
+      } else {
+        const take = Math.min(collectRemaining, value.byteLength - offset);
+        chunks.push(value.slice(offset, offset + take));
+        offset += take;
+        collectRemaining -= take;
+        if (collectRemaining === 0) {
+          const data = new Uint8Array(targetSize);
+          let written = 0;
+          for (const chunk of chunks) {
+            data.set(chunk, written);
+            written += chunk.byteLength;
+          }
+          finish({ status: 'found', data });
+        }
+      }
     }
-    offset += 512 + Math.ceil(size / 512) * 512;
-  }
-  return { bytes, files };
-}
+  };
 
-function cachedArchiveIndex(key: string): ThemeArchiveIndex | null {
-  const hit = archiveIndexCache.get(key);
-  if (!hit) return null;
-  if (Date.now() > hit.expiresAt) {
-    archiveIndexCache.delete(key);
-    return null;
-  }
-  return hit.index;
-}
+  const stream = new Gunzip(chunk => {
+    totalBytes += chunk.byteLength;
+    if (totalBytes > MAX_THEME_UNPACKED_BYTES) finish({ status: 'too-large' });
+    feed(chunk);
+  });
 
-function rememberArchiveIndex(key: string, index: ThemeArchiveIndex): void {
-  if (index.bytes.byteLength > ARCHIVE_INDEX_MAX_BYTES) return;
-  if (!archiveIndexCache.has(key) && archiveIndexCache.size >= ARCHIVE_INDEX_MAX_ENTRIES) {
-    const oldest = archiveIndexCache.keys().next().value;
-    if (oldest !== undefined) archiveIndexCache.delete(oldest);
+  try {
+    for (let offset = 0; offset < compressed.length; offset += 1024) {
+      const end = Math.min(offset + 1024, compressed.length);
+      stream.push(compressed.subarray(offset, end), end === compressed.length);
+      if (terminal) break;
+    }
+  } catch (error) {
+    if (error !== THEME_ARCHIVE_STOP) return { status: 'invalid' };
   }
-  archiveIndexCache.set(key, { expiresAt: Date.now() + ARCHIVE_INDEX_TTL_MS, index });
+
+  const final = terminal as ThemeArchiveEntry | null;
+  if (final) return final;
+  if ((mode as string) !== 'header' || headerLength > 0) return { status: 'invalid' };
+  return { status: 'missing', files: [...files] };
 }
 
 /** Read a published Monitor theme bundle from a repository URL, matching the hub's
  * install contract: latest GitHub release asset `theme.tar.gz`, with site files
- * under `dist/`. The archive and extracted responses are cached independently. */
+ * under `dist/`. The archive and extracted responses are cached independently.
+ *
+ * The archive is decompressed as a stream only up to the requested entry; a missing
+ * entry is negatively cached instead of clearing the whole archive and retrying. */
 export async function fetchPublishedThemeFile(
   theme: ParsedTheme,
   relativePath: string,
@@ -360,72 +558,77 @@ export async function fetchPublishedThemeFile(
   cacheSeconds: number,
   transform?: (text: string) => string,
   immutable = false,
-  retryMissing = true,
 ): Promise<Response> {
   const cache = typeof caches !== 'undefined' ? caches.default : null;
   const key = publishedThemeFileKey(theme, relativePath, Boolean(transform));
   const cachedFile = await cache?.match(key).catch(() => undefined);
   if (cachedFile) return cachedFile;
+  if (isKnownMissingThemeFile(key.url)) return themeFileNotFound();
 
-  const archiveIndexKey = `${theme.owner}/${theme.repo}@${theme.ref}`;
-  let index = cachedArchiveIndex(archiveIndexKey);
-  let decompressMs = 0;
-  if (!index) {
-    const archiveKey = publishedThemeArchiveKey(theme);
-    let archive = await cache?.match(archiveKey).catch(() => undefined);
-    if (!archive) {
-      let upstream: Response;
-      try {
-        upstream = await fetch(theme.rawBase, {
-          headers: { 'User-Agent': 'cf-vps-monitor-monitor-theme' },
-          signal: AbortSignal.timeout(THEME_FETCH_TIMEOUT_MS),
-        });
-      } catch {
-        return new Response('Theme release unavailable', { status: 502 });
-      }
-      if (!upstream.ok) return new Response('Theme release unavailable', { status: upstream.status });
-      const bytes = await upstream.arrayBuffer();
-      if (bytes.byteLength > 16 * 1024 * 1024) return new Response('Theme archive too large', { status: 413 });
-      // A mutable release bundle must never inherit an immutable asset's TTL.
-      archive = new Response(bytes, { headers: { 'Cache-Control': `public, max-age=${THIRD_PARTY_THEME_HTML_CACHE_SECONDS}` } });
-      await cache?.put(archiveKey, archive.clone()).catch(() => undefined);
+  const manifest = await readThemeArchiveManifest(theme, cache);
+  if (manifest && !manifest.has(relativePath)) {
+    rememberMissingThemeFile(key.url);
+    return themeFileNotFound();
+  }
+
+  const archiveKey = publishedThemeArchiveKey(theme);
+  let archive = await cache?.match(archiveKey).catch(() => undefined);
+  if (!archive) {
+    let upstream: Response;
+    try {
+      upstream = await fetch(theme.rawBase, {
+        headers: { 'User-Agent': 'cf-vps-monitor-monitor-theme' },
+        signal: AbortSignal.timeout(THEME_FETCH_TIMEOUT_MS),
+      });
+    } catch {
+      return new Response('Theme release unavailable', { status: 502 });
     }
-
-    const startedAt = Date.now();
+    if (!upstream.ok) return new Response('Theme release unavailable', { status: upstream.status });
     let bytes: Uint8Array;
     try {
-      bytes = gunzipSync(new Uint8Array(await archive.arrayBuffer()));
-    } catch {
-      return new Response('Theme archive is invalid', { status: 502 });
+      bytes = await readBoundedThemeBody(upstream, MAX_THEME_ARCHIVE_BYTES);
+    } catch (error) {
+      return new Response('Theme archive unavailable or too large', { status: error instanceof ThemeSizeError ? 413 : 502 });
     }
-    if (bytes.byteLength > 32 * 1024 * 1024) return new Response('Theme archive too large', { status: 413 });
-    index = parseThemeArchive(bytes);
-    decompressMs = Date.now() - startedAt;
-    rememberArchiveIndex(archiveIndexKey, index);
+    if (theme.sha256) {
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const actual = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      if (actual !== theme.sha256) return new Response('Theme archive checksum mismatch', { status: 502 });
+    }
+    // A mutable release bundle must never inherit an immutable asset's TTL.
+    archive = new Response(bytes, { headers: { 'Cache-Control': `public, max-age=${THIRD_PARTY_THEME_HTML_CACHE_SECONDS}` } });
+    await cache?.put(archiveKey, archive.clone()).catch(() => undefined);
   }
 
-  const entry = index.files.get(relativePath);
-  if (!entry) {
-    if (retryMissing) {
-      await clearPublishedThemeCache(theme);
-      return fetchPublishedThemeFile(theme, relativePath, contentType, cacheSeconds, transform, immutable, false);
-    }
-    return new Response('Theme file not found', { status: 404 });
+  let compressed: Uint8Array;
+  try {
+    compressed = await readBoundedThemeBody(archive, MAX_THEME_ARCHIVE_BYTES);
+  } catch (error) {
+    return new Response('Theme archive unavailable or too large', { status: error instanceof ThemeSizeError ? 413 : 502 });
   }
-  if (entry.size > 4 * 1024 * 1024) return new Response('Theme file too large', { status: 413 });
-  const result = index.bytes.slice(entry.offset, entry.offset + entry.size);
-  let body: Uint8Array | string = result;
+
+  const entry = extractThemeArchiveEntry(compressed, relativePath);
+  if (entry.status === 'missing') {
+    rememberMissingThemeFile(key.url);
+    await writeThemeArchiveManifest(theme, cache, entry.files);
+    return themeFileNotFound();
+  }
+  if (entry.status === 'too-large') return new Response('Theme file too large', { status: 413 });
+  if (entry.status === 'unsupported') return new Response('Theme archive uses unsupported PAX/GNU headers', { status: 422 });
+  if (entry.status === 'invalid') return new Response('Theme archive is invalid', { status: 502 });
+
+  let body: Uint8Array | string = entry.data;
   if (transform && (contentType.startsWith('text/') || contentType.startsWith('application/javascript'))) {
-    const text = new TextDecoder().decode(result);
-    body = transform(text);
+    body = transform(new TextDecoder().decode(entry.data));
   }
   const response = new Response(body, { headers: {
     'Content-Type': contentType,
     'Cache-Control': `public, max-age=${cacheSeconds}${immutable ? ', immutable' : ''}`,
     'X-Content-Type-Options': 'nosniff',
-    'Server-Timing': `theme-archive;dur=${decompressMs};desc="${decompressMs > 0 ? 'decompress' : 'memory'}"`,
+    'Server-Timing': 'theme-archive;desc="stream"',
   } });
-  await cache?.put(key, response.clone()).catch(() => undefined);
+  // 探活请求用 max-age=0，不能把公开首页的缓存覆盖成不可用。
+  if (cacheSeconds > 0) await cache?.put(key, response.clone()).catch(() => undefined);
   return response;
 }
 
@@ -581,7 +784,7 @@ export function buildThemeCsp(scriptHashes: readonly string[]): string {
     "style-src-elem 'self' 'unsafe-inline'",
     "style-src-attr 'unsafe-inline'",
     `script-src ${scripts}`,
-    "connect-src 'self' ws: wss:",
+    "connect-src 'self'",
     "font-src 'self' data:",
     "worker-src 'self' blob:",
   ].join('; ');
@@ -625,10 +828,10 @@ export type ThemeProbeResult = {
  * 主题不可达时首页会静默回落到内置 SPA，用户很难意识到地址填错了，
  * 所以这里主动探一次上游并把失败原因回传到后台。
  */
-export async function probeTheme(themeUrl: string): Promise<ThemeProbeResult> {
-  const theme = parseThemeUrl(themeUrl);
-  if (!theme) {
-    return { ok: false, status: 0, version: '', error: '主题地址无效（请填写 GitHub 仓库地址）' };
+export async function probeTheme(themeUrl: string, sha256?: string): Promise<ThemeProbeResult> {
+  const theme = parseThemeUrl(themeUrl, sha256);
+  if (!theme || !isPinnedTheme(theme)) {
+    return { ok: false, status: 0, version: '', error: '主题地址必须固定到 release tag 或完整 commit，不能跟随 latest 或分支' };
   }
 
   if (theme.repository) {
@@ -640,6 +843,7 @@ export async function probeTheme(themeUrl: string): Promise<ThemeProbeResult> {
         version: '',
         error: response.status === 404
           ? '最新 release 未提供 theme.tar.gz 或包内没有 dist/index.html'
+          : response.status === 422 ? '主题归档含不支持的 PAX/GNU 扩展头，请使用 USTAR 格式'
           : `GitHub 返回 HTTP ${response.status}`,
       };
       const html = await response.text();

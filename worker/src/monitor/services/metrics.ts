@@ -109,7 +109,7 @@ const PING_BUCKET_LIMIT = 2000;
 
 type MonitorPingWindowStatsMap = Record<string, MonitorPingWindowStats>;
 
-// loadPingWindowStats 见 services/read/history：与原生 /records/ping/stats 共用
+// loadPingWindowStats 见 services/read/history：与内置 Ping window 共用
 // 同一套 raw/rollup 选择。失败向上传递，不能用绘图点估算完整窗口。
 
 export type LoadMetricsArgs = {

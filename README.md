@@ -14,9 +14,9 @@
 - **首页延迟色块**：编辑服务器时可选一个“首页探测点”（需先在 Ping 任务里应用到该节点），首页卡片显示该任务最新 24 次原始采样。
 - **后台管理**：节点增删改、批量操作、拖拽排序、Token 轮换、安装命令生成、系统设置、审计日志、改名改密、双重身份验证。
 - **通知**：Telegram、SMTP Email、Webhook；支持离线、到期、负载、IP 变更。
-- **主题**：内置 `monitor` 和 `aurora`，支持主题包、自定义 CSS；也可在后台填写 GitHub 仓库启用第三方 Monitor 主题（读取其最新 Release 的 `theme.tar.gz`；填写 `https://github.com/owner/repo/releases/tag/vX.Y.Z` 可固定 Release，由 Worker 托管并提供兼容 API 与 WebSocket）。
+- **主题**：内置 `monitor` 和 `aurora`，支持主题包、自定义 CSS；第三方 Monitor 主题必须固定到 `https://github.com/owner/repo/releases/tag/vX.Y.Z` 或完整 commit，不跟随 latest/分支。Release 读取 `theme.tar.gz`，可填写 SHA-256 锁定归档字节，由 Worker 托管并提供兼容 API 与 WebSocket。
 - **管理员恢复**：忘记账号或密码时，可在登录页用当前部署的 Supabase Secret key 重置唯一管理员。
-- **省配额**：有人观看时 Agent 约 3 秒上报，无人时约 120 秒批量上报。可用节点数取决于 Ping 任务、访问量及数据库和实时服务额度，请以平台控制台实际用量为准。
+- **省配额**：有人观看时 Agent 默认约 3 秒上报（最短可设为 2 秒），无人时约 120 秒批量上报。可用节点数取决于 Ping 任务、访问量及数据库和实时服务额度，请以平台控制台实际用量为准。
 
 > 温度仅支持 Linux 上可识别的 CPU/SoC 传感器（多个读数取最高值）；无传感器、读取失败，以及 Windows、macOS、FreeBSD 均显示“不可用”。GPU 温度独立显示。
 
@@ -159,6 +159,9 @@ Agent 通过 `/api/clients/report` 上报、`/api/clients/policy` 获取 HTTP �
 <summary><b>点击展开：与上游 v2.0.3 的差异</b></summary>
 
 - **移除**：网站监控、后台「一键同步更新 / 版本更新」、GPU 历史（节点 GPU 名称和实时读数保留）。
+- **运维功能裁剪**：移除上游面板的备份/恢复、容量估算工具、手动清除记录入口与手动 cron 入口。备份/恢复使用 Supabase/Postgres 工具；当前设置页保留基于实际占用的线性预测，历史数据按保留期自动回收。管理员维护 API 仍可触发当前历史维护流程，不提供上游的任意 cron 执行语义。
+- **安装版本**：默认从 GitHub Release 下载安装脚本与二进制；发布流程将脚本绑定到同一 release tag。指定 `releaseTag` 时两者均固定到该版本；显式 `scriptRef` 仅供开发调试。应用版本由 `app-version.ts` 统一读取 Worker 包版本，与 Agent release 版本分别管理。
+- **接口清理**：移除当前前端、主题和脚本均未使用的 Ping 独立统计、recent 历史、setup 状态、主题 manifest、管理员单节点读取、旧 Token 读取、负载通知 edit/delete 别名及清理审计标签。安装 Token 使用 `/api/admin/clients/:uuid/token/install`；负载通知使用按 ID 更新/删除接口。当前 Monitor 主题使用的兼容接口继续保留。
 - **新增**：首页探测点（`/api/ping/home`）；Load5/Load15 上报；第三方 Monitor 主题兼容（兼容 API 与 `/api/ws`）。
 - **Agent 参数**：`--allow-host-load`（默认开，`--no-host-load` 关闭）/ `--host-cpu-cores` 用于容器上报宿主负载；`--enable-gpu`（GPU 探测默认关闭）；`--log-level debug|info|warn|error`（默认 info）。容器磁盘直接按 statfs 上报。
 - **历史保留**：Host、Ping 原始数据默认保留 168 小时（范围 48–720）；共用 30 分钟 rollup 默认保留 2160 小时（范围 168–8760，且须比原始保留期至少多 2 小时）。写入预算依据真实分区树占用，达到预算后暂停新的历史写入，读取不受影响；设置页的占用预测是线性估算，不是容量保证。

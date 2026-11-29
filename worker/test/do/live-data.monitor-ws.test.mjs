@@ -95,6 +95,9 @@ function fixture({ storageEntries = [], listClients, overrides, dbOverrides = {}
   }
   const storage = createDurableState(storageEntries, []);
   storage.state.getWebSockets = () => storage.sockets.filter(socket => socket.readyState === 1);
+  let alarmAt = null;
+  storage.state.storage.setAlarm = async value => { alarmAt = Number(value); };
+  storage.state.storage.deleteAlarm = async () => { alarmAt = null; };
   const loader = createWorkerLoader({
     db: {
       getSettingsByKeys: async () => ({ record_enabled: 'false' }),
@@ -132,6 +135,7 @@ function fixture({ storageEntries = [], listClients, overrides, dbOverrides = {}
   return {
     object, storage, monitorNumericId,
     get now() { return now; },
+    get alarmAt() { return alarmAt; },
     advance(ms) { now += ms; },
     cold: () => new LiveDataDO(storage.state, env),
   };
@@ -213,7 +217,7 @@ test('real signed native private viewer revalidates the database session despite
   assert.equal(ws.readyState, 3);
 });
 
-for (const transition of ['expire', 'close']) {
+for (const transition of ['error', 'close']) {
   test(`native private viewer does not send after ${transition} while database validation is pending`, async () => {
     let release;
     let enter;
@@ -228,11 +232,11 @@ for (const transition of ['expire', 'close']) {
     } });
     await ready(f.object);
     const socket = createSocket({ role: 'viewer', clientId: 'waiting', includeHidden: true,
-      adminToken: 'fixture-token', viewerExpiresAt: f.now + 60_000 });
+      adminToken: 'fixture-token' });
     f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
     f.object.sendSnapshot(socket.ws);
     await entered;
-    if (transition === 'expire') f.advance(60_000);
+    if (transition === 'error') await f.object.webSocketError(socket.ws);
     else await f.object.webSocketClose(socket.ws);
     release();
     await f.storage.drain();
@@ -319,93 +323,315 @@ for (const reason of ['revoked', 'expired-token', 'database-failure', 'missing-t
   });
 }
 
-test('Monitor lifetime follows configured viewer TTL; heartbeats do not renew it and expiry restores idle sampling', async () => {
-  const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({ record_enabled: 'false', live_poll_active_max_duration_sec: '60' }) } });
+test('monitor stays open and keeps Agent reports fast beyond 120s and across hibernation', async () => {
+  const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({
+    record_enabled: 'false', live_poll_active_interval_sec: '2', live_poll_active_max_duration_sec: '120',
+  }) } });
   await ready(f.object);
-  const agent = monitoredSocket({ id: 'ttl-agent', role: 'agent' });
+  const agent = monitoredSocket({ id: 'persistent-agent', role: 'agent' });
   f.object.registerSession(agent.ws, agent.ws.deserializeAttachment());
-  assert.equal((await upgrade(f.object, 'monitor', 'ttl-monitor')).status, 101);
+  f.storage.state.acceptWebSocket(agent.ws);
+  assert.equal((await upgrade(f.object, 'monitor', 'continuous-viewer')).status, 101);
   await f.storage.drain();
-  const socket = f.storage.sockets[0];
-  const deadline = socket.deserializeAttachment().viewerExpiresAt;
-  assert.equal(deadline, f.now + 60_000);
-  for (let i = 0; i < 3; i++) {
-    f.advance(15_000);
-    await f.object.alarm();
+  const socket = f.storage.sockets[1];
+  let frames = 0;
+  socket.send = value => {
+    assert.notEqual(frameJson(value).type, 'viewer_expired');
+    frames++;
+  };
+  let object = f.object;
+  for (let round = 0; round < 12; round++) {
+    f.advance(30_000);
+    object = f.cold();
+    await ready(object);
+    await object.alarm();
     await f.storage.drain();
-    assert.equal(socket.readyState, 1);
-    assert.equal(socket.deserializeAttachment().viewerExpiresAt, deadline);
+    assert.equal(socket.readyState, 1, `connection closed after ${(round + 1) * 30}s`);
+    const policy = await object.buildAgentPolicy(f.now, false);
+    assert.equal(policy.mode, 'active');
+    assert.equal(policy.viewer_count, 1);
+    assert.equal(policy.report_interval_sec, 2);
   }
-  const frames = socket.deserializeAttachment();
-  f.advance(15_000);
-  assert.equal(f.object.activeViewerCount(f.now), 0, 'expired Monitor cannot retain active sampling before the alarm');
+  assert.ok(frames >= 12, 'the same socket must continue receiving data');
+  assert.ok(agent.frames.every(value => JSON.parse(value).mode === 'active'));
+  assert.equal(await f.storage.state.storage.get('viewer:last_left_at'), undefined);
+});
+
+test('native viewer lease expires after the holding time and immediately restores idle sampling', async () => {
+  const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({
+    record_enabled: 'false', live_poll_active_interval_sec: '2', live_poll_active_max_duration_sec: '120',
+  }) } });
+  await ready(f.object);
+  const agent = monitoredSocket({ id: 'lease-agent', role: 'agent' });
+  f.object.registerSession(agent.ws, agent.ws.deserializeAttachment());
+  f.storage.state.acceptWebSocket(agent.ws);
+  assert.equal((await upgrade(f.object, 'viewer', 'lease-viewer')).status, 101);
+  await f.storage.drain();
+  const socket = f.storage.sockets[1];
+  const frames = [];
+  socket.send = value => frames.push(frameJson(value));
+
+  f.advance(119_000);
   await f.object.alarm();
   await f.storage.drain();
-  assert.equal(socket.readyState, 3);
-  assert.equal(f.object.sessions.has(frames.clientId), false);
-  assert.equal(f.object.viewerExpiresAt.size, 0);
-  assert.equal(await f.storage.state.storage.get('monitor:ws_heartbeat_at'), undefined);
-  assert.equal(JSON.parse(agent.frames.at(-1)).mode, 'idle');
-  assert.equal((await upgrade(f.object, 'monitor', 'replacement')).status, 101);
+  assert.equal(socket.readyState, 1, 'the lease is not shortened');
+  assert.equal(f.object.activeViewerCount(f.now), 1);
+
+  f.advance(1_000);
+  await f.object.alarm();
   await f.storage.drain();
+  assert.equal(socket.readyState, 3, 'the built-in viewer is closed when its lease ends');
+  assert.equal(frames.at(-1).type, 'viewer_expired');
+  assert.equal(f.object.activeViewerCount(f.now), 0);
+  assert.equal((await f.object.buildAgentPolicy(f.now, false)).mode, 'idle',
+    'lease expiry is not a normal departure and must not start the holding grace period');
 });
 
-test('Monitor hibernation preserves absolute deadlines and closes expired sockets during restoration', async () => {
+test('monitor last departure keeps active for exactly 120s then pushes idle to Agents', async () => {
   const f = fixture();
   await ready(f.object);
-  await upgrade(f.object, 'monitor', 'restore-ttl');
+  const agent = monitoredSocket({ id: 'grace-agent', role: 'agent' });
+  f.object.registerSession(agent.ws, agent.ws.deserializeAttachment());
+  await upgrade(f.object, 'monitor', 'last-viewer');
   await f.storage.drain();
+  // The holding period starts at departure, even after a long viewing session.
+  f.advance(300_000);
   const socket = f.storage.sockets[0];
-  const deadline = socket.deserializeAttachment().viewerExpiresAt;
-  f.advance(30_000);
-  const restored = f.cold();
-  await restored.httpClientsReady;
-  assert.equal(restored.viewerExpiresAt.get('restore-ttl'), deadline);
-  assert.equal(socket.deserializeAttachment().viewerExpiresAt, deadline);
-  f.advance(90_000);
-  const expired = f.cold();
-  await expired.httpClientsReady;
-  assert.equal(socket.readyState, 3);
-  assert.equal(expired.activeViewerCount(f.now), 0);
-  assert.equal(expired.countViewers('1.1.1.1').total, 0);
+  socket.close();
+  const leftAt = f.now;
+  await f.object.webSocketClose(socket);
+  assert.equal(f.alarmAt, leftAt + 120_000);
+  assert.equal(JSON.parse(agent.frames.at(-1)).mode, 'active');
+  assert.equal(JSON.parse(agent.frames.at(-1)).viewer_count, 0);
+  f.advance(119_999);
+  assert.equal((await f.object.buildAgentPolicy(f.now, false)).mode, 'active');
+  f.advance(1);
+  await f.object.alarm();
   await f.storage.drain();
+  const idle = JSON.parse(agent.frames.at(-1));
+  assert.equal(idle.mode, 'idle');
+  assert.equal(idle.report_interval_sec, 120);
+  assert.equal(f.alarmAt, null);
 });
 
-test('legacy Monitor attachments gain a persisted deadline once and cannot renew it by hibernating', async () => {
-  const f = fixture();
-  const socket = monitoredSocket({ id: 'legacy-monitor' });
-  f.storage.state.acceptWebSocket(socket.ws);
-  const restored = f.cold();
-  await restored.httpClientsReady;
-  const deadline = socket.ws.deserializeAttachment().viewerExpiresAt;
-  assert.equal(deadline, f.now + 120_000);
-  f.advance(30_000);
-  await f.cold().httpClientsReady;
-  assert.equal(socket.ws.deserializeAttachment().viewerExpiresAt, deadline);
-  f.advance(90_000);
-  await f.cold().httpClientsReady;
-  assert.equal(socket.ws.readyState, 3);
-  assert.equal(socket.frames.length, 0, 'Monitor protocol must not receive viewer_expired frames');
-  await f.storage.drain();
-});
-
-test('Monitor expiry releases the full per-IP quota and expired sends cannot emit another data frame', async () => {
+test('refreshing and returning within the grace period never sends idle or closes a live viewer', async () => {
   const f = fixture();
   await ready(f.object);
-  for (let i = 0; i < 8; i++) await upgrade(f.object, 'monitor', `expires-${i}`);
+  const agent = monitoredSocket({ id: 'refresh-agent', role: 'agent' });
+  f.object.registerSession(agent.ws, agent.ws.deserializeAttachment());
+  await upgrade(f.object, 'monitor', 'before-refresh');
+  await f.storage.drain();
+  f.storage.sockets[0].close();
+  const firstLeftAt = f.now;
+  await f.object.webSocketClose(f.storage.sockets[0]);
+  f.advance(119_000);
+  assert.equal((await upgrade(f.object, 'viewer', 'after-refresh')).status, 101);
+  await f.storage.drain();
+  // Stay inside the returning viewer's own 120s lease while crossing the old grace deadline.
+  f.advance(60_000);
+  await f.object.alarm();
+  await f.storage.drain();
+  assert.equal(f.storage.sockets[1].readyState, 1);
+  assert.equal((await f.object.buildAgentPolicy(f.now, false)).mode, 'active');
+  assert.ok(agent.frames.every(value => JSON.parse(value).mode === 'active'));
+  f.storage.sockets[1].close();
+  const secondLeftAt = f.now;
+  await f.object.webSocketClose(f.storage.sockets[1]);
+  assert.ok(secondLeftAt > firstLeftAt + 120_000);
+  assert.equal(f.alarmAt, secondLeftAt + 120_000, 'a new grace period starts after the returning visitor leaves');
+});
+
+test('only the last of mixed Monitor/native viewers starts grace, and duplicate close/error cannot extend it', async () => {
+  const f = fixture();
+  await ready(f.object);
+  await upgrade(f.object, 'monitor', 'monitor');
+  await upgrade(f.object, 'viewer', 'native');
+  await f.storage.drain();
+  f.storage.sockets[0].close();
+  await f.object.webSocketClose(f.storage.sockets[0]);
+  assert.equal(await f.storage.state.storage.get('viewer:last_left_at'), undefined);
+  f.advance(60_000);
+  assert.equal((await f.object.buildAgentPolicy(f.now, false)).mode, 'active');
+  f.storage.sockets[1].close();
+  const leftAt = f.now;
+  await f.object.webSocketError(f.storage.sockets[1]);
+  assert.equal(f.alarmAt, leftAt + 120_000);
+  f.advance(30_000);
+  await f.object.webSocketClose(f.storage.sockets[1]);
+  await f.object.webSocketError(f.storage.sockets[0]);
+  assert.equal(await f.storage.state.storage.get('viewer:last_left_at'), leftAt);
+  assert.equal(f.alarmAt, leftAt + 120_000);
+});
+
+test('grace survives hibernation and HTTP policy reads without extending its original deadline', async () => {
+  const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({ live_poll_active_max_duration_sec: '600' }) } });
+  await ready(f.object);
+  await upgrade(f.object, 'monitor', 'hibernating-viewer');
+  await f.storage.drain();
+  f.storage.sockets[0].close();
+  const leftAt = f.now;
+  await f.object.webSocketClose(f.storage.sockets[0]);
+  assert.equal(f.alarmAt, leftAt + 600_000);
+  for (let i = 0; i < 3; i++) {
+    f.advance(190_000);
+    const restored = f.cold();
+    const policy = await (await restored.fetch(new Request('https://do/policy'))).json();
+    assert.equal(policy.mode, 'active');
+    assert.equal(policy.viewer_count, 0);
+    assert.equal(policy.viewer_ttl_sec, 600);
+    assert.equal(f.alarmAt, leftAt + 600_000);
+  }
+  f.advance(30_000);
+  const restored = f.cold();
+  await restored.alarm();
+  const policy = await (await restored.fetch(new Request('https://do/policy'))).json();
+  assert.equal(policy.mode, 'idle');
+  assert.equal(f.alarmAt, null);
+});
+
+test('a final close that wakes a cold DO starts grace even if the runtime no longer lists that socket', async () => {
+  const f = fixture();
+  await ready(f.object);
+  await upgrade(f.object, 'monitor', 'cold-close');
+  await f.storage.drain();
+  f.storage.sockets[0].close();
+  const restored = f.cold();
+  await restored.webSocketClose(f.storage.sockets[0]);
+  assert.equal((await restored.buildAgentPolicy(f.now, false)).mode, 'active');
+  assert.equal(f.alarmAt, f.now + 120_000);
+  f.advance(120_000);
+  const again = f.cold();
+  await again.webSocketError(f.storage.sockets[0]);
+  assert.equal((await again.buildAgentPolicy(f.now, false)).mode, 'idle');
+});
+
+for (const withAgent of [false, true]) {
+  test(`changing the holding time reschedules grace from the original departure (${withAgent ? 'WS' : 'HTTP'} Agents)`, async () => {
+    let holdSec = 120;
+    const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({ live_poll_active_max_duration_sec: String(holdSec) }) } });
+    await ready(f.object);
+    const agent = monitoredSocket({ id: 'settings-agent', role: 'agent' });
+    if (withAgent) f.object.registerSession(agent.ws, agent.ws.deserializeAttachment());
+    await upgrade(f.object, 'viewer', 'settings-viewer');
+    await f.storage.drain();
+    f.storage.sockets[0].close();
+    const leftAt = f.now;
+    await f.object.webSocketClose(f.storage.sockets[0]);
+    f.advance(30_000);
+    holdSec = 600;
+    const refresh = () => f.object.fetch(new Request('https://do/policy-refresh', { method: 'POST' }));
+    assert.equal((await refresh()).status, 200);
+    assert.equal(f.alarmAt, leftAt + 600_000);
+    f.advance(90_000);
+    assert.equal((await f.object.buildAgentPolicy(f.now, false)).mode, 'active');
+    holdSec = 180;
+    await refresh();
+    assert.equal(f.alarmAt, leftAt + 180_000);
+    f.advance(60_000);
+    await f.object.alarm();
+    assert.equal((await f.object.buildAgentPolicy(f.now, false)).mode, 'idle');
+    if (withAgent) assert.equal(JSON.parse(agent.frames.at(-1)).mode, 'idle');
+    assert.equal(await f.storage.state.storage.get('viewer:last_left_at'), leftAt);
+    assert.equal(f.alarmAt, null);
+  });
+}
+
+test('shortening the holding time past its deadline immediately pushes idle', async () => {
+  let holdSec = 600;
+  const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({ live_poll_active_max_duration_sec: String(holdSec) }) } });
+  await ready(f.object);
+  const agent = monitoredSocket({ id: 'shorter-agent', role: 'agent' });
+  f.object.registerSession(agent.ws, agent.ws.deserializeAttachment());
+  await upgrade(f.object, 'viewer', 'shorter-viewer');
+  await f.storage.drain();
+  f.storage.sockets[0].close();
+  await f.object.webSocketClose(f.storage.sockets[0]);
+  f.advance(180_000);
+  holdSec = 120;
+  await f.object.fetch(new Request('https://do/policy-refresh', { method: 'POST' }));
+  assert.equal(JSON.parse(agent.frames.at(-1)).mode, 'idle');
+  assert.equal(f.alarmAt, null);
+});
+
+test('policy preparation that crosses the grace deadline cannot send stale active mode', async () => {
+  const f = fixture();
+  await ready(f.object);
+  await upgrade(f.object, 'viewer', 'slow-policy-viewer');
+  await f.storage.drain();
+  f.storage.sockets[0].close();
+  await f.object.webSocketClose(f.storage.sockets[0]);
+  f.advance(119_000);
+  const pending = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  f.object.getPingTasks = async () => {
+    entered.resolve();
+    return pending.promise;
+  };
+  const policy = f.object.buildAgentPolicy(f.now, false);
+  await entered.promise;
+  f.advance(1_000);
+  pending.resolve([]);
+  assert.equal((await policy).mode, 'idle');
+});
+
+test('Agent reports during grace do not renew the holding deadline', async () => {
+  const f = fixture();
+  await ready(f.object);
+  const agent = monitoredSocket({ id: CLIENTS[0].uuid, role: 'agent' });
+  f.object.registerSession(agent.ws, agent.ws.deserializeAttachment());
+  await upgrade(f.object, 'viewer', 'reporting-viewer');
+  await f.storage.drain();
+  f.storage.sockets[0].close();
+  const leftAt = f.now;
+  await f.object.webSocketClose(f.storage.sockets[0]);
+  for (let round = 0; round < 4; round++) {
+    f.advance(30_000);
+    await f.object.webSocketMessage(agent.ws, JSON.stringify({ type: 'report', data: { cpu: round, timestamp: f.now } }));
+    await f.storage.drain();
+    const policies = agent.frames.map(value => JSON.parse(value)).filter(value => value.type === 'policy');
+    assert.equal(policies.at(-1).mode, round < 3 ? 'active' : 'idle');
+    assert.equal(await f.storage.state.storage.get('viewer:last_left_at'), leftAt);
+    assert.equal(f.object.viewerHoldDeadline(), leftAt + 120_000);
+  }
+});
+
+test('viewer leases restored from attachments are not renewed and expired ones are closed', async () => {
+  const f = fixture();
+  const expired = monitoredSocket({ id: 'expired-viewer', role: 'viewer' });
+  expired.ws.serializeAttachment({ ...expired.ws.deserializeAttachment(), viewerExpiresAt: f.now - 1 });
+  f.storage.state.acceptWebSocket(expired.ws);
+  const live = monitoredSocket({ id: 'live-monitor', role: 'monitor' });
+  live.ws.serializeAttachment({ ...live.ws.deserializeAttachment(), viewerExpiresAt: f.now + 60_000 });
+  f.storage.state.acceptWebSocket(live.ws);
+  const restored = f.cold();
+  await ready(restored);
+  assert.equal(expired.ws.readyState, 3, 'a stale lease is closed instead of being renewed on wake');
+  assert.equal(live.ws.readyState, 1);
+  assert.equal(live.ws.deserializeAttachment().viewerExpiresAt, f.now + 60_000);
+  assert.equal(restored.activeViewerCount(), 1);
+  assert.equal((await restored.buildAgentPolicy(f.now, false)).mode, 'active');
+});
+
+test('long-lived viewers retain their quota and closing them releases it during the grace period', async () => {
+  const f = fixture();
+  await ready(f.object);
+  for (let i = 0; i < 8; i++) await upgrade(f.object, 'monitor', `persistent-${i}`);
   await f.storage.drain();
   assert.equal((await upgrade(f.object, 'monitor', 'blocked')).status, 429);
   f.advance(120_000);
-  assert.equal(f.object.countViewers('1.1.1.1').sameIp, 0);
+  assert.equal(f.object.countViewers('1.1.1.1').sameIp, 8);
+  assert.equal((await upgrade(f.object, 'monitor', 'still-blocked')).status, 429);
   const first = f.storage.sockets[0];
   let sends = 0;
   first.send = () => { sends++; };
   await f.object.sendMonitorFrame(first);
-  assert.equal(sends, 0);
-  assert.equal(first.readyState, 3);
-  await f.object.alarm();
-  assert.ok(f.storage.sockets.every(socket => socket.readyState === 3));
-  assert.equal((await upgrade(f.object, 'monitor', 'new-window')).status, 101);
+  assert.equal(sends, 1);
+  first.close();
+  await f.object.webSocketClose(first);
+  const before = sends;
+  await f.object.sendMonitorFrame(first);
+  assert.equal(sends, before);
+  assert.equal((await upgrade(f.object, 'monitor', 'replacement')).status, 101);
   await f.storage.drain();
 });
 
@@ -762,7 +988,7 @@ test('?gzip 发 gzip 二进制帧，解压后与明文帧一致', async () => {
   assert.deepEqual(gzipFrame, plainFrame);
 });
 
-test('帧节流：2s 内只发一帧，超过间隔才补发', async () => {
+test('帧节流：默认 3s 内只发一帧，超过间隔才补发', async () => {
   const f = fixture({ storageEntries: [['admin-clients:snapshot', ADMIN_SNAPSHOT]] });
   await ready(f.object);
   seedLive(f.object, f.now);
@@ -779,7 +1005,7 @@ test('帧节流：2s 内只发一帧，超过间隔才补发', async () => {
   await f.storage.drain();
   assert.equal(socket.frames.length, 1);
 
-  f.advance(1500);                         // 累计 2.5s
+  f.advance(2000);                         // 累计 3s
   f.object.broadcastMonitorFrame(false);
   await f.storage.drain();
   assert.equal(socket.frames.length, 2);
@@ -788,6 +1014,323 @@ test('帧节流：2s 内只发一帧，超过间隔才补发', async () => {
   f.object.broadcastMonitorFrame(true);
   await f.storage.drain();
   assert.equal(socket.frames.length, 3);
+});
+
+for (const intervalSec of [2, 3, 5, 10, 15, 20, 300]) {
+  test(`Monitor 合帧读取 active=${intervalSec}s，错峰上报与心跳不增加推帧频率`, async () => {
+    let policyReads = 0;
+    const f = fixture({ dbOverrides: { getSettingsByKeys: async () => {
+      policyReads++;
+      return { live_poll_active_interval_sec: String(intervalSec), record_enabled: 'false' };
+    } } });
+    await ready(f.object);
+    seedLive(f.object, f.now);
+    const socket = monitoredSocket();
+    f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+    f.storage.state.acceptWebSocket(socket.ws);
+    const base = f.now;
+    const times = [];
+    socket.ws.send = value => { times.push(f.now - base); socket.frames.push(value); };
+    // 首次调度加载策略，后续在内存中复用，不能每个报告都查询设置。
+    await f.object.scheduleExpiryAlarm(f.now);
+    f.object.broadcastMonitorFrame();
+    await f.storage.drain();
+    for (let elapsed = 100; elapsed <= 30_000; elapsed += 100) {
+      f.advance(100);
+      if (f.alarmAt !== null && f.alarmAt <= f.now) {
+        await f.object.alarm();
+        await f.storage.drain();
+      }
+      // 多节点不断到达，窗口仍按上次出帧计算，不随每条报告后移。
+      if (elapsed % 500 === 100) {
+        f.object.clients.get('node-1').lastReport.cpu = elapsed;
+        f.object.broadcastMonitorFrame();
+        await f.storage.drain();
+      }
+    }
+    const step = Math.min(intervalSec * 1000, 15_000);
+    assert.deepEqual(times, Array.from({ length: Math.floor(30_000 / step) + 1 }, (_, i) => i * step));
+    assert.ok(policyReads <= 2, `settings read ${policyReads} times in 30 seconds`);
+  });
+}
+
+test('Monitor frames never write storage and a throttle window schedules only once', async () => {
+  const f = fixture();
+  await ready(f.object);
+  await f.storage.drain();
+  const socket = monitoredSocket();
+  f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+  let writes = 0;
+  let alarms = 0;
+  f.storage.state.storage.put = async () => { writes++; };
+  f.storage.state.storage.delete = async () => { writes++; };
+  f.storage.state.storage.setAlarm = async () => { alarms++; };
+
+  for (let round = 0; round < 10; round++) {
+    if (round) f.advance(3000);
+    f.object.broadcastMonitorFrame();
+    await f.storage.drain();
+  }
+  assert.equal(socket.frames.length, 10);
+  assert.equal(writes, 0, 'normal frames must not persist frame/heartbeat state');
+  assert.equal(alarms, 0, 'normal frames must not reset the expiry alarm');
+
+  for (let report = 0; report < 20; report++) {
+    f.advance(10);
+    f.object.broadcastMonitorFrame();
+    await f.storage.drain();
+  }
+  assert.equal(writes, 0, 'trailing frames must remain in memory');
+  assert.equal(alarms, 1, 'all reports inside one window share one scheduled flush');
+});
+
+test('Monitor fallback expires after 15 minutes across wakes without starting departure grace', async () => {
+  const f = fixture();
+  await ready(f.object);
+  await upgrade(f.object, 'monitor', 'fallback-monitor');
+  await f.storage.drain();
+  const ws = f.storage.sockets[0];
+  const expiresAt = f.now + 15 * 60_000;
+  assert.equal(ws.deserializeAttachment().viewerExpiresAt, expiresAt);
+  f.advance(14 * 60_000);
+  const restored = f.cold();
+  await ready(restored);
+  assert.equal(ws.deserializeAttachment().viewerExpiresAt, expiresAt);
+  assert.equal(restored.activeViewerCount(), 1);
+  f.advance(60_000);
+  await restored.alarm();
+  await f.storage.drain();
+  assert.equal(ws.readyState, 3);
+  await restored.webSocketClose(ws);
+  assert.equal((await restored.buildAgentPolicy(f.now, false)).mode, 'idle');
+  assert.equal(await f.storage.state.storage.get('viewer:last_left_at'), undefined);
+});
+
+test('rescheduling an alarm closes overdue viewers instead of dropping their expiry tracking', async () => {
+  const f = fixture();
+  await ready(f.object);
+  await upgrade(f.object, 'viewer', 'overdue-viewer');
+  await f.storage.drain();
+  f.advance(120_000);
+  await f.object.scheduleExpiryAlarm(f.now);
+  assert.equal(f.storage.sockets[0].readyState, 3);
+  assert.equal(f.object.activeViewerCount(), 0);
+  assert.equal((await f.object.buildAgentPolicy(f.now, false)).mode, 'idle');
+});
+
+test('单节点 3s 上报保持 3s 推帧，无需对齐 Agent 时钟', async () => {
+  const f = fixture();
+  await ready(f.object);
+  seedLive(f.object, f.now);
+  const socket = monitoredSocket();
+  f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+  f.storage.state.acceptWebSocket(socket.ws);
+  const base = f.now;
+  const times = [];
+  socket.ws.send = value => { times.push(f.now - base); socket.frames.push(value); };
+  for (let round = 0; round < 12; round++) {
+    if (round) f.advance(3000);
+    if (f.alarmAt !== null && f.alarmAt <= f.now) await f.object.alarm();
+    f.object.clients.get('node-1').lastReport.cpu = round;
+    f.object.broadcastMonitorFrame();
+    await f.storage.drain();
+  }
+  assert.deepEqual(times, Array.from({ length: 12 }, (_, i) => i * 3000));
+});
+
+test('DO 在同一窗口汇总延迟报告，慢节点不阻塞下一帧', async () => {
+  const f = fixture();
+  await ready(f.object);
+  const socket = monitoredSocket();
+  f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+  f.storage.state.acceptWebSocket(socket.ws);
+  f.object.broadcastMonitorFrame();
+  await f.storage.drain();
+  const base = f.now;
+  const report = async (uuid, cpu) => {
+    await f.object.updateClientReport({ clientId: uuid, receivedAt: f.now, removalVersion: 0 }, uuid, false,
+      { cpu, timestamp: f.now - 500, ram: 10 });
+    await f.storage.drain();
+  };
+  f.advance(100);
+  await report('node-1', 11);
+  f.advance(2800);
+  await report('node-2', 21);
+  assert.equal(socket.frames.length, 1);
+  f.advance(100);
+  await f.object.alarm();
+  await f.storage.drain();
+  const values = () => new Map(frameJson(socket.frames.at(-1)).nodes.map(n => [n.name, n.metrics?.cpu]));
+  assert.equal(values().get('东京'), 11);
+  assert.equal(values().get('离线节点'), 21);
+  // node-2 的下一份报告跨过窗口，只会进入下一帧，不强制同步或阻塞 node-1。
+  f.advance(50);
+  await report('node-2', 22);
+  f.advance(50);
+  await report('node-1', 12);
+  f.advance(2900);
+  assert.equal(f.now, base + 6000);
+  await f.object.alarm();
+  await f.storage.drain();
+  assert.equal(values().get('东京'), 12);
+  assert.equal(values().get('离线节点'), 22);
+  f.advance(100);
+  await report('node-1', 13);
+  f.advance(2900);
+  await f.object.alarm();
+  await f.storage.drain();
+  assert.equal(values().get('东京'), 13);
+  assert.equal(values().get('离线节点'), 22, 'the quiet node retains its last value without blocking the frame');
+  assert.equal(socket.frames.length, 4);
+});
+
+for (const pending of [false, true]) {
+  test(`Monitor 休眠后重新建立内存合帧窗口（${pending ? '有' : '无'}待发报告）`, async () => {
+    const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({ live_poll_active_interval_sec: '5' }) } });
+    await ready(f.object);
+    seedLive(f.object, f.now);
+    const socket = monitoredSocket();
+    f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+    f.storage.state.acceptWebSocket(socket.ws);
+    const agent = createSocket({ role: 'agent', clientId: 'node-1', clientName: '东京', hidden: false,
+      lastReport: f.object.clients.get('node-1').lastReport, lastReportTime: f.now });
+    f.storage.state.acceptWebSocket(agent.ws);
+    await f.object.scheduleExpiryAlarm(f.now);
+    f.object.broadcastMonitorFrame();
+    await f.storage.drain();
+    f.advance(1000);
+    if (pending) f.object.broadcastMonitorFrame();
+    await f.storage.drain();
+    const restored = f.cold();
+    await ready(restored);
+    restored.clients.get('node-1').lastReport.cpu = 83;
+    restored.broadcastMonitorFrame();
+    await f.storage.drain();
+    assert.equal(await f.storage.state.storage.get('monitor:frame_at'), undefined);
+    assert.equal(await f.storage.state.storage.get('monitor:frame_pending_at'), undefined);
+    assert.equal(socket.frames.length, 2, 'the first report after wake starts a fresh in-memory window');
+    assert.equal(frameJson(socket.frames.at(-1)).nodes.find(n => n.name === '东京').metrics.cpu, 83);
+  });
+}
+
+test('修改 active 间隔按上次推帧时间重排尾帧，无需等待新报告', async () => {
+  let activeSec = 3;
+  const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({ live_poll_active_interval_sec: String(activeSec) }) } });
+  await ready(f.object);
+  seedLive(f.object, f.now);
+  const socket = monitoredSocket();
+  f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+  f.storage.state.acceptWebSocket(socket.ws);
+  await f.object.scheduleExpiryAlarm(f.now);
+  f.object.broadcastMonitorFrame();
+  await f.storage.drain();
+  const frameAt = f.now;
+  f.advance(500);
+  f.object.clients.get('node-1').lastReport.cpu = 91;
+  f.object.broadcastMonitorFrame();
+  await f.storage.drain();
+  assert.equal(f.alarmAt, frameAt + 3000);
+  const refresh = async seconds => {
+    activeSec = seconds;
+    await f.object.fetch(new Request('https://do/policy-refresh', { method: 'POST' }));
+    await f.storage.drain();
+  };
+  await refresh(5);
+  assert.equal(f.alarmAt, frameAt + 5000);
+  f.advance(500);
+  await refresh(2);
+  assert.equal(f.alarmAt, frameAt + 2000);
+  f.advance(1000);
+  await f.object.alarm();
+  await f.storage.drain();
+  assert.equal(socket.frames.length, 2);
+  assert.equal(frameJson(socket.frames.at(-1)).nodes.find(n => n.name === '东京').metrics.cpu, 91);
+  f.advance(100);
+  f.object.broadcastMonitorFrame();
+  await f.storage.drain();
+  await refresh(5);
+  assert.equal(f.alarmAt, frameAt + 7000);
+  f.advance(2900);
+  await refresh(2);
+  assert.equal(f.alarmAt, f.now + 1, 'an overdue shorter window flushes on the next alarm');
+  f.advance(1);
+  await f.object.alarm();
+  await f.storage.drain();
+  assert.equal(socket.frames.length, 3);
+});
+
+test('正常数据帧顺延心跳期限，15s 不插入额外快照', async () => {
+  const f = fixture();
+  await ready(f.object);
+  seedLive(f.object, f.now);
+  const socket = monitoredSocket();
+  f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+  f.storage.state.acceptWebSocket(socket.ws);
+  const base = f.now;
+  await f.object.scheduleExpiryAlarm(f.now);
+  f.advance(14_000);
+  f.object.broadcastMonitorFrame();
+  await f.storage.drain();
+  assert.equal(await f.storage.state.storage.get('monitor:ws_heartbeat_at'), undefined);
+  f.advance(1000);
+  await f.object.alarm();
+  await f.storage.drain();
+  assert.equal(socket.frames.length, 1);
+  assert.equal(f.alarmAt, base + 29_000, 'keepalive is due 15s after the last frame');
+  f.advance(14_000);
+  await f.object.alarm();
+  await f.storage.drain();
+  assert.equal(socket.frames.length, 2, 'a silent stream still receives its keepalive');
+});
+
+test('流量投影刷新按 active 窗口合帧，不紧接数据帧再补一帧', async () => {
+  let rx = 100;
+  const f = fixture({ dbOverrides: { getTrafficTotals: async () => ({ ...TOTALS, 'node-1': { ...TOTALS['node-1'], day_rx: rx } }) } });
+  await ready(f.object);
+  const socket = monitoredSocket();
+  f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+  f.storage.state.acceptWebSocket(socket.ws);
+  f.object.broadcastMonitorFrame();
+  await f.storage.drain();
+  f.advance(60_000);
+  rx = 200;
+  f.object.broadcastMonitorFrame();
+  await f.storage.drain();
+  assert.equal(socket.frames.length, 2);
+  f.advance(3000);
+  await f.object.alarm();
+  await f.storage.drain();
+  assert.equal(socket.frames.length, 3);
+  assert.equal(frameJson(socket.frames.at(-1)).nodes.find(n => n.name === '东京').day_rx, 200);
+});
+
+test('周期 totals 查询变慢仍推送已有实时数据，刷新结果在下一窗口合并', async () => {
+  const delayed = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let slow = false;
+  const f = fixture({ dbOverrides: { getTrafficTotals: async () => {
+    if (!slow) return TOTALS;
+    entered.resolve();
+    return delayed.promise;
+  } } });
+  await ready(f.object);
+  seedLive(f.object, f.now);
+  const socket = monitoredSocket();
+  f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+  f.storage.state.acceptWebSocket(socket.ws);
+  f.object.broadcastMonitorFrame();
+  await f.storage.drain();
+  f.advance(60_000);
+  slow = true;
+  f.object.clients.get('node-1').lastReport.cpu = 99;
+  f.object.broadcastMonitorFrame();
+  await entered.promise;
+  await Promise.resolve();
+  assert.equal(socket.frames.length, 2);
+  assert.equal(frameJson(socket.frames.at(-1)).nodes.find(n => n.name === '东京').metrics.cpu, 99);
+  delayed.resolve(TOTALS);
+  await f.storage.drain();
+  assert.equal(socket.frames.length, 2, 'query completion does not immediately emit another frame');
 });
 
 for (const cold of [false, true]) test(`throttled Monitor update flushes without another report${cold ? ' after hibernation' : ''}`, async () => {
@@ -805,14 +1348,15 @@ for (const cold of [false, true]) test(`throttled Monitor update flushes without
   f.object.clients.get('node-1').lastReport.cpu = 71;
   f.object.broadcastMonitorFrame();
   await f.storage.drain();
-  const deadline = f.now + 1900;
+  const deadline = f.now + 2900;
   assert.equal(alarms.at(-1), deadline);
   assert.equal(socket.frames.length, 1);
   f.advance(500);
   f.object.clients.get('node-1').lastReport.cpu = 83;
   f.object.broadcastMonitorFrame();
   await f.storage.drain();
-  assert.equal(await f.storage.state.storage.get('monitor:frame_pending_at'), deadline, 'new reports do not slide the trailing deadline');
+  assert.equal(f.object.monitorFramePendingAt, deadline, 'new reports do not slide the trailing deadline');
+  assert.equal(await f.storage.state.storage.get('monitor:frame_pending_at'), undefined);
   // Preserve the latest report the same way accepted Agent sockets do on hibernation.
   const client = f.object.clients.get('node-1');
   if (cold) {
@@ -820,7 +1364,7 @@ for (const cold of [false, true]) test(`throttled Monitor update flushes without
       lastReport: client.lastReport, lastReportTime: client.lastReportTime });
     f.storage.state.acceptWebSocket(agent.ws);
   }
-  f.advance(1400);
+  f.advance(2400);
   const object = cold ? f.cold() : f.object;
   await object.alarm();
   await f.storage.drain();
@@ -838,10 +1382,10 @@ test('closing the last Monitor removes the pending trailing update', async () =>
   f.advance(100);
   f.object.broadcastMonitorFrame();
   await f.storage.drain();
-  assert.ok(await f.storage.state.storage.get('monitor:frame_pending_at'));
+  assert.ok(f.object.monitorFramePendingAt);
   await f.object.webSocketClose(socket.ws);
   await f.storage.drain();
-  assert.equal(await f.storage.state.storage.get('monitor:frame_pending_at'), undefined);
+  assert.equal(f.object.monitorFramePendingAt, 0);
 });
 
 test('an intervening forced frame consumes the pending update without a duplicate trailing frame', async () => {
@@ -880,7 +1424,7 @@ test('staggered 3s reports survive the 15s heartbeat without skipping projected 
   await f.storage.drain();
   const base = f.now;
   const expected = [];
-  for (let elapsed = 100; elapsed <= 32_000; elapsed += 100) {
+  for (let elapsed = 100; elapsed <= 33_000; elapsed += 100) {
     f.advance(100);
     // Process a due heartbeat before the next slightly staggered Agent report.
     if (alarmAt <= f.now) {
@@ -913,32 +1457,34 @@ test('空闲期间定时推送快照，避免 Monitor WebSocket 被客户端判�
   f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
   f.storage.state.acceptWebSocket(socket.ws);
   await f.object.scheduleExpiryAlarm(f.now);
-  const dueAt = await f.storage.state.storage.get('monitor:ws_heartbeat_at');
+  f.object.broadcastMonitorFrame(true);
+  await f.storage.drain();
+  await f.object.scheduleExpiryAlarm(f.now);
+  const dueAt = f.alarmAt;
   assert.equal(dueAt, f.now + 15_000);
 
-  // Agent reports may recalculate the shared expiry alarm, but must not slide
-  // the persisted monitor heartbeat deadline.
+  // Recalculating the alarm does not slide the deadline from the last frame.
   f.advance(5_000);
   await f.object.scheduleExpiryAlarm(f.now);
-  assert.equal(await f.storage.state.storage.get('monitor:ws_heartbeat_at'), dueAt);
+  assert.equal(f.alarmAt, dueAt);
 
   f.advance(10_000);
   const resumed = f.cold();
   await resumed.alarm();
   await f.storage.drain();
-  assert.equal(socket.frames.length, 1);
+  assert.equal(socket.frames.length, 2);
   assert.equal(frameJson(socket.frames[0]).nodes.length, 2);
   assert.equal(
-    await f.storage.state.storage.get('monitor:ws_heartbeat_at'),
+    f.alarmAt,
     f.now + 15_000,
     'next heartbeat remains scheduled after a hibernation wake',
   );
 
   await resumed.webSocketClose(socket.ws);
-  assert.equal(await f.storage.state.storage.get('monitor:ws_heartbeat_at'), undefined);
+  assert.equal(resumed.monitorFramePendingAt, 0);
 });
 
-test('Monitor 订阅者计入活跃观看人数，驱动 Agent 快速采样并在最后离开后恢复闲置采样', async () => {
+test('Monitor 订阅者计入活跃观看人数，最后离开后等待保持时长才恢复闲置采样', async () => {
   const f = fixture();
   const socket = monitoredSocket({ id: 'm-policy' });
 
@@ -952,12 +1498,25 @@ test('Monitor 订阅者计入活跃观看人数，驱动 Agent 快速采样并�
 
   await f.object.webSocketClose(socket.ws);
   assert.equal(f.object.activeViewerCount(f.now), 0);
+  assert.equal((await f.object.buildAgentPolicy(f.now, false)).mode, 'active');
+  f.advance(120_000);
   const idlePolicy = await f.object.buildAgentPolicy(f.now, false, false, 'node-1');
   assert.equal(idlePolicy.mode, 'idle');
   assert.equal(idlePolicy.sample_interval_sec, 120);
 });
 
-test('首个 Monitor WebSocket 建连时向 Agent 推送 active 策略，最后断开后推送 idle 策略', async () => {
+test('Agent active 策略支持 2 秒采样和上报', async () => {
+  const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({ live_poll_active_interval_sec: '2' }) } });
+  const socket = monitoredSocket({ id: 'm-policy-2s' });
+  f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+
+  const policy = await f.object.buildAgentPolicy(f.now, false, true, 'node-1');
+  assert.equal(policy.mode, 'active');
+  assert.equal(policy.sample_interval_sec, 2);
+  assert.equal(policy.report_interval_sec, 2);
+});
+
+test('首个 Monitor 建连时向 Agent 推送 active，最后断开后的宽限期结束再推送 idle', async () => {
   const f = fixture({ storageEntries: [['admin-clients:snapshot', ADMIN_SNAPSHOT]] });
   await f.object.httpClientsReady;
   const agent = monitoredSocket({ id: 'agent-policy', role: 'agent' });
@@ -980,10 +1539,14 @@ test('首个 Monitor WebSocket 建连时向 Agent 推送 active 策略，最后�
   // The runtime has already marked the socket closed when the close callback runs.
   f.storage.sockets[0].readyState = 3;
   await f.object.webSocketClose(f.storage.sockets[0]);
+  assert.equal(JSON.parse(agent.frames.at(-1)).mode, 'active');
+  f.advance(120_000);
+  await f.object.alarm();
+  await f.storage.drain();
   assert.equal(
     JSON.parse(agent.frames.at(-1)).mode,
     'idle',
-    'closing the last Monitor viewer restores idle sampling',
+    'grace expiry after the last Monitor viewer leaves restores idle sampling',
   );
 });
 

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { isMfaStepUpProtectedRequest } from '../../src/auth/mfa-policy.ts';
 
 const adminSource = await readFile(new URL('../../src/routes/admin.ts', import.meta.url), 'utf8');
 const indexSource = await readFile(new URL('../../src/index.ts', import.meta.url), 'utf8');
@@ -33,6 +34,22 @@ const usernameRoute = adminSource.slice(adminSource.indexOf("adminRoutes.post('/
 const passwordRoute = adminSource.slice(adminSource.indexOf("adminRoutes.post('/account/chpasswd'"), adminSource.indexOf('// ============ 审计日志'));
 assert.match(usernameRoute, /setAdminSessionCookie\([^]*?clearMfaStepUpCookie\(/);
 assert.match(passwordRoute, /setAdminSessionCookie\([^]*?clearMfaStepUpCookie\(/);
+assert.match(passwordRoute, /deleteAdminSessionEdgeCache\(c, userId, user\.session_version\)/);
+
+// Every write owned by the theme routers and system-settings endpoints must
+// enter the sensitive-action policy. Adding a route cannot silently omit MFA.
+for (const [file, owner, prefix] of [
+  ['theme.ts', 'adminThemeRoutes', '/api/admin/themes'],
+  ['admin.ts', 'adminRoutes', '/api/admin'],
+  ['monitor-compat.ts', 'monitorCompatRoutes', '/api'],
+]) {
+  const source = await readFile(new URL(`../../src/routes/${file}`, import.meta.url), 'utf8');
+  for (const match of source.matchAll(new RegExp(`${owner}\\.(post|put|delete|patch)\\('([^']+)'`, 'g'))) {
+    const path = prefix + match[2];
+    if (!path.includes('theme') && path !== '/api/admin/settings') continue;
+    assert.equal(isMfaStepUpProtectedRequest(match[1], path.replace(':short', 'fixture')), true, `${match[1]} ${path}`);
+  }
+}
 const factorHelper = adminSource.slice(adminSource.indexOf('async function verifyUserMfaFactor'), adminSource.indexOf('async function replaceRotatedAdminSession'));
 assert.match(factorHelper, /error instanceof AuthConfigurationError[^]*?throw error/);
 

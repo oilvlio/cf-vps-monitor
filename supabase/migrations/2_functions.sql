@@ -1227,6 +1227,15 @@ begin
             'create table if not exists public.%I partition of %s for values from (%L) to (%L)',
             child_name, policy.parent, cursor_ts, cursor_ts + step
           );
+          execute format('alter table public.%I enable row level security', child_name);
+          execute format('alter table public.%I force row level security', child_name);
+          execute format('revoke all on table public.%I from public, anon, authenticated', child_name);
+          execute format('grant select, insert, update, delete on table public.%I to cf_monitor_app, service_role', child_name);
+          execute format('grant truncate on table public.%I to service_role', child_name);
+          if not exists (select 1 from pg_policy where polrelid = to_regclass(format('public.%I', child_name))
+            and polname = 'cf_monitor_app_all') then
+            execute format('create policy cf_monitor_app_all on public.%I for all to cf_monitor_app using (true) with check (true)', child_name);
+          end if;
           created := created + 1;
         exception when duplicate_table then
           null;
@@ -3629,10 +3638,8 @@ begin
     coalesce((input_record->>'swap_total')::double precision, 0),
     case when jsonb_typeof(input_record->'load') = 'null' then null
       else coalesce((input_record->>'load')::double precision, 0) end,
-    case when jsonb_typeof(input_record->'load5') = 'null' then null
-      else coalesce((input_record->>'load5')::double precision, 0) end,
-    case when jsonb_typeof(input_record->'load15') = 'null' then null
-      else coalesce((input_record->>'load15')::double precision, 0) end,
+    (input_record->>'load5')::double precision,
+    (input_record->>'load15')::double precision,
     (input_record->>'temp')::double precision,
     (input_record->>'disk')::double precision,
     (input_record->>'disk_total')::double precision,

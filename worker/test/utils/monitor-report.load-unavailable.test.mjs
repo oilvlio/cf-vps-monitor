@@ -42,8 +42,12 @@ assert.equal(tripleNull.load5, null, 'load5 显式 null 必须保留');
 assert.equal(tripleNull.load15, null, 'load15 显式 null 必须保留');
 
 const tripleMissing = normalizeMonitorReport({ cpu: 1 });
-assert.equal(tripleMissing.load5, 0, 'load5 缺字段仍按 0（老探针兼容）');
-assert.equal(tripleMissing.load15, 0, 'load15 缺字段仍按 0（老探针兼容）');
+assert.equal(tripleMissing.load5, null, 'load5 缺字段表示不可用');
+assert.equal(tripleMissing.load15, null, 'load15 缺字段表示不可用');
+assert.equal(tripleMissing.disk, null);
+assert.equal(tripleMissing.disk_total, null);
+assert.equal(tripleMissing.load, 0, 'load 保留旧探针兼容行为');
+assert.equal(normalizeMonitorReport({ disk: { used: 0, total: 123 } }).disk, 0);
 
 const tripleRecord = toMonitorRecord('node-1', '2026-08-14T00:00:00Z', { load: 1.25, load5: null, load15: 0.5 });
 assert.equal(tripleRecord.load, 1.25);
@@ -126,12 +130,12 @@ assert.ok(
 );
 for (const key of ['load5', 'load15']) {
   assert.ok(
-    new RegExp(`jsonb_typeof\\(input_record->'${key}'\\) = 'null'`).test(tripleSql),
-    `落库 RPC 必须区分 ${key} 的「显式 null」与「字段缺失」`,
+    tripleSql.includes(`(input_record->>'${key}')::double precision`),
+    `落库 RPC 保留 ${key} 的 null`,
   );
   assert.ok(
-    new RegExp(`coalesce\\(\\(input_record->>'${key}'\\)::double precision, 0\\)`).test(tripleSql),
-    `${key} 缺字段仍按 0（老探针兼容）`,
+    !new RegExp(`coalesce\\(\\(input_record->>'${key}'\\)::double precision, 0\\)`).test(tripleSql),
+    `${key} 缺字段不能补 0`,
   );
 }
 for (const fn of ['cfm_records_range_paged', 'cfm_records_range_cursor', 'cfm_records_range_bucketed']) {

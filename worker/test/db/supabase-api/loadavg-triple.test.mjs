@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createTestDatabase, ensureHistoryFixturePartitions, rpc } from '../../../../scripts/test-support/postgres.mjs';
 
-// CPU 负载三元组端到端：写入语义（显式 null→null，缺字段→0）与读侧 RPC 列清单。
+// CPU 负载三元组端到端：load5/load15 缺失为 null，load 保留兼容行为。
 test('loadavg triple insert keeps explicit nulls and exposes load5/load15 on read RPCs', async () => {
   const sql = await createTestDatabase();
   try {
@@ -19,7 +19,7 @@ test('loadavg triple insert keeps explicit nulls and exposes load5/load15 on rea
     await rpc(sql, 'cfm_insert_monitor_record', { input_record: {
       client: 'loadavg-triple', time: '2026-10-01T00:01:00Z', load: null, load5: null, load15: null,
     } });
-    // 老探针：不带三元组字段，仍按 0。
+    // 老探针不带新增字段，不能把未测量的值记成 0。
     await rpc(sql, 'cfm_insert_monitor_record', { input_record: {
       client: 'loadavg-triple', time: '2026-10-01T00:02:00Z', load: 0.5,
     } });
@@ -28,8 +28,8 @@ test('loadavg triple insert keeps explicit nulls and exposes load5/load15 on rea
       "select load, load5, load15 from records where client='loadavg-triple' order by time",
     )).rows;
     assert.deepEqual(rows.map((row) => row.load), [1.25, null, 0.5]);
-    assert.deepEqual(rows.map((row) => row.load5), [0.75, null, 0]);
-    assert.deepEqual(rows.map((row) => row.load15), [0.5, null, 0]);
+    assert.deepEqual(rows.map((row) => row.load5), [0.75, null, null]);
+    assert.deepEqual(rows.map((row) => row.load15), [0.5, null, null]);
 
     for (const [name, result] of [
       ['cfm_recent_records', await rpc(sql, 'cfm_recent_records', { input_client: 'loadavg-triple', input_limit: 10 })],
@@ -42,8 +42,8 @@ test('loadavg triple insert keeps explicit nulls and exposes load5/load15 on rea
       })],
     ]) {
       assert.equal(result.length, 3, `${name} 应返回 3 条`);
-      assert.deepEqual(result.map((row) => row.load5), [0.75, null, 0], `${name} load5 透传`);
-      assert.deepEqual(result.map((row) => row.load15), [0.5, null, 0], `${name} load15 透传`);
+      assert.deepEqual(result.map((row) => row.load5), [0.75, null, null], `${name} load5 透传`);
+      assert.deepEqual(result.map((row) => row.load15), [0.5, null, null], `${name} load15 透传`);
       assert.ok('load5' in result[1] && 'load15' in result[1], `${name} null 键不得被剥离`);
     }
 
@@ -51,15 +51,15 @@ test('loadavg triple insert keeps explicit nulls and exposes load5/load15 on rea
       input_client: 'loadavg-triple', input_start: '2026-10-01T00:00:00Z', input_end: '2026-10-01T00:03:00Z',
       input_page: 1, input_limit: 10,
     });
-    assert.deepEqual(paged.data.map((row) => row.load5), [0.75, null, 0], 'paged load5 透传');
-    assert.deepEqual(paged.data.map((row) => row.load15), [0.5, null, 0], 'paged load15 透传');
+    assert.deepEqual(paged.data.map((row) => row.load5), [0.75, null, null], 'paged load5 透传');
+    assert.deepEqual(paged.data.map((row) => row.load15), [0.5, null, null], 'paged load15 透传');
 
     const cursor = await rpc(sql, 'cfm_records_range_cursor', {
       input_client: 'loadavg-triple', input_start: '2026-10-01T00:00:00Z', input_end: '2026-10-01T00:03:00Z',
       input_cursor: null, input_limit: 10,
     });
-    assert.deepEqual(cursor.data.map((row) => row.load5), [0.75, null, 0], 'cursor load5 透传');
-    assert.deepEqual(cursor.data.map((row) => row.load15), [0.5, null, 0], 'cursor load15 透传');
+    assert.deepEqual(cursor.data.map((row) => row.load5), [0.75, null, null], 'cursor load5 透传');
+    assert.deepEqual(cursor.data.map((row) => row.load15), [0.5, null, null], 'cursor load15 透传');
     assert.ok('load5' in cursor.data[1] && 'load15' in cursor.data[1], 'cursor null 键不得被剥离');
   } finally { await sql.close(); }
 });

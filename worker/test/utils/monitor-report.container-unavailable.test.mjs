@@ -20,10 +20,10 @@ test('unknown container disk and uptime remain null in live and compact public r
   assert.equal(record.uptime, null);
 });
 
-test('missing legacy metrics and valid empty disks keep their existing numeric behavior', () => {
+test('missing disks remain unavailable while measured empty disks and legacy uptime stay numeric', () => {
   const missing = normalizeMonitorReport({ cpu: 1 });
-  assert.equal(missing.disk, 0);
-  assert.equal(missing.disk_total, 0);
+  assert.equal(missing.disk, null);
+  assert.equal(missing.disk_total, null);
   assert.equal(missing.uptime, 0);
   const empty = normalizeMonitorReport({ disk: { used: 0, total: 1024 }, uptime: 0 });
   assert.equal(empty.disk, 0);

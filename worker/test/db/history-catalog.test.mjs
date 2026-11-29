@@ -38,6 +38,27 @@ test('only the two terminal migrations ship', async () => {
 
 const golden = JSON.parse(await readFile(new URL('../../../scripts/test-support/terminal-catalog.json', import.meta.url), 'utf8'));
 
+test('concurrent schema role creation tolerates shared-catalog uniqueness races', { skip: !hasRealPostgres() && 'DATABASE_URL is required' }, async () => {
+  const database = await createRealPostgresDatabase({ migrate: false });
+  const second = await database.connect();
+  const source = await readFile(new URL('../../../supabase/migrations/1_schema.sql', import.meta.url), 'utf8');
+  const names = [];
+  try {
+    for (const original of ['cf_monitor_app', 'cf_monitor_worker']) {
+      const name = `race_${original}_${process.pid}_${Date.now()}`;
+      names.push(name);
+      const block = source.split('do $$').find(part => part.includes(`if to_regrole('${original}') is null`)).split('end $$;')[0];
+      const sql = `do $$${block.replaceAll(original, name).replace('begin\n      create role', 'begin\n      perform pg_sleep(0.2);\n      create role')}end $$;`;
+      await Promise.all([database.client.query(sql), second.query(sql)]);
+      assert.equal((await database.client.query('select count(*)::int as n from pg_roles where rolname=$1', [name])).rows[0].n, 1);
+    }
+  } finally {
+    await second.end();
+    for (const name of names) await database.client.query(`drop role if exists ${name}`);
+    await database.close();
+  }
+});
+
 test('public client RPC preserves billing contract on fresh install and migration replay', { skip: !hasRealPostgres() && 'DATABASE_URL is required' }, async () => {
   const database = await createRealPostgresDatabase();
   try {

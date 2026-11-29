@@ -134,11 +134,12 @@ type ThirdPartyThemeProbe = {
 type ThirdPartyThemeState = {
   enabled: boolean;
   theme_url: string;
+  sha256: string;
   raw_base: string;
   probe: ThirdPartyThemeProbe | null;
 };
 
-const emptyThirdPartyTheme: ThirdPartyThemeState = { enabled: false, theme_url: '', raw_base: '', probe: null };
+const emptyThirdPartyTheme: ThirdPartyThemeState = { enabled: false, theme_url: '', sha256: '', raw_base: '', probe: null };
 
 function readThirdPartyThemeState(result: unknown): ThirdPartyThemeState {
   if (!result || typeof result !== 'object') return emptyThirdPartyTheme;
@@ -157,6 +158,7 @@ function readThirdPartyThemeState(result: unknown): ThirdPartyThemeState {
   return {
     enabled: record.enabled === true,
     theme_url: String(record.theme_url || ''),
+    sha256: String(record.sha256 || ''),
     raw_base: String(record.raw_base || ''),
     probe,
   };
@@ -216,6 +218,7 @@ export default function AdminThemes() {
         body: JSON.stringify({
           enabled: thirdPartyTheme.enabled,
           theme_url: thirdPartyTheme.theme_url,
+          sha256: thirdPartyTheme.sha256,
         }),
       });
       if (result?.success) {
@@ -561,14 +564,17 @@ export default function AdminThemes() {
             </div>
           </div>
           <p className="sa-muted" style={{ fontSize: 12.5, lineHeight: 1.6, margin: 0 }}>
-            启用后首页与详情页由 Monitor 主题接管，后台 <code>/admin</code> 保持原样。粘贴主题的 GitHub 仓库地址即可；系统会像原版 Monitor 一样读取最新 Release 的 <code>theme.tar.gz</code>（不是源码压缩包），无需补 <code>/tree/dist</code>。主题需要发布包含 <code>dist/index.html</code> 的 <code>theme.tar.gz</code>。
+            启用后首页与详情页由 Monitor 主题接管。请固定到 GitHub Release tag 或完整 commit；不接受 latest 或分支。Release 需要提供包含 <code>dist/index.html</code> 的 <code>theme.tar.gz</code>，可填写归档的 SHA-256 防止同名版本被替换。
           </p>
           <FormInput
             label="主题仓库地址"
-            placeholder="https://github.com/owner/repo"
+            placeholder="https://github.com/owner/repo/releases/tag/v1.2.3"
             value={thirdPartyTheme.theme_url}
             onChange={(next) => setThirdPartyTheme(current => ({ ...current, theme_url: next }))}
           />
+          <FormInput label="归档 SHA-256（可选，仅 Release）" placeholder="64 位十六进制校验和"
+            value={thirdPartyTheme.sha256}
+            onChange={next => setThirdPartyTheme(current => ({ ...current, sha256: next }))} />
           {thirdPartyTheme.raw_base ? (
             <p className="sa-muted" style={{ fontSize: 12, margin: 0 }}>上游地址：{thirdPartyTheme.raw_base}</p>
           ) : null}

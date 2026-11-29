@@ -144,7 +144,9 @@ export function cfMonitorAgentScriptUrl(
   const tag = normalizeReleaseTag(releaseTag);
   const base = tag
       ? `https://github.com/${CF_MONITOR_AGENT_REPOSITORY}/releases/download/${tag}`
-      : `https://raw.githubusercontent.com/${CF_MONITOR_AGENT_REPOSITORY}/${ref}/agent`;
+      : scriptRef?.trim() && ref !== CF_MONITOR_AGENT_SCRIPT_REF
+        ? `https://raw.githubusercontent.com/${CF_MONITOR_AGENT_REPOSITORY}/${ref}/agent`
+        : CF_MONITOR_RELEASE_BASE;
   return proxiedUrl(`${base}/${scriptFile}`, ghproxy);
 }
 

@@ -173,15 +173,6 @@ function cssResponse(css: string): Response {
   });
 }
 
-function publicJson(value: unknown): Response {
-  return new Response(JSON.stringify(value), {
-    headers: {
-      'Content-Type': 'application/json; charset=UTF-8',
-      'Cache-Control': 'public, max-age=30, s-maxage=30, stale-while-revalidate=60',
-    },
-  });
-}
-
 function themeAssetHeaders(contentType: string): HeadersInit {
   return {
     'Content-Type': contentType,
@@ -336,18 +327,5 @@ publicThemeRoutes.get('/assets/:theme/*', async (c) => {
   if (!asset) return c.json({ error: 'Not Found' }, 404);
   return new Response(base64ToBytes(asset.content_base64), {
     headers: themeAssetHeaders(asset.content_type),
-  });
-});
-
-publicThemeRoutes.get('/manifest/:theme', async (c) => {
-  const short = normalizeActiveTheme(c.req.param('theme'));
-  if (isBuiltinTheme(short)) return publicJson(builtinThemeSummary(short, short, await db.getTheme(getDatabase(c.env), short) || undefined));
-  if (!/^[A-Za-z0-9_-]+$/.test(short)) return c.json({ error: 'Not Found' }, 404);
-  const theme = await db.getTheme(getDatabase(c.env), short);
-  if (!theme) return c.json({ error: 'Not Found' }, 404);
-  return publicJson({
-    short: theme.short,
-    manifest: safeManifest(theme.manifest_json),
-    config: jsonParseObject(theme.config_json),
   });
 });

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -37,7 +38,7 @@ var Version = "dev"
 
 const basicInfoRefreshInterval = 30 * time.Minute
 const defaultPingIntervalSec = 120
-const minReportInterval = 3 * time.Second
+const minReportInterval = 2 * time.Second
 const maxHTTPErrorBodyBytes = 4096
 const publicIPProbeTimeout = 3 * time.Second
 const publicIPProbeBodyLimit = 4096
@@ -158,30 +159,6 @@ var (
 		ipv6      string
 		expiresAt time.Time
 	}{}
-)
-
-var blockedPingTargetCIDRs = mustParseCIDRs(
-	"0.0.0.0/8",
-	"10.0.0.0/8",
-	"100.64.0.0/10",
-	"127.0.0.0/8",
-	"169.254.0.0/16",
-	"172.16.0.0/12",
-	"192.0.0.0/24",
-	"192.0.2.0/24",
-	"192.168.0.0/16",
-	"198.18.0.0/15",
-	"198.51.100.0/24",
-	"203.0.113.0/24",
-	"224.0.0.0/4",
-	"240.0.0.0/4",
-	"::/128",
-	"::1/128",
-	"100::/64",
-	"2001:db8::/32",
-	"fc00::/7",
-	"fe80::/10",
-	"ff00::/8",
 )
 
 type BasicInfo struct {
@@ -392,6 +369,8 @@ type reportsEnvelope struct {
 type serverMessage struct {
 	Type              string     `json:"type"`
 	Code              string     `json:"code,omitempty"`
+	Retryable         bool       `json:"retryable,omitempty"`
+	RetryAfterMs      int        `json:"retry_after_ms,omitempty"`
 	Timestamp         int64      `json:"timestamp,omitempty"`
 	Mode              string     `json:"mode,omitempty"`
 	SampleIntervalSec int        `json:"sample_interval_sec,omitempty"`
@@ -825,6 +804,7 @@ func (s *pingReportState) applyPolicy(policy agentPolicy) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	previousInterval := s.intervalSec
 	if policy.PingIntervalSec > 0 {
 		s.intervalSec = policy.PingIntervalSec
 	}
@@ -839,11 +819,13 @@ func (s *pingReportState) applyPolicy(policy agentPolicy) {
 		task.TimeoutMS = int(normalizePingTimeout(task.TimeoutMS) / time.Millisecond)
 		tasks = append(tasks, task)
 	}
+	changed := s.policyVersion != policy.PingPolicyVersion || previousInterval != s.intervalSec || !reflect.DeepEqual(s.tasks, tasks)
+	hadTasks := len(s.tasks) > 0
 	s.invalidateResultsForPolicyLocked(tasks)
 	s.tasks = tasks
 	s.policyVersion = policy.PingPolicyVersion
 	s.signalProbeScheduler()
-	if len(tasks) > 0 {
+	if changed && (len(tasks) > 0 || hadTasks) {
 		logInfof("policy updated: %d ping task(s), interval=%ds, version=%s", len(tasks), s.intervalSec, s.policyVersion)
 	}
 }
@@ -1188,7 +1170,14 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 					return
 				}
 				logWarnf("HTTP policy fetch failed: %v", err)
-				// Keep current policy but force a short retry.
+				// An expired active policy must not keep installer cadence (3s)
+				// running indefinitely while the control plane is unavailable.
+				currentSampleInterval = 120 * time.Second
+				currentUploadInterval = currentSampleInterval
+				reportInterval = 120
+				nextSampleAt = time.Now()
+				nextUploadAt = nextSampleAt
+				policy.ReportNow = false
 				if policyExpiresAt.IsZero() {
 					policyExpiresAt = time.Now().Add(30 * time.Second)
 				} else {
@@ -1290,12 +1279,13 @@ func runWebSocketSession(
 	done := make(chan error, 2) // Reader and heartbeat each send at most one failure.
 	policies := make(chan serverMessage, 8)
 	acks := make(chan struct{}, 1)
+	retries := make(chan serverMessage, 1)
 	var socketWorkers sync.WaitGroup
 	socketWorkers.Add(2)
 	go func() {
 		defer socketWorkers.Done()
 		defer conn.Close()
-		readWebSocketMessages(conn, done, policies, acks)
+		readWebSocketMessagesWithRetries(conn, done, policies, retries, acks)
 	}()
 	go func() {
 		defer socketWorkers.Done()
@@ -1314,6 +1304,11 @@ func runWebSocketSession(
 	ackTimer.Stop()
 	defer ackTimer.Stop()
 	var ackDeadline <-chan time.Time
+	retryTimer := time.NewTimer(time.Hour)
+	retryTimer.Stop()
+	defer retryTimer.Stop()
+	var retryDeadline <-chan time.Time
+	retryAttempt := 0
 	stopAckTimer := func() {
 		if !ackTimer.Stop() {
 			select {
@@ -1387,12 +1382,37 @@ func runWebSocketSession(
 			resetTimer(uploadTimer, time.Until(nextUploadAt))
 		case <-acks:
 			if len(inFlight) > 0 {
+				retryTimer.Stop()
+				retryDeadline = nil
+				retryAttempt = 0
 				stopAckTimer()
 				pingState.acknowledgeReports(inFlight)
 				inFlight = nil
 				if err := flush(); err != nil {
 					return err
 				}
+			}
+		case failure := <-retries:
+			if len(inFlight) == 0 || retryDeadline != nil {
+				continue
+			}
+			stopAckTimer()
+			delay := time.Second * time.Duration(1<<min(retryAttempt, 5))
+			retryAttempt++
+			requested := time.Duration(failure.RetryAfterMs) * time.Millisecond
+			if requested > delay {
+				delay = min(requested, 30*time.Second)
+			}
+			resetTimer(retryTimer, delay)
+			retryDeadline = retryTimer.C
+		case <-retryDeadline:
+			retryDeadline = nil
+			if len(inFlight) > 0 {
+				if err := sendWebSocketReports(conn, inFlight); err != nil {
+					return err
+				}
+				ackTimer.Reset(conn.readTimeout)
+				ackDeadline = ackTimer.C
 			}
 		case policy := <-policies:
 			if policy.Type != "policy" {
@@ -2832,20 +2852,27 @@ func (p *reportPreparer) prepareReportForInterval(report Report, intervalSec int
 		}
 	}
 
-	effectiveIntervalSec := intervalSec
+	// 速率分母用真实经过的毫秒数，而不是四舍五入后的整数秒：
+	// 定时器抖动/网络延迟会把 2.5s 的真实间隔算成 3s，速率被低估约 17%。
+	// 上报的 report_interval 字段仍保持整数秒（并受 2s 下限约束）。
+	effectiveIntervalMs := float64(intervalSec) * 1000
 	if report.Timestamp > 0 && p.lastTimestampMs > 0 {
 		elapsedMs := report.Timestamp - p.lastTimestampMs
 		if elapsedMs > 0 {
-			effectiveIntervalSec = int((elapsedMs + 500) / 1000)
+			effectiveIntervalMs = float64(elapsedMs)
 		}
 	}
-	minIntervalSec := int(minReportInterval / time.Second)
-	if effectiveIntervalSec < minIntervalSec {
-		effectiveIntervalSec = minIntervalSec
+	minIntervalMs := float64(minReportInterval / time.Millisecond)
+	if effectiveIntervalMs < minIntervalMs {
+		effectiveIntervalMs = minIntervalMs
 	}
-	report.ReportInterval = effectiveIntervalSec
-	report.NetOut = upDelta / int64(effectiveIntervalSec)
-	report.NetIn = downDelta / int64(effectiveIntervalSec)
+	effectiveIntervalSec := (int64(effectiveIntervalMs) + 500) / 1000
+	if effectiveIntervalSec < int64(minReportInterval/time.Second) {
+		effectiveIntervalSec = int64(minReportInterval / time.Second)
+	}
+	report.ReportInterval = int(effectiveIntervalSec)
+	report.NetOut = int64(float64(upDelta) * 1000 / effectiveIntervalMs)
+	report.NetIn = int64(float64(downDelta) * 1000 / effectiveIntervalMs)
 	p.lastNetUp = speedTotalUp
 	p.lastNetDown = speedTotalDown
 	p.lastNetPerInterface = report.netPerInterface
@@ -3126,6 +3153,7 @@ func connectWebSocket(endpoint string, agentToken string) (*safeWebSocketConn, e
 	}
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+agentToken)
+	headers.Set("X-CF-Monitor-Report-Retry", "1")
 	conn, resp, err := dialer.Dial(endpoint, headers)
 	if err != nil {
 		if resp != nil {
@@ -3137,6 +3165,10 @@ func connectWebSocket(endpoint string, agentToken string) (*safeWebSocketConn, e
 }
 
 func readWebSocketMessages(conn *safeWebSocketConn, done chan<- error, policies chan<- serverMessage, acknowledgements ...chan<- struct{}) {
+	readWebSocketMessagesWithRetries(conn, done, policies, nil, acknowledgements...)
+}
+
+func readWebSocketMessagesWithRetries(conn *safeWebSocketConn, done chan<- error, policies chan<- serverMessage, retries chan<- serverMessage, acknowledgements ...chan<- struct{}) {
 	for {
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
@@ -3147,6 +3179,17 @@ func readWebSocketMessages(conn *safeWebSocketConn, done chan<- error, policies 
 		var message serverMessage
 		if err := json.Unmarshal(raw, &message); err != nil {
 			logWarnf("WebSocket message: %s", string(raw))
+			continue
+		}
+		if message.Type == "error" && message.Retryable && retries != nil {
+			if err := conn.renewReadDeadline(); err != nil {
+				done <- err
+				return
+			}
+			select {
+			case retries <- message:
+			default:
+			}
 			continue
 		}
 		if message.Type == "error" && message.Code == "REPORT_REJECTED" {

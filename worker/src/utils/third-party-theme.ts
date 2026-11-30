@@ -6,6 +6,7 @@
  */
 
 import { Gunzip } from 'fflate';
+import { clearGitHubReleaseCache, resolveGitHubReleaseAsset, type GitHubReleaseAsset } from './github-release';
 
 export const THIRD_PARTY_THEME_SETTING_KEY = 'third_party_theme';
 /** monitor 主题的静态资源前缀（`/assets`、`/fonts`、`/images`…都被挪到这里）。 */
@@ -94,8 +95,14 @@ export type ParsedTheme = {
   sha256?: string;
 };
 
+/** 第三方 Monitor 主题只支持 GitHub Release（仓库地址默认 latest，或指定 tag）。 */
+export function isSupportedTheme(theme: ParsedTheme): boolean {
+  return theme.repository;
+}
+
+/** @deprecated 保留导出以兼容旧调用；现在 latest 也受支持。 */
 export function isPinnedTheme(theme: ParsedTheme): boolean {
-  return theme.isCommit || (theme.repository && theme.ref !== 'latest');
+  return isSupportedTheme(theme);
 }
 
 export function normalizeThemeUrl(value: unknown): string {
@@ -168,9 +175,9 @@ export function parseThirdPartyThemeSettings(
   const themeUrl = normalizeThemeUrl(record.theme_url);
   const theme = parseThemeUrl(themeUrl);
   const checksum = typeof record.sha256 === 'string' ? record.sha256.trim().toLowerCase() : '';
+  const validChecksum = !checksum || /^[a-f0-9]{64}$/.test(checksum);
   return {
-    enabled: record.enabled === true && Boolean(theme && isPinnedTheme(theme))
-      && /^[a-f0-9]{64}$/.test(checksum) && theme?.repository === true,
+    enabled: record.enabled === true && Boolean(theme && isSupportedTheme(theme)) && validChecksum,
     theme_url: themeUrl,
     ...(checksum ? { sha256: checksum } : {}),
   };
@@ -328,23 +335,64 @@ export async function fetchThemeFile(
 const MISSING_THEME_FILE_TTL_MS = 30_000;
 const MISSING_THEME_FILE_MAX_ENTRIES = 256;
 const missingThemeFiles = new Map<string, number>();
+const resolvedThemeReleases = new Map<string, GitHubReleaseAsset>();
 
-function publishedThemeFileKey(theme: ParsedTheme, path: string, transformed = false): Request {
-  return new Request(`https://third-party-theme-cache.local/v4/repo/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}/${theme.sha256 || 'unchecked'}/${path}${transformed ? '?rewritten=2' : ''}`);
+type ResolvedTheme = { release: GitHubReleaseAsset } | { response: Response };
+
+function themeResolveKey(theme: ParsedTheme): string {
+  return `${theme.owner}/${theme.repo}/${theme.ref}`;
 }
 
-function publishedThemeArchiveKey(theme: ParsedTheme): Request {
-  return new Request(`https://third-party-theme-cache.local/v4/archive/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}/${theme.sha256 || 'unchecked'}`);
+function themeErrorResponse(message: string, status: number): Response {
+  return new Response(message, {
+    status,
+    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+  });
 }
 
-function publishedThemeManifestKey(theme: ParsedTheme): Request {
-  return new Request(`https://third-party-theme-cache.local/v4/manifest/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}/${theme.sha256 || 'unchecked'}`);
+/**
+ * 把主题地址解析成具体 Release。手动 SHA-256 时不访问 GitHub API，直接用固定
+ * 摘要校验；否则读取 Release 资产摘要（latest 会解析成当前 tag）。
+ */
+async function resolveTheme(theme: ParsedTheme, cache: Cache | null): Promise<ResolvedTheme> {
+  if (theme.sha256) {
+    const release: GitHubReleaseAsset = {
+      tag: theme.ref === 'latest' ? 'latest' : theme.ref,
+      sha256: theme.sha256,
+      downloadUrl: theme.rawBase,
+    };
+    resolvedThemeReleases.set(themeResolveKey(theme), release);
+    return { release };
+  }
+  if (!theme.repository) {
+    return { response: themeErrorResponse('第三方主题必须使用 GitHub Release', 400) };
+  }
+  const result = await resolveGitHubReleaseAsset(theme.owner, theme.repo, theme.ref, cache);
+  if (!result.ok) return { response: themeErrorResponse(result.error, result.status) };
+  resolvedThemeReleases.set(themeResolveKey(theme), result.asset);
+  return { release: result.asset };
+}
+
+function releaseIdentity(release: GitHubReleaseAsset): string {
+  return `${encodeURIComponent(release.tag)}/${release.sha256}`;
+}
+
+function publishedThemeFileKey(theme: ParsedTheme, release: GitHubReleaseAsset, path: string, transformed = false): Request {
+  return new Request(`https://third-party-theme-cache.local/v5/repo/${theme.owner}/${theme.repo}/${releaseIdentity(release)}/${path}${transformed ? '?rewritten=2' : ''}`);
+}
+
+function publishedThemeArchiveKey(theme: ParsedTheme, release: GitHubReleaseAsset): Request {
+  return new Request(`https://third-party-theme-cache.local/v5/archive/${theme.owner}/${theme.repo}/${releaseIdentity(release)}`);
+}
+
+function publishedThemeManifestKey(theme: ParsedTheme, release: GitHubReleaseAsset): Request {
+  return new Request(`https://third-party-theme-cache.local/v5/manifest/${theme.owner}/${theme.repo}/${releaseIdentity(release)}`);
 }
 
 /** 归档扫描到末尾时顺手记下文件清单，后续缺失路径不必再解压整包。 */
-async function readThemeArchiveManifest(theme: ParsedTheme, cache: Cache | null): Promise<Set<string> | null> {
+async function readThemeArchiveManifest(theme: ParsedTheme, release: GitHubReleaseAsset, cache: Cache | null): Promise<Set<string> | null> {
   if (!cache) return null;
-  const cached = await cache.match(publishedThemeManifestKey(theme)).catch(() => undefined);
+  const cached = await cache.match(publishedThemeManifestKey(theme, release)).catch(() => undefined);
   if (!cached) return null;
   try {
     const parsed = await cached.json() as { complete?: unknown; files?: unknown };
@@ -355,7 +403,7 @@ async function readThemeArchiveManifest(theme: ParsedTheme, cache: Cache | null)
   }
 }
 
-async function writeThemeArchiveManifest(theme: ParsedTheme, cache: Cache | null, files: string[]): Promise<void> {
+async function writeThemeArchiveManifest(theme: ParsedTheme, release: GitHubReleaseAsset, cache: Cache | null, files: string[]): Promise<void> {
   if (!cache) return;
   const cacheSeconds = theme.ref === 'latest'
     ? THIRD_PARTY_THEME_HTML_CACHE_SECONDS
@@ -366,7 +414,7 @@ async function writeThemeArchiveManifest(theme: ParsedTheme, cache: Cache | null
       'Cache-Control': `public, max-age=${cacheSeconds}`,
     },
   });
-  await cache.put(publishedThemeManifestKey(theme), response).catch(() => undefined);
+  await cache.put(publishedThemeManifestKey(theme, release), response).catch(() => undefined);
 }
 
 function themeFileNotFound(): Response {
@@ -397,20 +445,37 @@ function rememberMissingThemeFile(cacheKey: string): void {
 }
 
 export async function clearPublishedThemeCache(theme: ParsedTheme): Promise<void> {
-  const identity = publishedThemeArchiveKey(theme).url;
-  archiveIndexes.delete(identity);
-  archiveLoads.delete(identity);
-  const prefix = `https://third-party-theme-cache.local/v4/repo/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}/${theme.sha256 || 'unchecked'}/`;
-  for (const key of missingThemeFiles.keys()) {
-    if (key.startsWith(prefix)) missingThemeFiles.delete(key);
-  }
   const cache = typeof caches !== 'undefined' ? caches.default : null;
-  await Promise.all([
-    cache?.delete(publishedThemeArchiveKey(theme)),
-    cache?.delete(publishedThemeManifestKey(theme)),
-    cache?.delete(publishedThemeFileKey(theme, 'index.html')),
-    cache?.delete(publishedThemeFileKey(theme, 'index.html', true)),
-  ].map(task => task?.catch(() => false)));
+  const known = resolvedThemeReleases.get(themeResolveKey(theme))
+    ?? (theme.sha256 ? { tag: theme.ref === 'latest' ? 'latest' : theme.ref, sha256: theme.sha256, downloadUrl: theme.rawBase } : null);
+
+  // 已解析的 Release 明确知道缓存键；冷 isolate 里则清掉元数据，让下次解析
+  // 得到新 digest，旧键自然失效（Cache API 不支持按前缀删除）。
+  if (known) {
+    archiveIndexes.delete(publishedThemeArchiveKey(theme, known).url);
+    archiveLoads.delete(publishedThemeArchiveKey(theme, known).url);
+    await Promise.all([
+      cache?.delete(publishedThemeArchiveKey(theme, known)),
+      cache?.delete(publishedThemeManifestKey(theme, known)),
+      cache?.delete(publishedThemeFileKey(theme, known, 'index.html')),
+      cache?.delete(publishedThemeFileKey(theme, known, 'index.html', true)),
+    ].map(task => task?.catch(() => false)));
+  }
+
+  const archivePrefix = `https://third-party-theme-cache.local/v5/archive/${theme.owner}/${theme.repo}/`;
+  const repoPrefix = `https://third-party-theme-cache.local/v5/repo/${theme.owner}/${theme.repo}/`;
+  for (const key of archiveIndexes.keys()) {
+    if (key.startsWith(archivePrefix)) archiveIndexes.delete(key);
+  }
+  for (const key of archiveLoads.keys()) {
+    if (key.startsWith(archivePrefix)) archiveLoads.delete(key);
+  }
+  for (const key of missingThemeFiles.keys()) {
+    if (key.startsWith(repoPrefix)) missingThemeFiles.delete(key);
+  }
+
+  await clearGitHubReleaseCache(theme.owner, theme.repo, theme.ref, cache);
+  resolvedThemeReleases.delete(themeResolveKey(theme));
 }
 
 const TAR_BLOCK_SIZE = 512;
@@ -580,19 +645,19 @@ function rememberThemeArchive(key: string, index: Extract<ThemeArchiveEntry, { s
   archiveIndexes.set(key, { expiresAt: now + THIRD_PARTY_THEME_HTML_CACHE_SECONDS * 1000, index });
 }
 
-async function loadThemeArchive(theme: ParsedTheme, cache: Cache | null): Promise<ThemeArchiveEntry | Response> {
-  const archiveKey = publishedThemeArchiveKey(theme);
+async function loadThemeArchive(theme: ParsedTheme, release: GitHubReleaseAsset, cache: Cache | null): Promise<ThemeArchiveEntry | Response> {
+  const archiveKey = publishedThemeArchiveKey(theme, release);
   const identity = archiveKey.url;
   const cached = archiveIndexes.get(identity);
   if (cached && cached.expiresAt > Date.now()) return cached.index;
   archiveIndexes.delete(identity);
   const pending = archiveLoads.get(identity);
   if (pending) return pending;
-  const load = readThemeArchive(theme, cache).then(async result => {
+  const load = readThemeArchive(theme, release, cache).then(async result => {
     // 显式刷新会移除 pending；旧请求完成后不能重新填入已失效的内存索引。
     if (archiveLoads.get(identity) === load && !(result instanceof Response) && result.status === 'indexed') {
       rememberThemeArchive(identity, result);
-      await writeThemeArchiveManifest(theme, cache, [...result.files.keys()]);
+      await writeThemeArchiveManifest(theme, release, cache, [...result.files.keys()]);
     }
     return result;
   });
@@ -601,13 +666,13 @@ async function loadThemeArchive(theme: ParsedTheme, cache: Cache | null): Promis
   finally { if (archiveLoads.get(identity) === load) archiveLoads.delete(identity); }
 }
 
-async function readThemeArchive(theme: ParsedTheme, cache: Cache | null): Promise<ThemeArchiveEntry | Response> {
-  const archiveKey = publishedThemeArchiveKey(theme);
+async function readThemeArchive(theme: ParsedTheme, release: GitHubReleaseAsset, cache: Cache | null): Promise<ThemeArchiveEntry | Response> {
+  const archiveKey = publishedThemeArchiveKey(theme, release);
   let archive = await cache?.match(archiveKey).catch(() => undefined);
   if (!archive) {
     let upstream: Response;
     try {
-      upstream = await fetch(theme.rawBase, {
+      upstream = await fetch(release.downloadUrl, {
         headers: { 'User-Agent': 'cf-vps-monitor-monitor-theme' },
         signal: AbortSignal.timeout(THEME_FETCH_TIMEOUT_MS),
       });
@@ -618,11 +683,10 @@ async function readThemeArchive(theme: ParsedTheme, cache: Cache | null): Promis
   let compressed: Uint8Array;
   try { compressed = await readBoundedThemeBody(archive, MAX_THEME_ARCHIVE_BYTES); }
   catch (error) { return new Response('Theme archive unavailable or too large', { status: error instanceof ThemeSizeError ? 413 : 502 }); }
-  if (theme.sha256) {
-    const digest = await crypto.subtle.digest('SHA-256', compressed);
-    const actual = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-    if (actual !== theme.sha256) return new Response('Theme archive checksum mismatch', { status: 502 });
-  }
+  // 自动比对 GitHub Release 资产摘要；手动 SHA-256 也走同一路径。
+  const digest = await crypto.subtle.digest('SHA-256', compressed);
+  const actual = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  if (actual !== release.sha256) return new Response('Theme archive checksum mismatch', { status: 502 });
   const index = extractThemeArchive(compressed);
   if (index.status === 'indexed') {
     await cache?.put(archiveKey, new Response(compressed, {
@@ -632,9 +696,8 @@ async function readThemeArchive(theme: ParsedTheme, cache: Cache | null): Promis
   return index;
 }
 
-/** Read a published Monitor theme bundle from a repository URL, matching the hub's
- * install contract: latest GitHub release asset `theme.tar.gz`, with site files
- * under `dist/`. The archive and extracted responses are cached independently.
+/** Read a published Monitor theme bundle from a GitHub Release. The archive and
+ * extracted responses are cached independently under the resolved tag + digest.
  *
  * Concurrent asset requests share one bounded archive load and in-memory index.
  * Missing entries never clear the archive or trigger a retry. */
@@ -647,18 +710,21 @@ export async function fetchPublishedThemeFile(
   immutable = false,
 ): Promise<Response> {
   const cache = typeof caches !== 'undefined' ? caches.default : null;
-  const key = publishedThemeFileKey(theme, relativePath, Boolean(transform));
+  const resolved = await resolveTheme(theme, cache);
+  if ('response' in resolved) return resolved.response;
+  const { release } = resolved;
+  const key = publishedThemeFileKey(theme, release, relativePath, Boolean(transform));
   const cachedFile = await cache?.match(key).catch(() => undefined);
   if (cachedFile) return cachedFile;
   if (isKnownMissingThemeFile(key.url)) return themeFileNotFound();
 
-  const manifest = await readThemeArchiveManifest(theme, cache);
+  const manifest = await readThemeArchiveManifest(theme, release, cache);
   if (manifest && !manifest.has(relativePath)) {
     rememberMissingThemeFile(key.url);
     return themeFileNotFound();
   }
 
-  const entry = await loadThemeArchive(theme, cache);
+  const entry = await loadThemeArchive(theme, release, cache);
   if (entry instanceof Response) return entry.clone();
   if (entry.status === 'too-large') return new Response('Theme file too large', { status: 413 });
   if (entry.status === 'unsupported') return new Response('Theme archive uses unsupported PAX/GNU headers', { status: 422 });
@@ -866,76 +932,61 @@ export async function readThemeVersion(html: string): Promise<string> {
   return match?.[1]?.trim() || '';
 }
 
-const THEME_PROBE_TIMEOUT_MS = 10_000;
-
 export type ThemeProbeResult = {
   ok: boolean;
   /** 上游 HTTP 状态；0 表示请求没有发出去或超时。 */
   status: number;
   version: string;
   error: string;
+  /** 解析出的具体 Release tag（`latest` 会变成当前 tag）。 */
+  tag?: string;
+  /** 实际用于校验的归档 SHA-256。 */
+  sha256?: string;
 };
 
 /**
- * 后台保存/刷新时校验主题地址是不是真能取到 index.html。
+ * 后台保存/刷新时校验主题地址是不是真能取到 index.html，并回传解析出的
+ * Release tag 与自动比对用的 SHA-256。
  *
  * 主题不可达时首页会静默回落到内置 SPA，用户很难意识到地址填错了，
  * 所以这里主动探一次上游并把失败原因回传到后台。
  */
 export async function probeTheme(themeUrl: string, sha256?: string): Promise<ThemeProbeResult> {
   const theme = parseThemeUrl(themeUrl, sha256);
-  if (!theme || !isPinnedTheme(theme)) {
-    return { ok: false, status: 0, version: '', error: '主题地址必须固定到 release tag 或完整 commit，不能跟随 latest 或分支' };
+  if (!theme || !theme.repository) {
+    return { ok: false, status: 0, version: '', error: '主题地址必须是 GitHub 仓库地址（默认 latest Release）或 Release tag' };
   }
-  if (!theme.repository || !theme.sha256 || !/^[a-f0-9]{64}$/.test(theme.sha256)) {
-    return { ok: false, status: 0, version: '', error: '主题必须使用固定 Release tag，并提供 theme.tar.gz 的 SHA-256 校验和' };
-  }
-
-  if (theme.repository) {
-    try {
-      const response = await fetchPublishedThemeFile(theme, 'index.html', 'text/html;charset=UTF-8', 0);
-      if (!response.ok) return {
-        ok: false,
-        status: response.status,
-        version: '',
-        error: response.status === 404
-          ? '最新 release 未提供 theme.tar.gz 或包内没有 dist/index.html'
-          : response.status === 422 ? '主题归档含不支持的 PAX/GNU 扩展头，请使用 USTAR 格式'
-          : `GitHub 返回 HTTP ${response.status}`,
-      };
-      const html = await response.text();
-      if (!/<html[\s>]/i.test(html)) return { ok: false, status: response.status, version: '', error: 'dist/index.html 内容不是 HTML' };
-      return { ok: true, status: response.status, version: await readThemeVersion(html), error: '' };
-    } catch {
-      return { ok: false, status: 0, version: '', error: '无法访问 GitHub（超时或网络错误）' };
-    }
+  if (theme.sha256 && !/^[a-f0-9]{64}$/.test(theme.sha256)) {
+    return { ok: false, status: 0, version: '', error: 'SHA-256 必须是 64 位十六进制校验和' };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), THEME_PROBE_TIMEOUT_MS);
   try {
-    const response = await fetch(`${theme.rawBase}/index.html`, {
-      headers: { 'User-Agent': 'cf-vps-monitor-third-party-theme' },
-      signal: controller.signal,
-    });
+    const response = await fetchPublishedThemeFile(theme, 'index.html', 'text/html;charset=UTF-8', 0);
     if (!response.ok) {
+      const detail = (await response.text().catch(() => '')).trim();
       return {
         ok: false,
         status: response.status,
         version: '',
-        error: response.status === 404
-          ? '该分支/目录下没有 index.html，请检查分支名与路径'
-          : `GitHub 返回 HTTP ${response.status}`,
+        error: detail || (response.status === 404
+          ? 'Release 未提供 theme.tar.gz 或包内没有 dist/index.html'
+          : response.status === 422 ? '主题归档含不支持的 PAX/GNU 扩展头，请使用 USTAR 格式'
+          : `GitHub 返回 HTTP ${response.status}`),
       };
     }
     const html = await response.text();
-    if (!/<html[\s>]/i.test(html)) {
-      return { ok: false, status: response.status, version: '', error: 'index.html 内容不是 HTML' };
-    }
-    return { ok: true, status: response.status, version: await readThemeVersion(html), error: '' };
+    if (!/<html[\s>]/i.test(html)) return { ok: false, status: response.status, version: '', error: 'dist/index.html 内容不是 HTML' };
+    const cache = typeof caches !== 'undefined' ? caches.default : null;
+    const resolved = await resolveTheme(theme, cache);
+    const release = 'release' in resolved ? resolved.release : null;
+    return {
+      ok: true,
+      status: response.status,
+      version: await readThemeVersion(html),
+      error: '',
+      ...(release ? { tag: release.tag, sha256: release.sha256 } : {}),
+    };
   } catch {
     return { ok: false, status: 0, version: '', error: '无法访问 GitHub（超时或网络错误）' };
-  } finally {
-    clearTimeout(timer);
   }
 }

@@ -1,6 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { gzipSync } from 'fflate';
 import { createWorkerLoader } from '../test-support/worker-module.mjs';
+
+function tarEntry(name, value) {
+  const data = Buffer.from(value);
+  const header = Buffer.alloc(512);
+  header.write(name, 0, 100);
+  header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12);
+  header[156] = 48;
+  return Buffer.concat([header, data, Buffer.alloc((512 - data.length % 512) % 512)]);
+}
+
+function themeArchive(files) {
+  return gzipSync(Buffer.concat([
+    ...Object.entries(files).map(([name, text]) => tarEntry(`dist/${name}`, text)),
+    Buffer.alloc(1024),
+  ]));
+}
+
+async function sha256Hex(bytes) {
+  return Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
+}
 
 test('notification tests never reuse saved credentials at overridden transport destinations', () => {
   const { notificationTestSettings: merge, pickNotificationSettingOverrides: pick } = createWorkerLoader().load('worker/src/utils/notification-dispatch.ts');
@@ -132,28 +153,62 @@ test('anonymous database status omits internal diagnostics and project reference
   assert.equal(Object.hasOwn(body, 'project_ref'), false);
 });
 
-test('theme enable rejects unverified or raw-commit code before saving or probing', async () => {
+test('theme enable accepts latest/tag but rejects raw commit directories before saving', async () => {
   let writes = 0;
-  const { adminRoutes } = createWorkerLoader({ db: { setSetting: async () => { writes++; } } }).load('worker/src/routes/admin.ts');
-  for (const body of [
-    { enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1' },
-    { enabled: true, theme_url: `https://github.com/o/r/tree/${'a'.repeat(40)}/dist`, sha256: 'b'.repeat(64) },
-  ]) {
-    const response = await adminRoutes.request('/third-party-theme', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, {});
-    assert.equal(response.status, 400);
-  }
+  const saved = [];
+  const { adminRoutes } = createWorkerLoader({ db: {
+    setSetting: async (_database, _key, value) => { writes++; saved.push(JSON.parse(value)); },
+    insertAuditLog: async () => {},
+  } }).load('worker/src/routes/admin.ts');
+  const post = body => adminRoutes.request('/third-party-theme', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }, {});
+
+  const raw = await post({ enabled: true, theme_url: `https://github.com/o/r/tree/${'a'.repeat(40)}/dist`, sha256: 'b'.repeat(64) });
+  assert.equal(raw.status, 400);
   assert.equal(writes, 0);
+
+  const latest = await post({ enabled: true, theme_url: 'https://github.com/o/r' });
+  assert.equal(latest.status, 200);
+  assert.equal(writes, 1);
+  assert.deepEqual(saved[0], { enabled: true, theme_url: 'https://github.com/o/r' }, '默认 latest 不再要求手工 SHA-256');
+
+  const tag = await post({ enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1', sha256: 'b'.repeat(64) });
+  assert.equal(tag.status, 200);
+  assert.equal(writes, 2);
+  assert.deepEqual(saved[1], { enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1', sha256: 'b'.repeat(64) });
 });
 
-test('legacy third-party theme settings without checksums fall back without any upstream fetch', async () => {
-  let fetches = 0;
+test('legacy settings without a manual checksum now auto-verify the Release digest', async () => {
+  const bytes = themeArchive({ 'index.html': '<html>auto</html>' });
+  const sha256 = await sha256Hex(bytes);
+  let apiCalls = 0;
+  let archiveFetches = 0;
   const loader = createWorkerLoader({ db: {
-    getSetting: async () => JSON.stringify({ enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1' }),
-  }, globals: { fetch: async () => { fetches++; throw new Error('unverified code fetched'); } } });
+    getSetting: async () => JSON.stringify({ enabled: true, theme_url: 'https://github.com/o/r' }),
+  }, globals: { fetch: async input => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.startsWith('https://api.github.com/')) {
+      apiCalls++;
+      return new Response(JSON.stringify({
+        tag_name: 'v1',
+        assets: [{
+          name: 'theme.tar.gz',
+          digest: `sha256:${sha256}`,
+          browser_download_url: 'https://github.com/o/r/releases/download/v1/theme.tar.gz',
+        }],
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    archiveFetches++;
+    return new Response(bytes);
+  } } });
   const { thirdPartyThemeRoutes } = loader.load('worker/src/routes/third-party-theme.ts');
   const response = await thirdPartyThemeRoutes.request('/', {}, { ASSETS: { fetch: async () => new Response('builtin') } });
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get('X-Third-Party-Theme'), 'disabled');
-  assert.equal(await response.text(), 'builtin');
-  assert.equal(fetches, 0);
+  assert.equal(response.headers.get('X-Third-Party-Theme'), 'upstream');
+  assert.match(await response.text(), /auto/);
+  assert.equal(apiCalls, 1, 'latest 通过 GitHub Release 元数据解析');
+  assert.equal(archiveFetches, 1, '归档按解析出的 tag 下载并校验');
 });

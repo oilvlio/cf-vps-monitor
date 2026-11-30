@@ -2488,12 +2488,11 @@ adminRoutes.post('/third-party-theme', async (c) => {
   const themeUrl = normalizeThemeUrl(parsed.body.theme_url);
   const sha256 = typeof parsed.body.sha256 === 'string' ? parsed.body.sha256.trim().toLowerCase() : '';
   const pinned = parseThemeUrl(themeUrl);
-  if (enabled && (!pinned?.repository || pinned.ref === 'latest')) {
-    return c.json({ error: '主题地址必须固定到 Release tag，不能跟随 latest、分支或直接托管 commit 目录' }, 400);
+  if (enabled && !pinned?.repository) {
+    return c.json({ error: '主题地址必须是 GitHub 仓库地址（默认 latest Release）或 Release tag' }, 400);
   }
-  if (sha256 && (!/^[a-f0-9]{64}$/.test(sha256) || !pinned?.repository)) return c.json({ error: 'SHA-256 必须是 release 归档的 64 位十六进制校验和' }, 400);
-  if (enabled && (!pinned?.repository || !/^[a-f0-9]{64}$/.test(sha256))) {
-    return c.json({ error: '启用第三方主题必须使用固定 Release tag，并提供 theme.tar.gz 的 SHA-256 校验和' }, 400);
+  if (sha256 && (!/^[a-f0-9]{64}$/.test(sha256) || !pinned?.repository)) {
+    return c.json({ error: 'SHA-256 必须是 Release 归档的 64 位十六进制校验和' }, 400);
   }
 
   const database = getDatabase(c.env);

@@ -344,6 +344,7 @@ test('monitor stays open and keeps Agent reports fast beyond 120s and across hib
     f.advance(30_000);
     object = f.cold();
     await ready(object);
+    await object.webSocketMessage(socket, JSON.stringify({ type: 'viewer_renew' }));
     await object.alarm();
     await f.storage.drain();
     assert.equal(socket.readyState, 1, `connection closed after ${(round + 1) * 30}s`);
@@ -357,7 +358,7 @@ test('monitor stays open and keeps Agent reports fast beyond 120s and across hib
   assert.equal(await f.storage.state.storage.get('viewer:last_left_at'), undefined);
 });
 
-test('native viewer lease expires after the holding time and immediately restores idle sampling', async () => {
+test('native viewer inactivity lease expires without client renewal independently of holding time', async () => {
   const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({
     record_enabled: 'false', live_poll_active_interval_sec: '2', live_poll_active_max_duration_sec: '120',
   }) } });
@@ -371,7 +372,7 @@ test('native viewer lease expires after the holding time and immediately restore
   const frames = [];
   socket.send = value => frames.push(frameJson(value));
 
-  f.advance(119_000);
+  f.advance(89_000);
   await f.object.alarm();
   await f.storage.drain();
   assert.equal(socket.readyState, 1, 'the lease is not shortened');
@@ -385,6 +386,28 @@ test('native viewer lease expires after the holding time and immediately restore
   assert.equal(f.object.activeViewerCount(f.now), 0);
   assert.equal((await f.object.buildAgentPolicy(f.now, false)).mode, 'idle',
     'lease expiry is not a normal departure and must not start the holding grace period');
+});
+
+test('viewer renewal extends the socket inactivity lease without changing departure grace', async () => {
+  const f = fixture({ dbOverrides: { getSettingsByKeys: async () => ({
+    record_enabled: 'false', live_poll_active_max_duration_sec: '600',
+  }) } });
+  await ready(f.object);
+  const agent = monitoredSocket({ id: 'renew-agent', role: 'agent' });
+  f.object.registerSession(agent.ws, agent.ws.deserializeAttachment());
+  await upgrade(f.object, 'monitor', 'renew-monitor');
+  await f.storage.drain();
+  const socket = f.storage.sockets[0];
+  f.advance(60_000);
+  await f.object.webSocketMessage(socket, JSON.stringify({ type: 'viewer_renew' }));
+  f.advance(60_000);
+  await f.object.alarm();
+  await f.storage.drain();
+  assert.equal(socket.readyState, 1);
+  socket.close();
+  await f.object.webSocketClose(socket);
+  const leftAt = f.now;
+  assert.equal(f.object.viewerHoldDeadline(), leftAt + 600_000);
 });
 
 test('monitor last departure keeps active for exactly 120s then pushes idle to Agents', async () => {
@@ -595,13 +618,13 @@ test('Agent reports during grace do not renew the holding deadline', async () =>
   }
 });
 
-test('viewer leases restored from attachments are not renewed and expired ones are closed', async () => {
+test('viewer leases restored from attachments keep the client-renewed deadline', async () => {
   const f = fixture();
   const expired = monitoredSocket({ id: 'expired-viewer', role: 'viewer' });
-  expired.ws.serializeAttachment({ ...expired.ws.deserializeAttachment(), viewerExpiresAt: f.now - 1 });
+  expired.ws.serializeAttachment({ ...expired.ws.deserializeAttachment(), viewerLeaseVersion: 1, viewerExpiresAt: f.now - 1 });
   f.storage.state.acceptWebSocket(expired.ws);
   const live = monitoredSocket({ id: 'live-monitor', role: 'monitor' });
-  live.ws.serializeAttachment({ ...live.ws.deserializeAttachment(), viewerExpiresAt: f.now + 60_000 });
+  live.ws.serializeAttachment({ ...live.ws.deserializeAttachment(), viewerLeaseVersion: 1, viewerExpiresAt: f.now + 60_000 });
   f.storage.state.acceptWebSocket(live.ws);
   const restored = f.cold();
   await ready(restored);
@@ -618,7 +641,14 @@ test('long-lived viewers retain their quota and closing them releases it during 
   for (let i = 0; i < 8; i++) await upgrade(f.object, 'monitor', `persistent-${i}`);
   await f.storage.drain();
   assert.equal((await upgrade(f.object, 'monitor', 'blocked')).status, 429);
-  f.advance(120_000);
+  for (const socket of f.storage.sockets) {
+    await f.object.webSocketMessage(socket, JSON.stringify({ type: 'viewer_renew' }));
+  }
+  f.advance(60_000);
+  for (const socket of f.storage.sockets) {
+    await f.object.webSocketMessage(socket, JSON.stringify({ type: 'viewer_renew' }));
+  }
+  f.advance(60_000);
   assert.equal(f.object.countViewers('1.1.1.1').sameIp, 8);
   assert.equal((await upgrade(f.object, 'monitor', 'still-blocked')).status, 429);
   const first = f.storage.sockets[0];
@@ -1084,20 +1114,20 @@ test('Monitor frames never write storage and a throttle window schedules only on
   assert.equal(alarms, 1, 'all reports inside one window share one scheduled flush');
 });
 
-test('Monitor fallback expires after 15 minutes across wakes without starting departure grace', async () => {
+test('Monitor inactivity lease expires across wakes without starting departure grace', async () => {
   const f = fixture();
   await ready(f.object);
   await upgrade(f.object, 'monitor', 'fallback-monitor');
   await f.storage.drain();
   const ws = f.storage.sockets[0];
-  const expiresAt = f.now + 15 * 60_000;
+  const expiresAt = f.now + 90_000;
   assert.equal(ws.deserializeAttachment().viewerExpiresAt, expiresAt);
-  f.advance(14 * 60_000);
+  f.advance(60_000);
   const restored = f.cold();
   await ready(restored);
   assert.equal(ws.deserializeAttachment().viewerExpiresAt, expiresAt);
   assert.equal(restored.activeViewerCount(), 1);
-  f.advance(60_000);
+  f.advance(30_000);
   await restored.alarm();
   await f.storage.drain();
   assert.equal(ws.readyState, 3);

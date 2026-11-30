@@ -103,8 +103,8 @@ const AGENT_REPORT_MAX_BATCH = 300;
 const VIEWER_MIN_TTL_MS = 60_000;
 const VIEWER_MAX_TTL_MS = 60 * 60 * 1000;
 const VIEWER_DEFAULT_TTL_MS = 120 * 1000;
-// 第三方 Monitor 主题的前端我们改不了，只能用更长的服务端兜底寿命。
-const MONITOR_FALLBACK_TTL_MS = 15 * 60 * 1000;
+// Visible clients renew every 30s; this is inactivity, not maximum connection age.
+const VIEWER_LEASE_TIMEOUT_MS = 90_000;
 const VIEWER_MAX_TOTAL_SESSIONS = 128;
 const VIEWER_MAX_SESSIONS_PER_IP = 8;
 const PING_RESULT_STORAGE_PREFIX = 'ping-result:';
@@ -392,10 +392,10 @@ interface SessionAttachment {
   includeHidden?: boolean;
   viewerIp?: string;
   /**
-   * 观看连接的服务端兜底寿命（绝对时间）。前端隐藏 45s 后会主动断开；
-   * 这个期限只负责兜住被冻结的标签页和改不了前端的第三方 Monitor 主题。
+   * 客户端最近一次续租后的失活期限，不是连接最大寿命。
    */
   viewerExpiresAt?: number;
+  viewerLeaseVersion?: number;
   /** 防止同一连接的 close/error 回调重复开启宽限期，也用于休眠恢复。 */
   viewerDisconnected?: boolean;
   reportRetry?: boolean;
@@ -418,7 +418,7 @@ interface MonitorFrameContent {
   gzipBuffer?: ArrayBuffer;
 }
 
-/** 归一化观看连接的兜底寿命，也用于最后离开后的快速上报保持时长。 */
+/** 归一化最后离开后的快速上报保持时长。 */
 export function normalizeViewerTtlMs(value: unknown): number {
   const ttlMs = Number(value);
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) return VIEWER_DEFAULT_TTL_MS;
@@ -626,6 +626,7 @@ export class LiveDataDO {
       viewerExpiresAt: typeof value.viewerExpiresAt === 'number' && Number.isFinite(value.viewerExpiresAt)
         ? value.viewerExpiresAt
         : undefined,
+      viewerLeaseVersion: value.viewerLeaseVersion === 1 ? 1 : undefined,
       viewerDisconnected: value.viewerDisconnected === true,
       reportRetry: value.reportRetry === true,
       sourceIp: typeof value.sourceIp === 'string' && value.sourceIp.trim() !== ''
@@ -648,14 +649,13 @@ export class LiveDataDO {
   }
 
   private registerSession(ws: WebSocket, attachment: SessionAttachment): void {
-    // 正在观看的连接有绝对兜底寿命；休眠恢复时沿用 attachment 里的原始期限，
-    // 不能在每次唤醒时续期，否则被冻结的标签页永远不会退出观看状态。
+    // 内置与第三方主题都使用可续租协议；休眠恢复保留最近一次客户端续租的期限。
     let session = attachment;
     if (
       (attachment.role === 'viewer' || attachment.role === 'monitor') &&
-      (!attachment.viewerExpiresAt || !Number.isFinite(attachment.viewerExpiresAt))
+      (attachment.viewerLeaseVersion !== 1 || !attachment.viewerExpiresAt || !Number.isFinite(attachment.viewerExpiresAt))
     ) {
-      session = { ...attachment, viewerExpiresAt: Date.now() + this.viewerSessionTtlMs(attachment.role) };
+      session = { ...attachment, viewerLeaseVersion: 1, viewerExpiresAt: Date.now() + VIEWER_LEASE_TIMEOUT_MS };
     }
     ws.serializeAttachment(session);
     this.sessions.set(session.clientId, ws);
@@ -667,12 +667,6 @@ export class LiveDataDO {
     }
   }
 
-  private viewerSessionTtlMs(role: SessionRole): number {
-    const holdMs = normalizeViewerTtlMs(this.policySettings.viewerHoldSec * 1000);
-    // Monitor 主题由第三方前端驱动，给一个明显更长的服务端兜底。
-    return role === 'monitor' ? Math.max(MONITOR_FALLBACK_TTL_MS, holdMs) : holdMs;
-  }
-
   private hydrateSessionsFromAcceptedWebSockets(): void {
     const now = Date.now();
     for (const ws of this.state.getWebSockets()) {
@@ -681,6 +675,7 @@ export class LiveDataDO {
       if (attachment.viewerDisconnected) continue;
       if (
         (attachment.role === 'viewer' || attachment.role === 'monitor') &&
+        attachment.viewerLeaseVersion === 1 &&
         attachment.viewerExpiresAt && attachment.viewerExpiresAt <= now
       ) {
         this.expireViewer(attachment.clientId, ws, now);
@@ -1829,11 +1824,10 @@ export class LiveDataDO {
   }
 
   /**
-   * 观看连接的兜底到期处理。
+   * 观看连接的续租失活处理。
    *
-   * 只给内置 viewer 发 `viewer_expired`（前端据此在隐藏时不再续连）；第三方
-   * Monitor 主题不认这条消息，直接关闭即可，它们会自行重连。
-   * 到期不算“正常离开”：不开启保持宽限期，Agent 应立即回落到 idle。
+   * 只给内置 viewer 发 `viewer_expired`；第三方 Monitor 主题不认这条消息，直接关闭即可。
+   * 失活不算“正常离开”：不开启保持宽限期，Agent 应立即回落到 idle。
    */
   private expireViewer(id: string, session: WebSocket, now: number): void {
     const attachment = this.getSessionAttachment(session);
@@ -2681,7 +2675,39 @@ export class LiveDataDO {
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
     await this.httpClientsReady;
     const attachment = this.getSessionAttachment(ws);
-    if (!attachment || attachment.role !== 'agent') return;
+    if (!attachment) return;
+    if (attachment.role !== 'agent') {
+      // Only visible browser clients send this control message. Agent reports,
+      // outgoing frames and DO wakes must never renew a viewer lease.
+      if (typeof message !== 'string' || message.length > 256) return;
+      let control: unknown;
+      try { control = JSON.parse(message); } catch { return; }
+      if (!isObjectPayload(control) || control.type !== 'viewer_renew') return;
+      if (attachment.viewerDisconnected || this.sessions.get(attachment.clientId) !== ws ||
+        ws.readyState !== WebSocket.READY_STATE_OPEN) return;
+      if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= Date.now()) {
+        this.expireViewer(attachment.clientId, ws, Date.now());
+        await this.scheduleExpiryAlarm(Date.now());
+        await this.broadcastAgentPolicy(Date.now(), false);
+        return;
+      }
+      if ((attachment.includeHidden || attachment.admin) && !await this.validatePrivateViewer(ws, attachment)) return;
+      // Re-read after asynchronous authorization so a closed connection cannot revive.
+      const current = this.getSessionAttachment(ws);
+      if (!current || current.viewerDisconnected || this.sessions.get(current.clientId) !== ws ||
+        ws.readyState !== WebSocket.READY_STATE_OPEN) return;
+      if (current.viewerExpiresAt && current.viewerExpiresAt <= Date.now()) {
+        this.expireViewer(current.clientId, ws, Date.now());
+        await this.scheduleExpiryAlarm(Date.now());
+        await this.broadcastAgentPolicy(Date.now(), false);
+        return;
+      }
+      const expiresAt = Date.now() + VIEWER_LEASE_TIMEOUT_MS;
+      ws.serializeAttachment({ ...current, viewerLeaseVersion: 1, viewerExpiresAt: expiresAt });
+      this.viewerExpiresAt.set(current.clientId, expiresAt);
+      await this.scheduleExpiryAlarm(Date.now());
+      return;
+    }
     const messageBytes = typeof message === 'string'
       ? new TextEncoder().encode(message).byteLength
       : message.byteLength;

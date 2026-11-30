@@ -786,14 +786,19 @@ export function shouldSendExpiryNotification(args: {
   expiredAt: string | null | undefined;
   advanceDays: number;
   lastNotified: string | null | undefined;
-}): { daysLeft: number; expiredAt: string } | null {
+}): { daysLeft: number; expiredAt: string; stageDays: number } | null {
   if (!args.expiredAt) return null;
   const expiryMs = new Date(args.expiredAt).getTime();
   const nowMs = args.now.getTime();
-  if (Number.isNaN(expiryMs) || expiryMs < nowMs) return null;
+  if (!Number.isFinite(expiryMs) || !Number.isFinite(nowMs)) return null;
 
-  const advanceMs = Math.max(1, Number(args.advanceDays || 7)) * 24 * 60 * 60 * 1000;
-  const windowStartMs = expiryMs - advanceMs;
+  const advanceDays = Number.isFinite(args.advanceDays) ? Math.max(1, Math.floor(args.advanceDays || 7)) : 7;
+  const advanceMs = advanceDays * 24 * 60 * 60 * 1000;
+  const dayMs = 24 * 60 * 60 * 1000;
+  const stageDays = [...new Set([0, 1, 3, 7, advanceDays])].sort((a, b) => a - b)
+    .find(days => days * dayMs <= advanceMs && nowMs >= expiryMs - days * dayMs);
+  if (stageDays === undefined) return null;
+  const windowStartMs = expiryMs - stageDays * dayMs;
   if (nowMs < windowStartMs) return null;
 
   const lastNotifiedMs = args.lastNotified ? new Date(args.lastNotified).getTime() : 0;
@@ -802,6 +807,7 @@ export function shouldSendExpiryNotification(args: {
   return {
     daysLeft: Math.max(0, Math.ceil((expiryMs - nowMs) / (24 * 60 * 60 * 1000))),
     expiredAt: new Date(expiryMs).toISOString(),
+    stageDays,
   };
 }
 
@@ -832,7 +838,7 @@ async function runExpiryCheck(context: ScheduledRunContext, now: Date): Promise<
       eventTime: now,
     });
     const sent = await sendNotification(context, message, {
-      key: `expiry:${item.client}`, eventId: candidate.expiredAt,
+      key: `expiry:${item.client}`, eventId: `${candidate.expiredAt}:${candidate.stageDays}`,
     }, now, token => db.markExpiryNotificationSent(context.database, item.client, now.toISOString(), token));
     if (!sent) continue;
     await db.insertAuditLog(context.database, 'system', 'expiry_notify', `${sent ? '已发送' : '已记录'}到期提醒: ${client.name || client.uuid} - ${candidate.daysLeft} 天`);

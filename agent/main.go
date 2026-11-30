@@ -176,7 +176,7 @@ type BasicInfo struct {
 	Name           string `json:"name,omitempty"`
 	MemTotal       int64  `json:"mem_total"`
 	SwapTotal      int64  `json:"swap_total"`
-	DiskTotal      int64  `json:"disk_total"`
+	DiskTotal      int64  `json:"disk_total,omitempty"`
 	Uptime         int64  `json:"uptime"`
 }
 
@@ -1159,6 +1159,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 				if policy.ReportNow {
 					nextSampleAt = time.Now()
 					pending = append(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval)...)
+					pending = pingState.boundPendingReports(pending)
 					collected = true
 					_ = deliverHTTPReportsContext(ctx, pingState, pending)
 					pending = nil
@@ -1188,6 +1189,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 
 		if !collected {
 			pending = append(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval)...)
+			pending = pingState.boundPendingReports(pending)
 		}
 		if len(pending) > 0 && (currentUploadInterval <= currentSampleInterval || !time.Now().Before(nextUploadAt)) {
 			_ = deliverHTTPReportsContext(ctx, pingState, pending)
@@ -1337,8 +1339,11 @@ func runWebSocketSession(
 		for len(acks) > 0 {
 			<-acks
 		}
-		count := min(len(pending), maxReportsPerEnvelope)
-		inFlight = attachTrafficImport(pingState.currentReportResults(pending[:count]))
+		batch, count, err := reportBatch(pingState, pending)
+		if err != nil {
+			return err
+		}
+		inFlight = batch
 		pending = pending[count:]
 		uploadReady = len(pending) > 0
 		if err := sendWebSocketReports(conn, inFlight); err != nil {
@@ -1363,6 +1368,7 @@ func runWebSocketSession(
 		select {
 		case <-sampleTimer.C:
 			pending = append(pending, prepareReportsWithPing(preparer, pingState, currentInterval)...)
+			pending = pingState.boundPendingReports(pending)
 			if currentUploadInterval <= currentInterval {
 				uploadReady = true
 				if err := flush(); err != nil {
@@ -1433,6 +1439,7 @@ func runWebSocketSession(
 			reportInterval = int(currentInterval / time.Second)
 			if policy.ReportNow {
 				pending = append(pending, prepareReportsWithPing(preparer, pingState, currentInterval)...)
+				pending = pingState.boundPendingReports(pending)
 				uploadReady = true
 				if err := flush(); err != nil {
 					return err
@@ -2037,7 +2044,7 @@ func isKomariPhysicalDisk(partition disk.PartitionStat) bool {
 		"/tmp", "/var/tmp", "/dev", "/run", "/var/lib/containers", "/var/lib/docker",
 		"/proc", "/sys", "/sys/fs/cgroup", "/etc/resolv.conf", "/etc/host", "/nix/store",
 	} {
-		if mountpoint == prefix || strings.HasPrefix(mountpoint, prefix) {
+		if mountpoint == prefix || strings.HasPrefix(mountpoint, prefix+"/") {
 			return false
 		}
 	}

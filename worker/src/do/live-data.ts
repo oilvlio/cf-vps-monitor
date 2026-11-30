@@ -105,7 +105,27 @@ const VIEWER_MAX_TTL_MS = 60 * 60 * 1000;
 const VIEWER_DEFAULT_TTL_MS = 120 * 1000;
 // Visible clients renew every 30s; this is inactivity, not maximum connection age.
 const VIEWER_LEASE_TIMEOUT_MS = 90_000;
+export function normalizeViewerIp(value?: string): string | undefined {
+  if (!value) return undefined;
+  if (value.endsWith('::/64')) return value;
+  if (!value.includes(':')) return value.trim();
+  try {
+    const canonical = new URL(`http://[${value.replace(/^\[|\]$/g, '')}]/`).hostname.slice(1, -1);
+    const [left, right = ''] = canonical.split('::');
+    const head = left ? left.split(':') : [];
+    const tail = right ? right.split(':') : [];
+    const parts = canonical.includes('::') ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
+    // IPv4-mapped addresses must share their IPv4 quota.
+    if (parts.slice(0, 5).every(part => parseInt(part, 16) === 0) && parseInt(parts[5], 16) === 65535) {
+      const bytes = parts.slice(6).flatMap(part => [parseInt(part, 16) >> 8, parseInt(part, 16) & 255]);
+      return bytes.join('.');
+    }
+    return `${parts.slice(0, 4).map(part => parseInt(part, 16).toString(16)).join(':')}::/64`;
+  } catch { return 'unknown'; }
+}
+
 const VIEWER_MAX_TOTAL_SESSIONS = 128;
+const VIEWER_ADMIN_RESERVED_SESSIONS = 8;
 const VIEWER_MAX_SESSIONS_PER_IP = 8;
 const PING_RESULT_STORAGE_PREFIX = 'ping-result:';
 // Ping 快照不做「值没变就不落库」的压缩：保留期内按落库间隔全量保存，
@@ -436,6 +456,7 @@ export class LiveDataDO {
   private lastKnownClients = new Map<string, ClientState>();
   private clientReportWrites = new Map<string, Promise<unknown>>();
   private clientRemovalVersions = new Map<string, number>();
+  private clientReportBackgroundCounts = new Map<string, number>();
   private httpClientsReady: Promise<void>;
   private recordPersistenceEnabled: boolean = true;
   private recordPersistIntervalMs: number = RECORD_PERSIST_INTERVAL_MS;
@@ -1126,9 +1147,21 @@ export class LiveDataDO {
     } finally {
       if (this.clientReportWrites.get(clientId) === pending) {
         this.clientReportWrites.delete(clientId);
-        this.clientRemovalVersions.delete(clientId);
+        if (!this.clientReportBackgroundCounts.has(clientId)) this.clientRemovalVersions.delete(clientId);
       }
     }
+  }
+
+  private runReportBackground(clientId: string, work: () => Promise<void>): void {
+    this.clientReportBackgroundCounts.set(clientId, (this.clientReportBackgroundCounts.get(clientId) || 0) + 1);
+    this.runBackground('do_record_persistence', Promise.resolve().then(work).finally(() => {
+      const count = (this.clientReportBackgroundCounts.get(clientId) || 1) - 1;
+      if (count > 0) this.clientReportBackgroundCounts.set(clientId, count);
+      else {
+        this.clientReportBackgroundCounts.delete(clientId);
+        if (!this.clientReportWrites.has(clientId)) this.clientRemovalVersions.delete(clientId);
+      }
+    }));
   }
 
   private async updateClientReport(
@@ -1140,6 +1173,7 @@ export class LiveDataDO {
     ws?: WebSocket,
     network?: ReportNetworkMetadata,
     trustedTrafficPeriodStart?: string,
+    syncNetworkMetadata = true,
   ): Promise<MonitorReportPayload> {
     this.assertReportCurrent(lifecycle);
     const { clientId, receivedAt: now } = lifecycle;
@@ -1188,7 +1222,7 @@ export class LiveDataDO {
     } else {
       this.broadcastOfflineClient(next, Date.now());
     }
-    this.runBackground('do_live_network_metadata', this.syncNetworkMetadataFromReport(clientId, next.name, next.hidden, report, now, normalizeMonitorReport(data)));
+    if (syncNetworkMetadata) this.runBackground('do_live_network_metadata', this.syncNetworkMetadataFromReport(clientId, next.name, next.hidden, report, now, normalizeMonitorReport(data)));
     return report;
   }
 
@@ -1799,27 +1833,35 @@ export class LiveDataDO {
       if (ws.readyState !== WebSocket.READY_STATE_OPEN) continue;
       if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= now) continue;
       total += 1;
-      if (viewerIp && attachment.viewerIp === viewerIp) {
+      if (viewerIp && normalizeViewerIp(attachment.viewerIp) === viewerIp) {
         sameIp += 1;
       }
     }
     return { total, sameIp };
   }
 
-  private enforceViewerConnectionLimit(viewerIp?: string): Response | null {
-    const counts = this.countViewers(viewerIp);
-    if (counts.total >= VIEWER_MAX_TOTAL_SESSIONS) {
-      return new Response(JSON.stringify({ error: 'Too many live viewers' }), {
-        status: 429,
-        headers: {
-          'Content-Type': 'application/json',
-          'Retry-After': '60',
-          'Cache-Control': 'no-store',
-        },
+  private enforceViewerConnectionLimit(viewerIp?: string, admin = false): Response | null {
+    this.removeExpiredViewers(Date.now());
+    let counts = this.countViewers(viewerIp);
+    if (viewerIp && counts.sameIp >= VIEWER_MAX_SESSIONS_PER_IP) {
+      return Response.json({ error: 'Too many live viewers from this IP' }, {
+        status: 429, headers: { 'Retry-After': '60', 'Cache-Control': 'no-store' },
       });
     }
-    if (viewerIp && counts.sameIp >= VIEWER_MAX_SESSIONS_PER_IP) {
-      return new Response(JSON.stringify({ error: 'Too many live viewers from this IP' }), {
+    const maximum = admin ? VIEWER_MAX_TOTAL_SESSIONS : VIEWER_MAX_TOTAL_SESSIONS - VIEWER_ADMIN_RESERVED_SESSIONS;
+    if (counts.total >= maximum) {
+      const now = Date.now();
+      const idle = [...this.sessions.entries()].filter(([, ws]) => {
+        const attachment = this.getSessionAttachment(ws);
+        return attachment && (attachment.role === 'viewer' || attachment.role === 'monitor') &&
+          !attachment.admin && !attachment.includeHidden && attachment.viewerExpiresAt &&
+          attachment.viewerExpiresAt <= now + VIEWER_LEASE_TIMEOUT_MS / 2;
+      }).sort((a, b) => (this.getSessionAttachment(a[1])?.viewerExpiresAt || 0) - (this.getSessionAttachment(b[1])?.viewerExpiresAt || 0));
+      if (idle[0]) this.expireViewer(idle[0][0], idle[0][1], now);
+      counts = this.countViewers(viewerIp);
+    }
+    if (counts.total >= maximum) {
+      return new Response(JSON.stringify({ error: 'Too many live viewers' }), {
         status: 429,
         headers: {
           'Content-Type': 'application/json',
@@ -2059,7 +2101,7 @@ export class LiveDataDO {
     }
 
     const keepMetadata = meta.keepMetadata === true;
-    if (this.clientReportWrites.has(meta.uuid)) {
+    if (this.clientReportWrites.has(meta.uuid) || this.clientReportBackgroundCounts.has(meta.uuid)) {
       this.clientRemovalVersions.set(meta.uuid, (this.clientRemovalVersions.get(meta.uuid) || 0) + 1);
     }
     const existing = this.clients.get(meta.uuid) || this.lastKnownClients.get(meta.uuid);
@@ -2290,12 +2332,11 @@ export class LiveDataDO {
         pingRounds.push({ report: rawReport, reportTime });
       }
 
-      await this.persistPingResultsFromReports(clientId, pingRounds, now, lifecycle);
       this.assertReportCurrent(lifecycle);
       if (finalReport) {
         const report = await this.updateClientReport(
           lifecycle, clientName, hidden, finalReport.report, now + ttlMs, undefined, network,
-          traffic.periodStart ?? undefined,
+          traffic.periodStart ?? undefined, payload.metadata_external !== true,
         );
         reportsToPersist.push({ report, reportTime: finalReport.reportTime });
       }
@@ -2303,10 +2344,10 @@ export class LiveDataDO {
       await this.scheduleExpiryAlarm(now);
       this.assertReportCurrent(lifecycle);
       const basicInfoReport = this.latestBasicInfoReport(reports);
-      if (basicInfoReport) {
-        await this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle);
-        this.assertReportCurrent(lifecycle);
+      if (basicInfoReport && payload.metadata_external !== true) {
+        this.runReportBackground(clientId, () => this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle));
       }
+      this.runReportBackground(clientId, () => this.persistPingResultsFromReports(clientId, pingRounds, now, lifecycle));
       this.runBackground('do_record_persistence', this.persistReportsSequential(clientId, reportsToPersist));
 
       return Response.json({
@@ -2526,14 +2567,16 @@ export class LiveDataDO {
       const role: SessionRole = roleParam === 'agent'
         ? 'agent'
         : roleParam === 'monitor' ? 'monitor' : 'viewer';
-      const viewerIp = url.searchParams.get('viewer_ip') || undefined;
+      const viewerIp = normalizeViewerIp(url.searchParams.get('viewer_ip') || undefined);
+      const privateViewer = role === 'monitor' ? url.searchParams.get('admin') === '1'
+        : role === 'viewer' && ['1', 'true'].includes(url.searchParams.get('include_hidden') || '');
       const sourceIp = url.searchParams.get('source_ip') || undefined;
       const region = url.searchParams.get('region') || undefined;
       const now = Date.now();
       const activeViewersBefore = this.activeViewerCount();
 
       if (role === 'viewer' || role === 'monitor') {
-        const limitResponse = this.enforceViewerConnectionLimit(viewerIp);
+        const limitResponse = this.enforceViewerConnectionLimit(viewerIp, privateViewer);
         if (limitResponse) return limitResponse;
         await this.getAgentPolicySettings(now);
         if (role === 'monitor') {
@@ -2546,7 +2589,7 @@ export class LiveDataDO {
         }
         // A settings read can yield to another upgrade; recheck immediately
         // before registering, with no await between admission and registration.
-        const afterSettings = this.enforceViewerConnectionLimit(viewerIp);
+        const afterSettings = this.enforceViewerConnectionLimit(viewerIp, privateViewer);
         if (afterSettings) return afterSettings;
       }
 
@@ -2649,7 +2692,6 @@ export class LiveDataDO {
         pingRounds.push({ report: rawReport, reportTime });
       }
 
-      await this.persistPingResultsFromReports(clientId, pingRounds, now, lifecycle);
       this.assertReportCurrent(lifecycle);
       if (finalReport) {
         const report = await this.updateClientReport(
@@ -2660,9 +2702,7 @@ export class LiveDataDO {
       }
 
       const basicInfoReport = this.latestBasicInfoReport(reports);
-      if (basicInfoReport) {
-        await this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle);
-      }
+      if (basicInfoReport) await this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle);
       this.assertReportCurrent(lifecycle);
       if (this.sessions.get(clientId) === ws && ws.readyState === WebSocket.READY_STATE_OPEN) {
         try {
@@ -2676,6 +2716,7 @@ export class LiveDataDO {
         }
       }
       this.runBackground('do_agent_policy', this.sendCurrentPolicyToAgent(ws, now, false, false, clientId));
+      this.runReportBackground(clientId, () => this.persistPingResultsFromReports(clientId, pingRounds, now, lifecycle));
       this.runBackground('do_record_persistence', this.persistReportsSequential(clientId, reportsToPersist));
     });
   }

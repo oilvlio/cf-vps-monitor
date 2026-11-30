@@ -691,7 +691,7 @@ test('Monitor and native viewer connections share the per-IP quota and rejected 
 test('Monitor and native viewers share the global quota without charging Agent sockets', async () => {
   const f = fixture();
   await ready(f.object);
-  for (let i = 0; i < 127; i++) {
+  for (let i = 0; i < 119; i++) {
     const socket = createSocket({ role: i % 2 ? 'monitor' : 'viewer', clientId: `global-${i}`, viewerIp: `ip-${i}`, viewerExpiresAt: f.now + 120000 });
     f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
   }
@@ -700,6 +700,32 @@ test('Monitor and native viewers share the global quota without charging Agent s
   assert.equal((await upgrade(f.object, 'monitor', 'last-slot', 'new-ip')).status, 101);
   assert.equal((await upgrade(f.object, 'viewer', 'over-capacity', 'another-ip')).status, 429);
   assert.equal((await upgrade(f.object, 'monitor', 'over-capacity-2', 'third-ip')).status, 429);
+  assert.equal(f.object.enforceViewerConnectionLimit('admin-ip', true), null, 'administrators retain eight reserved slots');
+  await f.storage.drain();
+});
+
+test('IPv6 addresses share a /64 quota, including compressed notation and IPv4 mapping', async () => {
+  const f = fixture();
+  await ready(f.object);
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await upgrade(f.object, 'viewer', `ipv6-${i}`, `2001:4860:1:2::${i + 1}`)).status, 101);
+  }
+  assert.equal((await upgrade(f.object, 'monitor', 'ipv6-denied', '2001:4860:0001:0002:abcd::1')).status, 429);
+  assert.equal((await upgrade(f.object, 'monitor', 'ipv6-other', '2001:4860:1:3::1')).status, 101);
+  await f.storage.drain();
+});
+
+test('a full public quota reclaims a viewer that stopped renewing', async () => {
+  const f = fixture();
+  await ready(f.object);
+  let idle;
+  for (let i = 0; i < 120; i++) {
+    const socket = createSocket({ role: 'viewer', clientId: `idle-${i}`, viewerIp: `ip-${i}`, viewerExpiresAt: f.now + (i ? 120000 : 1000) });
+    f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+    if (!i) idle = socket;
+  }
+  assert.equal((await upgrade(f.object, 'viewer', 'replacement-idle', 'new-ip')).status, 101);
+  assert.ok(idle.ws.deserializeAttachment().viewerDisconnected);
   await f.storage.drain();
 });
 

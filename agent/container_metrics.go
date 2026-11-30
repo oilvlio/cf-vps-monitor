@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
@@ -28,7 +29,7 @@ var nodeMetrics = nodeMetricSource{
 	platform:   runtime.GOOS,
 	root:       "/",
 	partitions: disk.Partitions,
-	diskUsage:  disk.Usage,
+	diskUsage:  boundedDiskUsage,
 	hostUptime: func() (uint64, error) {
 		info, err := host.Info()
 		if err != nil {
@@ -36,6 +37,37 @@ var nodeMetrics = nodeMetricSource{
 		}
 		return info.Uptime, nil
 	},
+}
+
+// A stuck statfs cannot be cancelled by context on every platform. Keep one
+// worker occupied until it actually returns, bounding both latency and workers.
+var diskUsageSlot = make(chan struct{}, 1)
+var readDiskUsage = disk.UsageWithContext
+
+func boundedDiskUsage(name string) (*disk.UsageStat, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	select {
+	case diskUsageSlot <- struct{}{}:
+	default:
+		return nil, context.DeadlineExceeded
+	}
+	type result struct {
+		usage *disk.UsageStat
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-diskUsageSlot }()
+		usage, err := readDiskUsage(ctx, name)
+		done <- result{usage, err}
+	}()
+	select {
+	case value := <-done:
+		return value.usage, value.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (s nodeMetricSource) containerized() bool {
@@ -132,8 +164,7 @@ func (s nodeMetricSource) mounts() ([]nodeMetricMount, bool) {
 func (s nodeMetricSource) diskUsageTotals(include, exclude string) (*int64, *int64) {
 	partitions, err := s.partitions(true)
 	if err != nil {
-		used, total := int64(0), int64(0)
-		return &used, &total
+		return nil, nil
 	}
 	selected := selectDiskPartitions(partitions, include, exclude)
 
@@ -161,6 +192,9 @@ func (s nodeMetricSource) diskUsageTotals(include, exclude string) (*int64, *int
 	}
 	for _, usage := range deviceMap {
 		samples = append(samples, usage)
+	}
+	if len(samples) == 0 && len(selected) > 0 {
+		return nil, nil
 	}
 
 	var usedDisk, totalDisk int64

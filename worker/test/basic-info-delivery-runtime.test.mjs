@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRuntimeFixture } from '../test-support/runtime-fixture.mjs';
+import { createRuntimeFixture, eventually } from '../test-support/runtime-fixture.mjs';
 
 function receipt(ws, envelope) {
   return new Promise((resolve, reject) => {
@@ -15,7 +15,7 @@ function receipt(ws, envelope) {
   });
 }
 
-test('R-A05 basic-information delivery is acknowledged only after the real SQL update', { timeout: 90000 }, async t => {
+test('basic-information HTTP sync is asynchronous while WebSocket delivery retains SQL retry semantics', { timeout: 90000 }, async t => {
   let failUpdate = true;
   const f = await createRuntimeFixture({ rpcHook: ({ name, phase }) => {
     if (name === 'cfm_update_client' && phase === 'before' && failUpdate) {
@@ -34,17 +34,17 @@ test('R-A05 basic-information delivery is acknowledged only after the real SQL u
     await f.database.query("update clients set os='before' where uuid='basic-info-node'");
   });
 
-  await t.test('HTTP report retains delivery on SQL failure and saves an identical retry', async () => {
+  await t.test('HTTP report remains live during SQL failure and saves metadata on a later report', async () => {
     const path = '/api/clients/report';
     const basic = { os: 'confirmed-report' };
     const body = { cpu: 21, basic_info: basic };
     const rejected = await post(path, body);
-    assert.ok(rejected.status >= 500, 'An unsaved basic-info update must not look accepted');
+    assert.equal(rejected.status, 200, 'Metadata SQL is outside the HTTP receipt path');
     assert.equal(await storedOs(), 'before');
     failUpdate = false;
     const accepted = await post(path, body);
     assert.equal(accepted.status, 200, await accepted.clone().text());
-    assert.equal(await storedOs(), basic.os, 'HTTP success must correspond to the persisted basic info');
+    await eventually(async () => await storedOs() === basic.os);
   });
 
   for (const type of ['report', 'reports']) {

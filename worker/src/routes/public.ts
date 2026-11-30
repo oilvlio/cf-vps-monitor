@@ -111,6 +111,7 @@ type AdminClientsSnapshotOverlay = {
 };
 
 let publicSettingsCache: { value: PublicSettings; expiresAt: number } | null = null;
+let siteLogoCache: { response: Response; expiresAt: number } | null = null;
 let publicClientsSnapshotCache: PublicClientsSnapshot | null = null;
 // 后台视角（include_hidden=1）的短缓存：同一 isolate 内连续的后台请求不再每次重拉
 // Supabase 客户端列表 + LIVE_DATA 覆盖层。后台改动数据时通过 invalidatePublicMetadataCache 清掉。
@@ -214,11 +215,12 @@ function cacheIsFresh(entry: { expiresAt: number } | null | undefined, now = Dat
   return Boolean(entry && entry.expiresAt > now);
 }
 
-function isFreshPublicMetadataRequest(c: PublicContext): boolean {
-  return Boolean(c.req.query('_fresh'));
+async function isFreshPublicMetadataRequest(c: PublicContext): Promise<boolean> {
+  return Boolean(c.req.query('_fresh')) && await hasAdminSession(c);
 }
 
 export function invalidatePublicMetadataCache(): void {
+  siteLogoCache = null;
   publicSettingsCache = null;
   publicClientsSnapshotCache = null;
   publicAdminClientsSnapshotCache = null;
@@ -231,16 +233,29 @@ export function invalidatePublicMetadataCache(): void {
 
 function publicHistoryCacheKey(c: PublicContext, bucket: string, cacheVariant = ''): string {
   const url = new URL(c.req.url);
-  url.searchParams.delete('_fresh');
+  canonicalizePublicHistoryQuery(url);
   url.searchParams.sort();
   return `${bucket}:${cacheVariant}:${url.pathname}?${url.searchParams.toString()}`;
 }
 
 function publicCacheRequest(c: PublicContext, cacheVariant = ''): Request {
   const url = new URL(c.req.url);
+  canonicalizePublicHistoryQuery(url);
   url.searchParams.sort();
   if (cacheVariant) url.searchParams.set('__history_retention', cacheVariant);
   return new Request(url.toString(), { method: 'GET' });
+}
+
+function canonicalizePublicHistoryQuery(url: URL): void {
+  const common = ['uuid', 'start', 'end', 'limit', 'page', 'paged', 'cursor'];
+  const extras = url.pathname.endsWith('/ping/window') ? ['hours', 'points', 'max_tasks']
+    : url.pathname.endsWith('/ping/batch') ? ['task_ids', 'task_specs', 'base_interval']
+    : url.pathname.endsWith('/ping') ? ['task_id'] : [];
+  const allowed = new Set(url.pathname.endsWith('/ping/window') ? ['uuid', ...extras] : [...common, ...extras]);
+  for (const name of [...url.searchParams.keys()]) {
+    if (!allowed.has(name)) url.searchParams.delete(name);
+  }
+  if (url.searchParams.has('hours')) url.searchParams.set('hours', String(monitorHours(url.searchParams.get('hours'))));
 }
 
 function publicMetadataAllowedQueryParams(_pathname: string): string[] {
@@ -280,6 +295,7 @@ function publicMetadataPathCacheRequest(c: Context<{ Bindings: Bindings; Variabl
 export function purgePublicMetadataEdgeCache(c: Context<{ Bindings: Bindings; Variables: Variables }>): Promise<unknown[]> {
   if (typeof caches === 'undefined') return Promise.resolve([]);
   const paths = [
+    '/api/site-logo',
     '/api/public/bootstrap',
     '/api/clients',
     '/api/nodes',
@@ -1486,12 +1502,23 @@ publicRoutes.get('/me', async (c) => {
 
 // 获取所有客户端列表（公开）
 publicRoutes.get('/site-logo', async (c) => {
+  const limited = await guardPublicMetadata(c, 'site-logo');
+  if (limited) return limited;
+  if (siteLogoCache && siteLogoCache.expiresAt > Date.now()) return siteLogoCache.response.clone();
+  const cacheRequest = publicMetadataEdgeCacheRequest(c);
+  const cached = await getPublicEdgeCache(c, 300, cacheRequest);
+  if (cached) return cached;
   const settings = await db.getSettingsByKeys(getDatabase(c.env), ['site_logo_data', 'site_logo_type']);
   const contentBase64 = settings.site_logo_data || '';
   const contentType = settings.site_logo_type || '';
-  if (!contentBase64 || !SITE_LOGO_TYPES.has(contentType)) return c.body(null, 404);
+  if (!contentBase64 || !SITE_LOGO_TYPES.has(contentType)) {
+    const response = new Response(null, { status: 404, headers: { 'Cache-Control': 'public, max-age=300, s-maxage=300' } });
+    siteLogoCache = { response: response.clone(), expiresAt: Date.now() + 300_000 };
+    putPublicEdgeCache(c, response, cacheRequest);
+    return response;
+  }
 
-  return new Response(base64ToBytes(contentBase64), {
+  const response = new Response(base64ToBytes(contentBase64), {
     headers: {
       'Content-Type': contentType,
       'Cache-Control': 'public, max-age=300, s-maxage=300, stale-while-revalidate=600',
@@ -1499,10 +1526,13 @@ publicRoutes.get('/site-logo', async (c) => {
       'Content-Security-Policy': "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
     },
   });
+  siteLogoCache = { response: response.clone(), expiresAt: Date.now() + 300_000 };
+  putPublicEdgeCache(c, response, cacheRequest);
+  return response;
 });
 
 publicRoutes.get('/clients', async (c) => {
-  const fresh = isFreshPublicMetadataRequest(c);
+  const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
   const limited = includeHidden ? null : await guardPublicMetadata(c, 'clients');
   if (limited) return limited;
@@ -1514,7 +1544,7 @@ publicRoutes.get('/clients', async (c) => {
 
 // 获取公开设置
 publicRoutes.get('/public', async (c) => {
-  const fresh = isFreshPublicMetadataRequest(c);
+  const fresh = await isFreshPublicMetadataRequest(c);
   const limited = await guardPublicMetadata(c, 'settings');
   if (limited) return limited;
   const cached = !fresh ? await getCachedPublicMetadataResponse(c) : null;
@@ -1524,7 +1554,7 @@ publicRoutes.get('/public', async (c) => {
 
 // 公开首屏 bootstrap：合并设置、节点元数据和最近实时快照，减少冷启动串行请求。
 publicRoutes.get('/public/bootstrap', async (c) => {
-  const fresh = isFreshPublicMetadataRequest(c);
+  const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
   const limited = includeHidden ? null : await guardPublicMetadata(c, 'bootstrap');
   if (limited) return limited;
@@ -1750,7 +1780,7 @@ publicRoutes.get('/records/ping/window', async (c) => {
 
 // 获取 Ping 任务列表（公开）
 publicRoutes.get('/task/ping', async (c) => {
-  const fresh = isFreshPublicMetadataRequest(c);
+  const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
   const limited = includeHidden ? null : await guardPublicMetadata(c, 'ping-tasks');
   if (limited) return limited;
@@ -1766,7 +1796,7 @@ publicRoutes.get('/task/ping', async (c) => {
 // 首页节点卡片的延迟色块：只返回每个节点「首页探测点」那一个任务最新的 N 次原始采样（不聚合），
 // 一次请求覆盖所有节点，避免首页给每张卡片各发一轮 ping 查询。
 publicRoutes.get('/ping/home', async (c) => {
-  const fresh = isFreshPublicMetadataRequest(c);
+  const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
   const limited = includeHidden ? null : await guardPublicMetadata(c, 'ping-home');
   if (limited) return limited;

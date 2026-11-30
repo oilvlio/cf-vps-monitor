@@ -576,6 +576,7 @@ async function updateLiveReport(
       uuid,
       name,
       hidden,
+      metadata_external: true,
       source_ip: requestClientIp(c),
       region: requestRegion(c),
       ...reportBody,
@@ -1131,20 +1132,19 @@ clientRoutes.post('/report', clientAuth, async (c) => {
     const authClient = c.get('clientRecord') as db.Client | undefined;
     const database = getDatabase(c.env);
 
-    await syncClientIpsFromReport(database, c, uuid, liveName, report, authClient || null);
-    await syncBasicInfoFromReportBatch(database, c, uuid, liveName, hidden, authClient || null, reports);
-
     const { persisted, trafficImported } = await updateLiveReport(c, uuid, liveName, hidden, reports.length > 1 ? reports : report, nowMs);
-    if (report.version && clientFieldChanged(authClient?.version, report.version)) {
-      await (async () => {
+    runClientBackground(c, (async () => {
+      await syncClientIpsFromReport(database, c, uuid, liveName, report, authClient || null);
+      await syncBasicInfoFromReportBatch(database, c, uuid, liveName, hidden, authClient || null, reports);
+      if (report.version && clientFieldChanged(authClient?.version, report.version)) {
         await db.updateClient(database, uuid, {
           version: report.version,
         });
         await syncLiveBasicInfoMetadata(c, { uuid, version: report.version });
         invalidatePublicMetadataCache();
         invalidateAgentClientAuthCache({ uuid, token: authClient?.token });
-      })();
-    }
+      }
+    })());
 
     // traffic_imported：旧版 Agent 的本地流量历史已入库，Agent 据此改名旧状态文件（没有旧历史的 Agent 不会收到该字段）。
     return c.json({ success: true, persisted, ...(trafficImported ? { traffic_imported: true } : {}) });

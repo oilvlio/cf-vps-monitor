@@ -1084,10 +1084,12 @@ clientRoutes.get('/report', async (c) => {
 clientRoutes.get('/policy', clientIdentityAuth, async (c) => {
   try {
     return c.json(await fallbackAgentPolicy(getDatabase(c.env), c.get('clientUuid')));
-  } catch {
+  } catch (error) {
+    console.warn('[agent] policy lookup failed:', c.get('clientUuid'), errorDetail(error));
     try {
       return c.json(await fallbackAgentPolicy(getDatabase(c.env), c.get('clientUuid')));
-    } catch {
+    } catch (error) {
+      console.warn('[agent] policy fallback failed:', c.get('clientUuid'), errorDetail(error));
       return c.json({
         type: 'policy',
         mode: 'idle',
@@ -1148,7 +1150,8 @@ clientRoutes.post('/report', clientAuth, async (c) => {
 
     // traffic_imported：旧版 Agent 的本地流量历史已入库，Agent 据此改名旧状态文件（没有旧历史的 Agent 不会收到该字段）。
     return c.json({ success: true, persisted, ...(trafficImported ? { traffic_imported: true } : {}) });
-  } catch (e) {
+  } catch (error) {
+    console.error('[agent] HTTP report failed:', c.get('clientUuid'), errorDetail(error));
     return c.json({ error: '上报失败' }, 500);
   }
 });

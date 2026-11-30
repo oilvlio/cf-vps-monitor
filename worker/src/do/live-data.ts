@@ -610,6 +610,7 @@ export class LiveDataDO {
 
   private runBackground(component: StoredHealthComponent, promise: Promise<unknown>): void {
     const task = promise.catch(async (error) => {
+      console.error('[live-data] background task failed:', component, errorDetail(error));
       const database = this.getQueryDatabase();
       if (!database) return;
       try {
@@ -620,7 +621,8 @@ export class LiveDataDO {
           `${component} background task failed: ${errorDetail(error)}`,
           { auditAction: `${component}_background_error` },
         );
-      } catch {
+      } catch (error) {
+        console.warn('[live-data] background error recording failed:', component, errorDetail(error));
         // Avoid surfacing a secondary failure from best-effort observability.
       }
     });
@@ -2356,7 +2358,10 @@ export class LiveDataDO {
         queued: true,
         ...(traffic.imported ? { traffic_imported: true } : {}),
       });
-    }).catch(() => Response.json({ error: 'Report was not accepted; retry this report' }, { status: 503 }));
+    }).catch((error) => {
+      console.error('[live-data] HTTP report failed:', clientId, errorDetail(error));
+      return Response.json({ error: 'Report was not accepted; retry this report' }, { status: 503 });
+    });
   }
 
   private reportTimestamp(report: JsonObject, fallback: number): number {
@@ -2445,6 +2450,7 @@ export class LiveDataDO {
           bestEffortRecordHealthEvent(database, 'do_basic_info_sync', 'error', errorDetail(error)));
       });
     } catch (error) {
+      console.error('[live-data] basic info sync failed:', clientId, errorDetail(error));
       // No successful signature was committed: the unacknowledged report retries.
       const database = this.getQueryDatabase();
       if (database) {
@@ -2711,8 +2717,8 @@ export class LiveDataDO {
             timestamp: now,
             ...(traffic.imported ? { traffic_imported: true } : {}),
           }));
-        } catch {
-          // 忽略 ack 发送错误
+        } catch (error) {
+          console.warn('[live-data] report ACK send failed:', clientId, errorDetail(error));
         }
       }
       this.runBackground('do_agent_policy', this.sendCurrentPolicyToAgent(ws, now, false, false, clientId));
@@ -2782,7 +2788,8 @@ export class LiveDataDO {
     }
     try {
       await this.handleMessage(attachment.clientId, attachment.clientName, attachment.hidden, data as Record<string, unknown>, ws);
-    } catch {
+    } catch (error) {
+      console.error('[live-data] WebSocket report failed:', attachment.clientId, errorDetail(error));
       if (ws.readyState === WebSocket.READY_STATE_OPEN) {
         try {
           ws.send(JSON.stringify({ type: 'error', code: 'REPORT_TEMPORARY_FAILURE', retryable: true, retry_after_ms: 1000,
@@ -2974,6 +2981,7 @@ export class LiveDataDO {
         : RECORD_HIGH_WATERMARK_DEFAULT_BYTES;
       this.recordPersistenceCheckedAt = now;
     } catch (error) {
+      console.error('[live-data] record settings lookup failed:', errorDetail(error));
       await bestEffortRecordHealthEvent(
         database,
         'do_record_persistence',
@@ -3113,6 +3121,7 @@ export class LiveDataDO {
       }
     } catch (error) {
       this.recordCapacityNextCheckAt = now + RECORD_CAPACITY_CACHE_NEAR_MS;
+      console.error('[live-data] record capacity check failed:', errorDetail(error));
       await bestEffortRecordHealthEvent(
         database,
         'do_record_persistence',
@@ -3223,6 +3232,7 @@ export class LiveDataDO {
       );
       return true;
     } catch (error) {
+      console.error('[live-data] record persistence failed:', clientId, errorDetail(error));
       await bestEffortRecordHealthEvent(
         database,
         'do_record_persistence',
@@ -3307,6 +3317,7 @@ export class LiveDataDO {
         nowMs,
       );
     } catch (error) {
+      console.error('[live-data] Ping persistence failed:', clientId, errorDetail(error));
       await bestEffortRecordHealthEvent(
         database,
         'ping_persistence',

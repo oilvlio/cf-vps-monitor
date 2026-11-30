@@ -1077,38 +1077,44 @@ adminRoutes.post('/clients/:uuid/home-ping', async (c) => {
 adminRoutes.post('/clients/:uuid/remove', async (c) => {
   const metrics: TimingMetric[] = [];
   const uuid = c.req.param('uuid');
-  const parsed = await timed(metrics, 'parse_body', () => readAdminJsonObject(c));
-  if (!parsed.ok) return parsed.response;
-  const database = getDatabase(c.env);
-  const result = await timed(metrics, 'db_delete', () => db.deleteClient(database, uuid));
-  if (result.removed === 0) {
+  try {
+    const parsed = await timed(metrics, 'parse_body', () => readAdminJsonObject(c));
+    if (!parsed.ok) return parsed.response;
+    const database = getDatabase(c.env);
+    const result = await timed(metrics, 'db_delete', () => db.deleteClient(database, uuid));
+    if (result.removed === 0) {
+      await timed(metrics, 'post_write_cache', async () => {
+        await Promise.all([
+          removeLiveClient(c, uuid).catch(() => undefined),
+          purgeAdminClientsEdgeCache(c),
+        ]);
+      });
+      setServerTiming(c, metrics);
+      return c.json({ error: '客户端不存在', removed: 0 }, 404);
+    }
+    invalidateAdminClientsCache();
+    const publicMetadataPurge = invalidateAdminPublicMetadata(c);
+    invalidateAgentClientAuthCache({ uuid });
+    invalidateAllowedClientIdsCache();
     await timed(metrics, 'post_write_cache', async () => {
       await Promise.all([
         removeLiveClient(c, uuid).catch(() => undefined),
+        publicMetadataPurge.catch(() => undefined),
         purgeAdminClientsEdgeCache(c),
       ]);
     });
+    runAdminBackground(c, (async () => {
+      const cleanup = await db.pruneClientReferences(database, uuid);
+      await refreshLivePingTasks(c);
+      await db.insertAuditLog(database, c.get('username')!, 'client_remove', `删除客户端: ${uuid}; removed=${result.removed}; deleted_records=${JSON.stringify(result.deleted_records)}; 清理引用: ${JSON.stringify(cleanup)}`);
+    })());
     setServerTiming(c, metrics);
-    return c.json({ error: '客户端不存在', removed: 0 }, 404);
+    return c.json({ success: true, removed: result.removed, deleted_records: result.deleted_records });
+  } catch (error) {
+    console.error('[admin] client remove failed:', uuid, errorDetail(error));
+    setServerTiming(c, metrics);
+    return c.json({ error: '删除客户端失败' }, 500);
   }
-  invalidateAdminClientsCache();
-  const publicMetadataPurge = invalidateAdminPublicMetadata(c);
-  invalidateAgentClientAuthCache({ uuid });
-  invalidateAllowedClientIdsCache();
-  await timed(metrics, 'post_write_cache', async () => {
-    await Promise.all([
-      removeLiveClient(c, uuid).catch(() => undefined),
-      publicMetadataPurge.catch(() => undefined),
-      purgeAdminClientsEdgeCache(c),
-    ]);
-  });
-  runAdminBackground(c, (async () => {
-    const cleanup = await db.pruneClientReferences(database, uuid);
-    await refreshLivePingTasks(c);
-    await db.insertAuditLog(database, c.get('username')!, 'client_remove', `删除客户端: ${uuid}; removed=${result.removed}; deleted_records=${JSON.stringify(result.deleted_records)}; 清理引用: ${JSON.stringify(cleanup)}`);
-  })());
-  setServerTiming(c, metrics);
-  return c.json({ success: true, removed: result.removed, deleted_records: result.deleted_records });
 });
 
 // 获取客户端 Token。管理列表不常驻下发，按需返回当前可用安装凭据。
@@ -1128,31 +1134,36 @@ adminRoutes.post('/clients/:uuid/token/install', async (c) => {
 
 adminRoutes.post('/clients/:uuid/token/rotate', async (c) => {
   const uuid = c.req.param('uuid');
-  const parsed = await readAdminJsonObject(c);
-  if (!parsed.ok) return parsed.response;
-  const database = getDatabase(c.env);
-  const client = await db.getClientTokenMeta(database, uuid);
-  if (!client) {
-    return c.json({ error: '客户端不存在' }, 404);
-  }
+  try {
+    const parsed = await readAdminJsonObject(c);
+    if (!parsed.ok) return parsed.response;
+    const database = getDatabase(c.env);
+    const client = await db.getClientTokenMeta(database, uuid);
+    if (!client) {
+      return c.json({ error: '客户端不存在' }, 404);
+    }
 
-  const token = await generateUniqueClientToken(database);
-  if (!token) {
-    return c.json({ error: '生成新 Token 失败，请重试' }, 500);
-  }
+    const token = await generateUniqueClientToken(database);
+    if (!token) {
+      return c.json({ error: '生成新 Token 失败，请重试' }, 500);
+    }
 
-  const updatedClient = await db.rotateClientToken(database, uuid, token);
-  invalidateAdminClientsCache();
-  void invalidateAdminPublicMetadata(c);
-  invalidateAgentClientAuthCache(client);
-  invalidateAgentClientAuthCache({ uuid, token });
-  await disconnectLiveClient(c, uuid);
-  await Promise.all([
-    updatedClient ? syncAgentAuthClient(c, updatedClient) : Promise.resolve(),
-    purgeAdminClientsEdgeCache(c),
-  ]);
-  await db.insertAuditLog(database, c.get('username')!, 'client_token_rotate', `重置客户端 Token: ${client.name || uuid}`);
-  return c.json({ success: true, token });
+    const updatedClient = await db.rotateClientToken(database, uuid, token);
+    invalidateAdminClientsCache();
+    void invalidateAdminPublicMetadata(c);
+    invalidateAgentClientAuthCache(client);
+    invalidateAgentClientAuthCache({ uuid, token });
+    await disconnectLiveClient(c, uuid);
+    await Promise.all([
+      updatedClient ? syncAgentAuthClient(c, updatedClient) : Promise.resolve(),
+      purgeAdminClientsEdgeCache(c),
+    ]);
+    await db.insertAuditLog(database, c.get('username')!, 'client_token_rotate', `重置客户端 Token: ${client.name || uuid}`);
+    return c.json({ success: true, token });
+  } catch (error) {
+    console.error('[admin] client token rotation failed:', uuid, errorDetail(error));
+    return c.json({ error: '重置客户端 Token 失败' }, 500);
+  }
 });
 
 adminRoutes.post('/clients/reorder', async (c) => {
@@ -1466,8 +1477,10 @@ adminRoutes.post('/ping/reorder', async (c) => {
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_reorder', `调整 Ping 任务排序: ${ids.join(',')}`));
     setServerTiming(c, metrics);
     return c.json({ success: true, updated });
-  } catch {
-    return c.json({ error: '排序失败' }, 400);
+  } catch (error) {
+    console.error('[admin] ping reorder failed:', errorDetail(error));
+    setServerTiming(c, metrics);
+    return c.json({ error: '排序失败' }, 500);
   }
 });
 

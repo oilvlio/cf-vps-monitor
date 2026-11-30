@@ -75,6 +75,10 @@ export type Variables = {
 };
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
+app.onError((error, c) => {
+  console.error('[app] unhandled request error:', c.req.method, new URL(c.req.url).pathname, errorDetail(error));
+  return c.json({ error: 'Internal Server Error' }, 500, { 'Cache-Control': 'no-store' });
+});
 const BUNDLED_VERSION = APP_VERSION;
 const CSRF_REJECTION_AUDIT_THROTTLE_MS = 60_000;
 const CSRF_REJECTION_AUDIT_THROTTLE_MAX_ENTRIES = 512;
@@ -320,7 +324,16 @@ for (const file of ['install.sh', 'install-windows.ps1']) {
 app.use('/api/themes/:short/config', async (c, next) => {
   if (!isMfaStepUpProtectedRequest(c.req.method, c.req.path)) return next();
   const token = getAdminSessionToken(c);
-  const payload = token ? await verifyAdminToken(token, c.env) : null;
+  let payload: AdminJwtPayload | null = null;
+  try {
+    payload = token ? await verifyAdminToken(token, c.env) : null;
+  } catch (error) {
+    if (error instanceof AuthConfigurationError) {
+      console.error('[auth] theme config authentication is not configured:', errorDetail(error));
+      return c.json({ error: 'Server authentication is not configured' }, 500);
+    }
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
   if (!payload) return c.json({ error: 'Unauthorized' }, 401);
   return withDatabase(c.env, async database => {
     if (!await validateAdminSession(database, payload, { fresh: true })) return c.json({ error: 'Unauthorized' }, 401);

@@ -110,12 +110,12 @@ function withSecurityHeaders(headers: HeadersInit = {}): Headers {
 function databaseStartupErrorResponse(request: Request, error: unknown): Response {
   const url = new URL(request.url);
   const detail = sanitizeSetupDiagnosticDetail(error);
+  console.error('[startup] database unavailable:', detail);
   const bootstrapRunning = /schema bootstrap is still running/i.test(detail);
   const status = bootstrapRunning ? 202 : error instanceof DatabaseConfigurationError ? 503 : 500;
   if (url.pathname.startsWith('/api/')) {
     return new Response(JSON.stringify({
       error: bootstrapRunning ? 'Database bootstrap is still running' : 'Database is not ready',
-      detail,
       setup: '/setup',
     }), {
       status,
@@ -129,7 +129,7 @@ function databaseStartupErrorResponse(request: Request, error: unknown): Respons
       }),
     });
   }
-  return new Response(`Database is not ready: ${detail}`, {
+  return new Response('Database is not ready. Please contact the administrator.', {
     status,
     headers: withSecurityHeaders({
       'Cache-Control': 'no-store',

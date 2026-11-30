@@ -13,7 +13,7 @@ import { normalizeMonitorReport, type MonitorReportPayload } from '../utils/moni
 import { buildIpChangeNotification } from '../utils/notification-templates';
 import { bestEffortRecordHealthEvent, errorDetail } from '../utils/observability';
 import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification } from '../utils/notification-dispatch';
-import { getCloudflareClientIp, isPublicIpAddress } from '../utils/request-ip';
+import { getCloudflareClientIp, isPublicIpAddress, normalizeRateLimitIp } from '../utils/request-ip';
 import { hashAgentToken, isAgentTokenShape } from '../utils/client';
 import { readClientReportResult, readRateLimitResult, type ClientReportResult } from '../utils/do-response';
 import { liveDataStub } from '../utils/live-data-object';
@@ -66,8 +66,10 @@ function runClientBackground(c: ClientContext, promise: Promise<unknown>): void 
   const task = promise.catch((error) => {
     console.warn('[agent] background task failed:', errorDetail(error));
   });
-  if (c.executionCtx?.waitUntil) c.executionCtx.waitUntil(task);
-  else void task;
+  try {
+    if (c.executionCtx?.waitUntil) { c.executionCtx.waitUntil(task); return; }
+  } catch { /* Local requests may not have an ExecutionContext. */ }
+  void task;
 }
 
 export function invalidateAgentClientAuthCache(client?: { uuid?: string; token?: string }): void {
@@ -416,7 +418,7 @@ function isDetailedRegion(region: string): boolean {
 
 async function syncAgentNetworkMetadata(
   c: ClientContext,
-  client: db.ClientIdentity,
+  client: Pick<db.ClientIdentity, 'uuid' | 'name' | 'hidden'>,
   patch: Partial<db.Client>,
 ): Promise<void> {
   const safePatch: Record<string, unknown> = { uuid: client.uuid, ...patch };
@@ -825,7 +827,7 @@ async function enforceAgentRateLimit(
 }
 
 async function agentPresentedTokenKey(c: ClientContext, token: string): Promise<string> {
-  const ip = requestClientIp(c) || 'unknown';
+  const ip = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
   const tokenPart = token
     ? (isAgentTokenShape(token) ? await agentTokenKey(token) : 'malformed')
     : 'missing';
@@ -833,7 +835,7 @@ async function agentPresentedTokenKey(c: ClientContext, token: string): Promise<
 }
 
 async function enforceAgentAuthAttemptLimit(c: ClientContext, token: string): Promise<Response | null> {
-  const ipKey = requestClientIp(c) || 'unknown';
+  const ipKey = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
   const presentedKey = await agentPresentedTokenKey(c, token);
   for (const [bucket, key] of [
     ['agent-auth-attempt-ip', ipKey],
@@ -1020,19 +1022,11 @@ async function clientIdentityAuth(c: ClientContext, next: Next) {
 
 // Agent 上报 WebSocket（与 POST /report 共用 `/api/clients/report`）。
 // 归属 Agent 路由模块：调整前端实时通道不会碰这里，反之亦然。
-clientRoutes.get('/report', async (c) => {
-  // Agent credentials belong in headers, never in URLs retained by proxies/logs.
-  const token = bearerToken(c).trim();
-
-  if (!token) {
-    return c.json({ error: 'Missing token' }, 401);
-  }
-
+clientRoutes.get('/report', clientIdentityAuth, async (c) => {
   const database = getDatabase(c.env);
-  const client = await getAgentClientIdentityByToken(database, token, c.env, getCloudflareClientIp(c, ''));
-  if (!client) {
-    return c.json({ error: 'Invalid token' }, 401);
-  }
+  const client = { uuid: c.get('clientUuid')!, name: c.get('clientName')!, hidden: Boolean(c.get('clientHidden')) };
+  const limited = await enforceAgentRateLimit(c, 'agent-ws', 30);
+  if (limited) return limited;
   const region = requestRegion(c);
   const sourceIp = getCloudflareClientIp(c, '');
   const sourceIpIsPublic = isPublicIpAddress(sourceIp);

@@ -33,7 +33,7 @@ import type { PublicSettings } from '../settings/schema';
 import { toPublicClient } from '../utils/public-client';
 import type { PublicClient } from '../utils/public-client';
 import { sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
-import { getCloudflareClientIp } from '../utils/request-ip';
+import { getCloudflareClientIp, normalizeRateLimitIp } from '../utils/request-ip';
 import { readRateLimitResult } from '../utils/do-response';
 import { readJsonWithLimit } from '../utils/request-body';
 import { liveDataStub } from '../utils/live-data-object';
@@ -938,9 +938,11 @@ function validateRecoveryUsername(username: string): string | null {
 }
 
 function loginRateLimitBuckets(ip: string, username: string): string[] {
+  ip = normalizeRateLimitIp(ip);
   const normalizedUsername = normalizeLoginUsername(username);
   return [
     `login:ip:${ip}`,
+    `login:user:${normalizedUsername}`,
     `login:ip-user:${ip}:${normalizedUsername}`,
   ];
 }
@@ -1048,7 +1050,9 @@ async function completeAdminLogin(
 }
 
 export function mfaRateLimitBuckets(ip: string, userId: string): string[] {
+  ip = normalizeRateLimitIp(ip);
   return [
+    `mfa:user:${userId}`,
     `mfa:ip:${ip}`,
     `mfa:ip-user:${ip}:${userId}`,
   ];

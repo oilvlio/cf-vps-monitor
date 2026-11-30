@@ -14,7 +14,7 @@ import { invalidateAdminSessionCache } from '../auth/admin-session';
 import { hashPassword, validateAdminPasswordStrength, verifyPassword } from '../auth/password';
 import { clearMfaStepUpCookie, setAdminSessionCookie, setMfaStepUpCookie } from '../auth/session';
 import { SETTING_SCHEMA, buildAdminSettings, sanitizeSettingsForStorage, validateHistoryRetentionInvariant } from '../settings/schema';
-import { getCloudflareClientIp } from '../utils/request-ip';
+import { getCloudflareClientIp, normalizeRateLimitIp } from '../utils/request-ip';
 import {
   MAX_PING_TIMEOUT_MS,
   MIN_PING_TIMEOUT_MS,
@@ -22,7 +22,7 @@ import {
 } from '../utils/ping-task';
 import { generateAgentToken, validateClientCreateInput, validateClientUpdateInput } from '../utils/client';
 import { validateExpiryNotificationInput, validateIpChangeNotificationInput, validateLoadNotificationInput, validateOfflineNotificationInput } from '../utils/notification';
-import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification, pickNotificationSettingOverrides } from '../utils/notification-dispatch';
+import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification, pickNotificationSettingOverrides, notificationTestSettings } from '../utils/notification-dispatch';
 import { isMaskedSecretPreview } from '../utils/secret-preview';
 import { redactAdminSettings } from '../settings/response';
 import { TELEGRAM_MESSAGE_MAX_CHARS } from '../utils/telegram';
@@ -2287,6 +2287,22 @@ adminRoutes.post('/account/chpasswd', async (c) => {
       return c.json({ error: '用户不存在' }, 404);
     }
 
+    const buckets = [`chpasswd:user:${userId}`, `chpasswd:ip:${normalizeRateLimitIp(getCloudflareClientIp(c))}`];
+    const states = await loadLoginRateLimitStates(database, buckets);
+    const retryAfter = getLoginRetryAfterSeconds(states, Date.now());
+    if (retryAfter > 0) {
+      c.header('Retry-After', String(retryAfter));
+      return c.json({ error: '密码验证尝试过于频繁，请稍后重试' }, 429);
+    }
+    // Count attempts atomically before expensive password verification, including
+    // concurrent requests that observed the same unlocked state.
+    await recordLoginFailure(database, buckets, Date.now(), states);
+    const acceptedStates = await loadLoginRateLimitStates(database, buckets);
+    const attemptRetryAfter = getLoginRetryAfterSeconds(acceptedStates, Date.now());
+    if (attemptRetryAfter > 0) {
+      c.header('Retry-After', String(attemptRetryAfter));
+      return c.json({ error: '密码验证尝试过于频繁，请稍后重试' }, 429);
+    }
     // Verify the current password before replacing it.
     const valid = await verifyPassword(body.old_password, user.passwd);
     if (!valid) {
@@ -2298,6 +2314,7 @@ adminRoutes.post('/account/chpasswd', async (c) => {
     if (!updatedUser) {
       return c.json({ error: '用户不存在' }, 404);
     }
+    await clearLoginFailures(database, buckets, acceptedStates);
     invalidateAdminSessionCache(userId);
     await deleteAdminSessionEdgeCache(c, userId, user.session_version);
 
@@ -2390,11 +2407,11 @@ adminRoutes.post('/test/sendMessage', async (c) => {
     const requestedChannel = typeof body.channel === 'string' && body.channel.trim() !== ''
       ? body.channel.trim()
       : undefined;
-    // 通知测试以「表单当前值」为准：请求体里带的配置覆盖已保存值，未带的回落到数据库。
+    // 通知测试以「表单当前值」为准；服务端地址改变时只使用显式提供的凭据。
     // 覆盖项与已保存值一起过 buildAdminSettings，走同一套归一化，且本请求不写库。
     const storedSettings = await db.getSettingsByKeys(database, [...NOTIFICATION_DISPATCH_SETTING_KEYS]);
     const overrides = pickNotificationSettingOverrides(body.settings);
-    const adminSettings = buildAdminSettings({ ...storedSettings, ...overrides });
+    const adminSettings = buildAdminSettings(notificationTestSettings(storedSettings, overrides));
     selectedChannel = requestedChannel || adminSettings.notification_method;
     if (!['telegram', 'email', 'webhook', 'none'].includes(selectedChannel)) {
       return c.json({ error: '未知通知方式' }, 400);
@@ -2471,10 +2488,13 @@ adminRoutes.post('/third-party-theme', async (c) => {
   const themeUrl = normalizeThemeUrl(parsed.body.theme_url);
   const sha256 = typeof parsed.body.sha256 === 'string' ? parsed.body.sha256.trim().toLowerCase() : '';
   const pinned = parseThemeUrl(themeUrl);
-  if (enabled && (!pinned || !(pinned.isCommit || (pinned.repository && pinned.ref !== 'latest')))) {
-    return c.json({ error: '主题地址必须固定到 release tag 或完整 commit，不能跟随 latest 或分支' }, 400);
+  if (enabled && (!pinned?.repository || pinned.ref === 'latest')) {
+    return c.json({ error: '主题地址必须固定到 Release tag，不能跟随 latest、分支或直接托管 commit 目录' }, 400);
   }
   if (sha256 && (!/^[a-f0-9]{64}$/.test(sha256) || !pinned?.repository)) return c.json({ error: 'SHA-256 必须是 release 归档的 64 位十六进制校验和' }, 400);
+  if (enabled && (!pinned?.repository || !/^[a-f0-9]{64}$/.test(sha256))) {
+    return c.json({ error: '启用第三方主题必须使用固定 Release tag，并提供 theme.tar.gz 的 SHA-256 校验和' }, 400);
+  }
 
   const database = getDatabase(c.env);
   const settings = { enabled, theme_url: themeUrl, sha256 };

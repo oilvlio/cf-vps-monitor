@@ -14,7 +14,7 @@
 - **首页延迟色块**：编辑服务器时可选一个“首页探测点”（需先在 Ping 任务里应用到该节点），首页卡片显示该任务最新 24 次原始采样。
 - **后台管理**：节点增删改、批量操作、拖拽排序、Token 轮换、安装命令生成、系统设置、审计日志、改名改密、双重身份验证。
 - **通知**：Telegram、SMTP Email、Webhook；支持离线、到期、负载、IP 变更。
-- **主题**：内置 `monitor` 和 `aurora`，支持主题包、自定义 CSS；第三方 Monitor 主题必须固定到 `https://github.com/owner/repo/releases/tag/vX.Y.Z` 或完整 commit，不跟随 latest/分支。Release 读取 `theme.tar.gz`，可填写 SHA-256 锁定归档字节，由 Worker 托管并提供兼容 API 与 WebSocket。
+- **主题**：内置 `monitor` 和 `aurora`，支持主题包、自定义 CSS；第三方 Monitor 主题必须固定到 `https://github.com/owner/repo/releases/tag/vX.Y.Z`，并填写 `theme.tar.gz` 的 SHA-256 锁定归档字节，不接受 latest、分支或直接托管 commit 目录。Worker 校验后托管主题并提供兼容 API 与 WebSocket；旧的无校验配置会回落内置主题。
 - **管理员恢复**：忘记账号或密码时，可在登录页用当前部署的 Supabase Secret key 重置唯一管理员。
 - **省配额**：有人观看时 Agent 默认约 3 秒上报（最短可设为 2 秒），无人时约 120 秒批量上报。可用节点数取决于 Ping 任务、访问量及数据库和实时服务额度，请以平台控制台实际用量为准。
 

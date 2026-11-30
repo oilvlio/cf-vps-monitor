@@ -170,7 +170,7 @@ export function parseThirdPartyThemeSettings(
   const checksum = typeof record.sha256 === 'string' ? record.sha256.trim().toLowerCase() : '';
   return {
     enabled: record.enabled === true && Boolean(theme && isPinnedTheme(theme))
-      && (!checksum || /^[a-f0-9]{64}$/.test(checksum)) && (!checksum || theme?.repository === true),
+      && /^[a-f0-9]{64}$/.test(checksum) && theme?.repository === true,
     theme_url: themeUrl,
     ...(checksum ? { sha256: checksum } : {}),
   };
@@ -886,6 +886,9 @@ export async function probeTheme(themeUrl: string, sha256?: string): Promise<The
   const theme = parseThemeUrl(themeUrl, sha256);
   if (!theme || !isPinnedTheme(theme)) {
     return { ok: false, status: 0, version: '', error: '主题地址必须固定到 release tag 或完整 commit，不能跟随 latest 或分支' };
+  }
+  if (!theme.repository || !theme.sha256 || !/^[a-f0-9]{64}$/.test(theme.sha256)) {
+    return { ok: false, status: 0, version: '', error: '主题必须使用固定 Release tag，并提供 theme.tar.gz 的 SHA-256 校验和' };
   }
 
   if (theme.repository) {

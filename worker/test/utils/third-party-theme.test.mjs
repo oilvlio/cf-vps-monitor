@@ -28,15 +28,17 @@ const options = {
   const monitor = parseThirdPartyThemeSettings(JSON.stringify({
     enabled: true,
     theme_url: 'https://github.com/o/r/releases/tag/v1',
+    sha256: 'a'.repeat(64),
   }));
   assert.equal(monitor.enabled, true);
   assert.equal(parseThirdPartyThemeSettings(JSON.stringify({
     enabled: true,
     theme_url: 'https://github.com/o/r/releases/tag/v1',
     format: 'monitor',
+    sha256: 'a'.repeat(64),
   })).enabled, true, '已移除的 format 字段不应影响配置');
   const serialized = JSON.parse(serializeThirdPartyThemeSettings(monitor));
-  assert.deepEqual(serialized, { enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1' });
+  assert.deepEqual(serialized, { enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1', sha256: 'a'.repeat(64) });
 }
 
 // --- Monitor 资源路径改写 ---

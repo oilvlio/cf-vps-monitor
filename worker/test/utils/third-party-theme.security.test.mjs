@@ -39,7 +39,8 @@ test('pinned settings, checksum verification and same-origin CSP fail closed', a
     assert.equal(api.parseThirdPartyThemeSettings(JSON.stringify({ enabled: true, theme_url: url })).enabled, false);
   }
   const url = 'https://github.com/o/r/releases/tag/v1';
-  assert.equal(api.parseThirdPartyThemeSettings(JSON.stringify({ enabled: true, theme_url: url })).enabled, true);
+  assert.equal(api.parseThirdPartyThemeSettings(JSON.stringify({ enabled: true, theme_url: url })).enabled, false);
+  assert.equal(api.parseThirdPartyThemeSettings(JSON.stringify({ enabled: true, theme_url: url, sha256: 'a'.repeat(64) })).enabled, true);
   assert.equal((await api.fetchPublishedThemeFile(api.parseThemeUrl(url, '0'.repeat(64)), 'index.html', 'text/html', 60)).status, 502);
   const csp = api.buildThemeCsp(["'sha256-fixture'"]);
   assert.equal(csp.split('; ').find(part => part.startsWith('connect-src')), "connect-src 'self'");

@@ -91,6 +91,23 @@ export function pickNotificationSettingOverrides(value: unknown): Record<string,
   return overrides;
 }
 
+/** Stored credentials may only be reused with their saved transport endpoint. */
+export function notificationTestSettings(stored: Record<string, string>, overrides: Record<string, string>): Record<string, string> {
+  const merged = { ...stored, ...overrides };
+  const changed = (keys: string[]) => keys.some(key => Object.hasOwn(overrides, key) && overrides[key].trim() !== (stored[key] || '').trim());
+  const requireExplicit = (keys: string[]) => {
+    for (const key of keys) merged[key] = overrides[key] || '';
+  };
+  if (changed(['email_smtp_host', 'email_smtp_port', 'email_smtp_security', 'email_smtp_username', 'email_smtp_auth_method'])) {
+    requireExplicit(['email_smtp_password']);
+    if (changed(['email_smtp_host', 'email_smtp_port', 'email_smtp_security'])) requireExplicit(['email_smtp_username']);
+  }
+  if (changed(['webhook_url'])) {
+    requireExplicit(['webhook_secret', 'webhook_username', 'webhook_password', 'webhook_headers_json', 'webhook_body_template']);
+  }
+  return merged;
+}
+
 type HealthStatus = 'ok' | 'warning' | 'error' | 'disabled';
 
 type RecordHealth = (

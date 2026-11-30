@@ -240,7 +240,6 @@ setupRoutes.get('/database/init', (c) => {
   const projectRef = supabaseProjectRef(c.env);
   return c.json({
     ok: Boolean(projectRef),
-    project_ref: projectRef,
     migration_count: BUNDLED_SUPABASE_MIGRATIONS.length,
   }, projectRef ? 200 : 503);
 });

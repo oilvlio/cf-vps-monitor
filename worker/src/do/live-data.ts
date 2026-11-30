@@ -655,7 +655,16 @@ export class LiveDataDO {
       (attachment.role === 'viewer' || attachment.role === 'monitor') &&
       (attachment.viewerLeaseVersion !== 1 || !attachment.viewerExpiresAt || !Number.isFinite(attachment.viewerExpiresAt))
     ) {
-      session = { ...attachment, viewerLeaseVersion: 1, viewerExpiresAt: Date.now() + VIEWER_LEASE_TIMEOUT_MS };
+      // During rollout, do not shorten an already-established legacy socket.
+      // A visible new client renews it before the preserved deadline; a newly
+      // accepted socket without a deadline gets the normal inactivity lease.
+      session = {
+        ...attachment,
+        viewerLeaseVersion: 1,
+        viewerExpiresAt: attachment.viewerExpiresAt && Number.isFinite(attachment.viewerExpiresAt)
+          ? attachment.viewerExpiresAt
+          : Date.now() + VIEWER_LEASE_TIMEOUT_MS,
+      };
     }
     ws.serializeAttachment(session);
     this.sessions.set(session.clientId, ws);
@@ -675,7 +684,6 @@ export class LiveDataDO {
       if (attachment.viewerDisconnected) continue;
       if (
         (attachment.role === 'viewer' || attachment.role === 'monitor') &&
-        attachment.viewerLeaseVersion === 1 &&
         attachment.viewerExpiresAt && attachment.viewerExpiresAt <= now
       ) {
         this.expireViewer(attachment.clientId, ws, now);

@@ -450,7 +450,7 @@ async function expireAndRead(f, object = f.object) {
 }
 
 for (const transport of ['http', 'websocket']) for (const action of ['remove', 'keepMetadata']) {
-  test(`whole ${transport} batch cannot survive ${action} while its first Ping waits`, async () => {
+  test(`accepted ${transport} batch cannot resurrect after ${action} while background Ping waits`, async () => {
     const f = queuedBatchFixture();
     const agent = f.agent();
     const pending = submitReports(f, transport, blockedReports(f), agent);
@@ -467,15 +467,15 @@ for (const transport of ['http', 'websocket']) for (const action of ['remove', '
       assert.deepEqual((await snapshot(f.cold(), true)).last_known, {});
       assert.equal(f.storage.values.has('http-live:node'), false);
       assert.ok(!f.viewers[0].messages.slice(before).some(message => message.type === 'update' || message.reason === 'offline'));
-      if (transport === 'http') assert.ok(result.error || result.value.status >= 400, 'a retired batch cannot report HTTP success');
-      else assert.equal(agent.messages.some(message => message.type === 'ack'), false);
+      if (transport === 'http') assert.equal(result.value.status, 200, 'live receipt precedes background persistence');
+      else assert.equal(agent.messages.some(message => message.type === 'ack'), true);
     } finally { f.release.resolve(); await settled; await f.storage.drain(); }
   });
 }
 
 for (const first of ['http', 'websocket']) {
   const second = first === 'http' ? 'websocket' : 'http';
-  test(`whole-batch reservation orders older ${first} before newer ${second} through persistence and ACK`, async () => {
+  test(`live reservation orders older ${first} before newer ${second} without waiting for persistence`, async () => {
     const f = queuedBatchFixture();
     const agent = f.agent();
     const firstAt = f.now;
@@ -495,7 +495,7 @@ for (const first of ['http', 'websocket']) {
       const live = await snapshot(f.object, true);
       assert.equal(live.data.node.cpu, 88);
       assert.equal(live.data.node.lastReportTime, latestAt);
-      assert.equal(completedBeforeRelease, false, 'the newer same-node receipt must wait for the earlier full batch');
+      assert.equal(completedBeforeRelease, true, 'background Ping SQL cannot block the newer same-node receipt');
       assert.deepEqual(f.writes.filter(write => write.uuid === 'node').map(write => write.cpu), [12, 88], 'one final live write per batch, in receipt order');
       assert.deepEqual(f.viewers[0].messages.filter(message => message.type === 'update').map(message => message.data.cpu), [12, 88]);
       const acknowledgements = agent.messages.filter(message => message.type === 'ack');
@@ -523,7 +523,7 @@ test('a full batch waiting for a probe does not block another node', async () =>
 });
 
 for (const first of ['http', 'websocket']) {
-  test(`a failed ${first} batch releases its reservation for a later acknowledged WebSocket report`, async () => {
+  test(`a background Ping failure in ${first} does not reject accepted live reports`, async () => {
     const f = queuedBatchFixture({ failProbe: true });
     const agent = f.agent();
     const initial = submitReports(f, first, blockedReports(f), agent);
@@ -539,10 +539,10 @@ for (const first of ['http', 'websocket']) {
       const failed = await settled;
       await next;
       await f.storage.drain();
-      if (first === 'http') assert.ok(failed.error || failed.value.status >= 400);
-      assert.deepEqual(agent.messages.filter(message => message.type === 'ack').map(message => message.timestamp), [nextAt]);
+      if (first === 'http') assert.equal(failed.value.status, 200);
+      assert.deepEqual(agent.messages.filter(message => message.type === 'ack').map(message => message.timestamp), first === 'http' ? [nextAt] : [nextAt - 1000, nextAt]);
       assert.equal((await snapshot(f.object)).data.node.cpu, 66);
-      assert.deepEqual(f.writes.filter(write => write.uuid === 'node').map(write => write.cpu), [66]);
+      assert.deepEqual(f.writes.filter(write => write.uuid === 'node').map(write => write.cpu), [99, 66]);
     } finally { f.release.resolve(); await settled; if (next) await next; await f.storage.drain(); }
   });
 }

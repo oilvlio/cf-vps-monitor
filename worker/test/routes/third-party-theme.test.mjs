@@ -176,7 +176,7 @@ setSettings({ enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1'
   const css = await get('/style.css');
   assert.equal(css.status, 200);
   assert.equal(await css.text(), 'body{color:red}');
-  assert.match(css.headers.get('Server-Timing') || '', /desc="stream"/, '归档应按需流式解压');
+  assert.match(css.headers.get('Server-Timing') || '', /desc="indexed"/, '归档资源应共享解压索引');
   const archiveFetches = fetched.filter(url => url === 'https://github.com/o/r/releases/download/v1/theme.tar.gz');
   assert.equal(archiveFetches.length, 1, '同一归档只应下载一次');
 }

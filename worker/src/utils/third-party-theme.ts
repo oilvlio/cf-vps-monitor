@@ -397,6 +397,9 @@ function rememberMissingThemeFile(cacheKey: string): void {
 }
 
 export async function clearPublishedThemeCache(theme: ParsedTheme): Promise<void> {
+  const identity = publishedThemeArchiveKey(theme).url;
+  archiveIndexes.delete(identity);
+  archiveLoads.delete(identity);
   const prefix = `https://third-party-theme-cache.local/v4/repo/${theme.owner}/${theme.repo}/${encodeURIComponent(theme.ref)}/${theme.sha256 || 'unchecked'}/`;
   for (const key of missingThemeFiles.keys()) {
     if (key.startsWith(prefix)) missingThemeFiles.delete(key);
@@ -414,8 +417,7 @@ const TAR_BLOCK_SIZE = 512;
 const TAR_UNSUPPORTED_TYPES = new Set([120, 103, 76, 75]); // x, g, L, K
 
 type ThemeArchiveEntry =
-  | { status: 'found'; data: Uint8Array }
-  | { status: 'missing'; files: string[] }
+  | { status: 'indexed'; files: Map<string, Uint8Array | null>; bytes: number }
   | { status: 'too-large' }
   | { status: 'unsupported' }
   | { status: 'invalid' };
@@ -437,10 +439,10 @@ function readTarString(block: Uint8Array, start: number, length: number, decoder
 }
 
 /**
- * 边解压边解析 tar，命中目标文件后立刻停止；目标不存在时才扫描到归档末尾。
+ * 一次解压并索引所有文件，后续资源共享索引；超大单文件只记录存在性。
  * 每次只向 Gunzip 推 1 KiB，避免高压缩比归档一次性展开到内存。
  */
-function extractThemeArchiveEntry(compressed: Uint8Array, relativePath: string): ThemeArchiveEntry {
+function extractThemeArchive(compressed: Uint8Array): ThemeArchiveEntry {
   // gzip 尾部的 ISIZE 是解压后大小的低 32 位；先用它挡掉高压缩比归档，
   // 真正的上限仍由解压过程中的 totalBytes 兜底。
   if (compressed.length >= 18) {
@@ -455,10 +457,12 @@ function extractThemeArchiveEntry(compressed: Uint8Array, relativePath: string):
   let skipRemaining = 0;
   let collectRemaining = 0;
   let targetSize = 0;
+  let targetPath = '';
+  let retainedBytes = 0;
   let totalBytes = 0;
   let terminal: ThemeArchiveEntry | null = null;
   const chunks: Uint8Array[] = [];
-  const files = new Set<string>();
+  const files = new Map<string, Uint8Array | null>();
 
   const finish = (entry: ThemeArchiveEntry): never => {
     terminal = entry;
@@ -475,7 +479,9 @@ function extractThemeArchiveEntry(compressed: Uint8Array, relativePath: string):
         offset += take;
         if (headerLength < TAR_BLOCK_SIZE) continue;
 
-        if (isZeroTarBlock(header)) finish({ status: 'missing', files: [...files] });
+        if (isZeroTarBlock(header)) {
+          finish({ status: 'indexed', files, bytes: retainedBytes });
+        }
 
         const name = readTarString(header, 0, 100, decoder);
         const prefix = readTarString(header, 345, 155, decoder);
@@ -489,16 +495,20 @@ function extractThemeArchiveEntry(compressed: Uint8Array, relativePath: string):
         if (TAR_UNSUPPORTED_TYPES.has(type)) finish({ status: 'unsupported' });
 
         const normalized = fullName.replace(/^\.\//, '').replace(/^dist\//, '');
-        if (normalized && (type === 0 || type === 48)) files.add(normalized);
-        if ((type === 0 || type === 48) && normalized === relativePath) {
-          if (size > MAX_THEME_FILE_BYTES) finish({ status: 'too-large' });
+        if (normalized && (type === 0 || type === 48)) files.set(normalized, null);
+        if (normalized && (type === 0 || type === 48) && size <= MAX_THEME_FILE_BYTES) {
           targetSize = size;
+          targetPath = normalized;
           collectRemaining = size;
           mode = 'collect';
-          if (size === 0) finish({ status: 'found', data: new Uint8Array(0) });
+          if (size === 0) {
+            files.set(normalized, new Uint8Array(0));
+            mode = 'header';
+          }
         } else {
           mode = 'skip';
           skipRemaining = Math.ceil(size / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
+          if (skipRemaining === 0) mode = 'header';
         }
       } else if (mode === 'skip') {
         const take = Math.min(skipRemaining, value.byteLength - offset);
@@ -517,7 +527,11 @@ function extractThemeArchiveEntry(compressed: Uint8Array, relativePath: string):
             data.set(chunk, written);
             written += chunk.byteLength;
           }
-          finish({ status: 'found', data });
+          retainedBytes += data.byteLength;
+          files.set(targetPath, data);
+          chunks.length = 0;
+          skipRemaining = (TAR_BLOCK_SIZE - targetSize % TAR_BLOCK_SIZE) % TAR_BLOCK_SIZE;
+          mode = skipRemaining ? 'skip' : 'header';
         }
       }
     }
@@ -542,15 +556,88 @@ function extractThemeArchiveEntry(compressed: Uint8Array, relativePath: string):
   const final = terminal as ThemeArchiveEntry | null;
   if (final) return final;
   if ((mode as string) !== 'header' || headerLength > 0) return { status: 'invalid' };
-  return { status: 'missing', files: [...files] };
+  return { status: 'indexed', files, bytes: retainedBytes };
+}
+
+// 单 isolate 最多保留 32 MiB 文件正文，寿命与归档缓存相同。
+// pending 同时合并不同资源的并发请求，避免首页并行加载重复下载、校验和解压。
+const archiveIndexes = new Map<string, { expiresAt: number; index: Extract<ThemeArchiveEntry, { status: 'indexed' }> }>();
+const archiveLoads = new Map<string, Promise<ThemeArchiveEntry | Response>>();
+
+function rememberThemeArchive(key: string, index: Extract<ThemeArchiveEntry, { status: 'indexed' }>): void {
+  const now = Date.now();
+  for (const [cachedKey, value] of archiveIndexes) {
+    if (value.expiresAt <= now) archiveIndexes.delete(cachedKey);
+  }
+  let bytes = index.bytes;
+  for (const value of archiveIndexes.values()) bytes += value.index.bytes;
+  while (bytes > MAX_THEME_UNPACKED_BYTES || archiveIndexes.size >= 2) {
+    const oldest = archiveIndexes.keys().next().value;
+    if (oldest === undefined) break;
+    bytes -= archiveIndexes.get(oldest)!.index.bytes;
+    archiveIndexes.delete(oldest);
+  }
+  archiveIndexes.set(key, { expiresAt: now + THIRD_PARTY_THEME_HTML_CACHE_SECONDS * 1000, index });
+}
+
+async function loadThemeArchive(theme: ParsedTheme, cache: Cache | null): Promise<ThemeArchiveEntry | Response> {
+  const archiveKey = publishedThemeArchiveKey(theme);
+  const identity = archiveKey.url;
+  const cached = archiveIndexes.get(identity);
+  if (cached && cached.expiresAt > Date.now()) return cached.index;
+  archiveIndexes.delete(identity);
+  const pending = archiveLoads.get(identity);
+  if (pending) return pending;
+  const load = readThemeArchive(theme, cache).then(async result => {
+    // 显式刷新会移除 pending；旧请求完成后不能重新填入已失效的内存索引。
+    if (archiveLoads.get(identity) === load && !(result instanceof Response) && result.status === 'indexed') {
+      rememberThemeArchive(identity, result);
+      await writeThemeArchiveManifest(theme, cache, [...result.files.keys()]);
+    }
+    return result;
+  });
+  archiveLoads.set(identity, load);
+  try { return await load; }
+  finally { if (archiveLoads.get(identity) === load) archiveLoads.delete(identity); }
+}
+
+async function readThemeArchive(theme: ParsedTheme, cache: Cache | null): Promise<ThemeArchiveEntry | Response> {
+  const archiveKey = publishedThemeArchiveKey(theme);
+  let archive = await cache?.match(archiveKey).catch(() => undefined);
+  if (!archive) {
+    let upstream: Response;
+    try {
+      upstream = await fetch(theme.rawBase, {
+        headers: { 'User-Agent': 'cf-vps-monitor-monitor-theme' },
+        signal: AbortSignal.timeout(THEME_FETCH_TIMEOUT_MS),
+      });
+    } catch { return new Response('Theme release unavailable', { status: 502 }); }
+    if (!upstream.ok) return new Response('Theme release unavailable', { status: upstream.status });
+    archive = upstream;
+  }
+  let compressed: Uint8Array;
+  try { compressed = await readBoundedThemeBody(archive, MAX_THEME_ARCHIVE_BYTES); }
+  catch (error) { return new Response('Theme archive unavailable or too large', { status: error instanceof ThemeSizeError ? 413 : 502 }); }
+  if (theme.sha256) {
+    const digest = await crypto.subtle.digest('SHA-256', compressed);
+    const actual = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    if (actual !== theme.sha256) return new Response('Theme archive checksum mismatch', { status: 502 });
+  }
+  const index = extractThemeArchive(compressed);
+  if (index.status === 'indexed') {
+    await cache?.put(archiveKey, new Response(compressed, {
+      headers: { 'Cache-Control': `public, max-age=${THIRD_PARTY_THEME_HTML_CACHE_SECONDS}` },
+    })).catch(() => undefined);
+  }
+  return index;
 }
 
 /** Read a published Monitor theme bundle from a repository URL, matching the hub's
  * install contract: latest GitHub release asset `theme.tar.gz`, with site files
  * under `dist/`. The archive and extracted responses are cached independently.
  *
- * The archive is decompressed as a stream only up to the requested entry; a missing
- * entry is negatively cached instead of clearing the whole archive and retrying. */
+ * Concurrent asset requests share one bounded archive load and in-memory index.
+ * Missing entries never clear the archive or trigger a retry. */
 export async function fetchPublishedThemeFile(
   theme: ParsedTheme,
   relativePath: string,
@@ -571,61 +658,28 @@ export async function fetchPublishedThemeFile(
     return themeFileNotFound();
   }
 
-  const archiveKey = publishedThemeArchiveKey(theme);
-  let archive = await cache?.match(archiveKey).catch(() => undefined);
-  if (!archive) {
-    let upstream: Response;
-    try {
-      upstream = await fetch(theme.rawBase, {
-        headers: { 'User-Agent': 'cf-vps-monitor-monitor-theme' },
-        signal: AbortSignal.timeout(THEME_FETCH_TIMEOUT_MS),
-      });
-    } catch {
-      return new Response('Theme release unavailable', { status: 502 });
-    }
-    if (!upstream.ok) return new Response('Theme release unavailable', { status: upstream.status });
-    let bytes: Uint8Array;
-    try {
-      bytes = await readBoundedThemeBody(upstream, MAX_THEME_ARCHIVE_BYTES);
-    } catch (error) {
-      return new Response('Theme archive unavailable or too large', { status: error instanceof ThemeSizeError ? 413 : 502 });
-    }
-    if (theme.sha256) {
-      const digest = await crypto.subtle.digest('SHA-256', bytes);
-      const actual = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-      if (actual !== theme.sha256) return new Response('Theme archive checksum mismatch', { status: 502 });
-    }
-    // A mutable release bundle must never inherit an immutable asset's TTL.
-    archive = new Response(bytes, { headers: { 'Cache-Control': `public, max-age=${THIRD_PARTY_THEME_HTML_CACHE_SECONDS}` } });
-    await cache?.put(archiveKey, archive.clone()).catch(() => undefined);
-  }
-
-  let compressed: Uint8Array;
-  try {
-    compressed = await readBoundedThemeBody(archive, MAX_THEME_ARCHIVE_BYTES);
-  } catch (error) {
-    return new Response('Theme archive unavailable or too large', { status: error instanceof ThemeSizeError ? 413 : 502 });
-  }
-
-  const entry = extractThemeArchiveEntry(compressed, relativePath);
-  if (entry.status === 'missing') {
-    rememberMissingThemeFile(key.url);
-    await writeThemeArchiveManifest(theme, cache, entry.files);
-    return themeFileNotFound();
-  }
+  const entry = await loadThemeArchive(theme, cache);
+  if (entry instanceof Response) return entry.clone();
   if (entry.status === 'too-large') return new Response('Theme file too large', { status: 413 });
   if (entry.status === 'unsupported') return new Response('Theme archive uses unsupported PAX/GNU headers', { status: 422 });
   if (entry.status === 'invalid') return new Response('Theme archive is invalid', { status: 502 });
 
-  let body: Uint8Array | string = entry.data;
+  if (entry.status !== 'indexed') return new Response('Theme archive is invalid', { status: 502 });
+  const data = entry.files.get(relativePath);
+  if (data === undefined) {
+    rememberMissingThemeFile(key.url);
+    return themeFileNotFound();
+  }
+  if (data === null) return new Response('Theme file too large', { status: 413 });
+  let body: Uint8Array | string = data;
   if (transform && (contentType.startsWith('text/') || contentType.startsWith('application/javascript'))) {
-    body = transform(new TextDecoder().decode(entry.data));
+    body = transform(new TextDecoder().decode(data));
   }
   const response = new Response(body, { headers: {
     'Content-Type': contentType,
     'Cache-Control': `public, max-age=${cacheSeconds}${immutable ? ', immutable' : ''}`,
     'X-Content-Type-Options': 'nosniff',
-    'Server-Timing': 'theme-archive;desc="stream"',
+    'Server-Timing': 'theme-archive;desc="indexed"',
   } });
   // 探活请求用 max-age=0，不能把公开首页的缓存覆盖成不可用。
   if (cacheSeconds > 0) await cache?.put(key, response.clone()).catch(() => undefined);

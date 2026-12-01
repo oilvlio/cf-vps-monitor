@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
@@ -40,25 +41,42 @@ var nodeMetrics = nodeMetricSource{
 }
 
 // A stuck statfs cannot be cancelled by context on every platform. Keep one
-// worker occupied until it actually returns, bounding both latency and workers.
-var diskUsageSlot = make(chan struct{}, 1)
+// worker per mount point occupied until it actually returns, so a hung statfs
+// only times out its own mount instead of poisoning every later reading.
+var diskUsageSlots = struct {
+	sync.Mutex
+	byMount map[string]chan struct{}
+}{byMount: make(map[string]chan struct{})}
+
 var readDiskUsage = disk.UsageWithContext
 
+func diskUsageSlot(name string) chan struct{} {
+	diskUsageSlots.Lock()
+	defer diskUsageSlots.Unlock()
+	slot, ok := diskUsageSlots.byMount[name]
+	if !ok {
+		slot = make(chan struct{}, 1)
+		diskUsageSlots.byMount[name] = slot
+	}
+	return slot
+}
+
 func boundedDiskUsage(name string) (*disk.UsageStat, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	slot := diskUsageSlot(name)
 	select {
-	case diskUsageSlot <- struct{}{}:
+	case slot <- struct{}{}:
 	default:
 		return nil, context.DeadlineExceeded
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	type result struct {
 		usage *disk.UsageStat
 		err   error
 	}
 	done := make(chan result, 1)
 	go func() {
-		defer func() { <-diskUsageSlot }()
+		defer func() { <-slot }()
 		usage, err := readDiskUsage(ctx, name)
 		done <- result{usage, err}
 	}()

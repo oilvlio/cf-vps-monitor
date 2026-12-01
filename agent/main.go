@@ -2042,7 +2042,8 @@ func isKomariPhysicalDisk(partition disk.PartitionStat) bool {
 	mountpoint := strings.ToLower(partition.Mountpoint)
 	for _, prefix := range []string{
 		"/tmp", "/var/tmp", "/dev", "/run", "/var/lib/containers", "/var/lib/docker",
-		"/proc", "/sys", "/sys/fs/cgroup", "/etc/resolv.conf", "/etc/host", "/nix/store",
+		"/proc", "/sys", "/sys/fs/cgroup", "/etc/resolv.conf", "/etc/host", "/etc/hosts",
+		"/etc/hostname", "/nix/store",
 	} {
 		if mountpoint == prefix || strings.HasPrefix(mountpoint, prefix+"/") {
 			return false

@@ -2499,17 +2499,14 @@ export class LiveDataDO {
   ): Promise<void> {
     if (!reports.some(({ report }) => this.pingResultsFromReport(report).length > 0)) return;
     await this.runPingWrite(clientId, async () => {
-      // While a retry is pending, queue new rounds behind it. Persisting newer
-      // rounds first would make the interval filter reject the older batch
-      // once the database recovers.
-      if (this.pingRetryDueAt.has(clientId)) {
-        await this.enqueuePingRetry(clientId, reports, nowMs);
-        return;
-      }
       try {
         await this.persistQueuedPingRounds(clientId, reports, nowMs, lifecycle);
       } catch (error) {
         // The Agent already received its ACK and will not resend this batch.
+        // Keep it in storage so a transient database failure does not punch a
+        // hole in Ping history. New batches still persist immediately; replay
+        // writes directly by (client, time), so it stays idempotent even after
+        // newer observations advance the interval state.
         if (!lifecycle || this.isReportCurrent(lifecycle)) {
           await this.enqueuePingRetry(clientId, reports, nowMs);
         }
@@ -2585,14 +2582,10 @@ export class LiveDataDO {
         this.pingRetryDueAt.delete(clientId);
         return;
       }
-      const reports = snapshot.rounds.map(round => ({
-        report: { ping_results: round.results },
-        reportTime: round.reportTime,
-      }));
       try {
         // Reuse the original receive time so legacy results without an Agent
         // timestamp keep the same interval baseline as the first attempt.
-        await this.persistQueuedPingRounds(clientId, reports, Number(snapshot.receivedAt) || nowMs);
+        await this.replayQueuedPingRounds(clientId, snapshot.rounds, Number(snapshot.receivedAt) || nowMs, nowMs);
         await this.state.storage.delete(key);
         this.pingRetryDueAt.delete(clientId);
       } catch (error) {
@@ -2606,8 +2599,51 @@ export class LiveDataDO {
         const nextAttemptAt = Date.now() + this.pingRetryDelayMs(attempts);
         await this.state.storage.put(key, { ...snapshot, attempts, nextAttemptAt } satisfies PingRetrySnapshot);
         this.pingRetryDueAt.set(clientId, nextAttemptAt);
+        await this.scheduleExpiryAlarm(nowMs);
       }
     });
+  }
+
+  /**
+   * Replay a failed batch by writing the collected rounds directly. Newer live
+   * writes may already have advanced the interval state, so the normal filter
+   * would drop these older samples; the (client, time) snapshot upsert keeps a
+   * replay idempotent even if some rounds were already committed.
+   */
+  private async replayQueuedPingRounds(
+    clientId: string,
+    rounds: PingRetryRound[],
+    receivedAt: number,
+    nowMs: number,
+  ): Promise<void> {
+    const database = this.getQueryDatabase();
+    if (!database) throw new Error('database unavailable');
+    if (!(await this.isRecordPersistenceEnabled(nowMs))) return;
+    if (!(await this.canPersistWithinCapacity(nowMs))) return;
+
+    const tasks = await this.getPingTasks(nowMs);
+    const grouped = new Map<number, Map<number, PingPersistenceResult>>();
+    const acceptedForState: PingPersistenceResult[] = [];
+    for (const round of rounds) {
+      const validated = validatePingResults({ results: round.results }, tasks, clientId);
+      if (!validated.ok) continue;
+      const normalized = this.normalizePingObservedAt(validated.results, round.reportTime);
+      for (const result of normalized) {
+        const roundTime = result.observedAtMs ?? round.reportTime;
+        let byTask = grouped.get(roundTime);
+        if (!byTask) {
+          byTask = new Map();
+          grouped.set(roundTime, byTask);
+        }
+        byTask.set(result.taskId, result);
+        acceptedForState.push(result);
+      }
+    }
+    if (acceptedForState.length === 0) return;
+    for (const [roundTime, byTask] of grouped) {
+      await db.insertPingSnapshot(database, clientId, new Date(roundTime).toISOString(), [...byTask.values()]);
+    }
+    await this.markPingResultsPersisted(clientId, acceptedForState, receivedAt);
   }
 
   // HTTP 请求处理（用于 Agent 上报数据）

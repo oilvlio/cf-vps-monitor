@@ -47,7 +47,7 @@ function batch(value, stamp) {
   return [{ report: { ping_results: [{ task_id: 1, value, timestamp: stamp }] }, reportTime: stamp }];
 }
 
-test('a failed Ping batch is retried from storage after the ACK, in arrival order', async () => {
+test('a failed Ping batch is retried from storage without blocking later rounds', async () => {
   let failing = true;
   const f = fixture({ overrides: {
     insertPingSnapshot: async (_database, client, time, results) => {
@@ -67,19 +67,20 @@ test('a failed Ping batch is retried from storage after the ACK, in arrival orde
   assert.equal(queued.attempts, 0);
   assert.equal(queued.nextAttemptAt, f.now + BASE_DELAY_MS, 'retry is delayed instead of hammering the database');
 
-  // The database is healthy again, but a queued retry keeps later rounds in
-  // order instead of letting the interval filter reject the older batch.
+  // The database is healthy again: a new observation persists straight away
+  // instead of waiting behind the queued retry.
   failing = false;
   await f.object.persistPingResultsFromReports('node-a', batch(42, second), second);
-  assert.equal(f.inserts.length, 0, 'new rounds wait behind the pending retry');
+  assert.equal(f.inserts.length, 1, 'new rounds are not blocked by the pending retry');
+  assert.deepEqual(f.inserts.map(row => row.results[0].value), [42]);
 
   f.advance(BASE_DELAY_MS);
   await f.object.alarm();
   await f.state.drain();
 
-  assert.equal(f.inserts.length, 2);
-  assert.deepEqual(f.inserts.map(row => new Date(row.time).getTime()), [first, second]);
-  assert.deepEqual(f.inserts.map(row => row.results[0].value), [41, 42]);
+  const rows = f.inserts.map(row => ({ at: new Date(row.time).getTime(), value: row.results[0].value }));
+  rows.sort((a, b) => a.at - b.at);
+  assert.deepEqual(rows, [{ at: first, value: 41 }, { at: second, value: 42 }]);
   assert.equal(await f.state.state.storage.get(`${RETRY_PREFIX}node-a`), undefined);
 });
 
@@ -116,9 +117,9 @@ test('the retry queue keeps only the newest bounded number of Ping samples', asy
     'node-c', [{ report: { ping_results: raw }, reportTime: stamp }], stamp,
   ));
   for (let index = 1; index < 12; index += 1) {
-    await f.object.persistPingResultsFromReports(
+    await assert.rejects(f.object.persistPingResultsFromReports(
       'node-c', [{ report: { ping_results: raw }, reportTime: stamp + index }], stamp + index,
-    );
+    ));
   }
 
   const queued = await f.state.state.storage.get(`${RETRY_PREFIX}node-c`);

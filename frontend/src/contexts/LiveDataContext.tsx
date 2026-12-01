@@ -540,6 +540,18 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
 
     let cancelled = false;
     let connectionRequest = 0;
+    let renewTimer: ReturnType<typeof setTimeout> | null = null;
+    const stopRenewing = () => {
+      if (renewTimer !== null) clearTimeout(renewTimer);
+      renewTimer = null;
+    };
+    const renewViewer = () => {
+      stopRenewing();
+      const ws = wsRef.current;
+      if (cancelled || document.hidden || !ws || ws.readyState !== WebSocket.OPEN) return;
+      try { ws.send(JSON.stringify({ type: 'viewer_renew' })); } catch { return; }
+      renewTimer = setTimeout(renewViewer, 30_000);
+    };
     const scope = liveScopeRef.current;
     if (!scope) return;
 
@@ -621,6 +633,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
 
       ws.addEventListener('open', () => {
         if (!isCurrentSocket()) return;
+        renewViewer();
         wsOpenRef.current = true;
         wsFailStreakRef.current = 0;
         if (scope.hasSnapshot) setError(null);
@@ -710,6 +723,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
 
       ws.addEventListener('close', () => {
         if (!isCurrentSocket()) return;
+        stopRenewing();
         wsRef.current = null;
         wsOpenRef.current = false;
         if (cancelled) return;
@@ -723,6 +737,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
     };
 
     const reconnectLiveWebSocket = () => {
+      stopRenewing();
       wsOpenRef.current = false;
       setLoading(false);
       const ws = wsRef.current;
@@ -779,10 +794,12 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
     const handleWsVisibility = () => {
       if (cancelled) return;
       if (document.hidden) {
+        stopRenewing();
         scheduleHiddenClose();
         return;
       }
       clearHiddenCloseTimeout();
+      renewViewer();
       wsFailStreakRef.current = 0;
       if (!wsRef.current) {
         clearReconnectTimeout();
@@ -799,6 +816,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
 
     return () => {
       cancelled = true;
+      stopRenewing();
       document.removeEventListener('visibilitychange', handleWsVisibility);
       window.removeEventListener('focus', handleWsVisibility);
       clearReconnectTimeout();

@@ -1,4 +1,4 @@
-第三方托管主题必须固定到 GitHub Release tag 或完整 commit，不接受裸仓库、latest 或分支。旧配置需要重新选择固定版本；更新前会回落内置主题。Release tag 的资产仍可能被仓库维护者替换，可选 SHA-256 校验锁定 theme.tar.gz 的字节。主题页面的 connect-src 仅允许同源连接。
+第三方托管主题只接受 GitHub Release：仓库地址默认解析最新 Release（latest），也可指定 Release tag，不接受分支或直接托管 commit 目录。Worker 会读取 Release 资产的 SHA-256 摘要并自动校验 theme.tar.gz，管理员无需手工抄写；可选 SHA-256 用于把主题锁定到已审核的归档字节，手动填写后不再依赖 GitHub API。自动摘要校验失败、Release 未提供摘要或归档不匹配时拒绝托管并回落内置主题。主题页面的 connect-src 仅允许同源连接。主题仍在站点同源上下文运行，因此通知测试、节点、Ping、通知规则、Logo 等敏感写接口均受 MFA 二次验证保护（账户已启用 MFA 时）。
 
 修改密码会轮换数据库 session_version，清除当前 isolate 的会话缓存，并删除当前 Cloudflare 机房中旧版本的 Cache API 键。Cache API 按机房隔离，其他机房的已缓存会话仍可能在最长 30 秒的缓存有效期内被接受；这不是全局即时撤销。敏感操作的 MFA 门禁会重新读取数据库会话版本。
 

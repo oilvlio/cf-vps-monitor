@@ -18,7 +18,7 @@ test('Agent WebSocket authenticates the Bearer header and never forwards URL que
   }), { LIVE_DATA: { idFromName: value => value, get: () => ({ fetch: async request => {
     forwarded = new URL(request.url);
     return new Response('upgrade forwarded');
-  } }) } });
+  } }) }, RATE_LIMIT_30: { limit: async () => ({ success: true }) } });
   assert.equal(response.status, 200);
   assert.equal(forwarded.searchParams.get('id'), 'node');
   assert.equal(forwarded.searchParams.has('token'), false);

@@ -28,15 +28,35 @@ const options = {
   const monitor = parseThirdPartyThemeSettings(JSON.stringify({
     enabled: true,
     theme_url: 'https://github.com/o/r/releases/tag/v1',
+    sha256: 'a'.repeat(64),
   }));
   assert.equal(monitor.enabled, true);
+  // 默认 latest 与指定 tag 都可启用；SHA-256 改为自动比对，不再必填。
+  assert.equal(parseThirdPartyThemeSettings(JSON.stringify({
+    enabled: true,
+    theme_url: 'https://github.com/o/r/releases/tag/v1',
+  })).enabled, true);
+  assert.equal(parseThirdPartyThemeSettings(JSON.stringify({
+    enabled: true,
+    theme_url: 'https://github.com/o/r',
+  })).enabled, true, '仓库根地址默认跟随 latest Release');
+  assert.equal(parseThirdPartyThemeSettings(JSON.stringify({
+    enabled: true,
+    theme_url: 'https://github.com/o/r/tree/main/dist',
+  })).enabled, false, '分支/commit 目录仍不支持');
   assert.equal(parseThirdPartyThemeSettings(JSON.stringify({
     enabled: true,
     theme_url: 'https://github.com/o/r/releases/tag/v1',
     format: 'monitor',
+    sha256: 'a'.repeat(64),
   })).enabled, true, '已移除的 format 字段不应影响配置');
   const serialized = JSON.parse(serializeThirdPartyThemeSettings(monitor));
-  assert.deepEqual(serialized, { enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1' });
+  assert.deepEqual(serialized, { enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1', sha256: 'a'.repeat(64) });
+  const auto = parseThirdPartyThemeSettings(JSON.stringify({
+    enabled: true,
+    theme_url: 'https://github.com/o/r',
+  }));
+  assert.deepEqual(JSON.parse(serializeThirdPartyThemeSettings(auto)), { enabled: true, theme_url: 'https://github.com/o/r' });
 }
 
 // --- Monitor 资源路径改写 ---

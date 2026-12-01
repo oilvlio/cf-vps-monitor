@@ -13,7 +13,7 @@ import { normalizeMonitorReport, type MonitorReportPayload } from '../utils/moni
 import { buildIpChangeNotification } from '../utils/notification-templates';
 import { bestEffortRecordHealthEvent, errorDetail } from '../utils/observability';
 import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification } from '../utils/notification-dispatch';
-import { getCloudflareClientIp, isPublicIpAddress } from '../utils/request-ip';
+import { getCloudflareClientIp, isPublicIpAddress, normalizeRateLimitIp } from '../utils/request-ip';
 import { hashAgentToken, isAgentTokenShape } from '../utils/client';
 import { readClientReportResult, readRateLimitResult, type ClientReportResult } from '../utils/do-response';
 import { liveDataStub } from '../utils/live-data-object';
@@ -66,8 +66,10 @@ function runClientBackground(c: ClientContext, promise: Promise<unknown>): void 
   const task = promise.catch((error) => {
     console.warn('[agent] background task failed:', errorDetail(error));
   });
-  if (c.executionCtx?.waitUntil) c.executionCtx.waitUntil(task);
-  else void task;
+  try {
+    if (c.executionCtx?.waitUntil) { c.executionCtx.waitUntil(task); return; }
+  } catch { /* Local requests may not have an ExecutionContext. */ }
+  void task;
 }
 
 export function invalidateAgentClientAuthCache(client?: { uuid?: string; token?: string }): void {
@@ -416,7 +418,7 @@ function isDetailedRegion(region: string): boolean {
 
 async function syncAgentNetworkMetadata(
   c: ClientContext,
-  client: db.ClientIdentity,
+  client: Pick<db.ClientIdentity, 'uuid' | 'name' | 'hidden'>,
   patch: Partial<db.Client>,
 ): Promise<void> {
   const safePatch: Record<string, unknown> = { uuid: client.uuid, ...patch };
@@ -576,6 +578,7 @@ async function updateLiveReport(
       uuid,
       name,
       hidden,
+      metadata_external: true,
       source_ip: requestClientIp(c),
       region: requestRegion(c),
       ...reportBody,
@@ -824,7 +827,7 @@ async function enforceAgentRateLimit(
 }
 
 async function agentPresentedTokenKey(c: ClientContext, token: string): Promise<string> {
-  const ip = requestClientIp(c) || 'unknown';
+  const ip = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
   const tokenPart = token
     ? (isAgentTokenShape(token) ? await agentTokenKey(token) : 'malformed')
     : 'missing';
@@ -832,7 +835,7 @@ async function agentPresentedTokenKey(c: ClientContext, token: string): Promise<
 }
 
 async function enforceAgentAuthAttemptLimit(c: ClientContext, token: string): Promise<Response | null> {
-  const ipKey = requestClientIp(c) || 'unknown';
+  const ipKey = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
   const presentedKey = await agentPresentedTokenKey(c, token);
   for (const [bucket, key] of [
     ['agent-auth-attempt-ip', ipKey],
@@ -1019,19 +1022,11 @@ async function clientIdentityAuth(c: ClientContext, next: Next) {
 
 // Agent 上报 WebSocket（与 POST /report 共用 `/api/clients/report`）。
 // 归属 Agent 路由模块：调整前端实时通道不会碰这里，反之亦然。
-clientRoutes.get('/report', async (c) => {
-  // Agent credentials belong in headers, never in URLs retained by proxies/logs.
-  const token = bearerToken(c).trim();
-
-  if (!token) {
-    return c.json({ error: 'Missing token' }, 401);
-  }
-
+clientRoutes.get('/report', clientIdentityAuth, async (c) => {
   const database = getDatabase(c.env);
-  const client = await getAgentClientIdentityByToken(database, token, c.env, getCloudflareClientIp(c, ''));
-  if (!client) {
-    return c.json({ error: 'Invalid token' }, 401);
-  }
+  const client = { uuid: c.get('clientUuid')!, name: c.get('clientName')!, hidden: Boolean(c.get('clientHidden')) };
+  const limited = await enforceAgentRateLimit(c, 'agent-ws', 30);
+  if (limited) return limited;
   const region = requestRegion(c);
   const sourceIp = getCloudflareClientIp(c, '');
   const sourceIpIsPublic = isPublicIpAddress(sourceIp);
@@ -1083,10 +1078,12 @@ clientRoutes.get('/report', async (c) => {
 clientRoutes.get('/policy', clientIdentityAuth, async (c) => {
   try {
     return c.json(await fallbackAgentPolicy(getDatabase(c.env), c.get('clientUuid')));
-  } catch {
+  } catch (error) {
+    console.warn('[agent] policy lookup failed:', c.get('clientUuid'), errorDetail(error));
     try {
       return c.json(await fallbackAgentPolicy(getDatabase(c.env), c.get('clientUuid')));
-    } catch {
+    } catch (error) {
+      console.warn('[agent] policy fallback failed:', c.get('clientUuid'), errorDetail(error));
       return c.json({
         type: 'policy',
         mode: 'idle',
@@ -1131,24 +1128,24 @@ clientRoutes.post('/report', clientAuth, async (c) => {
     const authClient = c.get('clientRecord') as db.Client | undefined;
     const database = getDatabase(c.env);
 
-    await syncClientIpsFromReport(database, c, uuid, liveName, report, authClient || null);
-    await syncBasicInfoFromReportBatch(database, c, uuid, liveName, hidden, authClient || null, reports);
-
     const { persisted, trafficImported } = await updateLiveReport(c, uuid, liveName, hidden, reports.length > 1 ? reports : report, nowMs);
-    if (report.version && clientFieldChanged(authClient?.version, report.version)) {
-      await (async () => {
+    runClientBackground(c, (async () => {
+      await syncClientIpsFromReport(database, c, uuid, liveName, report, authClient || null);
+      await syncBasicInfoFromReportBatch(database, c, uuid, liveName, hidden, authClient || null, reports);
+      if (report.version && clientFieldChanged(authClient?.version, report.version)) {
         await db.updateClient(database, uuid, {
           version: report.version,
         });
         await syncLiveBasicInfoMetadata(c, { uuid, version: report.version });
         invalidatePublicMetadataCache();
         invalidateAgentClientAuthCache({ uuid, token: authClient?.token });
-      })();
-    }
+      }
+    })());
 
     // traffic_imported：旧版 Agent 的本地流量历史已入库，Agent 据此改名旧状态文件（没有旧历史的 Agent 不会收到该字段）。
     return c.json({ success: true, persisted, ...(trafficImported ? { traffic_imported: true } : {}) });
-  } catch (e) {
+  } catch (error) {
+    console.error('[agent] HTTP report failed:', c.get('clientUuid'), errorDetail(error));
     return c.json({ error: '上报失败' }, 500);
   }
 });

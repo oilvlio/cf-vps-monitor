@@ -46,8 +46,8 @@ for (const [file, owner, prefix] of [
   const source = await readFile(new URL(`../../src/routes/${file}`, import.meta.url), 'utf8');
   for (const match of source.matchAll(new RegExp(`${owner}\\.(post|put|delete|patch)\\('([^']+)'`, 'g'))) {
     const path = prefix + match[2];
-    if (!path.includes('theme') && path !== '/api/admin/settings') continue;
-    assert.equal(isMfaStepUpProtectedRequest(match[1], path.replace(':short', 'fixture')), true, `${match[1]} ${path}`);
+    if (!path.includes('theme') && path !== '/api/admin/settings' && !/^\/api\/admin\/(?:clients\/|ping\/|notification\/|site-logo(?:\/|$)|test\/sendMessage$)/.test(path)) continue;
+    assert.equal(isMfaStepUpProtectedRequest(match[1], path.replace(/:(?:short|uuid|id)/g, 'fixture')), true, `${match[1]} ${path}`);
   }
 }
 const factorHelper = adminSource.slice(adminSource.indexOf('async function verifyUserMfaFactor'), adminSource.indexOf('async function replaceRotatedAdminSession'));

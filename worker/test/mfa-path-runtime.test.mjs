@@ -39,6 +39,13 @@ test('R-W01: native sensitive routes require MFA on every equivalent path', { ti
   });
 
   const protectedPaths = [
+    '/api/admin/test/sendMessage',
+    '/api/admin/test/%73endMessage',
+    '/api/admin/ping/add',
+    '/api/admin/clients/add',
+    '/api/admin/clients/synthetic-node/edit',
+    '/api/admin/notification/expiry/edit',
+    '/api/admin/site-logo',
     '/api/admin/clients/synthetic-node/token/install',
     '/api/admin/clients/synthetic-node/%74oken/install',
     '/api/%61dmin/clients/synthetic-node/token/install',
@@ -70,7 +77,7 @@ test('R-W01: native sensitive routes require MFA on every equivalent path', { ti
 
   await t.test('canonical and encoded paths execute with a valid matching step-up', async () => {
     const headers = { ...paired, Cookie: `${cookie}; cf_monitor_mfa_stepup=${stepUp}` };
-    for (const path of protectedPaths.slice(0, 4)) {
+    for (const path of protectedPaths.filter(path => path.endsWith('/install')).slice(0, 4)) {
       const response = await post(path, headers);
       assert.equal(response.status, 200);
       assert.equal((await response.json()).token, 'synthetic-node-token');

@@ -129,6 +129,8 @@ type ThirdPartyThemeProbe = {
   status: number;
   version: string;
   error: string;
+  tag: string;
+  sha256: string;
 };
 
 type ThirdPartyThemeState = {
@@ -153,6 +155,8 @@ function readThirdPartyThemeState(result: unknown): ThirdPartyThemeState {
       status: Number(value.status) || 0,
       version: String(value.version || ''),
       error: String(value.error || ''),
+      tag: String(value.tag || ''),
+      sha256: String(value.sha256 || ''),
     };
   }
   return {
@@ -564,15 +568,15 @@ export default function AdminThemes() {
             </div>
           </div>
           <p className="sa-muted" style={{ fontSize: 12.5, lineHeight: 1.6, margin: 0 }}>
-            启用后首页与详情页由 Monitor 主题接管。请固定到 GitHub Release tag 或完整 commit；不接受 latest 或分支。Release 需要提供包含 <code>dist/index.html</code> 的 <code>theme.tar.gz</code>，可填写归档的 SHA-256 防止同名版本被替换。
+            启用后首页与详情页由 Monitor 主题接管。仓库地址默认跟随最新 Release（latest），也可以写具体 Release tag。Release 需要提供包含 <code>dist/index.html</code> 的 <code>theme.tar.gz</code>；归档 SHA-256 会自动与 GitHub Release 资产摘要比对，无需手工填写。若想锁定已审核的归档字节，可填写可选 SHA-256。
           </p>
           <FormInput
             label="主题仓库地址"
-            placeholder="https://github.com/owner/repo/releases/tag/v1.2.3"
+            placeholder="https://github.com/owner/repo（默认 latest）"
             value={thirdPartyTheme.theme_url}
             onChange={(next) => setThirdPartyTheme(current => ({ ...current, theme_url: next }))}
           />
-          <FormInput label="归档 SHA-256（可选，仅 Release）" placeholder="64 位十六进制校验和"
+          <FormInput label="归档 SHA-256（可选，留空自动比对）" placeholder="留空则自动使用 GitHub Release 资产摘要"
             value={thirdPartyTheme.sha256}
             onChange={next => setThirdPartyTheme(current => ({ ...current, sha256: next }))} />
           {thirdPartyTheme.raw_base ? (
@@ -582,7 +586,9 @@ export default function AdminThemes() {
             thirdPartyTheme.probe.ok ? (
               <Notice tone="success" title="上游探活正常">
                 HTTP {thirdPartyTheme.probe.status}
+                {thirdPartyTheme.probe.tag ? ` · ${thirdPartyTheme.probe.tag}` : ''}
                 {thirdPartyTheme.probe.version ? ` · ${thirdPartyTheme.probe.version}` : ''}
+                {thirdPartyTheme.probe.sha256 ? ` · sha256:${thirdPartyTheme.probe.sha256.slice(0, 12)}…` : ''}
               </Notice>
             ) : (
               <Notice tone="warning" title="上游不可用">

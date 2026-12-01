@@ -75,6 +75,10 @@ export type Variables = {
 };
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
+app.onError((error, c) => {
+  console.error('[app] unhandled request error:', c.req.method, new URL(c.req.url).pathname, errorDetail(error));
+  return c.json({ error: 'Internal Server Error' }, 500, { 'Cache-Control': 'no-store' });
+});
 const BUNDLED_VERSION = APP_VERSION;
 const CSRF_REJECTION_AUDIT_THROTTLE_MS = 60_000;
 const CSRF_REJECTION_AUDIT_THROTTLE_MAX_ENTRIES = 512;
@@ -106,12 +110,12 @@ function withSecurityHeaders(headers: HeadersInit = {}): Headers {
 function databaseStartupErrorResponse(request: Request, error: unknown): Response {
   const url = new URL(request.url);
   const detail = sanitizeSetupDiagnosticDetail(error);
+  console.error('[startup] database unavailable:', detail);
   const bootstrapRunning = /schema bootstrap is still running/i.test(detail);
   const status = bootstrapRunning ? 202 : error instanceof DatabaseConfigurationError ? 503 : 500;
   if (url.pathname.startsWith('/api/')) {
     return new Response(JSON.stringify({
       error: bootstrapRunning ? 'Database bootstrap is still running' : 'Database is not ready',
-      detail,
       setup: '/setup',
     }), {
       status,
@@ -125,7 +129,7 @@ function databaseStartupErrorResponse(request: Request, error: unknown): Respons
       }),
     });
   }
-  return new Response(`Database is not ready: ${detail}`, {
+  return new Response('Database is not ready. Please contact the administrator.', {
     status,
     headers: withSecurityHeaders({
       'Cache-Control': 'no-store',
@@ -320,7 +324,16 @@ for (const file of ['install.sh', 'install-windows.ps1']) {
 app.use('/api/themes/:short/config', async (c, next) => {
   if (!isMfaStepUpProtectedRequest(c.req.method, c.req.path)) return next();
   const token = getAdminSessionToken(c);
-  const payload = token ? await verifyAdminToken(token, c.env) : null;
+  let payload: AdminJwtPayload | null = null;
+  try {
+    payload = token ? await verifyAdminToken(token, c.env) : null;
+  } catch (error) {
+    if (error instanceof AuthConfigurationError) {
+      console.error('[auth] theme config authentication is not configured:', errorDetail(error));
+      return c.json({ error: 'Server authentication is not configured' }, 500);
+    }
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
   if (!payload) return c.json({ error: 'Unauthorized' }, 401);
   return withDatabase(c.env, async database => {
     if (!await validateAdminSession(database, payload, { fresh: true })) return c.json({ error: 'Unauthorized' }, 401);
@@ -786,14 +799,19 @@ export function shouldSendExpiryNotification(args: {
   expiredAt: string | null | undefined;
   advanceDays: number;
   lastNotified: string | null | undefined;
-}): { daysLeft: number; expiredAt: string } | null {
+}): { daysLeft: number; expiredAt: string; stageDays: number } | null {
   if (!args.expiredAt) return null;
   const expiryMs = new Date(args.expiredAt).getTime();
   const nowMs = args.now.getTime();
-  if (Number.isNaN(expiryMs) || expiryMs < nowMs) return null;
+  if (!Number.isFinite(expiryMs) || !Number.isFinite(nowMs)) return null;
 
-  const advanceMs = Math.max(1, Number(args.advanceDays || 7)) * 24 * 60 * 60 * 1000;
-  const windowStartMs = expiryMs - advanceMs;
+  const advanceDays = Number.isFinite(args.advanceDays) ? Math.max(1, Math.floor(args.advanceDays || 7)) : 7;
+  const advanceMs = advanceDays * 24 * 60 * 60 * 1000;
+  const dayMs = 24 * 60 * 60 * 1000;
+  const stageDays = [...new Set([0, 1, 3, 7, advanceDays])].sort((a, b) => a - b)
+    .find(days => days * dayMs <= advanceMs && nowMs >= expiryMs - days * dayMs);
+  if (stageDays === undefined) return null;
+  const windowStartMs = expiryMs - stageDays * dayMs;
   if (nowMs < windowStartMs) return null;
 
   const lastNotifiedMs = args.lastNotified ? new Date(args.lastNotified).getTime() : 0;
@@ -802,6 +820,7 @@ export function shouldSendExpiryNotification(args: {
   return {
     daysLeft: Math.max(0, Math.ceil((expiryMs - nowMs) / (24 * 60 * 60 * 1000))),
     expiredAt: new Date(expiryMs).toISOString(),
+    stageDays,
   };
 }
 
@@ -832,7 +851,7 @@ async function runExpiryCheck(context: ScheduledRunContext, now: Date): Promise<
       eventTime: now,
     });
     const sent = await sendNotification(context, message, {
-      key: `expiry:${item.client}`, eventId: candidate.expiredAt,
+      key: `expiry:${item.client}`, eventId: `${candidate.expiredAt}:${candidate.stageDays}`,
     }, now, token => db.markExpiryNotificationSent(context.database, item.client, now.toISOString(), token));
     if (!sent) continue;
     await db.insertAuditLog(context.database, 'system', 'expiry_notify', `${sent ? '已发送' : '已记录'}到期提醒: ${client.name || client.uuid} - ${candidate.daysLeft} 天`);

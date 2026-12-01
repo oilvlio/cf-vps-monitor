@@ -8,7 +8,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-test('V-W01: actual probe delivery acknowledges only accepted data and retries SQL failures', { timeout: 90000 }, async t => {
+test('probe persistence stays asynchronous and repeated observations remain idempotent', { timeout: 90000 }, async t => {
   let mode = 'pass';
   let target = 'cfm_insert_ping_snapshot';
   let gate = deferred();
@@ -46,7 +46,7 @@ test('V-W01: actual probe delivery acknowledges only accepted data and retries S
     await f.database.query("update settings set value='true' where key='record_enabled'");
   });
 
-  await t.test('HTTP success waits for the probe insert', async () => {
+  await t.test('HTTP success precedes the probe insert', async () => {
     const stub = await getStub('probe-http-delay');
     mode = 'delay';
     let settled = false;
@@ -59,12 +59,12 @@ test('V-W01: actual probe delivery acknowledges only accepted data and retries S
     const response = await pending;
     await eventually(async () => await rowCount() === 1);
     assert.equal(rowsWhileBlocked, 0);
-    assert.equal(early, false, 'HTTP success must not release Agent leases before the delayed SQL insert');
+    assert.equal(early, true, 'HTTP live acceptance cannot wait for Ping SQL');
     assert.equal(response.status, 200);
     assert.equal(await rowCount(), 1);
   });
 
-  for (const format of ['report', 'reports']) await t.test(`WebSocket ${format} ACK waits for the probe insert`, async () => {
+  for (const format of ['report', 'reports']) await t.test(`WebSocket ${format} ACK precedes the probe insert`, async () => {
     const stub = await getStub(`probe-ws-delay-${format}`);
     const upgraded = await stub.fetch('https://do/?role=agent&id=probe-node&name=Synthetic', { headers: { Upgrade: 'websocket' } });
     assert.equal(upgraded.status, 101);
@@ -84,11 +84,11 @@ test('V-W01: actual probe delivery acknowledges only accepted data and retries S
     gate.resolve();
     await ack.promise;
     await eventually(async () => await rowCount() === 1);
-    assert.equal(early, false, 'A WebSocket ACK must not precede the delayed SQL insert');
+    assert.equal(early, true, 'WebSocket live acceptance cannot wait for Ping SQL');
     assert.equal(await rowCount(), 1);
   });
 
-  await t.test('a rejected write returns failure, then the identical HTTP report survives a cold retry', async () => {
+  await t.test('a rejected background write does not consume the interval for a later observation', async () => {
     let stub = await getStub('probe-http-retry');
     mode = 'reject';
     const rejected = await postReport(stub);
@@ -101,19 +101,19 @@ test('V-W01: actual probe delivery acknowledges only accepted data and retries S
     stub = await getStub('probe-http-retry');
     const accepted = await postReport(stub);
     await nextTurn();
-    assert.ok(rejectedStatus >= 500, 'Database rejection must not return a successful report acknowledgement');
+    assert.equal(rejectedStatus, 200, 'Ping database failure does not reject accepted live state');
     assert.equal(accepted.status, 200);
-    assert.equal(await rowCount(), 1, 'A failed write cannot consume the retry interval across a cold reconstruction');
+    await eventually(async () => await rowCount() === 1);
     assert.equal((await postReport(stub)).status, 200);
     assert.equal(await rowCount(), 1, 'An already accepted report is not duplicated on retry');
   });
 
-  await t.test('the public HTTP Agent route propagates a rejected probe instead of success', async () => {
+  await t.test('the public HTTP Agent route accepts live reports during a Ping SQL outage', async () => {
     mode = 'reject';
     const response = await publicReport(report);
     assert.notEqual(response.status, 404, 'The test must use the real report route');
     await reached.promise;
-    assert.ok(response.status >= 500, 'The outer route must retain the Agent probe lease too');
+    assert.equal(response.status, 200, 'The outer route also separates live acceptance from Ping SQL');
     assert.equal(await rowCount(), 0);
   });
 
@@ -126,7 +126,7 @@ test('V-W01: actual probe delivery acknowledges only accepted data and retries S
     await f.restart();
     stub = await getStub('probe-lost-receipt');
     const retry = await postReport(stub);
-    assert.ok(response.status >= 500, 'Lost database confirmation cannot be treated as receipt');
+    assert.equal(response.status, 200, 'Lost database confirmation does not reject live acceptance');
     assert.equal(retry.status, 200);
     assert.equal(await rowCount(), 1, 'A database retry after commit must be idempotent');
   });

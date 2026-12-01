@@ -4,6 +4,23 @@ type HeaderReader = {
   };
 };
 
+/** Canonical abuse-control identity: IPv6 privacy addresses share a /64. */
+export function normalizeRateLimitIp(value: string): string {
+  const ip = value.trim().toLowerCase();
+  if (!ip.includes(':')) return ip || 'unknown';
+  try {
+    const canonical = new URL(`http://[${ip.replace(/^\[|\]$/g, '')}]/`).hostname.slice(1, -1);
+    const [left, right = ''] = canonical.split('::');
+    const head = left ? left.split(':') : [];
+    const tail = right ? right.split(':') : [];
+    const parts = canonical.includes('::') ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
+    if (parts.slice(0, 5).every(part => parseInt(part, 16) === 0) && parseInt(parts[5], 16) === 65535) {
+      return parts.slice(6).flatMap(part => [parseInt(part, 16) >> 8, parseInt(part, 16) & 255]).join('.');
+    }
+    return `${parts.slice(0, 4).map(part => parseInt(part, 16).toString(16)).join(':')}::/64`;
+  } catch { return 'unknown'; }
+}
+
 export function getCloudflareClientIp(c: HeaderReader, fallback = 'unknown'): string {
   const ip = (c.req.header('CF-Connecting-IP') || '').trim();
   return (ip || fallback).slice(0, 128);

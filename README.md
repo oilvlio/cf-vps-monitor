@@ -14,7 +14,7 @@
 - **首页延迟色块**：编辑服务器时可选一个“首页探测点”（需先在 Ping 任务里应用到该节点），首页卡片显示该任务最新 24 次原始采样。
 - **后台管理**：节点增删改、批量操作、拖拽排序、Token 轮换、安装命令生成、系统设置、审计日志、改名改密、双重身份验证。
 - **通知**：Telegram、SMTP Email、Webhook；支持离线、到期、负载、IP 变更。
-- **主题**：内置 `monitor` 和 `aurora`，支持主题包、自定义 CSS；第三方 Monitor 主题必须固定到 `https://github.com/owner/repo/releases/tag/vX.Y.Z` 或完整 commit，不跟随 latest/分支。Release 读取 `theme.tar.gz`，可填写 SHA-256 锁定归档字节，由 Worker 托管并提供兼容 API 与 WebSocket。
+- **主题**：内置 `monitor` 和 `aurora`，支持主题包、自定义 CSS；第三方 Monitor 主题填写 GitHub 仓库地址（默认跟随最新 Release），也可指定 `https://github.com/owner/repo/releases/tag/vX.Y.Z`。Worker 会自动读取 Release 资产的 SHA-256 摘要并校验 `theme.tar.gz`，无需手工填写；如需锁定已审核的归档字节，可额外填写 SHA-256。不接受分支或直接托管 commit 目录。
 - **管理员恢复**：忘记账号或密码时，可在登录页用当前部署的 Supabase Secret key 重置唯一管理员。
 - **省配额**：有人观看时 Agent 默认约 3 秒上报（最短可设为 2 秒），无人时约 120 秒批量上报。可用节点数取决于 Ping 任务、访问量及数据库和实时服务额度，请以平台控制台实际用量为准。
 
@@ -151,7 +151,7 @@ cd agent && go test ./...
 
 ### Agent 接口
 
-Agent 通过 `/api/clients/report` 上报、`/api/clients/policy` 获取 HTTP 策略，并使用请求头 `Authorization: Bearer <节点 Token>` 认证。WebSocket `REPORT_REJECTED` 会立即结束会话并触发重连，不等待约 90 秒的 ACK 超时；未确认 Ping 结果会重发，普通指标仍是尽力投递。
+Agent 通过 `/api/clients/report` 上报、`/api/clients/policy` 获取 HTTP 策略，并使用请求头 `Authorization: Bearer <节点 Token>` 认证。WebSocket `REPORT_REJECTED` 会立即结束会话并触发重连，不等待约 90 秒的 ACK 超时；未确认 Ping 结果会重发，普通指标仍是尽力投递。ACK 在落库前发出以保护实时数据，但已确认的 Ping 批次落库失败时，DO 会按指数退避重放（每个节点最多 5 次、最多保留 500 条待写样本），数据库短暂故障不再直接造成 Ping 历史缺口。
 
 ## 与上游差异
 

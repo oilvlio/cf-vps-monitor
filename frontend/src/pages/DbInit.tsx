@@ -6,7 +6,6 @@ import { toast } from 'sonner';
 
 type InitInfo = {
   ok: boolean;
-  project_ref?: string | null;
   migration_count?: number;
 };
 
@@ -89,7 +88,7 @@ export default function DbInit() {
 
         <Flex className="db-init-meta" gap="2" wrap="wrap" mb="4">
           <Badge color={info?.ok ? 'green' : 'red'} variant="soft">
-            项目: {info?.project_ref || '未识别'}
+            数据库配置: {info?.ok ? '已配置' : '未配置'}
           </Badge>
           <Badge color="gray" variant="soft">
             迁移: {info?.migration_count ?? '-'}

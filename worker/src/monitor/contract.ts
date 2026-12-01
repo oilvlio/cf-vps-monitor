@@ -97,7 +97,7 @@ export function unixSeconds(value: unknown): number {
 export function monitorHours(raw: unknown): number {
   const parsed = typeof raw === 'number' ? raw : Number(raw);
   if (!Number.isFinite(parsed) || parsed <= 0) return 6;
-  return Math.min(MONITOR_MAX_HOURS, Math.max(1, parsed));
+  return Math.min(MONITOR_MAX_HOURS, Math.max(1, Math.floor(parsed)));
 }
 
 /**

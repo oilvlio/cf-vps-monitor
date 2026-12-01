@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { gzipSync } from 'fflate';
 import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 
-const THEME_URL = `https://github.com/o/r/tree/${'a'.repeat(40)}/dist`;
+const THEME_URL = 'https://github.com/o/r/releases/tag/v2';
 const RAW = `https://raw.githubusercontent.com/o/r/${'a'.repeat(40)}/dist`;
 const THEME_HTML = [
   '<!doctype html><html lang="zh-CN"><head>',
@@ -38,11 +38,20 @@ const releaseArchive = gzipSync(Buffer.concat([
   tarEntry('dist/style.css', 'body{color:red}'),
   Buffer.alloc(1024),
 ]));
+const mainArchive = gzipSync(Buffer.concat([
+  ...[...files].map(([name, text]) => tarEntry(`dist/${name.slice(RAW.length + 1)}`, text)), Buffer.alloc(1024),
+]));
+const checksum = async bytes => Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
+const mainSha = await checksum(mainArchive);
+const releaseSha = await checksum(releaseArchive);
 
 const fetched = [];
 const fetchStub = async (input) => {
   const url = typeof input === 'string' ? input : input.url;
   fetched.push(url);
+  if (url === 'https://github.com/o/r/releases/download/v2/theme.tar.gz') {
+    return files.has(`${RAW}/index.html`) ? new Response(mainArchive) : new Response('not found', { status: 404 });
+  }
   if (url === 'https://github.com/o/r/releases/download/v1/theme.tar.gz') {
     return new Response(releaseArchive, { status: 200 });
   }
@@ -96,7 +105,7 @@ const get = (path, headers) => thirdPartyThemeRoutes.request(path, { method: 'GE
 const getHtml = (path) => get(path, { Accept: 'text/html,application/xhtml+xml' });
 
 function setSettings(value) {
-  settingsRaw = JSON.stringify(value);
+  settingsRaw = JSON.stringify({ ...value, sha256: value.sha256 || (value.theme_url === THEME_URL ? mainSha : releaseSha) });
   invalidateThirdPartyThemeCache();
 }
 
@@ -120,7 +129,7 @@ setSettings({ enabled: true, theme_url: THEME_URL });
   assert.match(res.headers.get('Content-Type') || '', /javascript/);
   assert.equal(await res.text(), 'console.log("theme")');
   // 未哈希的文件仍按分支主题的短缓存，改完主题能及时生效。
-   assert.equal(res.headers.get('Cache-Control'), 'public, max-age=31536000');
+   assert.equal(res.headers.get('Cache-Control'), 'public, max-age=300');
 
   const hashed = await get('/mt/assets/app-abcdefgh.js');
   assert.equal(hashed.status, 200);
@@ -176,7 +185,7 @@ setSettings({ enabled: true, theme_url: 'https://github.com/o/r/releases/tag/v1'
   const css = await get('/style.css');
   assert.equal(css.status, 200);
   assert.equal(await css.text(), 'body{color:red}');
-  assert.match(css.headers.get('Server-Timing') || '', /desc="stream"/, '归档应按需流式解压');
+  assert.match(css.headers.get('Server-Timing') || '', /desc="indexed"/, '归档资源应共享解压索引');
   const archiveFetches = fetched.filter(url => url === 'https://github.com/o/r/releases/download/v1/theme.tar.gz');
   assert.equal(archiveFetches.length, 1, '同一归档只应下载一次');
 }
@@ -207,6 +216,8 @@ setSettings({ enabled: true, theme_url: THEME_URL });
   const saved = files.get(`${RAW}/index.html`);
   files.delete(`${RAW}/index.html`);
   cacheStore.clear();
+  const { clearPublishedThemeCache, parseThemeUrl } = loader.load('worker/src/utils/third-party-theme.ts');
+  await clearPublishedThemeCache(parseThemeUrl(THEME_URL, mainSha));
   try {
     const res = await get('/');
     assert.equal(res.status, 200);

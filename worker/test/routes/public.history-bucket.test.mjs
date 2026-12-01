@@ -75,3 +75,9 @@ assert.notEqual(
 );
 const edgeKey = new URL(publicCacheRequest(cacheContext, '48').url);
 assert.equal(edgeKey.searchParams.get('__history_retention'), '48');
+
+const noisyContext = { req: { url: `${cacheContext.req.url}&_fresh=1&random=abc&hours=99&series=random` } };
+assert.equal(publicHistoryCacheKey(noisyContext, 'records-ping', '48'), publicHistoryCacheKey(cacheContext, 'records-ping', '48'));
+assert.equal(publicCacheRequest(noisyContext, '48').url, publicCacheRequest(cacheContext, '48').url);
+const fractionalHours = { req: { url: 'https://example.test/api/records/ping/window?uuid=node&hours=6.8&points=1440' } };
+assert.equal(new URL(publicCacheRequest(fractionalHours).url).searchParams.get('hours'), '6');

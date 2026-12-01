@@ -103,11 +103,38 @@ const AGENT_REPORT_MAX_BATCH = 300;
 const VIEWER_MIN_TTL_MS = 60_000;
 const VIEWER_MAX_TTL_MS = 60 * 60 * 1000;
 const VIEWER_DEFAULT_TTL_MS = 120 * 1000;
-// 第三方 Monitor 主题的前端我们改不了，只能用更长的服务端兜底寿命。
-const MONITOR_FALLBACK_TTL_MS = 15 * 60 * 1000;
+// Visible clients renew every 30s; this is inactivity, not maximum connection age.
+const VIEWER_LEASE_TIMEOUT_MS = 90_000;
+export function normalizeViewerIp(value?: string): string | undefined {
+  if (!value) return undefined;
+  if (value.endsWith('::/64')) return value;
+  if (!value.includes(':')) return value.trim();
+  try {
+    const canonical = new URL(`http://[${value.replace(/^\[|\]$/g, '')}]/`).hostname.slice(1, -1);
+    const [left, right = ''] = canonical.split('::');
+    const head = left ? left.split(':') : [];
+    const tail = right ? right.split(':') : [];
+    const parts = canonical.includes('::') ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
+    // IPv4-mapped addresses must share their IPv4 quota.
+    if (parts.slice(0, 5).every(part => parseInt(part, 16) === 0) && parseInt(parts[5], 16) === 65535) {
+      const bytes = parts.slice(6).flatMap(part => [parseInt(part, 16) >> 8, parseInt(part, 16) & 255]);
+      return bytes.join('.');
+    }
+    return `${parts.slice(0, 4).map(part => parseInt(part, 16).toString(16)).join(':')}::/64`;
+  } catch { return 'unknown'; }
+}
+
 const VIEWER_MAX_TOTAL_SESSIONS = 128;
+const VIEWER_ADMIN_RESERVED_SESSIONS = 8;
 const VIEWER_MAX_SESSIONS_PER_IP = 8;
 const PING_RESULT_STORAGE_PREFIX = 'ping-result:';
+// ACK 在落库之前发出后，数据库故障期间 Agent 不会重发。失败批次暂存在 DO
+// storage 里，由 alarm 按指数退避重放；上限同时约束次数和样本量。
+const PING_RETRY_PREFIX = 'ping-retry:';
+const PING_RETRY_MAX_ATTEMPTS = 5;
+const PING_RETRY_BASE_DELAY_MS = 15_000;
+const PING_RETRY_MAX_DELAY_MS = 5 * 60_000;
+const PING_RETRY_MAX_RESULTS = 500;
 // Ping 快照不做「值没变就不落库」的压缩：保留期内按落库间隔全量保存，
 // 详情页与 Monitor 按 hours/points 和保留期选择 raw/rollup 网格（见 history-bucket.ts），
 // 首页探测点的最新 24 格（utils/home-ping.ts）按落库间隔读取。
@@ -323,6 +350,18 @@ interface PingResultState {
   lastAcceptedMs: number;
 }
 
+interface PingRetryRound {
+  reportTime: number;
+  results: unknown[];
+}
+
+interface PingRetrySnapshot {
+  attempts: number;
+  nextAttemptAt: number;
+  receivedAt: number;
+  rounds: PingRetryRound[];
+}
+
 interface RecordCapacitySnapshot {
   measurement: 'partition-tree-bytes';
   bytes: number;
@@ -392,10 +431,10 @@ interface SessionAttachment {
   includeHidden?: boolean;
   viewerIp?: string;
   /**
-   * 观看连接的服务端兜底寿命（绝对时间）。前端隐藏 45s 后会主动断开；
-   * 这个期限只负责兜住被冻结的标签页和改不了前端的第三方 Monitor 主题。
+   * 客户端最近一次续租后的失活期限，不是连接最大寿命。
    */
   viewerExpiresAt?: number;
+  viewerLeaseVersion?: number;
   /** 防止同一连接的 close/error 回调重复开启宽限期，也用于休眠恢复。 */
   viewerDisconnected?: boolean;
   reportRetry?: boolean;
@@ -418,7 +457,7 @@ interface MonitorFrameContent {
   gzipBuffer?: ArrayBuffer;
 }
 
-/** 归一化观看连接的兜底寿命，也用于最后离开后的快速上报保持时长。 */
+/** 归一化最后离开后的快速上报保持时长。 */
 export function normalizeViewerTtlMs(value: unknown): number {
   const ttlMs = Number(value);
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) return VIEWER_DEFAULT_TTL_MS;
@@ -436,6 +475,7 @@ export class LiveDataDO {
   private lastKnownClients = new Map<string, ClientState>();
   private clientReportWrites = new Map<string, Promise<unknown>>();
   private clientRemovalVersions = new Map<string, number>();
+  private clientReportBackgroundCounts = new Map<string, number>();
   private httpClientsReady: Promise<void>;
   private recordPersistenceEnabled: boolean = true;
   private recordPersistIntervalMs: number = RECORD_PERSIST_INTERVAL_MS;
@@ -499,6 +539,7 @@ export class LiveDataDO {
   private networkMetadataLifecycles = new Map<string, object>();
   private metadataSyncQueues = new Map<string, Promise<void>>();
   private pingWriteQueues = new Map<string, Promise<unknown>>();
+  private pingRetryDueAt = new Map<string, number>();
   private geoRegionCache = new Map<string, { region: string; expiresAt: number }>();
 
   constructor(state: DurableObjectState, env: LiveDataEnv) {
@@ -569,7 +610,15 @@ export class LiveDataDO {
     for (let offset = 0; offset < obsolete.length; offset += 128) {
       await this.state.storage.delete(obsolete.slice(offset, offset + 128));
     }
-    if (stored.size || this.lastViewerLeftAt || this.viewerExpiresAt.size) await this.scheduleExpiryAlarm(now);
+    const retries = await this.state.storage.list<PingRetrySnapshot>({ prefix: PING_RETRY_PREFIX });
+    for (const [key, retry] of retries) {
+      const dueAt = Number(retry?.nextAttemptAt);
+      const clientId = key.slice(PING_RETRY_PREFIX.length);
+      if (clientId && Number.isFinite(dueAt)) this.pingRetryDueAt.set(clientId, dueAt);
+    }
+    if (stored.size || this.pingRetryDueAt.size || this.lastViewerLeftAt || this.viewerExpiresAt.size) {
+      await this.scheduleExpiryAlarm(now);
+    }
   }
 
   private async persistClientSnapshot(client: ClientState): Promise<void> {
@@ -589,6 +638,7 @@ export class LiveDataDO {
 
   private runBackground(component: StoredHealthComponent, promise: Promise<unknown>): void {
     const task = promise.catch(async (error) => {
+      console.error('[live-data] background task failed:', component, errorDetail(error));
       const database = this.getQueryDatabase();
       if (!database) return;
       try {
@@ -599,7 +649,8 @@ export class LiveDataDO {
           `${component} background task failed: ${errorDetail(error)}`,
           { auditAction: `${component}_background_error` },
         );
-      } catch {
+      } catch (error) {
+        console.warn('[live-data] background error recording failed:', component, errorDetail(error));
         // Avoid surfacing a secondary failure from best-effort observability.
       }
     });
@@ -626,6 +677,7 @@ export class LiveDataDO {
       viewerExpiresAt: typeof value.viewerExpiresAt === 'number' && Number.isFinite(value.viewerExpiresAt)
         ? value.viewerExpiresAt
         : undefined,
+      viewerLeaseVersion: value.viewerLeaseVersion === 1 ? 1 : undefined,
       viewerDisconnected: value.viewerDisconnected === true,
       reportRetry: value.reportRetry === true,
       sourceIp: typeof value.sourceIp === 'string' && value.sourceIp.trim() !== ''
@@ -648,14 +700,22 @@ export class LiveDataDO {
   }
 
   private registerSession(ws: WebSocket, attachment: SessionAttachment): void {
-    // 正在观看的连接有绝对兜底寿命；休眠恢复时沿用 attachment 里的原始期限，
-    // 不能在每次唤醒时续期，否则被冻结的标签页永远不会退出观看状态。
+    // 内置与第三方主题都使用可续租协议；休眠恢复保留最近一次客户端续租的期限。
     let session = attachment;
     if (
       (attachment.role === 'viewer' || attachment.role === 'monitor') &&
-      (!attachment.viewerExpiresAt || !Number.isFinite(attachment.viewerExpiresAt))
+      (attachment.viewerLeaseVersion !== 1 || !attachment.viewerExpiresAt || !Number.isFinite(attachment.viewerExpiresAt))
     ) {
-      session = { ...attachment, viewerExpiresAt: Date.now() + this.viewerSessionTtlMs(attachment.role) };
+      // During rollout, do not shorten an already-established legacy socket.
+      // A visible new client renews it before the preserved deadline; a newly
+      // accepted socket without a deadline gets the normal inactivity lease.
+      session = {
+        ...attachment,
+        viewerLeaseVersion: 1,
+        viewerExpiresAt: attachment.viewerExpiresAt && Number.isFinite(attachment.viewerExpiresAt)
+          ? attachment.viewerExpiresAt
+          : Date.now() + VIEWER_LEASE_TIMEOUT_MS,
+      };
     }
     ws.serializeAttachment(session);
     this.sessions.set(session.clientId, ws);
@@ -665,12 +725,6 @@ export class LiveDataDO {
     } else {
       this.viewerExpiresAt.delete(session.clientId);
     }
-  }
-
-  private viewerSessionTtlMs(role: SessionRole): number {
-    const holdMs = normalizeViewerTtlMs(this.policySettings.viewerHoldSec * 1000);
-    // Monitor 主题由第三方前端驱动，给一个明显更长的服务端兜底。
-    return role === 'monitor' ? Math.max(MONITOR_FALLBACK_TTL_MS, holdMs) : holdMs;
   }
 
   private hydrateSessionsFromAcceptedWebSockets(): void {
@@ -1123,9 +1177,21 @@ export class LiveDataDO {
     } finally {
       if (this.clientReportWrites.get(clientId) === pending) {
         this.clientReportWrites.delete(clientId);
-        this.clientRemovalVersions.delete(clientId);
+        if (!this.clientReportBackgroundCounts.has(clientId)) this.clientRemovalVersions.delete(clientId);
       }
     }
+  }
+
+  private runReportBackground(clientId: string, work: () => Promise<void>): void {
+    this.clientReportBackgroundCounts.set(clientId, (this.clientReportBackgroundCounts.get(clientId) || 0) + 1);
+    this.runBackground('do_record_persistence', Promise.resolve().then(work).finally(() => {
+      const count = (this.clientReportBackgroundCounts.get(clientId) || 1) - 1;
+      if (count > 0) this.clientReportBackgroundCounts.set(clientId, count);
+      else {
+        this.clientReportBackgroundCounts.delete(clientId);
+        if (!this.clientReportWrites.has(clientId)) this.clientRemovalVersions.delete(clientId);
+      }
+    }));
   }
 
   private async updateClientReport(
@@ -1137,6 +1203,7 @@ export class LiveDataDO {
     ws?: WebSocket,
     network?: ReportNetworkMetadata,
     trustedTrafficPeriodStart?: string,
+    syncNetworkMetadata = true,
   ): Promise<MonitorReportPayload> {
     this.assertReportCurrent(lifecycle);
     const { clientId, receivedAt: now } = lifecycle;
@@ -1185,7 +1252,7 @@ export class LiveDataDO {
     } else {
       this.broadcastOfflineClient(next, Date.now());
     }
-    this.runBackground('do_live_network_metadata', this.syncNetworkMetadataFromReport(clientId, next.name, next.hidden, report, now, normalizeMonitorReport(data)));
+    if (syncNetworkMetadata) this.runBackground('do_live_network_metadata', this.syncNetworkMetadataFromReport(clientId, next.name, next.hidden, report, now, normalizeMonitorReport(data)));
     return report;
   }
 
@@ -1709,6 +1776,7 @@ export class LiveDataDO {
         this.monitorFramePendingAt = 0;
       }
       for (const expiresAt of this.viewerExpiresAt.values()) expiries.push(expiresAt);
+      for (const dueAt of this.pingRetryDueAt.values()) expiries.push(dueAt);
       const holdUntil = this.viewerHoldDeadline();
       if (this.activeViewerCount(now) === 0 && holdUntil > now) expiries.push(holdUntil);
       const nextExpiry = expiries.sort((a, b) => a - b)[0];
@@ -1796,27 +1864,35 @@ export class LiveDataDO {
       if (ws.readyState !== WebSocket.READY_STATE_OPEN) continue;
       if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= now) continue;
       total += 1;
-      if (viewerIp && attachment.viewerIp === viewerIp) {
+      if (viewerIp && normalizeViewerIp(attachment.viewerIp) === viewerIp) {
         sameIp += 1;
       }
     }
     return { total, sameIp };
   }
 
-  private enforceViewerConnectionLimit(viewerIp?: string): Response | null {
-    const counts = this.countViewers(viewerIp);
-    if (counts.total >= VIEWER_MAX_TOTAL_SESSIONS) {
-      return new Response(JSON.stringify({ error: 'Too many live viewers' }), {
-        status: 429,
-        headers: {
-          'Content-Type': 'application/json',
-          'Retry-After': '60',
-          'Cache-Control': 'no-store',
-        },
+  private enforceViewerConnectionLimit(viewerIp?: string, admin = false): Response | null {
+    this.removeExpiredViewers(Date.now());
+    let counts = this.countViewers(viewerIp);
+    if (viewerIp && counts.sameIp >= VIEWER_MAX_SESSIONS_PER_IP) {
+      return Response.json({ error: 'Too many live viewers from this IP' }, {
+        status: 429, headers: { 'Retry-After': '60', 'Cache-Control': 'no-store' },
       });
     }
-    if (viewerIp && counts.sameIp >= VIEWER_MAX_SESSIONS_PER_IP) {
-      return new Response(JSON.stringify({ error: 'Too many live viewers from this IP' }), {
+    const maximum = admin ? VIEWER_MAX_TOTAL_SESSIONS : VIEWER_MAX_TOTAL_SESSIONS - VIEWER_ADMIN_RESERVED_SESSIONS;
+    if (counts.total >= maximum) {
+      const now = Date.now();
+      const idle = [...this.sessions.entries()].filter(([, ws]) => {
+        const attachment = this.getSessionAttachment(ws);
+        return attachment && (attachment.role === 'viewer' || attachment.role === 'monitor') &&
+          !attachment.admin && !attachment.includeHidden && attachment.viewerExpiresAt &&
+          attachment.viewerExpiresAt <= now + VIEWER_LEASE_TIMEOUT_MS / 2;
+      }).sort((a, b) => (this.getSessionAttachment(a[1])?.viewerExpiresAt || 0) - (this.getSessionAttachment(b[1])?.viewerExpiresAt || 0));
+      if (idle[0]) this.expireViewer(idle[0][0], idle[0][1], now);
+      counts = this.countViewers(viewerIp);
+    }
+    if (counts.total >= maximum) {
+      return new Response(JSON.stringify({ error: 'Too many live viewers' }), {
         status: 429,
         headers: {
           'Content-Type': 'application/json',
@@ -1829,11 +1905,10 @@ export class LiveDataDO {
   }
 
   /**
-   * 观看连接的兜底到期处理。
+   * 观看连接的续租失活处理。
    *
-   * 只给内置 viewer 发 `viewer_expired`（前端据此在隐藏时不再续连）；第三方
-   * Monitor 主题不认这条消息，直接关闭即可，它们会自行重连。
-   * 到期不算“正常离开”：不开启保持宽限期，Agent 应立即回落到 idle。
+   * 只给内置 viewer 发 `viewer_expired`；第三方 Monitor 主题不认这条消息，直接关闭即可。
+   * 失活不算“正常离开”：不开启保持宽限期，Agent 应立即回落到 idle。
    */
   private expireViewer(id: string, session: WebSocket, now: number): void {
     const attachment = this.getSessionAttachment(session);
@@ -2057,7 +2132,7 @@ export class LiveDataDO {
     }
 
     const keepMetadata = meta.keepMetadata === true;
-    if (this.clientReportWrites.has(meta.uuid)) {
+    if (this.clientReportWrites.has(meta.uuid) || this.clientReportBackgroundCounts.has(meta.uuid)) {
       this.clientRemovalVersions.set(meta.uuid, (this.clientRemovalVersions.get(meta.uuid) || 0) + 1);
     }
     const existing = this.clients.get(meta.uuid) || this.lastKnownClients.get(meta.uuid);
@@ -2082,6 +2157,7 @@ export class LiveDataDO {
       this.trafficTotals.delete(meta.uuid);
       this.trafficResetDays.delete(meta.uuid);
       this.trafficErrorAt.delete(meta.uuid);
+      this.pingRetryDueAt.delete(meta.uuid);
       delete this.monitorTrafficTotals[meta.uuid];
       this.recordLastPersistAt.delete(meta.uuid);
       const pingPrefix = `${PING_RESULT_STORAGE_PREFIX}${meta.uuid}:`;
@@ -2089,7 +2165,7 @@ export class LiveDataDO {
         if (key.startsWith(pingPrefix)) this.pingResultStateCache.delete(key);
       }
       const pingState = await this.state.storage.list({ prefix: pingPrefix });
-      const keys = [`record:persist:${meta.uuid}`, `offline:streak:${meta.uuid}`, ...pingState.keys()];
+      const keys = [`record:persist:${meta.uuid}`, `offline:streak:${meta.uuid}`, `${PING_RETRY_PREFIX}${meta.uuid}`, ...pingState.keys()];
       for (let offset = 0; offset < keys.length; offset += 128) {
         await this.state.storage.delete(keys.slice(offset, offset + 128));
       }
@@ -2288,12 +2364,11 @@ export class LiveDataDO {
         pingRounds.push({ report: rawReport, reportTime });
       }
 
-      await this.persistPingResultsFromReports(clientId, pingRounds, now, lifecycle);
       this.assertReportCurrent(lifecycle);
       if (finalReport) {
         const report = await this.updateClientReport(
           lifecycle, clientName, hidden, finalReport.report, now + ttlMs, undefined, network,
-          traffic.periodStart ?? undefined,
+          traffic.periodStart ?? undefined, payload.metadata_external !== true,
         );
         reportsToPersist.push({ report, reportTime: finalReport.reportTime });
       }
@@ -2301,10 +2376,10 @@ export class LiveDataDO {
       await this.scheduleExpiryAlarm(now);
       this.assertReportCurrent(lifecycle);
       const basicInfoReport = this.latestBasicInfoReport(reports);
-      if (basicInfoReport) {
-        await this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle);
-        this.assertReportCurrent(lifecycle);
+      if (basicInfoReport && payload.metadata_external !== true) {
+        this.runReportBackground(clientId, () => this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle));
       }
+      this.runReportBackground(clientId, () => this.persistPingResultsFromReports(clientId, pingRounds, now, lifecycle));
       this.runBackground('do_record_persistence', this.persistReportsSequential(clientId, reportsToPersist));
 
       return Response.json({
@@ -2313,7 +2388,10 @@ export class LiveDataDO {
         queued: true,
         ...(traffic.imported ? { traffic_imported: true } : {}),
       });
-    }).catch(() => Response.json({ error: 'Report was not accepted; retry this report' }, { status: 503 }));
+    }).catch((error) => {
+      console.error('[live-data] HTTP report failed:', clientId, errorDetail(error));
+      return Response.json({ error: 'Report was not accepted; retry this report' }, { status: 503 });
+    });
   }
 
   private reportTimestamp(report: JsonObject, fallback: number): number {
@@ -2402,6 +2480,7 @@ export class LiveDataDO {
           bestEffortRecordHealthEvent(database, 'do_basic_info_sync', 'error', errorDetail(error)));
       });
     } catch (error) {
+      console.error('[live-data] basic info sync failed:', clientId, errorDetail(error));
       // No successful signature was committed: the unacknowledged report retries.
       const database = this.getQueryDatabase();
       if (database) {
@@ -2419,7 +2498,152 @@ export class LiveDataDO {
     lifecycle?: ReportLifecycle,
   ): Promise<void> {
     if (!reports.some(({ report }) => this.pingResultsFromReport(report).length > 0)) return;
-    await this.runPingWrite(clientId, () => this.persistQueuedPingRounds(clientId, reports, nowMs, lifecycle));
+    await this.runPingWrite(clientId, async () => {
+      try {
+        await this.persistQueuedPingRounds(clientId, reports, nowMs, lifecycle);
+      } catch (error) {
+        // The Agent already received its ACK and will not resend this batch.
+        // Keep it in storage so a transient database failure does not punch a
+        // hole in Ping history. New batches still persist immediately; replay
+        // writes directly by (client, time), so it stays idempotent even after
+        // newer observations advance the interval state.
+        if (!lifecycle || this.isReportCurrent(lifecycle)) {
+          await this.enqueuePingRetry(clientId, reports, nowMs);
+        }
+        throw error;
+      }
+    });
+  }
+
+  private pingRetryDelayMs(attempts: number): number {
+    return Math.min(PING_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, attempts), PING_RETRY_MAX_DELAY_MS);
+  }
+
+  /** Merge a failed batch into the bounded, storage-backed retry queue. */
+  private async enqueuePingRetry(
+    clientId: string,
+    reports: Array<{ report: JsonObject; reportTime: number }>,
+    nowMs: number,
+  ): Promise<void> {
+    const key = `${PING_RETRY_PREFIX}${clientId}`;
+    const previous = await this.state.storage.get<PingRetrySnapshot>(key);
+    const attempts = Number(previous?.attempts) || 0;
+    if (attempts >= PING_RETRY_MAX_ATTEMPTS) {
+      await this.state.storage.delete(key);
+      this.pingRetryDueAt.delete(clientId);
+      return;
+    }
+    const rounds: PingRetryRound[] = Array.isArray(previous?.rounds) ? [...previous.rounds] : [];
+    for (const { report, reportTime } of reports) {
+      const results = this.pingResultsFromReport(report)
+        .filter(isObjectPayload)
+        .map(result => ({
+          task_id: result.task_id,
+          value: result.value,
+          ...(result.timestamp === undefined ? {} : { timestamp: result.timestamp }),
+        }));
+      if (results.length) rounds.push({ reportTime, results });
+    }
+    if (rounds.length === 0) return;
+    let totalResults = rounds.reduce((total, round) => total + round.results.length, 0);
+    while (rounds.length > 1 && totalResults > PING_RETRY_MAX_RESULTS) {
+      totalResults -= rounds[0].results.length;
+      rounds.shift();
+    }
+    const nextAttemptAt = Date.now() + this.pingRetryDelayMs(attempts);
+    await this.state.storage.put(key, {
+      attempts,
+      nextAttemptAt,
+      receivedAt: Math.max(Number(previous?.receivedAt) || 0, nowMs),
+      rounds,
+    } satisfies PingRetrySnapshot);
+    this.pingRetryDueAt.set(clientId, nextAttemptAt);
+    await this.scheduleExpiryAlarm(nowMs);
+  }
+
+  private async retryPingPersistence(nowMs: number): Promise<void> {
+    if (this.pingRetryDueAt.size === 0) return;
+    for (const [clientId, dueAt] of [...this.pingRetryDueAt]) {
+      if (dueAt > nowMs) continue;
+      try {
+        await this.retryPingPersistenceForClient(clientId, nowMs);
+      } catch (error) {
+        console.warn('[live-data] Ping retry drain failed:', clientId, errorDetail(error));
+      }
+    }
+  }
+
+  private async retryPingPersistenceForClient(clientId: string, nowMs: number): Promise<void> {
+    await this.runPingWrite(clientId, async () => {
+      const key = `${PING_RETRY_PREFIX}${clientId}`;
+      const snapshot = await this.state.storage.get<PingRetrySnapshot>(key);
+      if (!snapshot || !Array.isArray(snapshot.rounds) || snapshot.rounds.length === 0) {
+        await this.state.storage.delete(key);
+        this.pingRetryDueAt.delete(clientId);
+        return;
+      }
+      try {
+        // Reuse the original receive time so legacy results without an Agent
+        // timestamp keep the same interval baseline as the first attempt.
+        await this.replayQueuedPingRounds(clientId, snapshot.rounds, Number(snapshot.receivedAt) || nowMs, nowMs);
+        await this.state.storage.delete(key);
+        this.pingRetryDueAt.delete(clientId);
+      } catch (error) {
+        const attempts = (Number(snapshot.attempts) || 0) + 1;
+        if (attempts >= PING_RETRY_MAX_ATTEMPTS) {
+          console.error('[live-data] Ping persistence retries exhausted:', clientId, errorDetail(error));
+          await this.state.storage.delete(key);
+          this.pingRetryDueAt.delete(clientId);
+          return;
+        }
+        const nextAttemptAt = Date.now() + this.pingRetryDelayMs(attempts);
+        await this.state.storage.put(key, { ...snapshot, attempts, nextAttemptAt } satisfies PingRetrySnapshot);
+        this.pingRetryDueAt.set(clientId, nextAttemptAt);
+        await this.scheduleExpiryAlarm(nowMs);
+      }
+    });
+  }
+
+  /**
+   * Replay a failed batch by writing the collected rounds directly. Newer live
+   * writes may already have advanced the interval state, so the normal filter
+   * would drop these older samples; the (client, time) snapshot upsert keeps a
+   * replay idempotent even if some rounds were already committed.
+   */
+  private async replayQueuedPingRounds(
+    clientId: string,
+    rounds: PingRetryRound[],
+    receivedAt: number,
+    nowMs: number,
+  ): Promise<void> {
+    const database = this.getQueryDatabase();
+    if (!database) throw new Error('database unavailable');
+    if (!(await this.isRecordPersistenceEnabled(nowMs))) return;
+    if (!(await this.canPersistWithinCapacity(nowMs))) return;
+
+    const tasks = await this.getPingTasks(nowMs);
+    const grouped = new Map<number, Map<number, PingPersistenceResult>>();
+    const acceptedForState: PingPersistenceResult[] = [];
+    for (const round of rounds) {
+      const validated = validatePingResults({ results: round.results }, tasks, clientId);
+      if (!validated.ok) continue;
+      const normalized = this.normalizePingObservedAt(validated.results, round.reportTime);
+      for (const result of normalized) {
+        const roundTime = result.observedAtMs ?? round.reportTime;
+        let byTask = grouped.get(roundTime);
+        if (!byTask) {
+          byTask = new Map();
+          grouped.set(roundTime, byTask);
+        }
+        byTask.set(result.taskId, result);
+        acceptedForState.push(result);
+      }
+    }
+    if (acceptedForState.length === 0) return;
+    for (const [roundTime, byTask] of grouped) {
+      await db.insertPingSnapshot(database, clientId, new Date(roundTime).toISOString(), [...byTask.values()]);
+    }
+    await this.markPingResultsPersisted(clientId, acceptedForState, receivedAt);
   }
 
   // HTTP 请求处理（用于 Agent 上报数据）
@@ -2524,14 +2748,16 @@ export class LiveDataDO {
       const role: SessionRole = roleParam === 'agent'
         ? 'agent'
         : roleParam === 'monitor' ? 'monitor' : 'viewer';
-      const viewerIp = url.searchParams.get('viewer_ip') || undefined;
+      const viewerIp = normalizeViewerIp(url.searchParams.get('viewer_ip') || undefined);
+      const privateViewer = role === 'monitor' ? url.searchParams.get('admin') === '1'
+        : role === 'viewer' && ['1', 'true'].includes(url.searchParams.get('include_hidden') || '');
       const sourceIp = url.searchParams.get('source_ip') || undefined;
       const region = url.searchParams.get('region') || undefined;
       const now = Date.now();
       const activeViewersBefore = this.activeViewerCount();
 
       if (role === 'viewer' || role === 'monitor') {
-        const limitResponse = this.enforceViewerConnectionLimit(viewerIp);
+        const limitResponse = this.enforceViewerConnectionLimit(viewerIp, privateViewer);
         if (limitResponse) return limitResponse;
         await this.getAgentPolicySettings(now);
         if (role === 'monitor') {
@@ -2544,7 +2770,7 @@ export class LiveDataDO {
         }
         // A settings read can yield to another upgrade; recheck immediately
         // before registering, with no await between admission and registration.
-        const afterSettings = this.enforceViewerConnectionLimit(viewerIp);
+        const afterSettings = this.enforceViewerConnectionLimit(viewerIp, privateViewer);
         if (afterSettings) return afterSettings;
       }
 
@@ -2647,7 +2873,6 @@ export class LiveDataDO {
         pingRounds.push({ report: rawReport, reportTime });
       }
 
-      await this.persistPingResultsFromReports(clientId, pingRounds, now, lifecycle);
       this.assertReportCurrent(lifecycle);
       if (finalReport) {
         const report = await this.updateClientReport(
@@ -2658,9 +2883,7 @@ export class LiveDataDO {
       }
 
       const basicInfoReport = this.latestBasicInfoReport(reports);
-      if (basicInfoReport) {
-        await this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle);
-      }
+      if (basicInfoReport) await this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle);
       this.assertReportCurrent(lifecycle);
       if (this.sessions.get(clientId) === ws && ws.readyState === WebSocket.READY_STATE_OPEN) {
         try {
@@ -2669,11 +2892,12 @@ export class LiveDataDO {
             timestamp: now,
             ...(traffic.imported ? { traffic_imported: true } : {}),
           }));
-        } catch {
-          // 忽略 ack 发送错误
+        } catch (error) {
+          console.warn('[live-data] report ACK send failed:', clientId, errorDetail(error));
         }
       }
       this.runBackground('do_agent_policy', this.sendCurrentPolicyToAgent(ws, now, false, false, clientId));
+      this.runReportBackground(clientId, () => this.persistPingResultsFromReports(clientId, pingRounds, now, lifecycle));
       this.runBackground('do_record_persistence', this.persistReportsSequential(clientId, reportsToPersist));
     });
   }
@@ -2681,7 +2905,39 @@ export class LiveDataDO {
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
     await this.httpClientsReady;
     const attachment = this.getSessionAttachment(ws);
-    if (!attachment || attachment.role !== 'agent') return;
+    if (!attachment) return;
+    if (attachment.role !== 'agent') {
+      // Only visible browser clients send this control message. Agent reports,
+      // outgoing frames and DO wakes must never renew a viewer lease.
+      if (typeof message !== 'string' || message.length > 256) return;
+      let control: unknown;
+      try { control = JSON.parse(message); } catch { return; }
+      if (!isObjectPayload(control) || control.type !== 'viewer_renew') return;
+      if (attachment.viewerDisconnected || this.sessions.get(attachment.clientId) !== ws ||
+        ws.readyState !== WebSocket.READY_STATE_OPEN) return;
+      if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= Date.now()) {
+        this.expireViewer(attachment.clientId, ws, Date.now());
+        await this.scheduleExpiryAlarm(Date.now());
+        await this.broadcastAgentPolicy(Date.now(), false);
+        return;
+      }
+      if ((attachment.includeHidden || attachment.admin) && !await this.validatePrivateViewer(ws, attachment)) return;
+      // Re-read after asynchronous authorization so a closed connection cannot revive.
+      const current = this.getSessionAttachment(ws);
+      if (!current || current.viewerDisconnected || this.sessions.get(current.clientId) !== ws ||
+        ws.readyState !== WebSocket.READY_STATE_OPEN) return;
+      if (current.viewerExpiresAt && current.viewerExpiresAt <= Date.now()) {
+        this.expireViewer(current.clientId, ws, Date.now());
+        await this.scheduleExpiryAlarm(Date.now());
+        await this.broadcastAgentPolicy(Date.now(), false);
+        return;
+      }
+      const expiresAt = Date.now() + VIEWER_LEASE_TIMEOUT_MS;
+      ws.serializeAttachment({ ...current, viewerLeaseVersion: 1, viewerExpiresAt: expiresAt });
+      this.viewerExpiresAt.set(current.clientId, expiresAt);
+      await this.scheduleExpiryAlarm(Date.now());
+      return;
+    }
     const messageBytes = typeof message === 'string'
       ? new TextEncoder().encode(message).byteLength
       : message.byteLength;
@@ -2707,7 +2963,8 @@ export class LiveDataDO {
     }
     try {
       await this.handleMessage(attachment.clientId, attachment.clientName, attachment.hidden, data as Record<string, unknown>, ws);
-    } catch {
+    } catch (error) {
+      console.error('[live-data] WebSocket report failed:', attachment.clientId, errorDetail(error));
       if (ws.readyState === WebSocket.READY_STATE_OPEN) {
         try {
           ws.send(JSON.stringify({ type: 'error', code: 'REPORT_TEMPORARY_FAILURE', retryable: true, retry_after_ms: 1000,
@@ -2743,6 +3000,7 @@ export class LiveDataDO {
     await this.httpClientsReady;
     if (this.hasOpenMonitorSubscriber()) await this.getAgentPolicySettings(Date.now());
     const now = Date.now();
+    await this.retryPingPersistence(now);
     await this.removeExpiredClients(now);
     this.removeExpiredViewers(now);
     if (this.hasOpenMonitorSubscriber()) {
@@ -2899,6 +3157,7 @@ export class LiveDataDO {
         : RECORD_HIGH_WATERMARK_DEFAULT_BYTES;
       this.recordPersistenceCheckedAt = now;
     } catch (error) {
+      console.error('[live-data] record settings lookup failed:', errorDetail(error));
       await bestEffortRecordHealthEvent(
         database,
         'do_record_persistence',
@@ -3038,6 +3297,7 @@ export class LiveDataDO {
       }
     } catch (error) {
       this.recordCapacityNextCheckAt = now + RECORD_CAPACITY_CACHE_NEAR_MS;
+      console.error('[live-data] record capacity check failed:', errorDetail(error));
       await bestEffortRecordHealthEvent(
         database,
         'do_record_persistence',
@@ -3148,6 +3408,7 @@ export class LiveDataDO {
       );
       return true;
     } catch (error) {
+      console.error('[live-data] record persistence failed:', clientId, errorDetail(error));
       await bestEffortRecordHealthEvent(
         database,
         'do_record_persistence',
@@ -3232,6 +3493,7 @@ export class LiveDataDO {
         nowMs,
       );
     } catch (error) {
+      console.error('[live-data] Ping persistence failed:', clientId, errorDetail(error));
       await bestEffortRecordHealthEvent(
         database,
         'ping_persistence',

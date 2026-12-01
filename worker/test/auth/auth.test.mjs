@@ -74,7 +74,7 @@ import { sign } from 'hono/jwt';
 test('does not recursively protect the step-up endpoint or ordinary edits', () => {
   assert.equal(isMfaStepUpProtectedRequest('POST', '/api/admin/account/mfa/step-up'), false);
   assert.equal(isMfaStepUpProtectedRequest('GET', '/api/admin/account/mfa'), false);
-  assert.equal(isMfaStepUpProtectedRequest('POST', '/api/admin/clients/reorder'), false);
+  assert.equal(isMfaStepUpProtectedRequest('POST', '/api/admin/clients/reorder'), true);
   assert.equal(isMfaStepUpProtectedRequest('GET', '/api/admin/clients/node-1/token'), false);
 });
 }

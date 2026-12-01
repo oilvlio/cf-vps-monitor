@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRuntimeFixture } from '../test-support/runtime-fixture.mjs';
+import { createRuntimeFixture, eventually } from '../test-support/runtime-fixture.mjs';
 
 function deferred() {
   let resolve;
@@ -45,7 +45,7 @@ test('V-W01 all Ping entry points share the same per-client persistence reservat
       const responses = await Promise.all([first, second]);
       gate = null;
       for (const response of responses) assert.equal(response.status, 200, await response.clone().text());
-      assert.equal(await rows('serial-node'), 1, 'Overlapping entry points cannot each consume the same Ping interval');
+      await eventually(async () => await rows('serial-node') === 1);
     });
   }
 
@@ -74,7 +74,6 @@ test('V-W01 all Ping entry points share the same per-client persistence reservat
     assert.equal(firstResponse.status, 200);
     assert.equal(otherResponse.status, 200);
     assert.equal(completedBeforeRelease, true, 'Reservations are per client, not one global external-I/O gate');
-    assert.equal(await rows('serial-node'), 1);
-    assert.equal(await rows('other-node'), 1);
+    await eventually(async () => await rows('serial-node') === 1 && await rows('other-node') === 1);
   });
 });

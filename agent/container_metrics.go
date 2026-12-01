@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
@@ -28,7 +30,7 @@ var nodeMetrics = nodeMetricSource{
 	platform:   runtime.GOOS,
 	root:       "/",
 	partitions: disk.Partitions,
-	diskUsage:  disk.Usage,
+	diskUsage:  boundedDiskUsage,
 	hostUptime: func() (uint64, error) {
 		info, err := host.Info()
 		if err != nil {
@@ -36,6 +38,54 @@ var nodeMetrics = nodeMetricSource{
 		}
 		return info.Uptime, nil
 	},
+}
+
+// A stuck statfs cannot be cancelled by context on every platform. Keep one
+// worker per mount point occupied until it actually returns, so a hung statfs
+// only times out its own mount instead of poisoning every later reading.
+var diskUsageSlots = struct {
+	sync.Mutex
+	byMount map[string]chan struct{}
+}{byMount: make(map[string]chan struct{})}
+
+var readDiskUsage = disk.UsageWithContext
+
+func diskUsageSlot(name string) chan struct{} {
+	diskUsageSlots.Lock()
+	defer diskUsageSlots.Unlock()
+	slot, ok := diskUsageSlots.byMount[name]
+	if !ok {
+		slot = make(chan struct{}, 1)
+		diskUsageSlots.byMount[name] = slot
+	}
+	return slot
+}
+
+func boundedDiskUsage(name string) (*disk.UsageStat, error) {
+	slot := diskUsageSlot(name)
+	select {
+	case slot <- struct{}{}:
+	default:
+		return nil, context.DeadlineExceeded
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	type result struct {
+		usage *disk.UsageStat
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-slot }()
+		usage, err := readDiskUsage(ctx, name)
+		done <- result{usage, err}
+	}()
+	select {
+	case value := <-done:
+		return value.usage, value.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (s nodeMetricSource) containerized() bool {
@@ -132,8 +182,7 @@ func (s nodeMetricSource) mounts() ([]nodeMetricMount, bool) {
 func (s nodeMetricSource) diskUsageTotals(include, exclude string) (*int64, *int64) {
 	partitions, err := s.partitions(true)
 	if err != nil {
-		used, total := int64(0), int64(0)
-		return &used, &total
+		return nil, nil
 	}
 	selected := selectDiskPartitions(partitions, include, exclude)
 
@@ -161,6 +210,9 @@ func (s nodeMetricSource) diskUsageTotals(include, exclude string) (*int64, *int
 	}
 	for _, usage := range deviceMap {
 		samples = append(samples, usage)
+	}
+	if len(samples) == 0 && len(selected) > 0 {
+		return nil, nil
 	}
 
 	var usedDisk, totalDisk int64

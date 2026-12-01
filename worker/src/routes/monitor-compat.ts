@@ -232,7 +232,8 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
 
   const hours = monitorHours(c.req.query('hours'));
   const step = monitorStep(hours, c.req.query('points'));
-  const series = (c.req.query('series') || '').trim();
+  const requestedSeries = (c.req.query('series') || '').trim();
+  const series = requestedSeries === 'ping' || requestedSeries === 'metrics' ? requestedSeries : '';
 
   // 匿名请求先看边缘缓存；管理员会话可能带额外可见性，不读写共享缓存。
   const anonymous = !(await hasAdminSession(c));

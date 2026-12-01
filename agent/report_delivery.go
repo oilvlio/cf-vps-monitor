@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -11,6 +13,57 @@ const maxPingResultsPerReport = 50
 // 避免内存无限增长，也避免恢复连接后一次性补发过多历史。
 const maxBufferedPingResultsPerTask = 60
 const maxReportsPerEnvelope = 300
+const maxPendingReports = 600
+const maxReportEnvelopeBytes = 480 * 1024
+
+func reportBatch(state *pingReportState, reports []Report) ([]Report, int, error) {
+	prepared := attachTrafficImport(state.currentReportResults(reports[:min(len(reports), maxReportsPerEnvelope)]))
+	// Count UTF-8 JSON bytes once per sample, including envelope and commas.
+	bytes := len(`{"type":"reports","reports":[]}`)
+	count := 0
+	for _, report := range prepared {
+		encoded, err := json.Marshal(report)
+		if err != nil {
+			return nil, 0, err
+		}
+		nextBytes := bytes + len(encoded)
+		if count > 0 {
+			nextBytes++
+		}
+		if nextBytes > maxReportEnvelopeBytes {
+			if count == 0 {
+				return nil, 0, fmt.Errorf("single report exceeds %d bytes", maxReportEnvelopeBytes)
+			}
+			break
+		}
+		bytes, count = nextBytes, count+1
+	}
+	return prepared[:count], count, nil
+}
+
+func (s *pingReportState) boundPendingReports(reports []Report) []Report {
+	if len(reports) <= maxPendingReports {
+		return reports
+	}
+	dropped := reports[:len(reports)-maxPendingReports]
+	if s != nil {
+		s.mu.Lock()
+		for _, report := range dropped {
+			for index, sequence := range report.pingResultSeqs {
+				if index >= len(report.PingResults) {
+					break
+				}
+				for _, queued := range s.pendingPing[report.PingResults[index].TaskID] {
+					if queued.sequence == sequence {
+						queued.leased = false
+					}
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
+	return append([]Report(nil), reports[len(reports)-maxPendingReports:]...)
+}
 
 // pingReportState.pendingPing 给每个任务保存一条先进先出的积压队列：探测不等服务端确认，
 // 结果先存在队列里，随后续上报发出，收到确认后才移除。Report.pingResultSeqs 与
@@ -95,7 +148,7 @@ func (s *pingReportState) appendPendingReports(first Report) []Report {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for {
+	for len(reports) < maxPendingReports {
 		next := first
 		next.PingResults = nil
 		next.pingResultSeqs = nil
@@ -203,6 +256,7 @@ func (s *pingReportState) retryReports(reports []Report) {
 	if s == nil {
 		return
 	}
+	reports = s.boundPendingReports(reports)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, report := range reports {
@@ -210,6 +264,22 @@ func (s *pingReportState) retryReports(reports []Report) {
 		if len(report.PingResults) > 0 {
 			s.retryQueue = append(s.retryQueue, report)
 		}
+	}
+	if len(s.retryQueue) > maxPendingReports {
+		dropped := s.retryQueue[:len(s.retryQueue)-maxPendingReports]
+		for _, report := range dropped {
+			for index, sequence := range report.pingResultSeqs {
+				if index >= len(report.PingResults) {
+					break
+				}
+				for _, queued := range s.pendingPing[report.PingResults[index].TaskID] {
+					if queued.sequence == sequence {
+						queued.leased = false
+					}
+				}
+			}
+		}
+		s.retryQueue = append([]Report(nil), s.retryQueue[len(s.retryQueue)-maxPendingReports:]...)
 	}
 }
 
@@ -236,8 +306,11 @@ func deliverHTTPReports(state *pingReportState, reports []Report) error {
 
 func deliverHTTPReportsContext(ctx context.Context, state *pingReportState, reports []Report) error {
 	for len(reports) > 0 {
-		count := min(len(reports), maxReportsPerEnvelope)
-		batch := attachTrafficImport(state.currentReportResults(reports[:count]))
+		batch, count, err := reportBatch(state, reports)
+		if err != nil {
+			state.retryReports(reports)
+			return err
+		}
 		if err := sendHTTPReports(ctx, batch); err != nil {
 			logWarnf("HTTP report not accepted; probe results retained: %v", err)
 			state.retryReports(reports)

@@ -14,7 +14,7 @@ import { invalidateAdminSessionCache } from '../auth/admin-session';
 import { hashPassword, validateAdminPasswordStrength, verifyPassword } from '../auth/password';
 import { clearMfaStepUpCookie, setAdminSessionCookie, setMfaStepUpCookie } from '../auth/session';
 import { SETTING_SCHEMA, buildAdminSettings, sanitizeSettingsForStorage, validateHistoryRetentionInvariant } from '../settings/schema';
-import { getCloudflareClientIp } from '../utils/request-ip';
+import { getCloudflareClientIp, normalizeRateLimitIp } from '../utils/request-ip';
 import {
   MAX_PING_TIMEOUT_MS,
   MIN_PING_TIMEOUT_MS,
@@ -22,7 +22,7 @@ import {
 } from '../utils/ping-task';
 import { generateAgentToken, validateClientCreateInput, validateClientUpdateInput } from '../utils/client';
 import { validateExpiryNotificationInput, validateIpChangeNotificationInput, validateLoadNotificationInput, validateOfflineNotificationInput } from '../utils/notification';
-import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification, pickNotificationSettingOverrides } from '../utils/notification-dispatch';
+import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification, pickNotificationSettingOverrides, notificationTestSettings } from '../utils/notification-dispatch';
 import { isMaskedSecretPreview } from '../utils/secret-preview';
 import { redactAdminSettings } from '../settings/response';
 import { TELEGRAM_MESSAGE_MAX_CHARS } from '../utils/telegram';
@@ -1077,38 +1077,44 @@ adminRoutes.post('/clients/:uuid/home-ping', async (c) => {
 adminRoutes.post('/clients/:uuid/remove', async (c) => {
   const metrics: TimingMetric[] = [];
   const uuid = c.req.param('uuid');
-  const parsed = await timed(metrics, 'parse_body', () => readAdminJsonObject(c));
-  if (!parsed.ok) return parsed.response;
-  const database = getDatabase(c.env);
-  const result = await timed(metrics, 'db_delete', () => db.deleteClient(database, uuid));
-  if (result.removed === 0) {
+  try {
+    const parsed = await timed(metrics, 'parse_body', () => readAdminJsonObject(c));
+    if (!parsed.ok) return parsed.response;
+    const database = getDatabase(c.env);
+    const result = await timed(metrics, 'db_delete', () => db.deleteClient(database, uuid));
+    if (result.removed === 0) {
+      await timed(metrics, 'post_write_cache', async () => {
+        await Promise.all([
+          removeLiveClient(c, uuid).catch(() => undefined),
+          purgeAdminClientsEdgeCache(c),
+        ]);
+      });
+      setServerTiming(c, metrics);
+      return c.json({ error: '客户端不存在', removed: 0 }, 404);
+    }
+    invalidateAdminClientsCache();
+    const publicMetadataPurge = invalidateAdminPublicMetadata(c);
+    invalidateAgentClientAuthCache({ uuid });
+    invalidateAllowedClientIdsCache();
     await timed(metrics, 'post_write_cache', async () => {
       await Promise.all([
         removeLiveClient(c, uuid).catch(() => undefined),
+        publicMetadataPurge.catch(() => undefined),
         purgeAdminClientsEdgeCache(c),
       ]);
     });
+    runAdminBackground(c, (async () => {
+      const cleanup = await db.pruneClientReferences(database, uuid);
+      await refreshLivePingTasks(c);
+      await db.insertAuditLog(database, c.get('username')!, 'client_remove', `删除客户端: ${uuid}; removed=${result.removed}; deleted_records=${JSON.stringify(result.deleted_records)}; 清理引用: ${JSON.stringify(cleanup)}`);
+    })());
     setServerTiming(c, metrics);
-    return c.json({ error: '客户端不存在', removed: 0 }, 404);
+    return c.json({ success: true, removed: result.removed, deleted_records: result.deleted_records });
+  } catch (error) {
+    console.error('[admin] client remove failed:', uuid, errorDetail(error));
+    setServerTiming(c, metrics);
+    return c.json({ error: '删除客户端失败' }, 500);
   }
-  invalidateAdminClientsCache();
-  const publicMetadataPurge = invalidateAdminPublicMetadata(c);
-  invalidateAgentClientAuthCache({ uuid });
-  invalidateAllowedClientIdsCache();
-  await timed(metrics, 'post_write_cache', async () => {
-    await Promise.all([
-      removeLiveClient(c, uuid).catch(() => undefined),
-      publicMetadataPurge.catch(() => undefined),
-      purgeAdminClientsEdgeCache(c),
-    ]);
-  });
-  runAdminBackground(c, (async () => {
-    const cleanup = await db.pruneClientReferences(database, uuid);
-    await refreshLivePingTasks(c);
-    await db.insertAuditLog(database, c.get('username')!, 'client_remove', `删除客户端: ${uuid}; removed=${result.removed}; deleted_records=${JSON.stringify(result.deleted_records)}; 清理引用: ${JSON.stringify(cleanup)}`);
-  })());
-  setServerTiming(c, metrics);
-  return c.json({ success: true, removed: result.removed, deleted_records: result.deleted_records });
 });
 
 // 获取客户端 Token。管理列表不常驻下发，按需返回当前可用安装凭据。
@@ -1128,31 +1134,36 @@ adminRoutes.post('/clients/:uuid/token/install', async (c) => {
 
 adminRoutes.post('/clients/:uuid/token/rotate', async (c) => {
   const uuid = c.req.param('uuid');
-  const parsed = await readAdminJsonObject(c);
-  if (!parsed.ok) return parsed.response;
-  const database = getDatabase(c.env);
-  const client = await db.getClientTokenMeta(database, uuid);
-  if (!client) {
-    return c.json({ error: '客户端不存在' }, 404);
-  }
+  try {
+    const parsed = await readAdminJsonObject(c);
+    if (!parsed.ok) return parsed.response;
+    const database = getDatabase(c.env);
+    const client = await db.getClientTokenMeta(database, uuid);
+    if (!client) {
+      return c.json({ error: '客户端不存在' }, 404);
+    }
 
-  const token = await generateUniqueClientToken(database);
-  if (!token) {
-    return c.json({ error: '生成新 Token 失败，请重试' }, 500);
-  }
+    const token = await generateUniqueClientToken(database);
+    if (!token) {
+      return c.json({ error: '生成新 Token 失败，请重试' }, 500);
+    }
 
-  const updatedClient = await db.rotateClientToken(database, uuid, token);
-  invalidateAdminClientsCache();
-  void invalidateAdminPublicMetadata(c);
-  invalidateAgentClientAuthCache(client);
-  invalidateAgentClientAuthCache({ uuid, token });
-  await disconnectLiveClient(c, uuid);
-  await Promise.all([
-    updatedClient ? syncAgentAuthClient(c, updatedClient) : Promise.resolve(),
-    purgeAdminClientsEdgeCache(c),
-  ]);
-  await db.insertAuditLog(database, c.get('username')!, 'client_token_rotate', `重置客户端 Token: ${client.name || uuid}`);
-  return c.json({ success: true, token });
+    const updatedClient = await db.rotateClientToken(database, uuid, token);
+    invalidateAdminClientsCache();
+    void invalidateAdminPublicMetadata(c);
+    invalidateAgentClientAuthCache(client);
+    invalidateAgentClientAuthCache({ uuid, token });
+    await disconnectLiveClient(c, uuid);
+    await Promise.all([
+      updatedClient ? syncAgentAuthClient(c, updatedClient) : Promise.resolve(),
+      purgeAdminClientsEdgeCache(c),
+    ]);
+    await db.insertAuditLog(database, c.get('username')!, 'client_token_rotate', `重置客户端 Token: ${client.name || uuid}`);
+    return c.json({ success: true, token });
+  } catch (error) {
+    console.error('[admin] client token rotation failed:', uuid, errorDetail(error));
+    return c.json({ error: '重置客户端 Token 失败' }, 500);
+  }
 });
 
 adminRoutes.post('/clients/reorder', async (c) => {
@@ -1466,8 +1477,10 @@ adminRoutes.post('/ping/reorder', async (c) => {
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_reorder', `调整 Ping 任务排序: ${ids.join(',')}`));
     setServerTiming(c, metrics);
     return c.json({ success: true, updated });
-  } catch {
-    return c.json({ error: '排序失败' }, 400);
+  } catch (error) {
+    console.error('[admin] ping reorder failed:', errorDetail(error));
+    setServerTiming(c, metrics);
+    return c.json({ error: '排序失败' }, 500);
   }
 });
 
@@ -2274,6 +2287,22 @@ adminRoutes.post('/account/chpasswd', async (c) => {
       return c.json({ error: '用户不存在' }, 404);
     }
 
+    const buckets = [`chpasswd:user:${userId}`, `chpasswd:ip:${normalizeRateLimitIp(getCloudflareClientIp(c))}`];
+    const states = await loadLoginRateLimitStates(database, buckets);
+    const retryAfter = getLoginRetryAfterSeconds(states, Date.now());
+    if (retryAfter > 0) {
+      c.header('Retry-After', String(retryAfter));
+      return c.json({ error: '密码验证尝试过于频繁，请稍后重试' }, 429);
+    }
+    // Count attempts atomically before expensive password verification, including
+    // concurrent requests that observed the same unlocked state.
+    await recordLoginFailure(database, buckets, Date.now(), states);
+    const acceptedStates = await loadLoginRateLimitStates(database, buckets);
+    const attemptRetryAfter = getLoginRetryAfterSeconds(acceptedStates, Date.now());
+    if (attemptRetryAfter > 0) {
+      c.header('Retry-After', String(attemptRetryAfter));
+      return c.json({ error: '密码验证尝试过于频繁，请稍后重试' }, 429);
+    }
     // Verify the current password before replacing it.
     const valid = await verifyPassword(body.old_password, user.passwd);
     if (!valid) {
@@ -2285,6 +2314,7 @@ adminRoutes.post('/account/chpasswd', async (c) => {
     if (!updatedUser) {
       return c.json({ error: '用户不存在' }, 404);
     }
+    await clearLoginFailures(database, buckets, acceptedStates);
     invalidateAdminSessionCache(userId);
     await deleteAdminSessionEdgeCache(c, userId, user.session_version);
 
@@ -2377,11 +2407,11 @@ adminRoutes.post('/test/sendMessage', async (c) => {
     const requestedChannel = typeof body.channel === 'string' && body.channel.trim() !== ''
       ? body.channel.trim()
       : undefined;
-    // 通知测试以「表单当前值」为准：请求体里带的配置覆盖已保存值，未带的回落到数据库。
+    // 通知测试以「表单当前值」为准；服务端地址改变时只使用显式提供的凭据。
     // 覆盖项与已保存值一起过 buildAdminSettings，走同一套归一化，且本请求不写库。
     const storedSettings = await db.getSettingsByKeys(database, [...NOTIFICATION_DISPATCH_SETTING_KEYS]);
     const overrides = pickNotificationSettingOverrides(body.settings);
-    const adminSettings = buildAdminSettings({ ...storedSettings, ...overrides });
+    const adminSettings = buildAdminSettings(notificationTestSettings(storedSettings, overrides));
     selectedChannel = requestedChannel || adminSettings.notification_method;
     if (!['telegram', 'email', 'webhook', 'none'].includes(selectedChannel)) {
       return c.json({ error: '未知通知方式' }, 400);
@@ -2458,10 +2488,12 @@ adminRoutes.post('/third-party-theme', async (c) => {
   const themeUrl = normalizeThemeUrl(parsed.body.theme_url);
   const sha256 = typeof parsed.body.sha256 === 'string' ? parsed.body.sha256.trim().toLowerCase() : '';
   const pinned = parseThemeUrl(themeUrl);
-  if (enabled && (!pinned || !(pinned.isCommit || (pinned.repository && pinned.ref !== 'latest')))) {
-    return c.json({ error: '主题地址必须固定到 release tag 或完整 commit，不能跟随 latest 或分支' }, 400);
+  if (enabled && !pinned?.repository) {
+    return c.json({ error: '主题地址必须是 GitHub 仓库地址（默认 latest Release）或 Release tag' }, 400);
   }
-  if (sha256 && (!/^[a-f0-9]{64}$/.test(sha256) || !pinned?.repository)) return c.json({ error: 'SHA-256 必须是 release 归档的 64 位十六进制校验和' }, 400);
+  if (sha256 && (!/^[a-f0-9]{64}$/.test(sha256) || !pinned?.repository)) {
+    return c.json({ error: 'SHA-256 必须是 Release 归档的 64 位十六进制校验和' }, 400);
+  }
 
   const database = getDatabase(c.env);
   const settings = { enabled, theme_url: themeUrl, sha256 };

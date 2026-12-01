@@ -166,6 +166,12 @@ func TestContainerMetricsDiskReadFailures(t *testing.T) {
 				}
 			}
 			used, total := source.diskUsageTotals("", "")
+			if tc.name == "partitions" || tc.name == "usage" {
+				if used != nil || total != nil {
+					t.Fatal("failed disk read must be unavailable")
+				}
+				return
+			}
 			assertContainerMetricInt(t, "used", used, tc.used)
 			assertContainerMetricInt(t, "total", total, tc.total)
 		})

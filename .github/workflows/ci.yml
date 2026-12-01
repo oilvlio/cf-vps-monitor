@@ -16,8 +16,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Lint, build, test and security
+  # 静态检查、构建和发布门禁共用的工具链。几分钟的 CPU 工作拆成多个 job
+  # 并行跑，整体耗时由最慢的 job 决定，而不是所有步骤相加。
+  static:
+    name: Lint, build and static checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -46,25 +48,6 @@ jobs:
       - name: Build
         run: npm run build
 
-      # `npm test` chains test:js (node --test across the repo)
-      # and test:go. The gate is the exit code -- never the output line count:
-      # node --test prints per-file for top-level bare assertions and per-test for
-      # test() files, so counting lines silently misses whole files.
-      - name: Test
-        run: npm test
-
-      # These fixtures drop to nobody to check real filesystem access.
-      # Their service commands are isolated; the normal runner skips them.
-      - name: Installer service account permissions
-        run: |
-          sudo "$(command -v node)" --test --test-name-pattern='^compat (systemd|openrc) (default paths|must not open permissions)' agent/install-compat.test.mjs
-
-      - name: Agent data race check
-        working-directory: agent
-        env:
-          CGO_ENABLED: '1'
-        run: go test -race ./...
-
       - name: Dependency and toolchain security
         run: npm run security:check
 
@@ -73,24 +56,115 @@ jobs:
           npm run build:migrations
           git diff --exit-code -- supabase/ worker/src/generated/
 
-  browser:
-    name: Browser regressions
+      # These fixtures drop to nobody to check real filesystem access.
+      # Their service commands are isolated; the normal runner skips them.
+      - name: Installer service account permissions
+        run: |
+          sudo "$(command -v node)" --test --test-name-pattern='^compat (systemd|openrc) (default paths|must not open permissions)' agent/install-compat.test.mjs
+
+  # `node --test` 默认按文件并行，但只用一个 runner 的核心数。按文件分片后
+  # 每个 shard 在自己的 runner 上跑，约 3.5 分钟的 JS 测试可以缩短到 1 分钟内。
+  unit:
+    name: Unit tests (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
       - name: Setup Node
         uses: actions/setup-node@v5
         with:
           node-version: '24'
           cache: npm
+
       - name: Install dependencies
         run: npm ci
+
+      # The gate is the exit code -- never the output line count: node --test
+      # prints per-file for top-level bare assertions and per-test for test()
+      # files, so counting lines silently misses whole files.
+      - name: Unit tests
+        run: node --test --test-shard=${{ matrix.shard }}/4
+
+  # Go 测试和 -race 检查互不依赖，分开跑可以让 53 秒和 71 秒的步骤重叠。
+  go:
+    name: Go tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: agent/go.sum
+
+      - name: Go tests
+        working-directory: agent
+        run: go test ./...
+
+  race:
+    name: Agent data race check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: agent/go.sum
+
+      - name: Agent data race check
+        working-directory: agent
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race ./...
+
+  # 四个回归脚本各自启动随机端口的 Vite 服务，可以安全地并行到不同 runner。
+  browser:
+    name: Browser regressions (${{ matrix.script }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        script:
+          - chart-theme-regressions
+          - node-state-regressions
+          - reaudit-regressions
+          - dashboard-recovery-regressions
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
+
       - name: Browser regressions
-        run: npm --prefix frontend run test:browser
+        working-directory: frontend
+        run: node browser/${{ matrix.script }}.mjs
 
   postgres:
     name: Real Postgres concurrency

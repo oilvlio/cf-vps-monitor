@@ -345,7 +345,7 @@ try {
       });
       try {
         await page.goto(origin + '/test/browser-fixture.html');
-        await page.evaluate(() => window.mountAuditFixture('live'));
+        await page.evaluate(() => window.mountAuditFixture('live', { authenticated: true }));
         const socket = await deadline(socketReady.promise, 'synthetic WebSocket opens');
         if (scenario !== 'first-partial') {
           await page.waitForFunction(() => JSON.parse(document.getElementById('live-result').textContent).liveData?.data?.['node-a']);
@@ -391,7 +391,7 @@ try {
     });
     try {
       await page.goto(origin + '/test/browser-fixture.html');
-      await page.evaluate(() => window.mountAuditFixture('live'));
+      await page.evaluate(() => window.mountAuditFixture('live', { authenticated: true }));
       await page.waitForFunction(() => JSON.parse(document.getElementById('live-result').textContent).liveData?.data?.['private-node']);
       armed = true;
       await page.locator('#live-refresh').click();
@@ -424,7 +424,7 @@ try {
         constructor(...args) { super(...args); window.syntheticSockets.push(this); }
       };
     });
-    await page.evaluate(() => window.mountAuditFixture('live'));
+    await page.evaluate(() => window.mountAuditFixture('live', { authenticated: true }));
     await page.waitForFunction(() => window.syntheticSockets.some(socket => socket.url.includes('include_hidden=1')) && JSON.parse(document.getElementById('live-result').textContent).liveData?.data?.['node-a']);
     await page.locator('#live-clear-auth').click();
     await page.waitForFunction(() => document.getElementById('live-auth').textContent === 'false' && window.syntheticSockets.some(socket => socket.url.endsWith('/api/ws/live')) && JSON.parse(document.getElementById('live-result').textContent).liveData?.data?.['node-a']);

@@ -831,7 +831,7 @@ test('history retention settings save raw snapshots and clamp the shared rollup 
 });
 
 test('AUD-48 Telegram test pins Telegram independently of global channel', async () => {
-  for (const method of ['none', 'email', 'webhook', 'telegram']) {
+  for (const method of ['none', 'webhook', 'telegram']) {
     let body;
     const send = productionDeclaration(notifications, 'sendTestMessage', {
       runAction: passthroughAction,

@@ -10,7 +10,7 @@ test('AUD-17 narrow settings readers transfer only the requested keys from the d
   const payloads = [];
   try {
     await rpc(database, 'cfm_set_settings', { input_settings: {
-      record_enabled: 'true', site_logo_data: 'A'.repeat(1_000_000), email_smtp_password: 'synthetic-private-value',
+      record_enabled: 'true', site_logo_data: 'A'.repeat(1_000_000), webhook_password: 'synthetic-private-value',
     } });
     globalThis.fetch = async (url, init) => {
       const functionName = new URL(url).pathname.split('/').at(-1);

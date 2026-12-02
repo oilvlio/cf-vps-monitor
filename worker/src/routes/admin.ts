@@ -28,7 +28,6 @@ import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification, pickNotificat
 import { isMaskedSecretPreview } from '../utils/secret-preview';
 import { redactAdminSettings } from '../settings/response';
 import { TELEGRAM_MESSAGE_MAX_CHARS } from '../utils/telegram';
-import { EMAIL_MESSAGE_MAX_CHARS } from '../utils/email';
 import { WEBHOOK_MESSAGE_MAX_CHARS } from '../utils/webhook';
 import { sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
 import { readLiveSnapshot } from '../utils/do-response';
@@ -121,15 +120,6 @@ const SETTINGS_SCOPE_KEYS = {
     'notification_method',
     'telegram_bot_token',
     'telegram_chat_id',
-    'email_smtp_host',
-    'email_smtp_port',
-    'email_smtp_security',
-    'email_smtp_username',
-    'email_smtp_password',
-    'email_smtp_from_address',
-    'email_smtp_from_name',
-    'email_smtp_recipients',
-    'email_smtp_auth_method',
     'webhook_url',
     'webhook_format',
     'webhook_secret',
@@ -1631,8 +1621,6 @@ adminRoutes.post('/settings', async (c) => {
       delete settingsBody[`${key}_preview`];
       if (isMaskedSecretPreview(settingsBody[key])) delete settingsBody[key];
     }
-    if (settingsBody.email_smtp_username === '') delete settingsBody.email_smtp_username;
-    delete settingsBody.email_smtp_password_set;
     delete settingsBody.webhook_url_set;
     delete settingsBody.webhook_secret_set;
     delete settingsBody.webhook_headers_set;
@@ -1643,7 +1631,6 @@ adminRoutes.post('/settings', async (c) => {
     // 预览串是只读展示用的，绝不能被当成真实值写回
     delete settingsBody.telegram_bot_token_preview;
     delete settingsBody.telegram_chat_id_preview;
-    delete settingsBody.email_smtp_password_preview;
     delete settingsBody.webhook_secret_preview;
     delete settingsBody.webhook_password_preview;
     const clearWebhookUrl = settingsBody.webhook_url_clear === true || settingsBody.webhook_url_clear === 'true';
@@ -1655,11 +1642,8 @@ adminRoutes.post('/settings', async (c) => {
     delete settingsBody.telegram_bot_token_clear;
     delete settingsBody.telegram_chat_id_clear;
     // 兜底：万一前端把掩码预览当值回传，直接丢弃，避免把 "abcd********wxyz" 写进数据库
-    for (const key of ['telegram_bot_token', 'telegram_chat_id', 'email_smtp_password', 'webhook_secret', 'webhook_password']) {
+    for (const key of ['telegram_bot_token', 'telegram_chat_id', 'webhook_secret', 'webhook_password']) {
       if (isMaskedSecretPreview(settingsBody[key])) delete settingsBody[key];
-    }
-    if (settingsBody.email_smtp_password === '') {
-      delete settingsBody.email_smtp_password;
     }
     // 空串表示「未改动」，回落到已保存值；要真正清空需显式带 _clear 标志
     if (clearTelegramBotToken) settingsBody.telegram_bot_token = '';
@@ -2422,23 +2406,18 @@ adminRoutes.post('/test/sendMessage', async (c) => {
     const overrides = pickNotificationSettingOverrides(body.settings);
     const adminSettings = buildAdminSettings(notificationTestSettings(storedSettings, overrides));
     selectedChannel = requestedChannel || adminSettings.notification_method;
-    if (!['telegram', 'email', 'webhook', 'none'].includes(selectedChannel)) {
+    if (!['telegram', 'webhook', 'none'].includes(selectedChannel)) {
       return c.json({ error: '未知通知方式' }, 400);
     }
-    const maxMessageChars = selectedChannel === 'email'
-      ? EMAIL_MESSAGE_MAX_CHARS
-      : selectedChannel === 'webhook'
-        ? WEBHOOK_MESSAGE_MAX_CHARS
-        : TELEGRAM_MESSAGE_MAX_CHARS;
+    const maxMessageChars = selectedChannel === 'webhook'
+      ? WEBHOOK_MESSAGE_MAX_CHARS
+      : TELEGRAM_MESSAGE_MAX_CHARS;
     if (selectedChannel !== 'none' && message.length > maxMessageChars) {
       return c.json({ error: `测试消息不能超过 ${maxMessageChars} 个字符` }, 400);
     }
 
-    if (selectedChannel === 'email' && typeof body.test_recipient === 'string' && body.test_recipient.trim() !== '') {
-      adminSettings.email_smtp_recipients = body.test_recipient.trim();
-    }
     const sent = await dispatchNotification(database, adminSettings, {
-      subject: selectedChannel === 'email' ? 'CF VPS Monitor 测试邮件' : 'CF VPS Monitor 测试消息',
+      subject: 'CF VPS Monitor 测试消息',
       body: message,
     }, {
       channel: selectedChannel,
@@ -2453,7 +2432,7 @@ adminRoutes.post('/test/sendMessage', async (c) => {
     }
     return c.json({ success: true });
   } catch (e: unknown) {
-    const component = selectedChannel === 'email' || selectedChannel === 'webhook' || selectedChannel === 'telegram'
+    const component = selectedChannel === 'webhook' || selectedChannel === 'telegram'
       ? selectedChannel
       : 'notification';
     await bestEffortRecordHealthEvent(

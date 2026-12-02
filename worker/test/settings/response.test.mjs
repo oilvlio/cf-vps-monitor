@@ -5,7 +5,6 @@ import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 test('full and every scoped settings response redact all schema-sensitive fields, including cached responses', async () => {
   const stored = {
     telegram_bot_token: '123456:PRIVATE_BOT_TOKEN', telegram_chat_id: '-1234567890123',
-    email_smtp_username: 'private-account@example.com', email_smtp_password: 'PRIVATE_SMTP_PASSWORD',
     webhook_url: 'https://hooks.example.com/PRIVATE_PATH?token=PRIVATE_QUERY',
     webhook_secret: 'PRIVATE_WEBHOOK_SECRET', webhook_password: 'PRIVATE_WEBHOOK_PASSWORD',
     webhook_headers_json: '{"Authorization":"Bearer PRIVATE_HEADER"}', site_logo_data: 'PRIVATE_BINARY',
@@ -21,9 +20,9 @@ test('full and every scoped settings response redact all schema-sensitive fields
   const projected = redactAdminSettings(stored);
   assert.equal(projected.webhook_url_host, 'hooks.example.com');
   assert.equal(projected.webhook_headers_set, 'true');
-  assert.equal(projected.email_smtp_username_set, 'true');
-  assert.ok(projected.email_smtp_username_preview.includes('********'));
-  assert.equal(stored.email_smtp_password, 'PRIVATE_SMTP_PASSWORD', 'internal settings remain raw');
+  assert.equal(projected.telegram_chat_id_set, 'true');
+  assert.ok(projected.telegram_chat_id_preview.includes('********'));
+  assert.equal(stored.webhook_password, 'PRIVATE_WEBHOOK_PASSWORD', 'internal settings remain raw');
   for (const query of ['', '?refresh=1', ...Object.keys(SETTINGS_SCOPE_KEYS).flatMap(scope => [`?scope=${scope}`, `?scope=${scope}`])]) {
     const response = await adminRoutes.request(`https://monitor.example/settings${query}`, {}, {});
     assert.equal(response.status, 200, query);
@@ -36,8 +35,8 @@ test('full and every scoped settings response redact all schema-sensitive fields
   }
 });
 
-test('saving redacted settings back preserves stored secrets and accepts a new SMTP username', async () => {
-  const stored = { email_smtp_username: 'saved@example.com', email_smtp_password: 'saved-password-value', telegram_bot_token: 'saved-token-value' };
+test('saving redacted settings back preserves stored secrets and accepts a new Telegram chat id', async () => {
+  const stored = { telegram_chat_id: '-1001234567890', webhook_password: 'saved-password-value', telegram_bot_token: 'saved-token-value' };
   const writes = [];
   const loader = createWorkerLoader({ db: {
     getSettingsByKeys: async () => stored,
@@ -48,7 +47,7 @@ test('saving redacted settings back preserves stored secrets and accepts a new S
   const { adminRoutes } = loader.load('worker/src/routes/admin.ts');
   const response = await adminRoutes.request('https://monitor.example/settings', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...redactAdminSettings(stored), email_smtp_username: '' }),
+    body: JSON.stringify({ ...redactAdminSettings(stored), telegram_chat_id: '' }),
   }, {});
   assert.equal(response.status, 200);
   assert.equal((await response.json()).noop, true);
@@ -56,13 +55,13 @@ test('saving redacted settings back preserves stored secrets and accepts a new S
   const jobs = [];
   const updated = await adminRoutes.fetch(new Request('https://monitor.example/settings', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email_smtp_username: 'new@example.com' }),
+    body: JSON.stringify({ telegram_chat_id: '-1009876543210' }),
   }), {}, { waitUntil: job => jobs.push(job) });
   assert.equal(updated.status, 200);
   await Promise.all(jobs);
   assert.equal(writes.length, 1);
-  assert.equal(writes[0].email_smtp_username, 'new@example.com');
-  assert.equal(Object.hasOwn(writes[0], 'email_smtp_password'), false);
+  assert.equal(writes[0].telegram_chat_id, '-1009876543210');
+  assert.equal(Object.hasOwn(writes[0], 'webhook_password'), false);
 });
 
 test('fresh session validation bypasses warm successful authorization cache after revocation', async () => {

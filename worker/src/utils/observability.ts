@@ -42,7 +42,6 @@ export const STORED_HEALTH_COMPONENTS = [
   'do_viewer_expiry',
   'do_live_network_metadata',
   'telegram',
-  'email',
   'webhook',
   'notification',
   'cron_rollup',

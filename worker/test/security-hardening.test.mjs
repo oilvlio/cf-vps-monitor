@@ -25,15 +25,12 @@ async function sha256Hex(bytes) {
 
 test('notification tests never reuse saved credentials at overridden transport destinations', () => {
   const { notificationTestSettings: merge, pickNotificationSettingOverrides: pick } = createWorkerLoader().load('worker/src/utils/notification-dispatch.ts');
-  const stored = { email_smtp_host: 'saved.example', email_smtp_username: 'saved-user', email_smtp_password: 'smtp-secret', webhook_url: 'https://saved.example/hook', webhook_password: 'hook-password', webhook_secret: 'hook-secret', webhook_username: 'user', webhook_headers_json: '{"Authorization":"private"}', webhook_body_template: 'private-body' };
-  assert.equal(merge(stored, {}).email_smtp_password, 'smtp-secret');
-  for (const key of ['email_smtp_host', 'email_smtp_port', 'email_smtp_security', 'email_smtp_username', 'email_smtp_auth_method']) {
-    assert.equal(merge(stored, pick({ [key]: 'changed', email_smtp_password: '' })).email_smtp_password, '', key);
-  }
+  const stored = { webhook_url: 'https://saved.example/hook', webhook_password: 'hook-password', webhook_secret: 'hook-secret', webhook_username: 'user', webhook_headers_json: '{"Authorization":"private"}', webhook_body_template: 'private-body' };
+  assert.equal(merge(stored, {}).webhook_secret, 'hook-secret');
   const changed = merge(stored, pick({ webhook_url: 'https://attacker.example', webhook_password: 'abcd********wxyz' }));
   for (const key of ['webhook_password', 'webhook_secret', 'webhook_username', 'webhook_headers_json', 'webhook_body_template']) assert.equal(changed[key], '', key);
-  assert.equal(merge(stored, { email_smtp_host: 'new.example', email_smtp_password: 'new-password' }).email_smtp_password, 'new-password');
-  assert.equal(merge(stored, { email_smtp_host: 'new.example' }).email_smtp_username, '');
+  assert.equal(merge(stored, { webhook_url: 'https://new.example/hook', webhook_secret: 'new-secret' }).webhook_secret, 'new-secret');
+  assert.equal(merge(stored, { webhook_url: 'https://new.example/hook' }).webhook_username, '');
 });
 
 test('every newly sensitive write requires MFA, including notification DELETE', () => {
@@ -109,18 +106,19 @@ test('MFA middleware blocks newly sensitive writes before route side effects', a
   }
 });
 
-test('notification test route passes no saved SMTP secret to a changed server', async () => {
+test('notification test route passes no saved webhook secret to a changed server', async () => {
   let dispatched;
   const notification = createWorkerLoader().load('worker/src/utils/notification-dispatch.ts');
   const loader = createWorkerLoader({ db: {
-    getSettingsByKeys: async () => ({ notification_method: 'email', email_smtp_host: 'saved.example', email_smtp_password: 'saved-secret', email_smtp_username: 'user', email_smtp_from_address: 'test@example.com', email_smtp_recipients: 'test@example.com' }),
+    getSettingsByKeys: async () => ({ notification_method: 'webhook', webhook_url: 'https://saved.example/hook', webhook_secret: 'saved-secret', webhook_username: 'user', webhook_password: 'saved-password' }),
   }, overrides: { 'worker/src/utils/notification-dispatch.ts': { ...notification, dispatchNotification: async (_db, settings) => { dispatched = settings; return true; } } } });
   const { adminRoutes } = loader.load('worker/src/routes/admin.ts');
-  const response = await adminRoutes.request('/test/sendMessage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ channel: 'email', settings: { email_smtp_host: 'attacker.example' } }) }, {});
+  const response = await adminRoutes.request('/test/sendMessage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ channel: 'webhook', settings: { webhook_url: 'https://attacker.example/hook' } }) }, {});
   assert.equal(response.status, 200);
-  assert.equal(dispatched.email_smtp_host, 'attacker.example');
-  assert.equal(dispatched.email_smtp_password, '');
-  assert.equal(dispatched.email_smtp_username, '');
+  assert.equal(dispatched.webhook_url, 'https://attacker.example/hook');
+  assert.equal(dispatched.webhook_secret, '');
+  assert.equal(dispatched.webhook_username, '');
+  assert.equal(dispatched.webhook_password, '');
 });
 
 test('Agent WebSocket rejects malformed tokens before lookup and rate limits valid upgrades', async () => {

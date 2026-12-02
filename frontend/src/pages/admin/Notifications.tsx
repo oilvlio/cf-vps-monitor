@@ -145,10 +145,8 @@ export default function AdminNotifications() {
   const [settings, setSettings] = useState<SettingsMap>({});
   const [originalSettings, setOriginalSettings] = useState<SettingsMap>({});
   const [settingsSaving, setSettingsSaving] = useState(false);
-  const [testRecipient, setTestRecipient] = useState('');
   // 渠道卡片默认收起（对齐 Monitor 默认主题）；展开状态放在页面级，切换页签不会丢。
-  const [channelOpen, setChannelOpen] = useState<Record<'email' | 'telegram' | 'webhook', boolean>>({ email: false, telegram: false, webhook: false });
-  const [testEmailSending, setTestEmailSending] = useState(false);
+  const [channelOpen, setChannelOpen] = useState<Record<'telegram' | 'webhook', boolean>>({ telegram: false, webhook: false });
   const [testWebhookSending, setTestWebhookSending] = useState(false);
   const clientsRef = useRef<NotificationClient[]>([]);
   const clientsLoadedRef = useRef(false);
@@ -564,21 +562,17 @@ export default function AdminNotifications() {
 
   const handleNotificationMethodChange = (value: string) => {
     updateSetting('notification_method', value);
-    const channel = value === 'email' ? 'email' : value === 'telegram' ? 'telegram' : value === 'webhook' ? 'webhook' : null;
+    const channel = value === 'telegram' ? 'telegram' : value === 'webhook' ? 'webhook' : null;
     if (channel) setChannelOpen((prev) => ({ ...prev, [channel]: true }));
   };
 
   const saveNotificationSettings = async () => {
     const payload = { ...settings };
-    delete payload.email_smtp_password_set;
     delete payload.webhook_url_set;
     delete payload.webhook_secret_set;
     delete payload.webhook_headers_set;
     delete payload.webhook_password_set;
     delete payload.webhook_url_host;
-    if (!payload.email_smtp_password) {
-      delete payload.email_smtp_password;
-    }
     if (payload.webhook_url_clear !== 'true') {
       delete payload.webhook_url_clear;
     }
@@ -718,30 +712,6 @@ export default function AdminNotifications() {
     }
   });
 
-  const sendTestEmail = async () => {
-    setTestEmailSending(true);
-    try {
-      const result = await apiFetch('/admin/test/sendMessage', {
-        method: 'POST',
-        body: JSON.stringify({
-          channel: 'email',
-          message: 'CF VPS Monitor 测试消息 - 邮件通知配置成功!',
-          test_recipient: testRecipient.trim(),
-          settings,
-        }),
-      });
-      if (result.success) {
-        toast.success('测试邮件已发送');
-      } else {
-        toast.error(result.error || '发送失败');
-      }
-    } catch {
-      toast.error('发送失败');
-    } finally {
-      setTestEmailSending(false);
-    }
-  };
-
   const sendTestWebhook = async () => {
     setTestWebhookSending(true);
     try {
@@ -772,15 +742,14 @@ export default function AdminNotifications() {
   const webhookFormat = settings.webhook_format || 'generic';
   // 「已配置」只看必填项是否齐全：已保存的密钥不会回显，所以同时认 *_set 标记和本次输入。
   const channelConfigured = {
-    email: Boolean(settings.email_smtp_host?.trim() && settings.email_smtp_from_address?.trim() && settings.email_smtp_recipients?.trim()),
     telegram: (settings.telegram_bot_token_set === 'true' || Boolean(settings.telegram_bot_token?.trim()))
       && (settings.telegram_chat_id_set === 'true' || Boolean(settings.telegram_chat_id?.trim())),
     webhook: settings.webhook_url_set === 'true' || Boolean(settings.webhook_url?.trim()),
   };
-  const selectedChannel = notificationMethod === 'email' || notificationMethod === 'telegram' || notificationMethod === 'webhook'
+  const selectedChannel = notificationMethod === 'telegram' || notificationMethod === 'webhook'
     ? notificationMethod
     : null;
-  const channelBadges = (channel: 'email' | 'telegram' | 'webhook') => (
+  const channelBadges = (channel: 'telegram' | 'webhook') => (
     <>
       {selectedChannel === channel && <Badge variant="success">当前通道</Badge>}
       <Badge variant={channelConfigured[channel] ? 'secondary' : 'outline'}>{channelConfigured[channel] ? '已配置' : '未配置'}</Badge>
@@ -793,13 +762,11 @@ export default function AdminNotifications() {
       : webhookFormat === 'custom'
         ? '自定义模式可留空'
         : '当前平台通常不需要 Secret';
-  const notificationMethodLabel = notificationMethod === 'email'
-    ? 'SMTP 邮件'
-    : notificationMethod === 'webhook'
-      ? 'Webhook'
-      : notificationMethod === 'none'
-        ? '关闭'
-        : 'Telegram';
+  const notificationMethodLabel = notificationMethod === 'webhook'
+    ? 'Webhook'
+    : notificationMethod === 'none'
+      ? '关闭'
+      : 'Telegram';
 
   const tabOptions: Array<{ value: NotificationTab; label: string }> = [
     { value: 'settings', label: '通知设置' },
@@ -860,7 +827,6 @@ export default function AdminNotifications() {
                   >
                     <option value="none">关闭</option>
                     <option value="telegram">Telegram</option>
-                    <option value="email">SMTP 邮件</option>
                     <option value="webhook">Webhook</option>
                   </select>
                 </SettingRow>
@@ -871,101 +837,6 @@ export default function AdminNotifications() {
                 </Notice>
               )}
             </Card>
-
-            <CollapsibleCard
-              title="SMTP 邮件通知"
-              description="发件服务器、账号和默认收件人"
-              badges={channelBadges('email')}
-              open={channelOpen.email}
-              onOpenChange={(open) => setChannelOpen((prev) => ({ ...prev, email: open }))}
-            >
-              <Rows>
-                <Field
-                  label="SMTP Host"
-                  placeholder="smtp.example.com"
-                  value={settings.email_smtp_host || ''}
-                  onChange={(value) => updateSetting('email_smtp_host', value)}
-                  hint="邮件服务商的 SMTP 服务器地址，例如 smtp.gmail.com。"
-                />
-                <Field
-                  label="端口"
-                  type="number"
-                  suffix="端口"
-                  placeholder="587"
-                  value={settings.email_smtp_port || '587'}
-                  onChange={(value) => updateSetting('email_smtp_port', value)}
-                  hint="STARTTLS 通常为 587，隐式 TLS 通常为 465。"
-                />
-                <SelectField
-                  label="安全模式"
-                  value={settings.email_smtp_security || 'starttls'}
-                  onChange={(value) => updateSetting('email_smtp_security', value)}
-                  options={[
-                    { value: 'starttls', label: 'STARTTLS (587)' },
-                    { value: 'tls', label: '隐式 TLS (465)' },
-                  ]}
-                  hint="STARTTLS 先建立明文连接再升级加密；隐式 TLS 从连接开始就加密。"
-                />
-                <SelectField
-                  label="认证方式"
-                  value={settings.email_smtp_auth_method || 'plain'}
-                  onChange={(value) => updateSetting('email_smtp_auth_method', value)}
-                  options={[{ value: 'plain', label: 'PLAIN' }, { value: 'login', label: 'LOGIN' }]}
-                  hint="多数服务商使用 PLAIN；个别旧服务器只支持 LOGIN。"
-                />
-                <Field
-                  label="用户名"
-                  placeholder={settings.email_smtp_username_preview
-                    ? `${settings.email_smtp_username_preview}（留空则不修改）` : 'user@example.com'}
-                  value={settings.email_smtp_username || ''}
-                  onChange={(value) => updateSetting('email_smtp_username', value)}
-                />
-                <Field
-                  label="密码"
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={settings.email_smtp_password_preview
-                    ? `${settings.email_smtp_password_preview}（留空则不修改）`
-                    : (settings.email_smtp_password_set === 'true' ? '已保存密码，留空则不修改' : 'SMTP 密码或授权码')}
-                  value={settings.email_smtp_password || ''}
-                  onChange={(value) => updateSetting('email_smtp_password', value)}
-                  hint="已保存的密码不会回显；留空表示沿用已保存的值。"
-                />
-                <Field
-                  label="发件人邮箱"
-                  placeholder="monitor@example.com"
-                  value={settings.email_smtp_from_address || ''}
-                  onChange={(value) => updateSetting('email_smtp_from_address', value)}
-                />
-                <Field
-                  label="发件人名称"
-                  placeholder="CF VPS Monitor"
-                  value={settings.email_smtp_from_name || 'CF VPS Monitor'}
-                  onChange={(value) => updateSetting('email_smtp_from_name', value)}
-                />
-                <SettingTextarea
-                  label="收件地址"
-                  description="支持逗号、分号或换行分隔，最多 20 个"
-                  value={settings.email_smtp_recipients || ''}
-                  onChange={(value) => updateSetting('email_smtp_recipients', value)}
-                  rows={3}
-                  placeholder={'admin@example.com\nops@example.com'}
-                />
-                <SettingRow label="发送测试邮件" description="用当前表单里的配置发送，无需先保存。留空则发到默认收件地址。">
-                  <input
-                    className="sa-input"
-                    style={{ width: 280 }}
-                    placeholder="测试收件人"
-                    aria-label="测试收件人"
-                    value={testRecipient}
-                    onChange={(event) => setTestRecipient(event.target.value)}
-                  />
-                  <Button variant="outline" size="sm" onClick={() => void sendTestEmail()} disabled={testEmailSending}>
-                    <Send size={14} /> {testEmailSending ? '发送中…' : 'SMTP 测试'}
-                  </Button>
-                </SettingRow>
-              </Rows>
-            </CollapsibleCard>
 
             <CollapsibleCard
               title="Telegram 通知"

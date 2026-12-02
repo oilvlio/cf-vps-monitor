@@ -46,6 +46,16 @@ export const REMOVED_SETTING_KEYS = new Set([
   'update_mode',
   'record_high_watermark_rows',
   'capacity_daily_view_minutes',
+  // SMTP 邮件通知已整体移除；旧页面或旧客户端回传这些键时按「已移除」忽略，而不是报错。
+  'email_smtp_host',
+  'email_smtp_port',
+  'email_smtp_security',
+  'email_smtp_username',
+  'email_smtp_password',
+  'email_smtp_from_address',
+  'email_smtp_from_name',
+  'email_smtp_recipients',
+  'email_smtp_auth_method',
 ]);
 
 export const SETTING_SCHEMA = {
@@ -187,7 +197,7 @@ export const SETTING_SCHEMA = {
     type: 'enum',
     defaultValue: 'telegram',
     public: false,
-    values: ['telegram', 'email', 'webhook', 'none'],
+    values: ['telegram', 'webhook', 'none'],
   },
   telegram_bot_token: {
     type: 'string',
@@ -202,63 +212,6 @@ export const SETTING_SCHEMA = {
     public: false,
     sensitive: true,
     maxLength: 128,
-  },
-  email_smtp_host: {
-    type: 'string',
-    defaultValue: '',
-    public: false,
-    maxLength: 255,
-  },
-  email_smtp_port: {
-    type: 'integer',
-    defaultValue: '587',
-    public: false,
-    min: 1,
-    max: 65535,
-  },
-  email_smtp_security: {
-    type: 'enum',
-    defaultValue: 'starttls',
-    public: false,
-    values: ['starttls', 'tls'],
-  },
-  email_smtp_username: {
-    type: 'string',
-    defaultValue: '',
-    public: false,
-    sensitive: true,
-    maxLength: 255,
-  },
-  email_smtp_password: {
-    type: 'string',
-    defaultValue: '',
-    public: false,
-    sensitive: true,
-    maxLength: 512,
-  },
-  email_smtp_from_address: {
-    type: 'string',
-    defaultValue: '',
-    public: false,
-    maxLength: 254,
-  },
-  email_smtp_from_name: {
-    type: 'string',
-    defaultValue: 'CF VPS Monitor',
-    public: false,
-    maxLength: 128,
-  },
-  email_smtp_recipients: {
-    type: 'string',
-    defaultValue: '',
-    public: false,
-    maxLength: 4000,
-  },
-  email_smtp_auth_method: {
-    type: 'enum',
-    defaultValue: 'plain',
-    public: false,
-    values: ['plain', 'login'],
   },
   webhook_url: {
     type: 'string',
@@ -434,38 +387,6 @@ function normalizeSiteLogoUrl(value: unknown): string | null {
   return /^\/api\/site-logo(?:\?v=\d+)?$/.test(raw) ? raw : null;
 }
 
-function normalizeSmtpHost(value: unknown): string | null {
-  if (value === '' || value === null || value === undefined) return '';
-  if (typeof value !== 'string') return null;
-  const host = value.trim().toLowerCase();
-  if (!host || host === 'localhost') return null;
-  if (/[\s/@:]/.test(host)) return null;
-  if (/^(127\.|10\.|192\.168\.|169\.254\.)/.test(host)) return null;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return null;
-  if (host === '::1' || host.startsWith('fc') || host.startsWith('fd')) return null;
-  return host;
-}
-
-function normalizeEmailAddress(value: unknown): string | null {
-  if (value === '' || value === null || value === undefined) return '';
-  if (typeof value !== 'string') return null;
-  const email = value.trim();
-  if (!email || email.length > 254) return null;
-  return /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email) ? email : null;
-}
-
-function normalizeEmailRecipients(value: unknown): string | null {
-  if (value === '' || value === null || value === undefined) return '';
-  if (typeof value !== 'string' || value.length > 4000) return null;
-  const recipients = value
-    .split(/[;,\n]/)
-    .map(item => item.trim())
-    .filter(Boolean);
-  if (recipients.length === 0 || recipients.length > 20) return null;
-  if (recipients.some(item => !normalizeEmailAddress(item))) return null;
-  return [...new Set(recipients)].join(',');
-}
-
 /**
  * 「填了本站地址」要单独回一句人话——落到通用的「类型或取值无效」上，
  * 用户只会反复换写法而不知道错在哪。
@@ -538,9 +459,6 @@ export function normalizeSettingValue(
     case 'string':
       if (key === 'script_domain') normalized = normalizeScriptDomain(value);
       else if (key === 'site_logo_url') normalized = normalizeSiteLogoUrl(value);
-      else if (key === 'email_smtp_host') normalized = normalizeSmtpHost(value);
-      else if (key === 'email_smtp_from_address') normalized = normalizeEmailAddress(value);
-      else if (key === 'email_smtp_recipients') normalized = normalizeEmailRecipients(value);
       else if (key === 'webhook_url') {
         // 不传 selfHost 时 normalizeWebhookUrl 的行为与改动前完全一致；
         // 这里走详细版只为把 self_host 的提示带出去。
@@ -560,10 +478,6 @@ export function normalizeSettingValue(
 
   if (normalized === null) {
     return { ok: false, error: `${key} 类型或取值无效` };
-  }
-
-  if (key === 'email_smtp_port' && normalized === '25') {
-    return { ok: false, error: 'email_smtp_port 不支持 25 端口' };
   }
 
   if (definition.maxLength !== undefined && normalized.length > definition.maxLength) {

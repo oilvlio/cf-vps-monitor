@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 
-const { validatePingTaskInput } = await import('../../src/utils/ping-task.ts');
+const {
+  MAX_PING_INTERVAL_SEC,
+  MAX_PING_TASKS,
+  MIN_PING_INTERVAL_SEC,
+  normalizePingIntervalSeconds,
+  pingTaskLimitError,
+  validatePingTaskInput,
+} = await import('../../src/utils/ping-task.ts');
 
 const baseTask = {
   name: 'icmp',
@@ -76,4 +83,24 @@ assert.equal(
   // 添加时任务已被删除 → 报错；取消时任务已被删除 → 忽略
   assert.equal(planClientPingAssignment(tasks, 'a', [99], []).ok, false);
   assert.deepEqual(planClientPingAssignment(tasks, 'a', [], [99]), { ok: true, updates: [] });
+}
+
+// 检测间隔：缺省/非法取最小值，小数截断，超出范围夹到上下限
+{
+  assert.equal(normalizePingIntervalSeconds(undefined), MIN_PING_INTERVAL_SEC);
+  assert.equal(normalizePingIntervalSeconds('abc'), MIN_PING_INTERVAL_SEC);
+  assert.equal(normalizePingIntervalSeconds(0), MIN_PING_INTERVAL_SEC);
+  assert.equal(normalizePingIntervalSeconds(10), MIN_PING_INTERVAL_SEC);
+  assert.equal(normalizePingIntervalSeconds(90.9), 90);
+  assert.equal(normalizePingIntervalSeconds(120), 120);
+  assert.equal(normalizePingIntervalSeconds(MAX_PING_INTERVAL_SEC + 1), MAX_PING_INTERVAL_SEC);
+  assert.equal(normalizePingIntervalSeconds('3600'), 3600);
+}
+
+// 任务数量上限：达到上限后拒绝继续新建
+{
+  assert.equal(pingTaskLimitError(0), null);
+  assert.equal(pingTaskLimitError(MAX_PING_TASKS - 1), null);
+  assert.equal(typeof pingTaskLimitError(MAX_PING_TASKS), 'string');
+  assert.equal(typeof pingTaskLimitError(MAX_PING_TASKS + 5), 'string');
 }

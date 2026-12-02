@@ -5,7 +5,9 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Log levels, from most to least verbose.
@@ -62,6 +64,28 @@ func logDebugf(format string, args ...any) { logAt(logLevelDebug, format, args..
 func logInfof(format string, args ...any)  { logAt(logLevelInfo, format, args...) }
 func logWarnf(format string, args ...any)  { logAt(logLevelWarn, format, args...) }
 func logErrorf(format string, args ...any) { logAt(logLevelError, format, args...) }
+
+// logWarnThrottled 把同一个 key 的告警限制为每 5 分钟最多一条。
+// 轮询型采集（GPU、CPU 温度等）失败时每个采样周期都会走同一条路径，
+// 不节流会把日志刷满并掩盖真正的新问题。
+var throttledWarnings = struct {
+	sync.Mutex
+	last map[string]time.Time
+}{last: make(map[string]time.Time)}
+
+const throttledWarningInterval = 5 * time.Minute
+
+func logWarnThrottled(key, format string, args ...any) {
+	now := time.Now()
+	throttledWarnings.Lock()
+	if last, ok := throttledWarnings.last[key]; ok && now.Sub(last) < throttledWarningInterval {
+		throttledWarnings.Unlock()
+		return
+	}
+	throttledWarnings.last[key] = now
+	throttledWarnings.Unlock()
+	logWarnf(format, args...)
+}
 
 // logFatalf always logs (regardless of level) and exits with status 1.
 func logFatalf(format string, args ...any) {

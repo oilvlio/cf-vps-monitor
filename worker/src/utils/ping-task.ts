@@ -6,6 +6,9 @@ export const MAX_PING_INTERVAL_SEC = 86_400;
 export const MAX_PING_TASK_NAME_LENGTH = 128;
 export const MAX_PING_TARGET_LENGTH = 512;
 export const MAX_PING_TASK_CLIENTS = 500;
+// 任务本身的注册上限。每个任务都会在每个绑定节点上按最小 60 秒周期探测，
+// 不限制任务数量等于允许一条管理操作放大成无上限的探测负载。
+export const MAX_PING_TASKS = 100;
 /** 探测硬期限：超过即按丢包记录，单位毫秒。与 Agent 侧 clamps 保持一致。 */
 export const DEFAULT_PING_TIMEOUT_MS = 3000;
 export const MIN_PING_TIMEOUT_MS = 100;
@@ -25,6 +28,22 @@ function asObject(value: unknown): Record<string, unknown> {
 
 function isPingTaskType(value: string): value is PingTaskType {
   return (PING_TASK_TYPES as readonly string[]).includes(value);
+}
+
+/** 把管理端提交的检测间隔限制在允许范围内，缺省 60 秒。 */
+export function normalizePingIntervalSeconds(value: unknown): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return MIN_PING_INTERVAL_SEC;
+  return Math.min(
+    Math.max(Math.trunc(parsed), MIN_PING_INTERVAL_SEC),
+    MAX_PING_INTERVAL_SEC,
+  );
+}
+
+export function pingTaskLimitError(existingCount: number): string | null {
+  return existingCount >= MAX_PING_TASKS
+    ? `Ping 任务数量已达到上限 ${MAX_PING_TASKS}`
+    : null;
 }
 
 function readBoolean(value: unknown, fallback: boolean): boolean {

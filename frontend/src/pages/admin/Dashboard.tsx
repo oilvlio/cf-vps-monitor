@@ -832,6 +832,8 @@ export default function AdminDashboard() {
   const clientsReadRef = useRef(0);
   const clientOrderRef = useRef(0);
   const clientUpdatesRef = useRef<Array<(current: AdminClient[]) => AdminClient[]> | null>(null);
+  const clientsPollTimerRef = useRef<number | null>(null);
+  const clientsLastRefreshRef = useRef(0);
   const updateClients = useCallback((update: React.SetStateAction<AdminClient[]>) => {
     if (!clientsMountedRef.current) return;
     const apply = typeof update === 'function' ? update : () => update;
@@ -962,11 +964,38 @@ export default function AdminDashboard() {
     };
   }, [loadClients]);
   useEffect(() => {
-    const handleVisible = () => {
+    const startPolling = () => {
+      if (clientsPollTimerRef.current !== null) return;
+      clientsPollTimerRef.current = window.setInterval(() => {
+        if (!document.hidden) void loadClients();
+      }, 60_000);
+    };
+    const stopPolling = () => {
+      if (clientsPollTimerRef.current === null) return;
+      window.clearInterval(clientsPollTimerRef.current);
+      clientsPollTimerRef.current = null;
+    };
+    const refreshIfVisible = () => {
+      if (document.hidden) return;
+      // visibilitychange 与 focus 往往同时触发，合并成一次请求。
+      const now = Date.now();
+      if (now - clientsLastRefreshRef.current < 1000) return;
+      clientsLastRefreshRef.current = now;
       void loadClients();
     };
-    document.addEventListener('visibilitychange', handleVisible);
-    window.addEventListener('focus', handleVisible);
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stopPolling();
+        return;
+      }
+      refreshIfVisible();
+      startPolling();
+    };
+    const handleFocus = () => refreshIfVisible();
+    clientsLastRefreshRef.current = Date.now();
+    if (!document.hidden) startPolling();
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocus);
     const unsubscribePublicData = subscribePublicDataUpdated((detail) => {
       if (detail?.clients) {
         updateClients((current) => applyAdminClientUpdate(current, detail));
@@ -974,14 +1003,11 @@ export default function AdminDashboard() {
       }
       void loadClients(true);
     });
-    const iv = window.setInterval(() => {
-      void loadClients();
-    }, 60_000);
     return () => {
-      document.removeEventListener('visibilitychange', handleVisible);
-      window.removeEventListener('focus', handleVisible);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocus);
       unsubscribePublicData();
-      window.clearInterval(iv);
+      stopPolling();
     };
   }, [loadClients, updateClients]);
 

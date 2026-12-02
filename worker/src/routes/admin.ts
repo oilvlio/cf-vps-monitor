@@ -18,6 +18,8 @@ import { getCloudflareClientIp, normalizeRateLimitIp } from '../utils/request-ip
 import {
   MAX_PING_TIMEOUT_MS,
   MIN_PING_TIMEOUT_MS,
+  normalizePingIntervalSeconds,
+  pingTaskLimitError,
   validatePingTaskInput,
 } from '../utils/ping-task';
 import { generateAgentToken, validateClientCreateInput, validateClientUpdateInput } from '../utils/client';
@@ -1307,12 +1309,18 @@ adminRoutes.post('/ping/add', async (c) => {
     const parsed = await timed(metrics, 'parse_body', () => readAdminJsonObject(c));
     if (!parsed.ok) return parsed.response;
     const body = parsed.body;
+    const intervalSec = normalizePingIntervalSeconds(body.interval_sec ?? body.interval);
     const candidate: Record<string, unknown> = {
       ...body,
-      interval: 60,
-      interval_sec: 60,
+      interval: intervalSec,
+      interval_sec: intervalSec,
     };
     const database = getDatabase(c.env);
+    const existingTasks = await timed(metrics, 'db_count_ping', () => db.listPingTasks(database, true));
+    const limitError = pingTaskLimitError(existingTasks.length);
+    if (limitError) {
+      return c.json({ error: limitError }, 409);
+    }
     const allowedClientIds = candidate.all_clients ? undefined : await timed(metrics, 'db_allowed_clients', () => getAllowedClientIdsForPingTask(database, candidate));
     const validated = validatePingTaskInput(candidate, allowedClientIds);
     if (!validated.ok) {
@@ -1345,10 +1353,11 @@ adminRoutes.post('/ping/edit', async (c) => {
     }
 
     const database = getDatabase(c.env);
+    const intervalSec = normalizePingIntervalSeconds(body.interval_sec ?? body.interval);
     const candidate: Record<string, unknown> = {
       ...body,
-      interval: 60,
-      interval_sec: 60,
+      interval: intervalSec,
+      interval_sec: intervalSec,
     };
     const allowedClientIds = candidate.all_clients ? undefined : await timed(metrics, 'db_allowed_clients', () => getAllowedClientIdsForPingTask(database, candidate));
     const validated = validatePingTaskInput(candidate, allowedClientIds);

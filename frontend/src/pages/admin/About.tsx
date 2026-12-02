@@ -82,7 +82,7 @@ const coreFeatures = [
 ];
 
 const opsFeatures = [
-  'Telegram / Email / Webhook 告警',
+  'Telegram / Webhook 告警',
   '离线、到期、负载阈值与 IP 变更通知',
   '后台一键安装命令生成',
   '站点 Logo 上传与主题配置',

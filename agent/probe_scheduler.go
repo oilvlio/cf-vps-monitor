@@ -9,6 +9,21 @@ import (
 
 const maxConcurrentProbes = 4
 
+// pingSchedulerLagWarnThreshold 是任务超过采样格多久后提示调度落后。
+// 并发已打满时不再无限排队等待，而是让运维看到「探测频率跟不上任务量」。
+const pingSchedulerLagWarnThreshold = 30 * time.Second
+
+func probeConcurrencyLimit(taskCount int) int {
+	limit := maxConcurrentProbes
+	if taskCount > 0 && taskCount < limit {
+		limit = taskCount
+	}
+	if limit < 1 {
+		return 1
+	}
+	return limit
+}
+
 // pingGridOffsetMs 是本机采样网格相对 Unix 纪元的固定偏移（毫秒）。
 //
 // 每个 Ping 任务的结果都按「间隔对齐的网格」打时间戳：同一台机器上，不管任务是安装时就有的、
@@ -119,7 +134,8 @@ func (s *pingReportState) nextPingLocked() (PingTask, time.Time, bool) {
 func (s *pingReportState) launchDueProbes(now time.Time) time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.activeProbes < maxConcurrentProbes && s.ctx.Err() == nil {
+	limit := probeConcurrencyLimit(len(s.tasks))
+	for s.activeProbes < limit && s.ctx.Err() == nil {
 		ping, due, hasPing := s.nextPingLocked()
 		if !hasPing {
 			return time.Time{}
@@ -138,6 +154,13 @@ func (s *pingReportState) launchDueProbes(now time.Time) time.Time {
 		slot := pingSlotStart(now, pingTaskInterval(ping))
 		s.scheduler.lastRunByTaskID[ping.ID] = slot
 		go s.runPingProbe(ctx, ping, run, slot)
+	}
+	if s.activeProbes >= limit && s.ctx.Err() == nil {
+		if ping, due, hasPing := s.nextPingLocked(); hasPing && now.Sub(due) >= pingSchedulerLagWarnThreshold {
+			logWarnThrottled("ping-scheduler-lag",
+				"Ping scheduler is behind: task %d overdue by %s with %d/%d probes running",
+				ping.ID, now.Sub(due).Round(time.Second), s.activeProbes, limit)
+		}
 	}
 	return time.Time{}
 }

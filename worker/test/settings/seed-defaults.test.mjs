@@ -29,3 +29,31 @@ test('fresh database seeds match runtime defaults and omit the retired capacity 
     await database.close();
   }
 });
+
+test('replaying the schema removes retired SMTP settings and switches an email install to none', async () => {
+  const database = await createTestDatabase();
+  try {
+    await database.exec(`
+      update settings set value = 'email' where key = 'notification_method';
+      insert into settings(key, value) values
+        ('email_smtp_host', 'smtp.example.com'),
+        ('email_smtp_password', 'synthetic-secret'),
+        ('email_smtp_recipients', 'ops@example.com'),
+        ('health:email', '{}'),
+        ('health:audit:last:email:email_error', '1');
+    `);
+    const sql = await readFile(new URL('../../../supabase/migrations/1_schema.sql', import.meta.url), 'utf8');
+    await database.exec(sql);
+    const { rows } = await database.query(
+      "select key, value from settings where key like 'email%' or key like 'health:%email%' or key = 'notification_method' order by key",
+    );
+    assert.deepEqual(rows, [{ key: 'notification_method', value: 'none' }]);
+    for (const key of ['email_smtp_host', 'email_smtp_password', 'email_smtp_recipients']) {
+      assert.equal(REMOVED_SETTING_KEYS.has(key), true, key);
+      assert.deepEqual(sanitizeSettingsForStorage({ [key]: 'x' }), { ok: true, settings: {}, errors: [], ignoredKeys: [key] });
+    }
+    assert.equal(buildAdminSettings({ notification_method: 'email' }).notification_method, 'telegram');
+  } finally {
+    await database.close();
+  }
+});

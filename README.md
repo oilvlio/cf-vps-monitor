@@ -13,7 +13,7 @@
 - **Ping 监控**：ICMP、TCP、HTTP 任务，可分配到全部或指定节点，展示延迟历史（详情页最多 30 天）。任务可先不分配节点，之后在“服务器视图”里按节点勾选。
 - **首页延迟色块**：编辑服务器时可选一个“首页探测点”（需先在 Ping 任务里应用到该节点），首页卡片显示该任务最新 24 次原始采样。
 - **后台管理**：节点增删改、批量操作、拖拽排序、Token 轮换、安装命令生成、系统设置、审计日志、改名改密、双重身份验证。
-- **通知**：Telegram、SMTP Email、Webhook；支持离线、到期、负载、IP 变更。
+- **通知**：Telegram、~~SMTP Email~~（已移除）、Webhook；支持离线、到期、负载、IP 变更。
 - **主题**：内置 `monitor` 和 `aurora`，支持主题包、自定义 CSS；第三方 Monitor 主题填写 GitHub 仓库地址（默认跟随最新 Release），也可指定 `https://github.com/owner/repo/releases/tag/vX.Y.Z`。Worker 会自动读取 Release 资产的 SHA-256 摘要并校验 `theme.tar.gz`，无需手工填写；如需锁定已审核的归档字节，可额外填写 SHA-256。不接受分支或直接托管 commit 目录。
 - **管理员恢复**：忘记账号或密码时，可在登录页用当前部署的 Supabase Secret key 重置唯一管理员。
 - **省配额**：有人观看时 Agent 默认约 3 秒上报（最短可设为 2 秒），无人时约 120 秒批量上报。可用节点数取决于 Ping 任务、访问量及数据库和实时服务额度，请以平台控制台实际用量为准。
@@ -85,7 +85,7 @@ npm run deploy
 1. 登录后台，在“服务器”添加节点。
 2. 打开节点安装命令，选择 Unix 自动检测或 Windows，在 VPS 上执行，等待 Agent 上线。
 3. 需要 Ping 监控时，在“Ping”创建任务；想在首页看延迟色块，在“服务器”编辑节点并选择“首页探测点”。
-4. 需要告警时，在“通知”配置 Telegram、SMTP Email 或 Webhook。
+4. 需要告警时，在“通知”配置 Telegram、~~SMTP Email~~（已移除）或 Webhook。
 
 同一台服务器可安装多个 Agent 实例，每个安装命令带独立 `instance-id`，默认生成独立服务名和安装目录。
 

@@ -95,6 +95,15 @@ const HTTP_LIVE_STATE_PREFIX = 'http-live:';
 const HTTP_CLIENT_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const HTTP_CLIENT_REPORT_MAX_BODY_BYTES = 512 * 1024;
 const HTTP_CLIENT_META_MAX_BODY_BYTES = 16 * 1024;
+// 同一节点在 5 秒窗口内重复上报完全相同的快照时不重复写盘。
+// 内容一旦变化（CPU、流量、网络元数据、控制字段）仍立即落盘，
+// 避免节流牺牲故障恢复能力。
+const CLIENT_SNAPSHOT_MIN_WRITE_MS = 5_000;
+// 连续离线次数只用于告警去重，超过上限后继续累加没有意义。
+const MAX_OFFLINE_STREAK = 100;
+// 单节点写库失败后的指数退避，避免数据库故障时每个上报都重试。
+const RECORD_PERSIST_BACKOFF_BASE_MS = 5_000;
+const RECORD_PERSIST_BACKOFF_MAX_MS = 5 * 60_000;
 const HTTP_ADMIN_CLIENTS_SNAPSHOT_MAX_BODY_BYTES = 256 * 1024;
 const AGENT_WS_MAX_MESSAGE_BYTES = 512 * 1024;
 // Cloudflare permits 16,384 bytes; leave room for structured-clone overhead.
@@ -103,6 +112,9 @@ const AGENT_REPORT_MAX_BATCH = 300;
 const VIEWER_MIN_TTL_MS = 60_000;
 const VIEWER_MAX_TTL_MS = 60 * 60 * 1000;
 const VIEWER_DEFAULT_TTL_MS = 120 * 1000;
+// 私有查看者的管理员会话校验最多每 5 秒做一次；管理员帧可能很密集，
+// 每帧都查一次会话会把 DO 的写入/查询额度耗在校验上。
+const PRIVATE_VIEWER_VALIDATE_INTERVAL_MS = 5_000;
 // Visible clients renew every 30s; this is inactivity, not maximum connection age.
 const VIEWER_LEASE_TIMEOUT_MS = 90_000;
 export function normalizeViewerIp(value?: string): string | undefined {
@@ -489,7 +501,12 @@ export class LiveDataDO {
   private recordCapacityLastAuditAt: number = 0;
   private healthOkLastWriteAt: Map<string, number> = new Map();
   private recordLastPersistAt: Map<string, number> = new Map();
+  private privateViewerValidatedAt: Map<string, number> = new Map();
   private recordWritesInFlight = new Set<string>();
+  private recordPersistBackoffUntil: Map<string, number> = new Map();
+  private recordPersistFailures: Map<string, number> = new Map();
+  private clientSnapshotLastWriteAt: Map<string, number> = new Map();
+  private clientSnapshotSignatures: Map<string, string> = new Map();
   private pingResultStateCache: Map<string, PingResultState> = new Map();
   private policySettings: AgentPolicySettings = {
     activeIntervalSec: 3,
@@ -621,11 +638,43 @@ export class LiveDataDO {
     }
   }
 
-  private async persistClientSnapshot(client: ClientState): Promise<void> {
+  private clientSnapshotSignature(client: ClientState): string {
+    const report = { ...(client.lastReport || {}) } as JsonObject;
+    // 采样时间每次上报都会变，但只为它重写整份快照没有意义；
+    // 其余字段（含 CPU/内存/流量/网络元数据）参与比较，真有变化才补写。
+    delete report.timestamp;
+    return JSON.stringify({
+      name: client.name,
+      hidden: client.hidden,
+      lastReport: report,
+    });
+  }
+
+  private async persistClientSnapshot(
+    client: ClientState,
+    options: { force?: boolean } = {},
+  ): Promise<boolean> {
+    const now = Date.now();
+    const signature = this.clientSnapshotSignature(client);
+    const lastWrite = this.clientSnapshotLastWriteAt.get(client.uuid);
+    // WebSocket 报告需要先落盘再 ACK，不能节流；HTTP 报告在 5 秒窗口内
+    // 仅当关键字段变化时补写。
+    const mustWrite = options.force || client.transport === 'ws';
+    if (
+      !mustWrite &&
+      lastWrite !== undefined &&
+      now - lastWrite < CLIENT_SNAPSHOT_MIN_WRITE_MS &&
+      this.clientSnapshotSignatures.get(client.uuid) === signature
+    ) {
+      return false;
+    }
     await this.state.storage.put(`${HTTP_LIVE_STATE_PREFIX}${client.uuid}`, {
       ...client,
       lastReport: compactLiveReport(client.lastReport),
     });
+    this.clientSnapshotLastWriteAt.set(client.uuid, now);
+    this.clientSnapshotSignatures.set(client.uuid, signature);
+    return true;
   }
 
   private getQueryDatabase(): db.QueryDatabase | null {
@@ -872,16 +921,20 @@ export class LiveDataDO {
   }
 
   private sendSnapshot(ws: WebSocket) {
+    // 显式整帧请求必须看到最新会话状态：清掉节流记录，让本次及其后的
+    // 广播都重新校验，而不是复用 5 秒内的旧结果。
+    const attachment = this.getSessionAttachment(ws);
+    if (attachment) this.privateViewerValidatedAt.delete(attachment.clientId);
     this.state.waitUntil(this.sendViewerMessage(ws, () => {
       const includeHidden = this.getSessionAttachment(ws)?.includeHidden === true;
       return JSON.stringify({
         type: 'snapshot',
         ...this.buildSnapshot(includeHidden),
       });
-    }));
+    }, true));
   }
 
-  private async sendViewerMessage(ws: WebSocket, payload: () => string): Promise<void> {
+  private async sendViewerMessage(ws: WebSocket, payload: () => string, forceValidation = false): Promise<void> {
     const attachment = this.getSessionAttachment(ws);
     if (!attachment || ws.readyState !== WebSocket.READY_STATE_OPEN) return;
     if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= Date.now()) {
@@ -889,23 +942,36 @@ export class LiveDataDO {
       return;
     }
     if (this.sessions.get(attachment.clientId) !== ws) return;
-    if (attachment.includeHidden && !await this.validatePrivateViewer(ws, attachment)) return;
+    if (attachment.includeHidden && !await this.validatePrivateViewer(ws, attachment, { force: forceValidation })) return;
     try { ws.send(payload()); } catch { /* Close/error handlers clean up. */ }
   }
 
-  private async validatePrivateViewer(ws: WebSocket, attachment: SessionAttachment): Promise<boolean> {
-    try {
-      const payload = attachment.adminToken ? await verifyAdminToken(attachment.adminToken, this.env) : null;
-      const database = this.getQueryDatabase();
-      if (!payload || !database || !await validateAdminSession(database, payload, { fresh: true })) {
-        throw new Error('Admin session expired');
+  private async validatePrivateViewer(
+    ws: WebSocket,
+    attachment: SessionAttachment,
+    options: { force?: boolean } = {},
+  ): Promise<boolean> {
+    const now = Date.now();
+    const lastValidated = this.privateViewerValidatedAt.get(attachment.clientId);
+    const needsValidation = options.force ||
+      lastValidated === undefined ||
+      now - lastValidated >= PRIVATE_VIEWER_VALIDATE_INTERVAL_MS;
+    if (needsValidation) {
+      try {
+        const payload = attachment.adminToken ? await verifyAdminToken(attachment.adminToken, this.env) : null;
+        const database = this.getQueryDatabase();
+        if (!payload || !database || !await validateAdminSession(database, payload, { fresh: true })) {
+          throw new Error('Admin session expired');
+        }
+        this.privateViewerValidatedAt.set(attachment.clientId, now);
+      } catch {
+        this.privateViewerValidatedAt.delete(attachment.clientId);
+        await this.cleanupSession(ws, attachment);
+        try { ws.close(1008, 'Admin session expired'); } catch { /* Best effort. */ }
+        await this.scheduleExpiryAlarm(Date.now());
+        if (this.activeViewerCount() === 0) await this.broadcastAgentPolicy(Date.now(), false);
+        return false;
       }
-    } catch {
-      await this.cleanupSession(ws, attachment);
-      try { ws.close(1008, 'Admin session expired'); } catch { /* Best effort. */ }
-      await this.scheduleExpiryAlarm(Date.now());
-      if (this.activeViewerCount() === 0) await this.broadcastAgentPolicy(Date.now(), false);
-      return false;
     }
     if (ws.readyState !== WebSocket.READY_STATE_OPEN || this.sessions.get(attachment.clientId) !== ws) return false;
     if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= Date.now()) {
@@ -1061,7 +1127,9 @@ export class LiveDataDO {
       return;
     }
     if (attachment?.admin) {
-      if (!await this.validatePrivateViewer(ws, attachment)) return;
+      // 直接请求整帧（没有预生成内容）时强制重新校验；广播路径按 5 秒节流。
+      const forceValidation = frame === undefined && gzip === undefined;
+      if (!await this.validatePrivateViewer(ws, attachment, { force: forceValidation })) return;
     }
     const content = frame ?? {
       text: this.buildMonitorFrameText(Date.now(), attachment?.admin === true),
@@ -1220,14 +1288,15 @@ export class LiveDataDO {
       const control = await this.resolveReportClientControl(clientId, clientName, hidden);
       this.assertReportCurrent(lifecycle);
       next = { uuid: clientId, ...control, lastReportTime: now, lastReport: report, expiresAt, transport: ws ? 'ws' : 'http' };
+      let attempt = 0;
       while (true) {
-        await this.persistClientSnapshot(next);
-        wroteSnapshot = true;
+        if (await this.persistClientSnapshot(next, { force: attempt > 0 })) wroteSnapshot = true;
         this.assertReportCurrent(lifecycle);
         const current = await this.resolveReportClientControl(clientId, next.name, next.hidden);
         this.assertReportCurrent(lifecycle);
         if (current.name === next.name && current.hidden === next.hidden) break;
         next = { ...next, ...current };
+        attempt += 1;
       }
     } catch (error) {
       // A delete/restore may have completed while an old write was pending.
@@ -1235,7 +1304,7 @@ export class LiveDataDO {
       if (wroteSnapshot) {
         const previous = this.lastKnownClients.get(clientId);
         const retained = this.isReportCurrent(lifecycle) && previous ? this.controlledClientState(previous) : null;
-        if (retained) await this.persistClientSnapshot(retained);
+        if (retained) await this.persistClientSnapshot(retained, { force: true });
         else await this.state.storage.delete(`${HTTP_LIVE_STATE_PREFIX}${clientId}`);
       }
       throw error;
@@ -1958,6 +2027,7 @@ export class LiveDataDO {
     this.sessions.delete(attachment.clientId);
     this.sessionRoles.delete(attachment.clientId);
     this.viewerExpiresAt.delete(attachment.clientId);
+    this.privateViewerValidatedAt.delete(attachment.clientId);
     if (attachment.role !== 'agent') {
       // close 事件唤醒 DO 时，关闭的 socket 可能已不在 getWebSockets() 中。
       // attachment 标记让这种最后离开仍被记录，重复 close/error 则不会重置时间。
@@ -2160,6 +2230,10 @@ export class LiveDataDO {
       this.pingRetryDueAt.delete(meta.uuid);
       delete this.monitorTrafficTotals[meta.uuid];
       this.recordLastPersistAt.delete(meta.uuid);
+      this.recordPersistBackoffUntil.delete(meta.uuid);
+      this.recordPersistFailures.delete(meta.uuid);
+      this.clientSnapshotLastWriteAt.delete(meta.uuid);
+      this.clientSnapshotSignatures.delete(meta.uuid);
       const pingPrefix = `${PING_RESULT_STORAGE_PREFIX}${meta.uuid}:`;
       for (const key of this.pingResultStateCache.keys()) {
         if (key.startsWith(pingPrefix)) this.pingResultStateCache.delete(key);
@@ -3074,7 +3148,7 @@ export class LiveDataDO {
       let streak = 0;
       if (offline) {
         const stored = Number(await this.state.storage.get<number>(streakKey) || 0);
-        streak = (Number.isFinite(stored) ? stored : 0) + 1;
+        streak = Math.min((Number.isFinite(stored) ? stored : 0) + 1, MAX_OFFLINE_STREAK);
         await this.state.storage.put(streakKey, streak);
       } else {
         await this.state.storage.delete(streakKey);
@@ -3367,6 +3441,7 @@ export class LiveDataDO {
   }
 
   private async persistReport(clientId: string, report: JsonObject, nowMs: number, force = false): Promise<boolean> {
+    if (!force && nowMs < (this.recordPersistBackoffUntil.get(clientId) || 0)) return false;
     if (this.recordWritesInFlight.has(clientId)) return false;
     this.recordWritesInFlight.add(clientId);
     try {
@@ -3400,6 +3475,8 @@ export class LiveDataDO {
       const record = toMonitorRecord(clientId, time, normalizedReport);
       await db.insertRecord(database, record);
       if (!force) await this.markPersistSuccess(clientId, nowMs);
+      this.recordPersistFailures.delete(clientId);
+      this.recordPersistBackoffUntil.delete(clientId);
 
       await this.recordHotPathHealthOk(
         'do_record_persistence',
@@ -3408,6 +3485,17 @@ export class LiveDataDO {
       );
       return true;
     } catch (error) {
+      const failures = (this.recordPersistFailures.get(clientId) || 0) + 1;
+      this.recordPersistFailures.set(clientId, failures);
+      // 第一次失败保留立即重试的机会（多为瞬时抖动）；连续失败后才启用
+      // 指数退避，避免数据库故障期间每个上报都打一次写库。
+      if (failures >= 2) {
+        const backoff = Math.min(
+          RECORD_PERSIST_BACKOFF_BASE_MS * (2 ** Math.min(failures - 2, 6)),
+          RECORD_PERSIST_BACKOFF_MAX_MS,
+        );
+        this.recordPersistBackoffUntil.set(clientId, nowMs + backoff);
+      }
       console.error('[live-data] record persistence failed:', clientId, errorDetail(error));
       await bestEffortRecordHealthEvent(
         database,

@@ -172,7 +172,7 @@ before(async () => {
 });
 
 test('注册表本身无重复', () => {
-  assert.equal(STORED_HEALTH_COMPONENTS.length, 16, '注册表条数变了：确认是有意增删，再改这个数字');
+  assert.equal(STORED_HEALTH_COMPONENTS.length, 15, '注册表条数变了：确认是有意增删，再改这个数字');
   assert.equal(
     new Set(STORED_HEALTH_COMPONENTS).size,
     STORED_HEALTH_COMPONENTS.length,

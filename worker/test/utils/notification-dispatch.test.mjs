@@ -99,14 +99,12 @@ const notification = { subject: '测试标题', body: '测试正文' };
   });
   assert.deepEqual(tg, { telegram_bot_token: '123:ABC', telegram_chat_id: '-1001' });
 
-  // Webhook 与邮件同样支持
+  // Webhook 同样支持
   const webhook = pickNotificationSettingOverrides({ webhook_url: 'https://e.x/h', webhook_secret: 's' });
   assert.deepEqual(webhook, { webhook_url: 'https://e.x/h', webhook_secret: 's' });
-  const mail = pickNotificationSettingOverrides({ email_smtp_host: 'smtp.x', email_smtp_password: 'p' });
-  assert.deepEqual(mail, { email_smtp_host: 'smtp.x', email_smtp_password: 'p' });
 
   // 数字/布尔转成字符串，交给 buildAdminSettings 归一化
-  assert.deepEqual(pickNotificationSettingOverrides({ email_smtp_port: 465 }), { email_smtp_port: '465' });
+  assert.deepEqual(pickNotificationSettingOverrides({ webhook_retry_count: 3 }), { webhook_retry_count: '3' });
 
   // 不在白名单里的键一律忽略，避免借测试接口写到无关设置
   assert.deepEqual(pickNotificationSettingOverrides({ admin_password: 'x', site_title: 'y' }), {});
@@ -117,7 +115,7 @@ const notification = { subject: '测试标题', body: '测试正文' };
   // 空串按「未提供」处理：密钥类字段在表单里是脱敏的，未改动时前端拿到空串，
   // 若当成显式覆盖会把本来能用的配置测成未配置。
   assert.deepEqual(pickNotificationSettingOverrides({ webhook_url: '' }), {});
-  assert.deepEqual(pickNotificationSettingOverrides({ email_smtp_password: '   ' }), {});
+  assert.deepEqual(pickNotificationSettingOverrides({ webhook_password: '   ' }), {});
   assert.deepEqual(
     pickNotificationSettingOverrides({ telegram_bot_token: '', telegram_chat_id: '-100' }),
     { telegram_chat_id: '-100' },
@@ -132,10 +130,10 @@ const notification = { subject: '测试标题', body: '测试正文' };
 console.log('notification-dispatch tests passed');
 
 // 掩码预览串不得被当成真实值参与测试：它只是给人看的，
-// 拿去连 Telegram/SMTP 必然失败，应回落到已保存值。
+// 拿去连 Telegram 必然失败，应回落到已保存值。
 {
   assert.deepEqual(pickNotificationSettingOverrides({ telegram_bot_token: '1234********wxyz' }), {});
-  assert.deepEqual(pickNotificationSettingOverrides({ email_smtp_password: '********' }), {});
+  assert.deepEqual(pickNotificationSettingOverrides({ webhook_password: '********' }), {});
   assert.deepEqual(
     pickNotificationSettingOverrides({ telegram_bot_token: '1234********wxyz', telegram_chat_id: '-100' }),
     { telegram_chat_id: '-100' },

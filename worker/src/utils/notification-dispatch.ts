@@ -1,12 +1,11 @@
 import type * as db from '../db/queries';
-import { normalizeRecipients, sendSmtpEmail, type SmtpConfig, type SmtpResult } from './email.ts';
 import type { NotificationMessage } from './notification-templates.ts';
 import { formatTelegramHtmlText, sendTelegramMessage } from './telegram.ts';
 import { sendWebhookMessage, type WebhookFormat, type WebhookSendResult } from './webhook.ts';
 import { isMaskedSecretPreview } from './secret-preview.ts';
 import type { StoredHealthComponent } from './observability.ts';
 import type { NotificationDeliveryClaim } from '../db/types.ts';
-import { consumeScheduledSubrequests, currentScheduledBudget, ScheduledBudgetExceeded } from './scheduled-budget.ts';
+import { ScheduledBudgetExceeded } from './scheduled-budget.ts';
 
 export async function deliverNotification(operations: {
   claim(): Promise<NotificationDeliveryClaim>;
@@ -36,15 +35,6 @@ export const NOTIFICATION_DISPATCH_SETTING_KEYS = [
   'notification_method',
   'telegram_bot_token',
   'telegram_chat_id',
-  'email_smtp_host',
-  'email_smtp_port',
-  'email_smtp_security',
-  'email_smtp_username',
-  'email_smtp_password',
-  'email_smtp_from_address',
-  'email_smtp_from_name',
-  'email_smtp_recipients',
-  'email_smtp_auth_method',
   'webhook_url',
   'webhook_format',
   'webhook_secret',
@@ -72,7 +62,7 @@ export const NOTIFICATION_DISPATCH_SETTING_KEYS = [
  * 显式覆盖，一次测试就会把本来能用的配置判成未配置。测试场景不需要「显式清空」语义。
  *
  * 掩码预览串（如 `abcd********wxyz`）同样按「未提供」处理——它只是给人看的，
- * 拿它去连 Telegram/SMTP 必然失败，回落到已保存值才是用户要的行为。
+ * 拿它去连 Telegram 必然失败，回落到已保存值才是用户要的行为。
  */
 export function pickNotificationSettingOverrides(value: unknown): Record<string, string> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
@@ -98,10 +88,6 @@ export function notificationTestSettings(stored: Record<string, string>, overrid
   const requireExplicit = (keys: string[]) => {
     for (const key of keys) merged[key] = overrides[key] || '';
   };
-  if (changed(['email_smtp_host', 'email_smtp_port', 'email_smtp_security', 'email_smtp_username', 'email_smtp_auth_method'])) {
-    requireExplicit(['email_smtp_password']);
-    if (changed(['email_smtp_host', 'email_smtp_port', 'email_smtp_security'])) requireExplicit(['email_smtp_username']);
-  }
   if (changed(['webhook_url'])) {
     requireExplicit(['webhook_secret', 'webhook_username', 'webhook_password', 'webhook_headers_json', 'webhook_body_template']);
   }
@@ -126,12 +112,10 @@ type RecordHealth = (
 ) => Promise<void>;
 
 type TelegramSender = typeof sendTelegramMessage;
-type EmailSender = typeof sendSmtpEmail;
 type WebhookSender = typeof sendWebhookMessage;
 
 type DispatchDependencies = {
   sendTelegram?: TelegramSender;
-  sendEmail?: EmailSender;
   sendWebhook?: WebhookSender;
   recordHealth?: RecordHealth;
 };
@@ -211,46 +195,6 @@ async function dispatchTelegram(
   }
 }
 
-async function dispatchEmail(
-  database: db.QueryDatabase | undefined,
-  settings: NotificationSettings,
-  notification: NotificationMessage,
-  deps: DispatchDependencies,
-  auditUser?: string,
-): Promise<boolean> {
-  try {
-    currentScheduledBudget()?.ensureCanStart(2);
-    consumeScheduledSubrequests(2); // Socket plus possible STARTTLS upgrade; conservative for implicit TLS.
-    const config: SmtpConfig = {
-      host: settings.email_smtp_host || '',
-      port: Number(settings.email_smtp_port || 587),
-      security: settings.email_smtp_security === 'tls' ? 'tls' : 'starttls',
-      username: settings.email_smtp_username || '',
-      password: settings.email_smtp_password || '',
-      fromAddress: settings.email_smtp_from_address || '',
-      fromName: settings.email_smtp_from_name || 'CF VPS Monitor',
-      recipients: normalizeRecipients(settings.email_smtp_recipients || ''),
-      authMethod: settings.email_smtp_auth_method === 'login' ? 'login' : 'plain',
-    };
-    const result: SmtpResult = await (deps.sendEmail || sendSmtpEmail)(config, notification.subject, notification.body);
-    if (result.ok) {
-      await record(deps, database, 'email', 'ok', 'SMTP notification sent', { successThrottleMs: 60 * 60 * 1000 });
-      return true;
-    }
-    await record(deps, database, 'email', 'error', `SMTP send failed: ${result.error}`, {
-      auditAction: 'email_error',
-      auditUser,
-    });
-  } catch (error) {
-    if (error instanceof ScheduledBudgetExceeded) throw error;
-    await record(deps, database, 'email', 'error', `SMTP send failed: ${errorDetail(error)}`, {
-      auditAction: 'email_error',
-      auditUser,
-    });
-  }
-  return false;
-}
-
 async function dispatchWebhook(
   database: db.QueryDatabase | undefined,
   settings: NotificationSettings,
@@ -304,8 +248,6 @@ export async function dispatchNotification(
     case 'none':
       await record(deps, database, 'notification', 'disabled', 'notification_method is none');
       return false;
-    case 'email':
-      return dispatchEmail(database, settings, notification, deps, options.auditUser);
     case 'webhook':
       return dispatchWebhook(database, settings, notification, deps, options.auditUser);
     case 'telegram':

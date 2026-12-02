@@ -345,7 +345,7 @@ try {
       });
       try {
         await page.goto(origin + '/test/browser-fixture.html');
-        await page.evaluate(() => window.mountAuditFixture('live'));
+        await page.evaluate(() => window.mountAuditFixture('live', { authenticated: true }));
         const socket = await deadline(socketReady.promise, 'synthetic WebSocket opens');
         if (scenario !== 'first-partial') {
           await page.waitForFunction(() => JSON.parse(document.getElementById('live-result').textContent).liveData?.data?.['node-a']);
@@ -391,7 +391,7 @@ try {
     });
     try {
       await page.goto(origin + '/test/browser-fixture.html');
-      await page.evaluate(() => window.mountAuditFixture('live'));
+      await page.evaluate(() => window.mountAuditFixture('live', { authenticated: true }));
       await page.waitForFunction(() => JSON.parse(document.getElementById('live-result').textContent).liveData?.data?.['private-node']);
       armed = true;
       await page.locator('#live-refresh').click();
@@ -424,7 +424,7 @@ try {
         constructor(...args) { super(...args); window.syntheticSockets.push(this); }
       };
     });
-    await page.evaluate(() => window.mountAuditFixture('live'));
+    await page.evaluate(() => window.mountAuditFixture('live', { authenticated: true }));
     await page.waitForFunction(() => window.syntheticSockets.some(socket => socket.url.includes('include_hidden=1')) && JSON.parse(document.getElementById('live-result').textContent).liveData?.data?.['node-a']);
     await page.locator('#live-clear-auth').click();
     await page.waitForFunction(() => document.getElementById('live-auth').textContent === 'false' && window.syntheticSockets.some(socket => socket.url.endsWith('/api/ws/live')) && JSON.parse(document.getElementById('live-result').textContent).liveData?.data?.['node-a']);
@@ -731,27 +731,25 @@ try {
     await page.getByText('Telegram 通知', { exact: true }).waitFor();
     const card = (title) => page.locator('.sa-collapsible', { hasText: title });
     const isOpen = (title) => card(title).locator('details').evaluate((element) => element.open);
-    for (const title of ['SMTP 邮件通知', 'Telegram 通知', 'Webhook 通知']) {
+    for (const title of ['Telegram 通知', 'Webhook 通知']) {
       assert.equal(await isOpen(title), false, `R-F15: ${title} starts collapsed`);
       assert.equal(await card(title).getByText('未配置', { exact: true }).count(), 1, `R-F15: ${title} shows its state while closed`);
     }
 
-    await page.getByRole('combobox', { name: '通知发送方式', exact: true }).selectOption('email');
-    assert.equal(await isOpen('SMTP 邮件通知'), true, 'R-F15: choosing a channel opens its card');
-    assert.equal(await page.getByText('SMTP 邮件 尚未配置完整').count(), 1, 'R-F15: an incomplete selected channel is called out');
-    assert.equal(await card('SMTP 邮件通知').getByText('当前通道', { exact: true }).count(), 1);
+    await page.getByRole('combobox', { name: '通知发送方式', exact: true }).selectOption('webhook');
+    assert.equal(await isOpen('Webhook 通知'), true, 'R-F15: choosing a channel opens its card');
+    assert.equal(await page.getByText('Webhook 尚未配置完整').count(), 1, 'R-F15: an incomplete selected channel is called out');
+    assert.equal(await card('Webhook 通知').getByText('当前通道', { exact: true }).count(), 1);
 
-    await page.getByRole('textbox', { name: 'SMTP Host', exact: true }).fill('smtp.example.com');
-    await page.getByRole('textbox', { name: '发件人邮箱', exact: true }).fill('monitor@example.com');
-    await page.getByRole('textbox', { name: '收件地址', exact: true }).fill('ops@example.com');
-    await card('SMTP 邮件通知').getByText('已配置', { exact: true }).waitFor();
-    assert.equal(await page.getByText('SMTP 邮件 尚未配置完整').count(), 0, 'R-F15: the warning clears once required fields are filled');
+    await page.getByRole('textbox', { name: 'Webhook URL', exact: true }).fill('https://hooks.example.com/notify');
+    await card('Webhook 通知').getByText('已配置', { exact: true }).waitFor();
+    assert.equal(await page.getByText('Webhook 尚未配置完整').count(), 0, 'R-F15: the warning clears once required fields are filled');
 
-    await card('SMTP 邮件通知').locator('summary').click();
-    assert.equal(await isOpen('SMTP 邮件通知'), false, 'R-F15: the summary toggles the card closed');
+    await card('Webhook 通知').locator('summary').click();
+    assert.equal(await isOpen('Webhook 通知'), false, 'R-F15: the summary toggles the card closed');
     await page.getByRole('radio', { name: /离线通知/ }).click();
     await page.getByRole('radio', { name: '通知设置', exact: true }).click();
-    assert.equal(await isOpen('SMTP 邮件通知'), false, 'R-F15: collapsed state survives switching tabs');
+    assert.equal(await isOpen('Webhook 通知'), false, 'R-F15: collapsed state survives switching tabs');
     assert.deepEqual(data.errors, []);
   });
   await check('R-F16-instance-route', 'built-in instance page resolves the node from the native client list, not the Monitor-contract /api/nodes', async (page, data) => {

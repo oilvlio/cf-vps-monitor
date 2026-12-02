@@ -6,7 +6,7 @@ import { loadTypeScriptFunctions } from './typescript.mjs';
 import { rpc } from './postgres.mjs';
 
 export async function notificationHarness(database, transport, databaseOverrides = {}) {
-  const state = { now: new Date('2026-09-06T00:00:00Z'), online: false, channel: 'email' };
+  const state = { now: new Date('2026-09-06T00:00:00Z'), online: false, channel: 'webhook' };
   const message = kind => input => ({ subject: `${kind}:${input.nodeName || input.name}`, body: kind });
   const clients = [
     { uuid: 'node-a', name: 'A', created_at: '2026-01-01T00:00:00Z', expired_at: '2026-09-10T00:00:00Z' },

@@ -318,6 +318,15 @@ on conflict (key) do nothing;
 -- Retired capacity estimator input; the runtime uses allocated partition bytes.
 delete from settings where key = 'capacity_daily_view_minutes';
 
+-- Retired SMTP email notifications. An install that still had email selected is
+-- switched to 'none' (no silent fallback to another channel), and the stored
+-- SMTP credentials plus the retired email health records are removed.
+update settings set value = 'none' where key = 'notification_method' and value = 'email';
+delete from settings
+where key like 'email\_smtp\_%' escape '\'
+   or key = 'health:email'
+   or key like 'health:audit:last:email:%';
+
 insert into settings (key, value) values
   ('site_title', 'CF VPS Monitor'),
   ('site_description', '服务器监控探针'),

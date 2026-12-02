@@ -222,7 +222,7 @@ try {
     });
     try {
       await page.goto(origin + '/test/browser-fixture.html');
-      await page.evaluate(() => window.mountAuditFixture('live'));
+      await page.evaluate(() => window.mountAuditFixture('live', { authenticated: true }));
       await page.waitForFunction(() => JSON.parse(document.querySelector('#live-result').textContent).liveData?.last_known?.['private-node']?.cpu === 91);
       holdPrivate = true;
       await page.locator('#live-refresh').click();

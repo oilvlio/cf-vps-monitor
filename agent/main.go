@@ -8,19 +8,24 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -153,7 +158,9 @@ var (
 		"https://api6.ipify.org",
 		"https://ipv6.icanhazip.com",
 	}
-	publicIPCache = struct {
+	publicIPv4ProbeURLsRaw string
+	publicIPv6ProbeURLsRaw string
+	publicIPCache          = struct {
 		sync.Mutex
 		ipv4      string
 		ipv6      string
@@ -445,11 +452,14 @@ func init() {
 	flag.StringVar(&nicExclude, "nic-exclude", "", "Comma-separated network interface patterns to exclude from traffic totals, for example lo,docker*,veth*")
 	flag.StringVar(&logLevelName, "log-level", "info", "Log level: debug, info, warn or error (routine report/ack lines are debug; debug/info go to stdout, warn/error to stderr)")
 	flag.BoolVar(&enableGPU, "enable-gpu", false, "Probe and report GPUs (runs nvidia-smi / rocm-smi); off by default")
+	flag.StringVar(&publicIPv4ProbeURLsRaw, "public-ipv4-urls", "", "Comma-separated public IPv4 echo URLs, for example https://api.ipify.org,https://ipv4.icanhazip.com")
+	flag.StringVar(&publicIPv6ProbeURLsRaw, "public-ipv6-urls", "", "Comma-separated public IPv6 echo URLs, for example https://api6.ipify.org,https://ipv6.icanhazip.com")
 }
 
 func main() {
 	flag.Parse()
 	applyEnvDefaults()
+	applyPublicIPProbeURLs()
 	if level, err := parseLogLevel(logLevelName); err != nil {
 		logFatalf("%v", err)
 	} else {
@@ -559,6 +569,44 @@ func applyEnvDefaults() {
 			}
 		}
 	}
+	if publicIPv4ProbeURLsRaw == "" {
+		publicIPv4ProbeURLsRaw = os.Getenv("CF_MONITOR_PUBLIC_IPV4_URLS")
+	}
+	if publicIPv6ProbeURLsRaw == "" {
+		publicIPv6ProbeURLsRaw = os.Getenv("CF_MONITOR_PUBLIC_IPV6_URLS")
+	}
+}
+
+// parseProbeURLList 解析逗号分隔的公网 IP 探测地址，只接受 http/https。
+func parseProbeURLList(raw string) []string {
+	var urls []string
+	seen := map[string]struct{}{}
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		parsed, err := url.Parse(item)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			logWarnf("ignoring invalid public IP probe URL %q", item)
+			continue
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		urls = append(urls, item)
+	}
+	return urls
+}
+
+func applyPublicIPProbeURLs() {
+	if urls := parseProbeURLList(publicIPv4ProbeURLsRaw); len(urls) > 0 {
+		publicIPv4ProbeURLs = urls
+	}
+	if urls := parseProbeURLList(publicIPv6ProbeURLsRaw); len(urls) > 0 {
+		publicIPv6ProbeURLs = urls
+	}
 }
 
 func flagWasSet(name string) bool {
@@ -599,6 +647,31 @@ func detectGPU() (string, []GPUInfo) {
 	return strings.Join(names, "; "), details
 }
 
+func parseOptionalGPUInt(value string) (int64, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.EqualFold(value, "[N/A]") || strings.EqualFold(value, "N/A") {
+		return 0, false
+	}
+	if parsed, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return parsed, true
+	}
+	if parsed, err := strconv.ParseFloat(value, 64); err == nil {
+		return int64(parsed), true
+	}
+	return 0, false
+}
+
+func parseOptionalGPUFloat(value string) (float64, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.EqualFold(value, "[N/A]") || strings.EqualFold(value, "N/A") {
+		return 0, false
+	}
+	if parsed, err := strconv.ParseFloat(value, 64); err == nil {
+		return parsed, true
+	}
+	return 0, false
+}
+
 func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 	var names []string
 	var details []GPUInfo
@@ -618,21 +691,25 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 			continue
 		}
 		name := parts[1]
-		memTotal, err := strconv.ParseInt(parts[2], 10, 64)
-		if err != nil {
+		if name == "" {
 			continue
 		}
-		memUsed, err := strconv.ParseInt(parts[3], 10, 64)
-		if err != nil {
-			continue
-		}
-		util, err := strconv.ParseFloat(parts[4], 64)
-		if err != nil {
-			continue
-		}
-		temp, err := strconv.Atoi(parts[5])
-		if err != nil {
-			continue
+		// 单项字段不可用（常见于虚拟 GPU、消费卡的 ECC/温度或利用率）时
+		// 只把该字段记为 0，不能因此丢掉整张卡。
+		memTotal, memTotalOK := parseOptionalGPUInt(parts[2])
+		memUsed, memUsedOK := parseOptionalGPUInt(parts[3])
+		util, utilOK := parseOptionalGPUFloat(parts[4])
+		temp, tempOK := parseOptionalGPUInt(parts[5])
+		for field, ok := range map[string]bool{
+			"memory.total": memTotalOK,
+			"memory.used":  memUsedOK,
+			"utilization":  utilOK,
+			"temperature":  tempOK,
+		} {
+			if !ok {
+				logWarnThrottled("nvidia-gpu-field-"+field,
+					"nvidia-smi returned no usable %s for GPU[%d] %s; reporting 0", field, index, name)
+			}
 		}
 
 		names = append(names, name)
@@ -642,7 +719,7 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 			MemTotal:    memTotal * 1024 * 1024, // MiB to bytes
 			MemUsed:     memUsed * 1024 * 1024,
 			Utilization: util,
-			Temperature: temp,
+			Temperature: int(temp),
 		})
 	}
 
@@ -977,6 +1054,24 @@ func executeICMPPing(target string) float64 {
 	return executeICMPPingWithContext(context.Background(), target, defaultPingTimeoutMS)
 }
 
+var icmpRTTPattern = regexp.MustCompile(`(?i)(?:time|时间|temps|zeit|tiempo|zaman|tempo)[=<]\s*([0-9]+(?:[.,][0-9]+)?)\s*ms`)
+
+// parseICMPRTTMillis 从 ping 输出里解析单包往返时间。
+// Windows/Linux/macOS 的 ping 都打印 time=…ms（本地化后关键字不同），
+// 使用该值比进程总耗时更接近真实 RTT——进程启动、调度和退出的开销都不该计入延迟。
+func parseICMPRTTMillis(output []byte) (float64, bool) {
+	match := icmpRTTPattern.FindSubmatch(output)
+	if len(match) < 2 {
+		return 0, false
+	}
+	text := strings.ReplaceAll(string(match[1]), ",", ".")
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return 0, false
+	}
+	return value, true
+}
+
 func executeICMPPingWithContext(parent context.Context, target string, timeoutMS int) float64 {
 	timeout := normalizePingTimeout(timeoutMS)
 	// DNS 只用于取得目标 IP，不参与延迟计时；单独限时避免域名解析无限挂起。
@@ -987,19 +1082,31 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 		logWarnf("ICMP target resolution failed for %q: %v", target, err)
 		return -1
 	}
-	program, args, err := icmpPingCommand(runtime.GOOS, ips[0], timeout)
-	if err != nil {
-		logWarnf("ICMP command unavailable for %q: %v", target, err)
-		return -1
+	var lastOutput []byte
+	var lastErr error
+	for _, ip := range ips {
+		if parent.Err() != nil {
+			return -1
+		}
+		program, args, err := icmpPingCommand(runtime.GOOS, ip, timeout)
+		if err != nil {
+			logWarnf("ICMP command unavailable for %q: %v", target, err)
+			return -1
+		}
+		started := time.Now()
+		output, err := runBoundedCommand(parent, timeout, program, args...)
+		elapsed := time.Since(started)
+		if err == nil && elapsed <= timeout {
+			if rtt, ok := parseICMPRTTMillis(output); ok {
+				return rtt
+			}
+			// 假 ping/精简输出没有 RTT 字段时退回进程耗时，保持向后兼容。
+			return float64(elapsed) / float64(time.Millisecond)
+		}
+		lastOutput, lastErr = output, err
 	}
-	started := time.Now()
-	output, err := runBoundedCommand(parent, timeout, program, args...)
-	elapsed := time.Since(started)
-	if err != nil || elapsed > timeout {
-		logWarnf("ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, err, strings.TrimSpace(string(output)))
-		return -1
-	}
-	return float64(elapsed.Milliseconds())
+	logWarnf("ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, lastErr, strings.TrimSpace(string(lastOutput)))
+	return -1
 }
 
 func executeTCPPing(target string) float64 {
@@ -1044,7 +1151,7 @@ func executeTCPProbeWithContext(parent context.Context, target string, timeout t
 	if elapsed > timeout {
 		return -1, fmt.Errorf("TCP connect to %s exceeded %s", address, timeout)
 	}
-	return float64(elapsed.Milliseconds()), nil
+	return float64(elapsed) / float64(time.Millisecond), nil
 }
 
 func executeHTTPPing(target string) float64 {
@@ -1062,10 +1169,26 @@ func executeHTTPPingWithContext(parent context.Context, target string, timeoutMS
 	timeout := normalizePingTimeout(timeoutMS)
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+
+	// 与 TCP/ICMP 对齐：只统计连接（含 TLS）到首字节的时间，DNS 解析不计入延迟。
+	var connectStart, firstByte time.Time
+	trace := &httptrace.ClientTrace{
+		ConnectStart: func(_, _ string) {
+			if connectStart.IsZero() {
+				connectStart = time.Now()
+			}
+		},
+		GotFirstResponseByte: func() {
+			if firstByte.IsZero() {
+				firstByte = time.Now()
+			}
+		},
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return -1
 	}
+	request = request.WithContext(httptrace.WithClientTrace(ctx, trace))
 	started := time.Now()
 	client := &http.Client{Timeout: timeout, Transport: publicHTTPTransport(timeout)}
 	defer client.CloseIdleConnections()
@@ -1078,10 +1201,16 @@ func executeHTTPPingWithContext(parent context.Context, target string, timeoutMS
 		return -1
 	}
 	elapsed := time.Since(started)
+	if !connectStart.IsZero() {
+		elapsed = time.Since(connectStart)
+		if !firstByte.IsZero() && firstByte.After(connectStart) {
+			elapsed = firstByte.Sub(connectStart)
+		}
+	}
 	if elapsed > timeout {
 		return -1
 	}
-	return float64(elapsed.Milliseconds())
+	return float64(elapsed) / float64(time.Millisecond)
 }
 
 func publicHTTPTransport(timeout time.Duration) *http.Transport {
@@ -1214,6 +1343,7 @@ func runWebSocketReporter(ctx context.Context) {
 	preparer := &reportPreparer{}
 	pingState := newPingReportState()
 	defer pingState.close()
+	connectAttempt := 0
 
 	for {
 		if ctx.Err() != nil {
@@ -1222,7 +1352,8 @@ func runWebSocketReporter(ctx context.Context) {
 		}
 		conn, err := connectWebSocket(endpoint, token)
 		if err != nil {
-			delay := webSocketReconnectDelay(err)
+			delay := webSocketReconnectDelayForAttempt(err, connectAttempt)
+			connectAttempt++
 			logWarnf("WebSocket connect failed: %v; reconnecting in %s", err, delay)
 			if !waitForContext(ctx, delay) {
 				logInfof("WebSocket reporter stopped")
@@ -1232,6 +1363,7 @@ func runWebSocketReporter(ctx context.Context) {
 		}
 
 		logInfof("WebSocket connected")
+		connectedAt := time.Now()
 		err = runWebSocketSession(
 			ctx,
 			conn,
@@ -1247,8 +1379,14 @@ func runWebSocketReporter(ctx context.Context) {
 			logInfof("WebSocket reporter stopped")
 			return
 		}
-		logInfof("reconnecting in %ds", reconnectInterval)
-		if !waitForContext(ctx, time.Duration(reconnectInterval)*time.Second) {
+		// 稳定连接过一段时间才清零退避；反复握手后立刻断开也应继续退避。
+		if time.Since(connectedAt) >= time.Minute {
+			connectAttempt = 0
+		}
+		delay := webSocketReconnectDelayForAttempt(err, connectAttempt)
+		connectAttempt++
+		logInfof("reconnecting in %s", delay)
+		if !waitForContext(ctx, delay) {
 			logInfof("WebSocket reporter stopped")
 			return
 		}
@@ -1260,6 +1398,43 @@ func webSocketReconnectDelay(err error) time.Duration {
 		return 10 * time.Minute
 	}
 	return time.Duration(reconnectInterval) * time.Second
+}
+
+// webSocketReconnectDelayForAttempt 在基础重连间隔上做指数退避并加入抖动。
+// 认证失败仍然固定 10 分钟（重试无意义，避免放大登录失败）；
+// 429 握手优先使用服务端 Retry-After，避免客户端自作主张提前重连。
+func webSocketReconnectDelayForAttempt(err error, attempt int) time.Duration {
+	var handshake *webSocketHandshakeError
+	if errors.As(err, &handshake) && handshake.retryAfter > 0 {
+		return handshake.retryAfter
+	}
+	base := webSocketReconnectDelay(err)
+	if base >= 10*time.Minute {
+		return base
+	}
+	if attempt < 0 {
+		attempt = 0
+	}
+	const maxBackoff = 5 * time.Minute
+	shift := attempt
+	if shift > 5 {
+		shift = 5
+	}
+	delay := base * time.Duration(1<<shift)
+	if delay > maxBackoff {
+		delay = maxBackoff
+	}
+	// 抖动 ±20%，避免大量 Agent 在同一秒同时重连。
+	if delay > 0 {
+		jitterRange := delay / 5
+		if jitterRange > 0 {
+			delay += time.Duration(rand.Int64N(int64(jitterRange)*2+1)) - jitterRange
+		}
+	}
+	if delay < time.Second {
+		delay = time.Second
+	}
+	return delay
 }
 
 func runWebSocketSession(
@@ -2710,16 +2885,48 @@ func countProcNetFile(path string) (int, error) {
 var (
 	globalGPUDetails []GPUInfo
 	gpuDetailsMu     sync.Mutex
+
+	cpuSampleBits  atomic.Uint64
+	cpuSampleReady atomic.Bool
+	cpuSamplerOnce sync.Once
 )
+
+// startCPUSampler 在后台持续采样 CPU 利用率。
+// cpu.Percent(time.Second, false) 会阻塞整整一秒，直接放在采集函数里
+// 会把上报循环和 Ping 调度一起拖慢；后台采样只暴露最近一次结果。
+func startCPUSampler() {
+	cpuSamplerOnce.Do(func() {
+		go func() {
+			for {
+				if percent, err := cpu.Percent(time.Second, false); err == nil && len(percent) > 0 {
+					cpuSampleBits.Store(math.Float64bits(percent[0]))
+					cpuSampleReady.Store(true)
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+		}()
+	})
+}
+
+func sampledCPUPercent() float64 {
+	startCPUSampler()
+	if cpuSampleReady.Load() {
+		return math.Float64frombits(cpuSampleBits.Load())
+	}
+	// 启动后的第一份报告还没有后台样本：用不阻塞的窗口读一次，
+	// 拿不到就报 0，避免为了一个采样点阻塞整条上报链路。
+	if percent, err := cpu.Percent(0, false); err == nil && len(percent) > 0 {
+		return percent[0]
+	}
+	return 0
+}
 
 func collectReportWithInterval(intervalSec int) Report {
 	now := time.Now()
 	r := Report{Version: Version, ReportInterval: intervalSec, Timestamp: now.UnixMilli()}
 	r.IPv4, r.IPv6 = localIPAddresses()
 
-	if percent, err := cpu.Percent(time.Second, false); err == nil && len(percent) > 0 {
-		r.CPU = percent[0]
-	}
+	r.CPU = sampledCPUPercent()
 	if memory := readMemorySnapshot(); memory.hasRAM {
 		r.RAM = int64(memory.ramUsed)
 		r.RAMTotal = int64(memory.ramTotal)
@@ -3165,11 +3372,51 @@ func connectWebSocket(endpoint string, agentToken string) (*safeWebSocketConn, e
 	conn, resp, err := dialer.Dial(endpoint, headers)
 	if err != nil {
 		if resp != nil {
-			return nil, fmt.Errorf("%s", resp.Status)
+			handshake := &webSocketHandshakeError{status: resp.Status, statusCode: resp.StatusCode}
+			if resp.StatusCode == 429 {
+				handshake.retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
+				if handshake.retryAfter <= 0 {
+					handshake.retryAfter = time.Minute
+				}
+			}
+			return nil, handshake
 		}
 		return nil, err
 	}
 	return &safeWebSocketConn{conn: conn}, nil
+}
+
+type webSocketHandshakeError struct {
+	status     string
+	statusCode int
+	retryAfter time.Duration
+}
+
+func (e *webSocketHandshakeError) Error() string {
+	return e.status
+}
+
+// parseRetryAfterHeader 支持秒数与 HTTP-date 两种格式，结果限制在 1 秒到 1 小时。
+func parseRetryAfterHeader(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	var delay time.Duration
+	if seconds, err := strconv.Atoi(value); err == nil {
+		delay = time.Duration(seconds) * time.Second
+	} else if at, err := http.ParseTime(value); err == nil {
+		delay = at.Sub(now)
+	} else {
+		return 0
+	}
+	if delay < time.Second {
+		delay = time.Second
+	}
+	if delay > time.Hour {
+		delay = time.Hour
+	}
+	return delay
 }
 
 func readWebSocketMessages(conn *safeWebSocketConn, done chan<- error, policies chan<- serverMessage, acknowledgements ...chan<- struct{}) {

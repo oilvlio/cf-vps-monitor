@@ -47,7 +47,7 @@ test('AUD-08 expiry failures retry and channel none does not consume the event',
     h.state.channel = 'none';
     await h.run('runExpiryCheck', 0);
     assert.equal((await rpc(database, 'cfm_expiry_notifications'))[0].last_notified, null);
-    h.state.channel = 'email';
+    h.state.channel = 'webhook';
     await h.run('runExpiryCheck', 2);
     assert.equal((await rpc(database, 'cfm_expiry_notifications'))[0].last_notified, null);
     await h.run('runExpiryCheck', 4);

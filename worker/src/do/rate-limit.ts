@@ -6,6 +6,7 @@ const RATE_LIMIT_MAX_BODY_BYTES = 2 * 1024;
 export class RateLimitDO {
   private state: DurableObjectState;
   private sweepCounter = 0;
+  private cleanupCursor = '';
 
   constructor(state: DurableObjectState) {
     this.state = state;
@@ -93,16 +94,25 @@ export class RateLimitDO {
     });
   }
 
+  // 每次只扫描一页，避免 bucket 数量大时 list + 删除一起把 DO 卡住。
+  // 游标保存在内存里，重启后从头开始；未扫到的桶过期后会在后续轮次清掉。
   private async cleanupExpiredBuckets(now: number): Promise<void> {
+    const pageSize = 256;
     try {
       const entries = await this.state.storage.list<{ count: number; resetAt: number }>({
         prefix: RATE_LIMIT_STORAGE_PREFIX,
+        ...(this.cleanupCursor ? { start: this.cleanupCursor } : {}),
+        limit: pageSize,
       });
+      const keys = [...entries.keys()];
       const expired: string[] = [];
       for (const [key, value] of entries) {
         if (!value || value.resetAt <= now) expired.push(key);
       }
-      await Promise.all(expired.map(key => this.state.storage.delete(key)));
+      for (let offset = 0; offset < expired.length; offset += 128) {
+        await this.state.storage.delete(expired.slice(offset, offset + 128));
+      }
+      this.cleanupCursor = keys.length >= pageSize ? keys[keys.length - 1] : '';
     } catch {
       // Best effort; active buckets overwrite themselves.
     }

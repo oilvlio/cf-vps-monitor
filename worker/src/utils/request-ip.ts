@@ -33,6 +33,31 @@ function parseIpv4(ip: string): number[] | null {
   return nums.every(num => Number.isInteger(num) && num >= 0 && num <= 255) ? nums : null;
 }
 
+/** 把 IPv6 展开成 8 个 16 位 hextet；带 zone id 的地址先去掉 %scope。`::` 只允许出现一次。 */
+function parseIpv6Hextets(value: string): number[] | null {
+  const ip = value.replace(/%.*$/, '');
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const groups = part.split(':');
+    const parsed = groups.map(group => (/^[0-9a-f]{1,4}$/.test(group) ? Number.parseInt(group, 16) : Number.NaN));
+    return parsed.some(number => !Number.isFinite(number)) ? null : parsed;
+  };
+  const head = parsePart(halves[0]);
+  if (!head) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const tail = parsePart(halves[1]);
+  if (!tail) return null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...Array<number>(missing).fill(0), ...tail];
+}
+
+function ipv4FromHextets(parts: number[], offset: number): string {
+  return [parts[offset] >> 8, parts[offset] & 255, parts[offset + 1] >> 8, parts[offset + 1] & 255].join('.');
+}
+
 export function isPublicIpAddress(value: string): boolean {
   const ip = value.trim().replace(/^\[|\]$/g, '').toLowerCase();
   if (!ip) return false;
@@ -57,9 +82,26 @@ export function isPublicIpAddress(value: string): boolean {
   if (!ip.includes(':')) return false;
   const mappedIpv4 = ip.match(/(?:^|:)ffff:(\d{1,3}(?:\.\d{1,3}){3})$/)?.[1];
   if (mappedIpv4) return isPublicIpAddress(mappedIpv4);
-  const first = ip.split(':').find(Boolean);
-  const firstHextet = first ? Number.parseInt(first, 16) : 0;
-  if (!Number.isFinite(firstHextet)) return false;
+
+  const hextets = parseIpv6Hextets(ip);
+  if (!hextets) return false;
+
+  // IPv4 兼容/映射地址（如 ::ffff:7f00:1）按内嵌的 IPv4 判定。
+  if (hextets.slice(0, 5).every(part => part === 0) && (hextets[5] === 0 || hextets[5] === 0xffff)) {
+    return isPublicIpAddress(ipv4FromHextets(hextets, 6));
+  }
+
+  const firstHextet = hextets[0];
+  // 6to4（2002::/16）内嵌 IPv4：不能因为前缀看起来像公网就放过 2002:0a00::。
+  if (firstHextet === 0x2002) {
+    return isPublicIpAddress(ipv4FromHextets(hextets, 1));
+  }
+  // Teredo（2001:0000::/32）最后 32 位是取反的客户端 IPv4；私网客户端同样不是公网地址。
+  if (firstHextet === 0x2001 && hextets[1] === 0) {
+    const client = ipv4FromHextets(hextets.map(part => part ^ 0xffff), 6);
+    return isPublicIpAddress(client);
+  }
+
   return !(
     ip === '::' ||
     ip === '::1' ||

@@ -854,7 +854,7 @@ async function runExpiryCheck(context: ScheduledRunContext, now: Date): Promise<
       key: `expiry:${item.client}`, eventId: `${candidate.expiredAt}:${candidate.stageDays}`,
     }, now, token => db.markExpiryNotificationSent(context.database, item.client, now.toISOString(), token));
     if (!sent) continue;
-    await db.insertAuditLog(context.database, 'system', 'expiry_notify', `${sent ? '已发送' : '已记录'}到期提醒: ${client.name || client.uuid} - ${candidate.daysLeft} 天`);
+    await db.insertAuditLog(context.database, 'system', 'expiry_notify', `已发送到期提醒: ${client.name || client.uuid} - ${candidate.daysLeft} 天`);
   }
 }
 
@@ -978,7 +978,7 @@ async function runLoadCheck(context: ScheduledRunContext, now: Date): Promise<vo
           context.database, plan.rule.id, clientUuid, now.toISOString(), token,
         ));
         if (!sent) continue;
-        await db.insertAuditLog(context.database, 'system', 'load_notify', `${sent ? '已发送' : '已记录'}负载告警: ${client.name || clientUuid} - ${plan.label}`);
+        await db.insertAuditLog(context.database, 'system', 'load_notify', `已发送负载告警: ${client.name || clientUuid} - ${plan.label}`);
       }
     }
   }

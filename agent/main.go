@@ -526,6 +526,7 @@ func main() {
 	// sampling and reconnect waits exit promptly instead of sleeping out.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	defer stopCPUSampler()
 
 	switch reportMode {
 	case "websocket", "ws":
@@ -1459,7 +1460,8 @@ func webSocketReconnectDelay(err error) time.Duration {
 func webSocketReconnectDelayForAttempt(err error, attempt int) time.Duration {
 	var handshake *webSocketHandshakeError
 	if errors.As(err, &handshake) && handshake.retryAfter > 0 {
-		return handshake.retryAfter
+		// 只做正向抖动：可以晚一点，但绝不能早于 Retry-After 再撞一次限流。
+		return addPositiveJitter(handshake.retryAfter, 20)
 	}
 	base := webSocketReconnectDelay(err)
 	if base >= 10*time.Minute {
@@ -1488,6 +1490,19 @@ func webSocketReconnectDelayForAttempt(err error, attempt int) time.Duration {
 		delay = time.Second
 	}
 	return delay
+}
+
+// addPositiveJitter 在延迟上加入 [0, percent]% 的随机增量。
+// 用于 Retry-After：多个 Agent 同时被限流时错开重连，但不会提前于服务端允许的时间。
+func addPositiveJitter(delay time.Duration, percent int64) time.Duration {
+	if delay <= 0 || percent <= 0 {
+		return delay
+	}
+	jitterRange := delay * time.Duration(percent) / 100
+	if jitterRange <= 0 {
+		return delay
+	}
+	return delay + time.Duration(rand.Int64N(int64(jitterRange)+1))
 }
 
 func runWebSocketSession(
@@ -2974,38 +2989,94 @@ var (
 	gpuDetailsMu     sync.Mutex
 
 	cpuSampleBits  atomic.Uint64
+	cpuSampleAt    atomic.Int64
 	cpuSampleReady atomic.Bool
-	cpuSamplerOnce sync.Once
+
+	cpuSamplerMu     sync.Mutex
+	cpuSamplerCancel context.CancelFunc
+	cpuSamplerDone   chan struct{}
+)
+
+const (
+	cpuSampleInterval   = 250 * time.Millisecond
+	cpuSampleWindow     = time.Second
+	cpuSampleStaleAfter = 3 * time.Second
 )
 
 // startCPUSampler 在后台持续采样 CPU 利用率。
 // cpu.Percent(time.Second, false) 会阻塞整整一秒，直接放在采集函数里
 // 会把上报循环和 Ping 调度一起拖慢；后台采样只暴露最近一次结果。
 func startCPUSampler() {
-	cpuSamplerOnce.Do(func() {
-		go func() {
-			for {
-				if percent, err := cpu.Percent(time.Second, false); err == nil && len(percent) > 0 {
-					cpuSampleBits.Store(math.Float64bits(percent[0]))
-					cpuSampleReady.Store(true)
-				}
-				time.Sleep(250 * time.Millisecond)
+	cpuSamplerMu.Lock()
+	defer cpuSamplerMu.Unlock()
+	if cpuSamplerCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	cpuSamplerCancel = cancel
+	cpuSamplerDone = done
+	go func() {
+		defer close(done)
+		for {
+			if percent, err := cpu.PercentWithContext(ctx, cpuSampleWindow, false); err == nil && len(percent) > 0 {
+				cpuSampleBits.Store(math.Float64bits(percent[0]))
+				cpuSampleAt.Store(time.Now().UnixNano())
+				cpuSampleReady.Store(true)
 			}
-		}()
-	})
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(cpuSampleInterval):
+			}
+		}
+	}()
+}
+
+// stopCPUSampler 停止后台采样并清空样本，供进程退出和测试使用。
+// 停止后可以再次调用 startCPUSampler（例如测试里先后启动多个 Agent 采集器）。
+func stopCPUSampler() {
+	cpuSamplerMu.Lock()
+	cancel := cpuSamplerCancel
+	done := cpuSamplerDone
+	cpuSamplerCancel = nil
+	cpuSamplerDone = nil
+	cpuSamplerMu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(cpuSampleWindow + cpuSampleInterval):
+	}
+	cpuSampleReady.Store(false)
+	cpuSampleAt.Store(0)
 }
 
 func sampledCPUPercent() float64 {
 	startCPUSampler()
-	if cpuSampleReady.Load() {
-		return math.Float64frombits(cpuSampleBits.Load())
+	if value, ok := cachedCPUPercent(time.Now()); ok {
+		return value
 	}
-	// 启动后的第一份报告还没有后台样本：用不阻塞的窗口读一次，
-	// 拿不到就报 0，避免为了一个采样点阻塞整条上报链路。
+	// 启动后的第一份报告，或后台采样连续失败/卡住导致样本过期：
+	// 用不阻塞的窗口读一次，拿不到就报 0，避免为了一个采样点阻塞整条上报链路。
 	if percent, err := cpu.Percent(0, false); err == nil && len(percent) > 0 {
 		return percent[0]
 	}
 	return 0
+}
+
+// cachedCPUPercent 只在样本足够新时返回后台结果；采样失败后不能一直沿用旧值。
+func cachedCPUPercent(now time.Time) (float64, bool) {
+	if !cpuSampleReady.Load() {
+		return 0, false
+	}
+	sampledAt := cpuSampleAt.Load()
+	if sampledAt <= 0 || now.Sub(time.Unix(0, sampledAt)) > cpuSampleStaleAfter {
+		return 0, false
+	}
+	return math.Float64frombits(cpuSampleBits.Load()), true
 }
 
 func collectReportWithInterval(intervalSec int) Report {

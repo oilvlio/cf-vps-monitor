@@ -172,6 +172,7 @@ const VIEWER_LAST_LEFT_AT_KEY = 'viewer:last_left_at';
 const MONITOR_DATA_REFRESH_MS = 60_000;
 const AGENT_AUTH_SNAPSHOT_PREFIX = 'agent-auth:';
 const AGENT_AUTH_UUID_PREFIX = 'agent-auth-uuid:';
+const AGENT_AUTH_EPOCH_KEY = 'agent-auth-epoch';
 const GEO_REGION_CACHE_MS = 48 * 60 * 60 * 1000;
 type SessionRole = 'agent' | 'viewer' | 'monitor';
 type AgentPolicyMode = 'active' | 'idle';
@@ -2073,6 +2074,7 @@ export class LiveDataDO {
       [`${AGENT_AUTH_SNAPSHOT_PREFIX}${client.token_hash}`]: client,
       [`${AGENT_AUTH_UUID_PREFIX}${client.uuid}`]: client.token_hash,
     });
+    await this.bumpAgentAuthEpoch();
     return Response.json({ success: true });
   }
 
@@ -2097,6 +2099,18 @@ export class LiveDataDO {
     const tokenHash = await this.state.storage.get<string>(`${AGENT_AUTH_UUID_PREFIX}${uuid}`);
     if (tokenHash) await this.state.storage.delete(`${AGENT_AUTH_SNAPSHOT_PREFIX}${tokenHash}`);
     await this.state.storage.delete(`${AGENT_AUTH_UUID_PREFIX}${uuid}`);
+    // 即使 DO 里没有快照（旧部署或同步失败），其他 isolate 的本地缓存也可能缓存过
+    // 这条 DB 记录；删除节点时同样要推进 epoch 才能让它们丢弃。
+    await this.bumpAgentAuthEpoch();
+  }
+
+  // Worker isolate 的本地鉴权缓存靠这个版本号感知其他 isolate 的轮换/删除。
+  private async readAgentAuthEpoch(): Promise<number> {
+    return (await this.state.storage.get<number>(AGENT_AUTH_EPOCH_KEY)) || 0;
+  }
+
+  private async bumpAgentAuthEpoch(): Promise<void> {
+    await this.state.storage.put(AGENT_AUTH_EPOCH_KEY, await this.readAgentAuthEpoch() + 1);
   }
 
   private async patchAgentAuthMetadata(uuid: string, patch: JsonObject): Promise<void> {
@@ -2113,7 +2127,11 @@ export class LiveDataDO {
     const uuid = stringField(parsed.body, 'uuid').trim();
     const tokenHash = stringField(parsed.body, 'token_hash').trim();
     if (tokenHash) await this.state.storage.delete(`${AGENT_AUTH_SNAPSHOT_PREFIX}${tokenHash}`);
-    if (uuid) await this.removeAgentAuthByUuid(uuid);
+    if (uuid) {
+      await this.removeAgentAuthByUuid(uuid);
+    } else if (tokenHash) {
+      await this.bumpAgentAuthEpoch();
+    }
     return Response.json({ success: true });
   }
 
@@ -2751,6 +2769,10 @@ export class LiveDataDO {
 
     if (request.method === 'POST' && url.pathname === '/agent-auth/lookup') {
       return this.lookupAgentAuthSnapshot(request);
+    }
+
+    if (request.method === 'GET' && url.pathname === '/agent-auth/epoch') {
+      return Response.json({ epoch: await this.readAgentAuthEpoch() });
     }
 
     if (request.method === 'POST' && url.pathname === '/agent-auth/remove') {

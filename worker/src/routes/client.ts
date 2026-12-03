@@ -62,6 +62,11 @@ let agentIdentityAuthCache = new Map<string, AgentAuthCacheEntry<db.ClientIdenti
 let agentTokenUsageCache = new Map<string, { ip: string; expiresAt: number }>();
 const localAgentRateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
 
+// 各 isolate 的本地鉴权缓存通过 DO 的 epoch 感知轮换/删除；最多滞后 5 秒。
+const AGENT_AUTH_EPOCH_SYNC_MS = 5_000;
+let agentAuthEpoch = -1;
+let agentAuthEpochCheckedAt = 0;
+
 function runClientBackground(c: ClientContext, promise: Promise<unknown>): void {
   const task = promise.catch((error) => {
     console.warn('[agent] background task failed:', errorDetail(error));
@@ -218,6 +223,31 @@ function liveDataAuthStub(env: Bindings): DurableObjectStub | null {
   }
 }
 
+/**
+ * 管理端在任意 isolate 轮换/删除 Token 时都会推进 DO 里的 epoch。
+ * 本地缓存命中前先对一下 epoch，版本变化就丢弃整个 isolate 的旧鉴权缓存，
+ * 避免其他 isolate 在 120 秒 TTL 内继续接受已撤销的 Token。
+ */
+async function syncAgentAuthEpoch(env: Bindings, now: number): Promise<void> {
+  if (now - agentAuthEpochCheckedAt < AGENT_AUTH_EPOCH_SYNC_MS) return;
+  agentAuthEpochCheckedAt = now;
+  const stub = liveDataAuthStub(env);
+  if (!stub) return;
+  const response = await stub.fetch(new Request('https://do/agent-auth/epoch')).catch(() => null);
+  if (!response?.ok) return;
+  const payload = await response.json().catch(() => null);
+  const epoch = isJsonObjectPayload(payload) && Number.isSafeInteger(payload.epoch) && Number(payload.epoch) >= 0
+    ? Number(payload.epoch)
+    : null;
+  if (epoch === null) return;
+  if (agentAuthEpoch >= 0 && epoch !== agentAuthEpoch) {
+    agentAuthCache.clear();
+    agentIdentityAuthCache.clear();
+    agentTokenUsageCache.clear();
+  }
+  agentAuthEpoch = epoch;
+}
+
 async function readLiveAgentAuthClient(env: Bindings, tokenHash: string): Promise<db.Client | null> {
   const stub = liveDataAuthStub(env);
   if (!stub) return null;
@@ -241,6 +271,7 @@ export async function getAgentClientByToken(
   onAuthSource?: (source: AgentAuthLookupSource) => void,
 ): Promise<db.Client | null> {
   const now = Date.now();
+  await syncAgentAuthEpoch(env, now);
   const cacheKey = await agentTokenLookupHash(token);
   const cached = agentAuthCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
@@ -286,6 +317,7 @@ export async function getAgentClientIdentityByToken(
   onAuthSource?: (source: AgentAuthLookupSource) => void,
 ): Promise<db.ClientIdentity | null> {
   const now = Date.now();
+  await syncAgentAuthEpoch(env, now);
   const cacheKey = await agentTokenLookupHash(token);
   const cached = agentIdentityAuthCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {

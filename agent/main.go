@@ -755,6 +755,29 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 	return names, details
 }
 
+// GPU 指标允许为 nil（读不到时序列化为 null），日志里要按「不可用」打印，
+// 不能直接解引用，否则一张虚拟卡就能让整个 agent 编译失败/崩溃。
+func formatOptionalFloat(value *float64) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.FormatFloat(*value, 'f', 1, 64)
+}
+
+func formatOptionalMiB(value *int64) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.FormatInt(*value/1024/1024, 10)
+}
+
+func formatOptionalInt(value *int) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.Itoa(*value)
+}
+
 func detectNvidiaGPU() ([]string, []GPUInfo) {
 	nvidiaSmi, err := exec.LookPath("nvidia-smi")
 	if err != nil {
@@ -772,13 +795,13 @@ func detectNvidiaGPU() ([]string, []GPUInfo) {
 
 	names, details := parseNvidiaGPUOutput(string(output))
 	for _, detail := range details {
-		logDebugf("GPU[%d] %s: util=%.1f%% mem=%d/%dMiB temp=%dC",
+		logDebugf("GPU[%d] %s: util=%s%% mem=%s/%sMiB temp=%sC",
 			detail.DeviceIndex,
 			detail.DeviceName,
-			detail.Utilization,
-			detail.MemUsed/1024/1024,
-			detail.MemTotal/1024/1024,
-			detail.Temperature,
+			formatOptionalFloat(detail.Utilization),
+			formatOptionalMiB(detail.MemUsed),
+			formatOptionalMiB(detail.MemTotal),
+			formatOptionalInt(detail.Temperature),
 		)
 	}
 

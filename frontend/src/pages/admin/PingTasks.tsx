@@ -574,15 +574,25 @@ function NodeTasksDialog({
   );
 }
 
+// 与 Worker 下发任务时的取值一致：缺省 120 秒，限制在 60 到 3600 秒。
+function resolveProbeIntervalSec(settings: unknown): number | null {
+  if (!settings || typeof settings !== 'object') return null;
+  const raw = Number((settings as Record<string, unknown>).ping_record_persist_interval_sec);
+  if (!Number.isFinite(raw)) return 120;
+  return Math.min(3600, Math.max(60, Math.trunc(raw)));
+}
+
 function TaskRow({
   task,
   boundNames,
+  probeIntervalSec,
   onEdit,
   onDelete,
   dragDisabled,
 }: {
   task: PingTask;
   boundNames: string;
+  probeIntervalSec: number | null;
   onEdit: (task: PingTask) => void;
   onDelete: (task: PingTask) => void;
   dragDisabled: boolean;
@@ -629,7 +639,8 @@ function TaskRow({
       </td>
       <td><SaBadge variant="secondary">{task.type.toUpperCase()}</SaBadge></td>
       <td><span className="sa-mono sa-ellipsis admin-ping-target" title={task.target}>{task.target}</span></td>
-      <td className="sa-col-md"><span className="sa-muted">{task.interval_sec ? `${task.interval_sec} 秒` : '-'}</span></td>
+      {/* 任务自身存的 interval_sec 只是占位值，Agent 实际按全局「Ping 探测与落库间隔」调度，所以这里显示生效值。 */}
+      <td className="sa-col-md"><span className="sa-muted" title="所有 Ping 任务共用「通用设置」里的 Ping 探测与落库间隔">{probeIntervalSec ? `${probeIntervalSec} 秒` : '—'}</span></td>
       <td className="sa-col-md"><span className="sa-muted">{task.timeout_ms ? `${task.timeout_ms} ms` : '-'}</span></td>
       <td>
         <span className="sa-scope-cell" title={scopeTitle}>
@@ -675,13 +686,19 @@ export default function AdminPingTasks() {
   const [serverSearch, setServerSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<TaskScopeFilter>('all');
   const [assignClient, setAssignClient] = useState<ClientLite | null>(null);
+  // Agent 实际使用的探测间隔（全局设置）；读取失败时显示「—」，不猜一个数。
+  const [probeIntervalSec, setProbeIntervalSec] = useState<number | null>(null);
 
   const loadData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     setLoadError(null);
     try {
-      const tasksData = await apiFetch('/admin/ping');
+      const [tasksData, generalSettings] = await Promise.all([
+        apiFetch('/admin/ping'),
+        apiFetch('/admin/settings?scope=general').catch(() => null),
+      ]);
       if (Array.isArray(tasksData)) setTasks(tasksData);
+      setProbeIntervalSec(resolveProbeIntervalSec(generalSettings));
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Ping 任务加载失败';
       setLoadError(message);
@@ -973,6 +990,7 @@ export default function AdminPingTasks() {
                           key={task.id}
                           task={task}
                           boundNames={getTaskScopeLabel(task, clients)}
+                          probeIntervalSec={probeIntervalSec}
                           onEdit={openEdit}
                           onDelete={setDeleteTask}
                           dragDisabled={taskDragDisabled}

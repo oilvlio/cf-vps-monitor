@@ -103,15 +103,17 @@ function normalizeGpuList(rawGpu: JsonObject, rawGpus: unknown): GPUInfo[] {
 
   return list.map((item, index) => {
     const gpu = asObject(item);
-    const memTotal = boundedNumber(0, MAX_COUNTER_VALUE, gpu.mem_total, gpu.memory_total);
-    const memUsedMax = memTotal > 0 ? memTotal : MAX_COUNTER_VALUE;
+    // 探针显式送 null（或缺字段）表示读不到：保持 null，不能折成 0，
+    // 否则第三方主题会把「不可用」显示成 0% 利用率或 0°C。
+    const memTotal = measuredNumber(0, MAX_COUNTER_VALUE, gpu.mem_total, gpu.memory_total);
+    const memUsedMax = memTotal !== null && memTotal > 0 ? memTotal : MAX_COUNTER_VALUE;
     return {
       device_index: boundedInteger(0, MAX_DEVICE_INDEX, gpu.device_index, gpu.index, index),
       device_name: boundedString(gpu.device_name || gpu.name || '', MAX_GPU_DEVICE_NAME_LENGTH),
       mem_total: memTotal,
-      mem_used: boundedNumber(0, memUsedMax, gpu.mem_used, gpu.memory_used),
-      utilization: boundedNumber(0, MAX_PERCENT, gpu.utilization),
-      temperature: boundedNumber(0, MAX_TEMPERATURE_C, gpu.temperature),
+      mem_used: measuredNumber(0, memUsedMax, gpu.mem_used, gpu.memory_used),
+      utilization: measuredNumber(0, MAX_PERCENT, gpu.utilization),
+      temperature: measuredNumber(0, MAX_TEMPERATURE_C, gpu.temperature),
     };
   });
 }

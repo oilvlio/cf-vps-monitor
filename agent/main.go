@@ -261,12 +261,32 @@ type memorySnapshot struct {
 }
 
 type GPUInfo struct {
-	DeviceIndex int     `json:"device_index"`
-	DeviceName  string  `json:"device_name"`
-	MemTotal    int64   `json:"mem_total"`
-	MemUsed     int64   `json:"mem_used"`
-	Utilization float64 `json:"utilization"`
-	Temperature int     `json:"temperature"`
+	DeviceIndex int    `json:"device_index"`
+	DeviceName  string `json:"device_name"`
+	// 下面四项为 nil 表示该指标不可用，序列化为 null；不能用 0 代替，
+	// 否则「读不到」会被展示成 0% 利用率或 0°C。
+	MemTotal    *int64   `json:"mem_total"`
+	MemUsed     *int64   `json:"mem_used"`
+	Utilization *float64 `json:"utilization"`
+	Temperature *int     `json:"temperature"`
+}
+
+// averageGPUUtilization 只统计读得到利用率的卡；全部不可用时返回 false，
+// 调用方据此不要把 0 当成测得的平均值。
+func averageGPUUtilization(gpus []GPUInfo) (float64, bool) {
+	var total float64
+	var known int
+	for _, gpu := range gpus {
+		if gpu.Utilization == nil {
+			continue
+		}
+		total += *gpu.Utilization
+		known++
+	}
+	if known == 0 {
+		return 0, false
+	}
+	return total / float64(known), true
 }
 
 type PingTask struct {
@@ -445,7 +465,7 @@ func init() {
 	flag.IntVar(&reconnectInterval, "reconnect-interval", 5, "WebSocket reconnect interval in seconds")
 	flag.IntVar(&pingInterval, "ping-interval", defaultPingIntervalSec, "Ping task poll interval in seconds")
 	flag.StringVar(&mountInclude, "mount-include", "", "Comma-separated mountpoint/device patterns to include in disk totals, for example /,/data,/dev/sd*")
-	flag.StringVar(&mountExclude, "mount-exclude", "", "Comma-separated mountpoint/device patterns to exclude from disk totals, for example /boot,tmpfs,/run")
+	flag.StringVar(&mountExclude, "mount-exclude", "", "Comma-separated mountpoint/device patterns to exclude from disk totals, for example /boot,tmpfs,/run; a mountpoint pattern also excludes the mounts below it (/boot covers /boot/efi but not /bootstrap)")
 	flag.StringVar(&nicInclude, "nic-include", "", "Comma-separated network interface patterns to include in traffic totals, for example eth*,ens*")
 	flag.BoolVar(&allowHostLoad, "allow-host-load", true, "In containers whose /proc/loadavg is the host's (no lxcfs loadavg), report the host load average; pass --allow-host-load=false to leave load unavailable there")
 	flag.IntVar(&hostCPUCores, "host-cpu-cores", 0, "Host CPU core count; with --allow-host-load, host load is scaled to this container's core count so load/cores reflects host utilization (0 = report the raw host load)")
@@ -695,7 +715,7 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 			continue
 		}
 		// 单项字段不可用（常见于虚拟 GPU、消费卡的 ECC/温度或利用率）时
-		// 只把该字段记为 0，不能因此丢掉整张卡。
+		// 只把该字段记为「不可用」（null），不能因此丢掉整张卡，也不能记成 0。
 		memTotal, memTotalOK := parseOptionalGPUInt(parts[2])
 		memUsed, memUsedOK := parseOptionalGPUInt(parts[3])
 		util, utilOK := parseOptionalGPUFloat(parts[4])
@@ -708,19 +728,28 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 		} {
 			if !ok {
 				logWarnThrottled("nvidia-gpu-field-"+field,
-					"nvidia-smi returned no usable %s for GPU[%d] %s; reporting 0", field, index, name)
+					"nvidia-smi returned no usable %s for GPU[%d] %s; reporting it as unavailable", field, index, name)
 			}
 		}
 
+		info := GPUInfo{DeviceIndex: index, DeviceName: name}
+		if memTotalOK {
+			value := memTotal * 1024 * 1024 // MiB to bytes
+			info.MemTotal = &value
+		}
+		if memUsedOK {
+			value := memUsed * 1024 * 1024
+			info.MemUsed = &value
+		}
+		if utilOK {
+			info.Utilization = &util
+		}
+		if tempOK {
+			value := int(temp)
+			info.Temperature = &value
+		}
 		names = append(names, name)
-		details = append(details, GPUInfo{
-			DeviceIndex: index,
-			DeviceName:  name,
-			MemTotal:    memTotal * 1024 * 1024, // MiB to bytes
-			MemUsed:     memUsed * 1024 * 1024,
-			Utilization: util,
-			Temperature: int(temp),
-		})
+		details = append(details, info)
 	}
 
 	return names, details
@@ -808,19 +837,20 @@ func parseAMDGPUOutput(output string) ([]string, []GPUInfo) {
 			}
 		case strings.EqualFold(fieldName, "GPU use (%)"):
 			if value, err := parseNumberPrefix(fieldValue); err == nil {
-				gpu.Utilization = value
+				gpu.Utilization = &value
 			}
 		case strings.EqualFold(fieldName, "VRAM Total Used Memory (B)"):
 			if value, err := parseIntPrefix(fieldValue); err == nil {
-				gpu.MemUsed = value
+				gpu.MemUsed = &value
 			}
 		case strings.EqualFold(fieldName, "VRAM Total Memory (B)"):
 			if value, err := parseIntPrefix(fieldValue); err == nil {
-				gpu.MemTotal = value
+				gpu.MemTotal = &value
 			}
 		case strings.HasPrefix(fieldName, "Temperature") && strings.Contains(fieldName, "(C)"):
 			if value, err := parseNumberPrefix(fieldValue); err == nil {
-				gpu.Temperature = int(value)
+				temperature := int(value)
+				gpu.Temperature = &temperature
 			}
 		}
 	}
@@ -2191,6 +2221,40 @@ func partitionMatchesFilter(partition disk.PartitionStat, filters []string) bool
 		matchFilter(partition.Fstype, filters)
 }
 
+// partitionExcluded 是排除规则的匹配：设备名、文件系统类型仍按整串匹配，
+// 挂载点则按路径边界匹配——规则 /boot 会同时排除 /boot 和 /boot/efi，
+// 但不会误伤 /bootstrap；通配符规则（例如 /mnt/*）同样作用于更深层的子挂载点。
+// 根目录 "/" 只匹配根挂载点本身，不会当成所有挂载点的祖先。
+func partitionExcluded(partition disk.PartitionStat, filters []string) bool {
+	if len(filters) == 0 {
+		return false
+	}
+	if matchFilter(partition.Device, filters) || matchFilter(partition.Fstype, filters) {
+		return true
+	}
+	cleaned := make([]string, 0, len(filters))
+	for _, filter := range filters {
+		if trimmed := strings.TrimRight(filter, `/\`); trimmed != "" {
+			filter = trimmed
+		}
+		cleaned = append(cleaned, filter)
+	}
+	if matchFilter(partition.Mountpoint, cleaned) {
+		return true
+	}
+	for dir := filepath.Dir(partition.Mountpoint); dir != "" && dir != "."; {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break // dir 已是根目录，不作为祖先参与匹配
+		}
+		if matchFilter(dir, cleaned) {
+			return true
+		}
+		dir = parent
+	}
+	return false
+}
+
 func selectDiskPartitions(partitions []disk.PartitionStat, include string, exclude string) []disk.PartitionStat {
 	includeFilters := parseFilterList(include)
 	excludeFilters := parseFilterList(exclude)
@@ -2202,7 +2266,7 @@ func selectDiskPartitions(partitions []disk.PartitionStat, include string, exclu
 		if len(includeFilters) == 0 && !isKomariPhysicalDisk(partition) {
 			continue
 		}
-		if partitionMatchesFilter(partition, excludeFilters) {
+		if partitionExcluded(partition, excludeFilters) {
 			continue
 		}
 		selected = append(selected, partition)
@@ -2962,12 +3026,11 @@ func collectReportWithInterval(intervalSec int) Report {
 		_, gpuDetails := detectGPU()
 		r.GPUs = gpuDetails
 		if len(gpuDetails) > 0 {
-			// Average utilization across all GPUs
-			var totalUtil float64
-			for _, g := range gpuDetails {
-				totalUtil += g.Utilization
+			// 平均利用率只统计读得到的卡；全部不可用时保持 0（服务端该列为 not null），
+			// 逐卡的 null 仍会如实上报。
+			if average, ok := averageGPUUtilization(gpuDetails); ok {
+				r.GPU = average
 			}
-			r.GPU = totalUtil / float64(len(gpuDetails))
 		}
 	}
 	gpuDetailsMu.Unlock()

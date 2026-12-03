@@ -98,7 +98,17 @@ const HTTP_CLIENT_META_MAX_BODY_BYTES = 16 * 1024;
 // 同一节点在 5 秒窗口内重复上报完全相同的快照时不重复写盘。
 // 内容一旦变化（CPU、流量、网络元数据、控制字段）仍立即落盘，
 // 避免节流牺牲故障恢复能力。
+// 只有易变指标（CPU、内存、流量计数等）变化时，快照最多按这个间隔补写；
+// 名称、隐藏状态、IP/地区/系统信息等结构字段变化仍会立即写入。
+// HTTP 节点的在线判断依赖落盘的 expiresAt，所以窗口保持较短；
+// WebSocket 节点的在线状态来自连接本身，落盘内容只是重启后的「最后状态」，窗口可以更长。
 const CLIENT_SNAPSHOT_MIN_WRITE_MS = 5_000;
+const CLIENT_SNAPSHOT_WS_MIN_WRITE_MS = 30_000;
+const CLIENT_SNAPSHOT_VOLATILE_KEYS = [
+  'timestamp', 'cpu', 'gpu', 'gpus', 'ram', 'swap', 'load', 'load5', 'load15', 'temp',
+  'disk', 'net_in', 'net_out', 'net_total_up', 'net_total_down',
+  'process_count', 'connections', 'connections_udp', 'uptime',
+] as const;
 // 连续离线次数只用于告警去重，超过上限后继续累加没有意义。
 const MAX_OFFLINE_STREAK = 100;
 // 单节点写库失败后的指数退避，避免数据库故障时每个上报都重试。
@@ -640,12 +650,14 @@ export class LiveDataDO {
 
   private clientSnapshotSignature(client: ClientState): string {
     const report = { ...(client.lastReport || {}) } as JsonObject;
-    // 采样时间每次上报都会变，但只为它重写整份快照没有意义；
-    // 其余字段（含 CPU/内存/流量/网络元数据）参与比较，真有变化才补写。
-    delete report.timestamp;
+    // 易变指标每次上报都会变，只为它们重写整份快照没有意义；
+    // 其余字段（名称、隐藏状态、IP/地区/系统元数据等）参与比较，真有变化才立即补写。
+    // 新增的指标字段默认算结构字段，只会多写、不会漏写。
+    for (const key of CLIENT_SNAPSHOT_VOLATILE_KEYS) delete report[key];
     return JSON.stringify({
       name: client.name,
       hidden: client.hidden,
+      transport: client.transport,
       lastReport: report,
     });
   }
@@ -657,13 +669,13 @@ export class LiveDataDO {
     const now = Date.now();
     const signature = this.clientSnapshotSignature(client);
     const lastWrite = this.clientSnapshotLastWriteAt.get(client.uuid);
-    // WebSocket 报告需要先落盘再 ACK，不能节流；HTTP 报告在 5 秒窗口内
-    // 仅当关键字段变化时补写。
-    const mustWrite = options.force || client.transport === 'ws';
+    const minWriteMs = client.transport === 'ws' ? CLIENT_SNAPSHOT_WS_MIN_WRITE_MS : CLIENT_SNAPSHOT_MIN_WRITE_MS;
+    // 内存里的 lastKnownClients 每次上报都会更新；落盘只用于 DO 被回收后的恢复。
+    // DO 重新唤醒后 lastWrite 为空，所以第一份上报一定会写入。
     if (
-      !mustWrite &&
+      !options.force &&
       lastWrite !== undefined &&
-      now - lastWrite < CLIENT_SNAPSHOT_MIN_WRITE_MS &&
+      now - lastWrite < minWriteMs &&
       this.clientSnapshotSignatures.get(client.uuid) === signature
     ) {
       return false;

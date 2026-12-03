@@ -163,10 +163,11 @@ export type DeleteClientsResult = {
 export interface GPUInfo {
   device_index: number;
   device_name: string;
-  mem_total: number;
-  mem_used: number;
-  utilization: number;
-  temperature: number;
+  // null 表示该指标不可用（例如 nvidia-smi 输出 [N/A]），不是测得的 0。
+  mem_total: number | null;
+  mem_used: number | null;
+  utilization: number | null;
+  temperature: number | null;
 }
 
 

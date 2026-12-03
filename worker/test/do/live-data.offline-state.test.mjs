@@ -277,7 +277,7 @@ test('a failed post-write control read preserves the previous acknowledged repor
     }
     return get(key);
   };
-  await wsReport(f, agent, { cpu: 99 });
+  await wsReport(f, agent, { cpu: 99, ipv4: '8.8.4.4' }); // 结构字段变化才会立刻落盘并触发这次读失败
   assert.equal(agent.messages.filter(message => message.type === 'ack').length, acknowledgements);
   agent.ws.close();
   await f.object.webSocketClose(agent.ws);
@@ -533,7 +533,7 @@ for (const first of ['http', 'websocket']) {
       await f.started.promise;
       f.advance(1000);
       const nextAt = f.now;
-      next = submitReports(f, 'websocket', [{ cpu: 66, timestamp: nextAt }], agent);
+      next = submitReports(f, 'websocket', [{ cpu: 66, ipv4: '8.8.4.4', timestamp: nextAt }], agent);
       await new Promise(resolve => setImmediate(resolve));
       f.release.resolve();
       const failed = await settled;

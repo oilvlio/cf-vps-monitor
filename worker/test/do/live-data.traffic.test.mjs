@@ -42,7 +42,9 @@ function fixture({ resetDay, totals, applyImpl, importImpl } = {}) {
       storage.sockets.push(socket.ws);
       return socket;
     },
-    storedReport: () => storage.values.get('http-live:node').lastReport,
+    // 落盘快照对只有指标变化的上报会节流；这些用例关心的是对外展示的最新值，
+    // 内存里的 lastKnownClients 与落盘快照经过同一份 compactLiveReport，形状一致。
+    storedReport: () => (object.lastKnownClients.get('node') ?? storage.values.get('http-live:node')).lastReport,
   };
 }
 

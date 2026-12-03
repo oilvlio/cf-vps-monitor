@@ -144,12 +144,14 @@ test('RPCs with mutating verbs are classified as writes', async () => {
     'cfm_set_settings', 'cfm_update_client', 'cfm_create_ping_task', 'cfm_delete_clients',
     'cfm_mark_offline_notification_sent', 'cfm_traffic_apply_samples', 'cfm_traffic_import',
     'cfm_partition_maintain', 'cfm_build_rollup', 'cfm_claim_notification_delivery',
+    'cfm_try_claim_audit_throttle', 'cfm_unclassified_future_mutation',
   ]) {
     assert.equal(supabaseRpcMode(name), 'write', `${name} must never be retried`);
   }
   for (const name of [
     'cfm_public_settings', 'cfm_admin_clients', 'cfm_ping_rollup_range',
     'cfm_records_range_aggregated', 'cfm_traffic_totals', 'cfm_validate_admin_session',
+    'cfm_client', 'cfm_agent_client_by_token', 'cfm_login_user', 'cfm_ping_records_cursor',
   ]) {
     assert.equal(supabaseRpcMode(name), 'read', `${name} is an idempotent read`);
   }

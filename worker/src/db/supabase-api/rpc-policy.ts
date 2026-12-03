@@ -7,7 +7,7 @@
  *
  * 读 RPC 是幂等的：超时、网络错误和 429/5xx 可以安全重试一次。写 RPC 不重试，
  * 因为请求可能已经在服务端提交，只是响应丢失；重放会重复插入/重复扣减。
- * 新写接口只要沿用这些动词前缀就会自动落在不重试的一侧。
+ * 分类采用只读白名单：未登记的 RPC 默认不重试，新增写接口无需额外登记。
  */
 
 export type SupabaseRpcMode = 'read' | 'write';
@@ -24,42 +24,62 @@ export const SUPABASE_RPC_READ_ATTEMPTS = 2;
 /** 两次读尝试之间的基础退避，第二次尝试翻倍。 */
 export const SUPABASE_RPC_RETRY_BASE_DELAY_MS = 150;
 
-// 这些 RPC 会写库，响应丢失时不能盲目重放。
-const WRITE_RPC_NAMES = new Set([
-  'cfm_traffic_apply_samples',
-  'cfm_traffic_import',
+// 只有明确登记的只读 RPC 才允许重试；未识别的 RPC 默认按写处理（不重试），
+// 这样新增写接口即使忘了登记动词，也不会因为响应丢失而被重放。
+const READ_RPC_NAMES = new Set([
+  'cfm_admin_clients',
+  'cfm_agent_client_by_token',
+  'cfm_agent_client_identity_by_token',
+  'cfm_audit_logs_paged',
+  'cfm_client',
+  'cfm_client_capacity_counts',
+  'cfm_client_create_conflict',
+  'cfm_client_ids',
+  'cfm_client_token_exists',
+  'cfm_client_token_meta',
+  'cfm_clients_by_ids',
+  'cfm_expiry_notifications',
+  'cfm_history_maintenance_status',
+  'cfm_history_storage_bytes',
+  'cfm_home_ping_assignments',
+  'cfm_home_ping_rows',
+  'cfm_ip_change_notification_enabled',
+  'cfm_ip_change_notifications',
+  'cfm_latest_record_times_for_clients',
+  'cfm_load_metric_window_stats',
+  'cfm_load_notification',
+  'cfm_load_notifications',
+  'cfm_login_rate_limits',
+  'cfm_login_user',
+  'cfm_offline_notifications',
+  'cfm_ping_task_client_timeouts',
+  'cfm_ping_task_estimate_rows',
+  'cfm_public_settings',
+  'cfm_recent_records',
+  'cfm_scheduled_clients',
+  'cfm_scheduled_clients_by_ids',
+  'cfm_settings_by_keys',
+  'cfm_theme',
+  'cfm_theme_asset',
+  'cfm_themes',
+  'cfm_traffic_totals',
+  'cfm_user_by_uuid',
+  'cfm_users_count',
+  'cfm_validate_admin_session',
 ]);
 
-const WRITE_RPC_PREFIXES = [
-  'cfm_build_',
-  'cfm_claim_',
-  'cfm_cleanup_',
-  'cfm_clear_',
-  'cfm_complete_',
-  'cfm_consume_',
-  'cfm_create_',
-  'cfm_delete_',
-  'cfm_disable_',
-  'cfm_enable_',
-  'cfm_insert_',
-  'cfm_mark_',
-  'cfm_partition_',
-  'cfm_prune_',
-  'cfm_record_',
-  'cfm_recover_',
-  'cfm_reorder_',
-  'cfm_replace_',
-  'cfm_rotate_',
-  'cfm_set_',
-  'cfm_try_claim_',
-  'cfm_update_',
-  'cfm_upsert_',
+const READ_RPC_PREFIXES = [
+  'cfm_ping_records',
+  'cfm_ping_rollup_',
+  'cfm_ping_stats_',
+  'cfm_public_',
+  'cfm_records_range_',
 ] as const;
 
-/** 未识别的 RPC 按读处理；写接口应使用上面的动词命名。 */
+/** 未登记的 RPC 默认不重试；写接口不需要额外登记。 */
 export function supabaseRpcMode(functionName: string): SupabaseRpcMode {
-  if (WRITE_RPC_NAMES.has(functionName)) return 'write';
-  return WRITE_RPC_PREFIXES.some(prefix => functionName.startsWith(prefix)) ? 'write' : 'read';
+  if (READ_RPC_NAMES.has(functionName)) return 'read';
+  return READ_RPC_PREFIXES.some(prefix => functionName.startsWith(prefix)) ? 'read' : 'write';
 }
 
 // 这些状态说明请求没有被正常处理，且读 RPC 重试不会改变结果。

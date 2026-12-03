@@ -1406,13 +1406,10 @@ publicRoutes.post('/logout', async (c) => {
   }
   if (payload) {
     await deleteAdminSessionEdgeCache(c, payload.userId, payload.sessionVersion);
-    const database = getDatabase(c.env);
-    const user = await validateAdminSession(database, payload);
-    if (user) {
-      await db.rotateUserSession(database, user.uuid);
-      invalidateAdminSessionCache(user.uuid);
-      await deleteAdminSessionEdgeCache(c, payload.userId, payload.sessionVersion);
-    }
+    // 退出登录只撤销当前设备：清除本机 Cookie，并尽快让当前机房的会话缓存失效。
+    // 不轮换 session_version，否则会把这个账号其他设备上的登录状态一起踢掉；
+    // 改密码/改用户名时仍会轮换 session_version（见 docs/security-boundaries.md）。
+    invalidateAdminSessionCache(payload.userId);
   }
   clearAdminSessionCookie(c);
   c.header('Clear-Site-Data', LOGOUT_CLEAR_SITE_DATA_HEADER);

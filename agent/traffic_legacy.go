@@ -180,7 +180,7 @@ func loadLegacyTrafficImport(path string, now time.Time) *legacyTrafficImport {
 		existing = append(existing, candidate)
 		state, err := decodeLegacyState(data)
 		if err != nil {
-			logWarnf("legacy traffic state %s ignored: %v", filepath.Base(candidate), err)
+			logWarnf("[migration] legacy traffic state %s ignored: %v", filepath.Base(candidate), err)
 			continue
 		}
 		if !found || state.Revision > best.Revision {
@@ -201,7 +201,7 @@ func loadLegacyTrafficImport(path string, now time.Time) *legacyTrafficImport {
 		}
 		return nil
 	}
-	logInfof("legacy traffic history found: %d day(s) will be imported to the server", len(imported.payload.Days))
+	logInfof("[migration] legacy traffic history found: %d day(s) will be imported to the server", len(imported.payload.Days))
 	return imported
 }
 
@@ -233,10 +233,10 @@ func (l *legacyTrafficImport) finish() {
 	l.done = true
 	for _, file := range l.files {
 		if err := os.Rename(file, file+".imported"); err != nil && !errors.Is(err, os.ErrNotExist) {
-			logWarnf("legacy traffic state %s could not be renamed after import: %v", filepath.Base(file), err)
+			logWarnf("[migration] legacy traffic state %s could not be renamed after import: %v", filepath.Base(file), err)
 		}
 	}
-	logInfof("legacy traffic history imported; old state files renamed to *.imported")
+	logInfof("[migration] legacy traffic history imported; old state files renamed to *.imported")
 }
 
 func attachTrafficImport(reports []Report) []Report {

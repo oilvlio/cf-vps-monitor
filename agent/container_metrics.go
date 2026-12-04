@@ -232,7 +232,7 @@ func (s nodeMetricSource) diskUsageTotals(include, exclude string) (*int64, *int
 		}
 		lost = append(lost, mount.mountpoint)
 		logWarnThrottled("disk-incomplete-"+mount.mountpoint,
-			"disk usage for %s could not be read (%v); reporting disk totals as unavailable instead of a partial sum", mount.mountpoint, mount.err)
+			"[disk] disk usage for %s could not be read (%v); reporting disk totals as unavailable instead of a partial sum", mount.mountpoint, mount.err)
 	}
 	if len(lost) > 0 || (len(samples) == 0 && len(selected) > 0) {
 		return nil, nil

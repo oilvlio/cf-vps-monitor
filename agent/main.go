@@ -481,7 +481,7 @@ func main() {
 	applyEnvDefaults()
 	applyPublicIPProbeURLs()
 	if level, err := parseLogLevel(logLevelName); err != nil {
-		logFatalf("%v", err)
+		logFatalf("[config] %v", err)
 	} else {
 		currentLogLevel.Store(level)
 	}
@@ -498,28 +498,28 @@ func main() {
 
 	normalizedServer, err := normalizeServerURL(serverURL)
 	if err != nil {
-		logFatalf("invalid server URL: %v", err)
+		logFatalf("[config] invalid server URL: %v", err)
 	}
 	serverURL = normalizedServer
 	reportMode = strings.ToLower(strings.TrimSpace(reportMode))
 
 	if token == "" {
-		logFatalf("missing token: pass --token or set CF_MONITOR_TOKEN")
+		logFatalf("[config] missing token: pass --token or set CF_MONITOR_TOKEN")
 	}
 	legacyImport = loadLegacyTrafficImport(trafficStatePath(), time.Now())
 
 	logInfof("CF VPS Monitor Agent %s", Version)
-	logInfof("server: %s", serverURL)
-	logInfof("interval: %ds", reportInterval)
-	logInfof("mode: %s", reportMode)
-	logInfof("ping interval: every %ds", pingInterval)
-	logInfof("traffic: counters are reported as-is; daily totals and the reset day are kept on the server")
+	logInfof("[config] server: %s", serverURL)
+	logInfof("[config] interval: %ds", reportInterval)
+	logInfof("[config] mode: %s", reportMode)
+	logInfof("[config] ping interval: every %ds", pingInterval)
+	logInfof("[config] traffic: counters are reported as-is; daily totals and the reset day are kept on the server")
 	logFilter("disk include", mountInclude)
 	logFilter("disk exclude", mountExclude)
 	logFilter("network include", nicInclude)
 	logFilter("network exclude", nicExclude)
 	if enableGPU {
-		logInfof("GPU collection enabled (--enable-gpu)")
+		logInfof("[gpu] GPU collection enabled (--enable-gpu)")
 	}
 
 	// Cancellation from SIGINT/SIGTERM is propagated into the reporter loops so
@@ -534,7 +534,7 @@ func main() {
 	case "http":
 		runHTTPReporter(ctx)
 	default:
-		logFatalf("unsupported mode %q, expected websocket or http", reportMode)
+		logFatalf("[config] unsupported mode %q, expected websocket or http", reportMode)
 	}
 	logInfof("shutdown complete")
 }
@@ -609,7 +609,7 @@ func parseProbeURLList(raw string) []string {
 		}
 		parsed, err := url.Parse(item)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			logWarnf("ignoring invalid public IP probe URL %q", item)
+			logWarnf("[config] ignoring invalid public IP probe URL %q", item)
 			continue
 		}
 		if _, ok := seen[item]; ok {
@@ -643,7 +643,7 @@ func flagWasSet(name string) bool {
 func logFilter(label string, value string) {
 	value = strings.TrimSpace(value)
 	if value != "" {
-		logInfof("%s: %s", label, value)
+		logInfof("[config] %s: %s", label, value)
 	}
 }
 
@@ -729,7 +729,7 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 		} {
 			if !ok {
 				logWarnThrottled("nvidia-gpu-field-"+field,
-					"nvidia-smi returned no usable %s for GPU[%d] %s; reporting it as unavailable", field, index, name)
+					"[gpu] nvidia-smi returned no usable %s for GPU[%d] %s; reporting it as unavailable", field, index, name)
 			}
 		}
 
@@ -790,13 +790,14 @@ func detectNvidiaGPU() ([]string, []GPUInfo) {
 		"--format=csv,noheader,nounits",
 	)
 	if err != nil {
-		logWarnThrottled("nvidia-smi-query", "nvidia-smi query failed: %v", err)
+		logFailure("nvidia-smi", "[gpu] nvidia-smi query", err)
 		return nil, nil
 	}
+	logRecovered("nvidia-smi", "[gpu] nvidia-smi query")
 
 	names, details := parseNvidiaGPUOutput(string(output))
 	for _, detail := range details {
-		logDebugf("GPU[%d] %s: util=%s%% mem=%s/%sMiB temp=%sC",
+		logDebugf("[gpu] GPU[%d] %s: util=%s%% mem=%s/%sMiB temp=%sC",
 			detail.DeviceIndex,
 			detail.DeviceName,
 			formatOptionalFloat(detail.Utilization),
@@ -907,9 +908,10 @@ func detectAMDGPU() ([]string, []GPUInfo) {
 
 	output, err := runBoundedCommand(context.Background(), auxiliaryCommandTimeout, rocmSmi, "--showproductname", "--showmeminfo", "vram", "--showuse", "--showtemp")
 	if err != nil {
-		logWarnThrottled("rocm-smi-query", "rocm-smi query failed: %v", err)
+		logFailure("rocm-smi", "[gpu] rocm-smi query", err)
 		return nil, nil
 	}
+	logRecovered("rocm-smi", "[gpu] rocm-smi query")
 
 	return parseAMDGPUOutput(string(output))
 }
@@ -957,7 +959,7 @@ func (s *pingReportState) applyPolicy(policy agentPolicy) {
 	s.policyVersion = policy.PingPolicyVersion
 	s.signalProbeScheduler()
 	if changed && (len(tasks) > 0 || hadTasks) {
-		logInfof("policy updated: %d ping task(s), interval=%ds, version=%s", len(tasks), s.intervalSec, s.policyVersion)
+		logInfof("[probe] policy updated: %d ping task(s), interval=%ds, version=%s", len(tasks), s.intervalSec, s.policyVersion)
 	}
 }
 
@@ -1133,7 +1135,7 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 	ips, err := resolvePublicIPsForPing(resolveCtx, target)
 	cancelResolve()
 	if err != nil {
-		logWarnThrottled("icmp-resolve-"+target, "ICMP target resolution failed for %q: %v", target, err)
+		logWarnThrottled("icmp-resolve-"+target, "[probe] ICMP target resolution failed for %q: %v", target, err)
 		return -1
 	}
 	var lastOutput []byte
@@ -1144,7 +1146,7 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 		}
 		program, args, err := icmpPingCommand(runtime.GOOS, ip, timeout)
 		if err != nil {
-			logWarnThrottled("icmp-command", "ICMP command unavailable for %q: %v", target, err)
+			logWarnThrottled("icmp-command", "[probe] ICMP command unavailable for %q: %v", target, err)
 			return -1
 		}
 		started := time.Now()
@@ -1160,7 +1162,7 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 		lastOutput, lastErr = output, err
 	}
 	// 单次探测超时是每轮例行的可自愈失败；按 DEBUG 记录，避免刷屏。
-	logDebugf("ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, lastErr, strings.TrimSpace(string(lastOutput)))
+	logDebugf("[probe] ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, lastErr, strings.TrimSpace(string(lastOutput)))
 	return -1
 }
 
@@ -1176,7 +1178,7 @@ func executeTCPPingWithContext(ctx context.Context, target string, timeoutMS int
 	if err != nil {
 		if ctx.Err() == nil {
 			// 单次连接超时同样属于可自愈的例行失败。
-			logDebugf("TCP ping failed for %q (timeout %s): %v", target, timeout, err)
+			logDebugf("[probe] TCP ping failed for %q (timeout %s): %v", target, timeout, err)
 		}
 		return -1
 	}
@@ -1289,7 +1291,7 @@ func runHTTPReporter(ctx context.Context) {
 }
 
 func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) {
-	logInfof("HTTP reporter started")
+	logInfof("[transport] HTTP reporter started")
 	pingState := newPingReportState()
 	defer pingState.close()
 	currentSampleInterval := normalizeReportDuration(time.Duration(reportInterval) * time.Second)
@@ -1305,12 +1307,13 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 
 	for {
 		if ctx.Err() != nil {
-			logInfof("HTTP reporter stopped")
+			logInfof("[transport] HTTP reporter stopped")
 			return
 		}
 		collected := false
 		if time.Now().After(policyExpiresAt) {
 			if newPolicy, err := fetchAgentPolicy(ctx); err == nil {
+				logRecovered("http-policy-fetch", "[transport] HTTP policy fetch")
 				policy = newPolicy
 				// Pick TTL: use service-provided value, otherwise default idle=120s active=30s.
 				ttl := policy.IdlePolicyTTL
@@ -1332,7 +1335,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 					reportInterval = int(currentSampleInterval / time.Second)
 					nextSampleAt = time.Now()
 					nextUploadAt = time.Now().Add(currentUploadInterval)
-					logInfof("HTTP policy: mode=%s sample=%s upload=%s viewers=%d ttl=%ds cache=%ds",
+					logInfof("[transport] HTTP policy: mode=%s sample=%s upload=%s viewers=%d ttl=%ds cache=%ds",
 						policy.Mode,
 						currentSampleInterval,
 						currentUploadInterval,
@@ -1352,10 +1355,10 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 				}
 			} else {
 				if ctx.Err() != nil {
-					logInfof("HTTP reporter stopped")
+					logInfof("[transport] HTTP reporter stopped")
 					return
 				}
-				logWarnThrottled("http-policy-fetch", "HTTP policy fetch failed: %v", err)
+				logFailure("http-policy-fetch", "[transport] HTTP policy fetch", err)
 				// An expired active policy must not keep installer cadence (3s)
 				// running indefinitely while the control plane is unavailable.
 				currentSampleInterval = 120 * time.Second
@@ -1383,7 +1386,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 		}
 		nextSampleAt = nextReportDeadline(nextSampleAt, currentSampleInterval, time.Now())
 		if !waitForContext(ctx, time.Until(nextSampleAt)) {
-			logInfof("HTTP reporter stopped")
+			logInfof("[transport] HTTP reporter stopped")
 			return
 		}
 	}
@@ -1392,10 +1395,10 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 func runWebSocketReporter(ctx context.Context) {
 	endpoint, err := webSocketEndpoint(serverURL, token)
 	if err != nil {
-		logFatalf("invalid WebSocket endpoint: %v", err)
+		logFatalf("[config] invalid WebSocket endpoint: %v", err)
 	}
 
-	logInfof("WebSocket reporter started: %s", endpoint)
+	logInfof("[transport] WebSocket reporter started: %s", endpoint)
 	preparer := &reportPreparer{}
 	pingState := newPingReportState()
 	defer pingState.close()
@@ -1403,22 +1406,23 @@ func runWebSocketReporter(ctx context.Context) {
 
 	for {
 		if ctx.Err() != nil {
-			logInfof("WebSocket reporter stopped")
+			logInfof("[transport] WebSocket reporter stopped")
 			return
 		}
 		conn, err := connectWebSocket(endpoint, token)
 		if err != nil {
 			delay := webSocketReconnectDelayForAttempt(err, connectAttempt)
 			connectAttempt++
-			logWarnf("WebSocket connect failed: %v; reconnecting in %s", err, delay)
+			logFailure("ws-connect", "[transport] WebSocket connect", fmt.Errorf("%w; reconnecting in %s", err, delay))
 			if !waitForContext(ctx, delay) {
-				logInfof("WebSocket reporter stopped")
+				logInfof("[transport] WebSocket reporter stopped")
 				return
 			}
 			continue
 		}
 
-		logInfof("WebSocket connected")
+		logRecovered("ws-connect", "[transport] WebSocket connect")
+		logInfof("[transport] WebSocket connected")
 		connectedAt := time.Now()
 		err = runWebSocketSession(
 			ctx,
@@ -1429,10 +1433,10 @@ func runWebSocketReporter(ctx context.Context) {
 			30*time.Second,
 		)
 		if err != nil && ctx.Err() == nil {
-			logWarnf("WebSocket session ended: %v", err)
+			logWarnThrottled("ws-session-end", "[transport] WebSocket session ended: %v", err)
 		}
 		if ctx.Err() != nil {
-			logInfof("WebSocket reporter stopped")
+			logInfof("[transport] WebSocket reporter stopped")
 			return
 		}
 		// 稳定连接过一段时间才清零退避；反复握手后立刻断开也应继续退避。
@@ -1441,9 +1445,9 @@ func runWebSocketReporter(ctx context.Context) {
 		}
 		delay := webSocketReconnectDelayForAttempt(err, connectAttempt)
 		connectAttempt++
-		logInfof("reconnecting in %s", delay)
+		logInfof("[transport] reconnecting in %s", delay)
 		if !waitForContext(ctx, delay) {
-			logInfof("WebSocket reporter stopped")
+			logInfof("[transport] WebSocket reporter stopped")
 			return
 		}
 	}
@@ -2632,9 +2636,9 @@ func trafficInterfaceSelection(counters []gnet.IOCountersStat) map[string]bool {
 
 	if changed {
 		if fingerprint == "" {
-			logInfof("traffic interfaces: none matched (check --nic-include/--nic-exclude)")
+			logInfof("[config] traffic interfaces: none matched (check --nic-include/--nic-exclude)")
 		} else {
-			logInfof("traffic interfaces: %s", fingerprint)
+			logInfof("[config] traffic interfaces: %s", fingerprint)
 		}
 	}
 	return selected
@@ -2837,9 +2841,9 @@ func loadAverageTrusted() bool {
 	if !trusted && !loadAverageTrustLogged {
 		loadAverageTrustLogged = true
 		if allowHostLoad {
-			logInfof("load average is not container-local (%s); --allow-host-load is set, reporting host load", detail)
+			logInfof("[capacity] load average is not container-local (%s); --allow-host-load is set, reporting host load", detail)
 		} else {
-			logWarnf("load average is not container-local (%s); reporting load as unavailable", detail)
+			logWarnf("[capacity] load average is not container-local (%s); reporting load as unavailable", detail)
 		}
 	}
 	if trusted {
@@ -3289,7 +3293,6 @@ func sendHTTPReports(ctx context.Context, reports []Report) error {
 	defer cancel()
 	resp, err := postJSONResponse(ctx, endpoint, payload, token)
 	if err != nil {
-		logWarnThrottled("http-report-delivery", "HTTP report failed: %v", err)
 		return err
 	}
 	defer resp.Body.Close()
@@ -3312,7 +3315,7 @@ func sendHTTPReports(ctx context.Context, reports []Report) error {
 	if len(reports) == 1 {
 		logReport("HTTP report accepted", reports[0])
 	} else {
-		logDebugf("HTTP report batch accepted: %d reports", len(reports))
+		logDebugf("[transport] HTTP report batch accepted: %d reports", len(reports))
 	}
 	return nil
 }
@@ -3368,12 +3371,12 @@ func sendWebSocketReports(conn *safeWebSocketConn, reports []Report) error {
 	if err := conn.WriteJSON(reportsEnvelope{Type: "reports", Reports: reports}); err != nil {
 		return err
 	}
-	logDebugf("WebSocket report batch sent: %d reports", len(reports))
+	logDebugf("[transport] WebSocket report batch sent: %d reports", len(reports))
 	return nil
 }
 
 func logReport(prefix string, report Report) {
-	logDebugf("%s: CPU %.1f%%, RAM %s/%s, Net in=%dB/s out=%dB/s",
+	logDebugf("[transport] %s: CPU %.1f%%, RAM %s/%s, Net in=%dB/s out=%dB/s",
 		prefix,
 		report.CPU,
 		formatMemoryBytes(report.RAM),
@@ -3593,7 +3596,7 @@ func readWebSocketMessagesWithRetries(conn *safeWebSocketConn, done chan<- error
 		var message serverMessage
 		if err := json.Unmarshal(raw, &message); err != nil {
 			// 不打印原始载荷：可能有敏感字段，也容易被日志注入。
-			logWarnThrottled("ws-message", "WebSocket message rejected: invalid JSON (%d bytes)", len(raw))
+			logWarnThrottled("ws-message", "[transport] WebSocket message rejected: invalid JSON (%d bytes)", len(raw))
 			continue
 		}
 		if message.Type == "error" && message.Retryable && retries != nil {
@@ -3620,7 +3623,7 @@ func readWebSocketMessagesWithRetries(conn *safeWebSocketConn, done chan<- error
 			}
 		}
 		if message.Type == "ack" {
-			logDebugf("WebSocket ack received: %d", message.Timestamp)
+			logDebugf("[transport] WebSocket ack received: %d", message.Timestamp)
 			if message.TrafficImported {
 				legacyImport.finish()
 			}
@@ -3636,10 +3639,10 @@ func readWebSocketMessagesWithRetries(conn *safeWebSocketConn, done chan<- error
 			select {
 			case policies <- message:
 			default:
-				logWarnThrottled("ws-policy-queue", "WebSocket policy dropped: queue full")
+				logWarnThrottled("ws-policy-queue", "[transport] WebSocket policy dropped: queue full")
 			}
 			continue
 		}
-		logDebugf("WebSocket message type=%s", message.Type)
+		logDebugf("[transport] WebSocket message type=%s", message.Type)
 	}
 }

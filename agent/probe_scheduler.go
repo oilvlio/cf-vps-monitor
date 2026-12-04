@@ -158,7 +158,7 @@ func (s *pingReportState) launchDueProbes(now time.Time) time.Time {
 	if s.activeProbes >= limit && s.ctx.Err() == nil {
 		if ping, due, hasPing := s.nextPingLocked(); hasPing && now.Sub(due) >= pingSchedulerLagWarnThreshold {
 			logWarnThrottled("ping-scheduler-lag",
-				"Ping scheduler is behind: task %d overdue by %s with %d/%d probes running",
+				"[probe] Ping scheduler is behind: task %d overdue by %s with %d/%d probes running",
 				ping.ID, now.Sub(due).Round(time.Second), s.activeProbes, limit)
 		}
 	}

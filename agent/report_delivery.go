@@ -46,6 +46,8 @@ func (s *pingReportState) boundPendingReports(reports []Report) []Report {
 		return reports
 	}
 	dropped := reports[:len(reports)-maxPendingReports]
+	logErrorThrottled("pending-reports-capacity",
+		"[capacity] dropping %d oldest pending report(s): buffer is full (%d)", len(dropped), maxPendingReports)
 	if s != nil {
 		s.mu.Lock()
 		for _, report := range dropped {
@@ -116,7 +118,7 @@ func (s *pingReportState) queuePingResultsLocked(results []PingResult) {
 		if len(queue) > maxBufferedPingResultsPerTask {
 			// 丢弃最旧结果意味着数据丢失，用 ERROR 并节流；持续溢出不能刷满 stderr。
 			logErrorThrottled(fmt.Sprintf("ping-backlog-%d", result.TaskID),
-				"ping task %d: %d results are waiting for delivery; dropping the oldest", result.TaskID, len(queue))
+				"[transport] ping task %d: %d results are waiting for delivery; dropping the oldest", result.TaskID, len(queue))
 			queue = append(queue[:0], queue[len(queue)-maxBufferedPingResultsPerTask:]...)
 		}
 		s.pendingPing[result.TaskID] = queue
@@ -269,6 +271,8 @@ func (s *pingReportState) retryReports(reports []Report) {
 	}
 	if len(s.retryQueue) > maxPendingReports {
 		dropped := s.retryQueue[:len(s.retryQueue)-maxPendingReports]
+		logErrorThrottled("retry-queue-capacity",
+			"[capacity] dropping %d oldest queued report(s): retry buffer is full (%d)", len(dropped), maxPendingReports)
 		for _, report := range dropped {
 			for index, sequence := range report.pingResultSeqs {
 				if index >= len(report.PingResults) {
@@ -307,19 +311,25 @@ func deliverHTTPReports(state *pingReportState, reports []Report) error {
 }
 
 func deliverHTTPReportsContext(ctx context.Context, state *pingReportState, reports []Report) error {
+	delivered := false
 	for len(reports) > 0 {
 		batch, count, err := reportBatch(state, reports)
 		if err != nil {
 			state.retryReports(reports)
+			logFailure("http-report-delivery", "[transport] HTTP report delivery", err)
 			return err
 		}
 		if err := sendHTTPReports(ctx, batch); err != nil {
-			logWarnThrottled("http-report-delivery", "HTTP report not accepted; probe results retained: %v", err)
 			state.retryReports(reports)
+			logFailure("http-report-delivery", "[transport] HTTP report delivery", err)
 			return err
 		}
 		state.acknowledgeReports(batch)
+		delivered = true
 		reports = reports[count:]
+	}
+	if delivered {
+		logRecovered("http-report-delivery", "[transport] HTTP report delivery")
 	}
 	return nil
 }

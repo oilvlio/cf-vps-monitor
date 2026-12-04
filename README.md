@@ -153,6 +153,8 @@ cd agent && go test ./...
 
 Agent 通过 `/api/clients/report` 上报、`/api/clients/policy` 获取 HTTP 策略，并使用请求头 `Authorization: Bearer <节点 Token>` 认证。WebSocket `REPORT_REJECTED` 会立即结束会话并触发重连，不等待约 90 秒的 ACK 超时；未确认 Ping 结果会重发，普通指标仍是尽力投递。ACK 在落库前发出以保护实时数据，但已确认的 Ping 批次落库失败时，DO 会按指数退避重放（每个节点最多 5 次、最多保留 500 条待写样本），数据库短暂故障不再直接造成 Ping 历史缺口。
 
+日志等级、输出位置、节流与连续失败升级规则见 [docs/agent-logging.md](docs/agent-logging.md)。
+
 ## 与上游差异
 
 <details>

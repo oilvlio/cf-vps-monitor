@@ -75,7 +75,12 @@ var throttledWarnings = struct {
 
 const throttledWarningInterval = 5 * time.Minute
 
-func logWarnThrottled(key, format string, args ...any) {
+// logThrottled 把同一个 key 的日志限制为每 5 分钟最多一条，并按 level 输出。
+// 高频、可自愈的失败不应每个周期都刷一条；先判断是否被级别过滤，避免无谓占用额度。
+func logThrottled(level int32, key, format string, args ...any) {
+	if level < currentLogLevel.Load() {
+		return
+	}
 	now := time.Now()
 	throttledWarnings.Lock()
 	if last, ok := throttledWarnings.last[key]; ok && now.Sub(last) < throttledWarningInterval {
@@ -84,7 +89,17 @@ func logWarnThrottled(key, format string, args ...any) {
 	}
 	throttledWarnings.last[key] = now
 	throttledWarnings.Unlock()
-	logWarnf(format, args...)
+	logAt(level, format, args...)
+}
+
+func logWarnThrottled(key, format string, args ...any) {
+	logThrottled(logLevelWarn, key, format, args...)
+}
+
+// logErrorThrottled 用于丢数据等严重但不至于退出的问题：仍然要节流，
+// 避免持续故障时把日志和 stderr 刷满。
+func logErrorThrottled(key, format string, args ...any) {
+	logThrottled(logLevelError, key, format, args...)
 }
 
 // logFatalf always logs (regardless of level) and exits with status 1.

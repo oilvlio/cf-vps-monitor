@@ -5,6 +5,7 @@ import (
 	"log"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseLogLevel(t *testing.T) {
@@ -102,4 +103,48 @@ func TestPolicyLogsOnlyWhenPingConfigurationChanges(t *testing.T) {
 		t.Fatalf("clearing tasks must be visible, got %q", out.String())
 	}
 	check("repeated empty policy", false)
+}
+
+func clearThrottledWarnings() {
+	throttledWarnings.Lock()
+	throttledWarnings.last = make(map[string]time.Time)
+	throttledWarnings.Unlock()
+}
+
+func TestThrottledLogsRespectLevelAndRate(t *testing.T) {
+	var out, errOut bytes.Buffer
+	prevOut, prevErr, prevLevel := stdoutLogger, stderrLogger, currentLogLevel.Load()
+	stdoutLogger, stderrLogger = log.New(&out, "", 0), log.New(&errOut, "", 0)
+	clearThrottledWarnings()
+	t.Cleanup(func() {
+		stdoutLogger, stderrLogger = prevOut, prevErr
+		currentLogLevel.Store(prevLevel)
+		clearThrottledWarnings()
+	})
+
+	currentLogLevel.Store(logLevelInfo)
+	logWarnThrottled("test-warn", "warn once")
+	logWarnThrottled("test-warn", "warn twice")
+	logWarnThrottled("test-warn-other", "warn other")
+	logErrorThrottled("test-error", "error once")
+	logErrorThrottled("test-error", "error twice")
+
+	if got := errOut.String(); got != "WARN warn once\nWARN warn other\nERROR error once\n" {
+		t.Fatalf("stderr = %q; want one WARN per key and one ERROR", got)
+	}
+
+	// 被级别过滤时不占用节流额度：先 ERROR 级别下尝试 WARN，再回到 INFO 仍应记录。
+	out.Reset()
+	errOut.Reset()
+	clearThrottledWarnings()
+	currentLogLevel.Store(logLevelError)
+	logWarnThrottled("test-filtered", "should be hidden")
+	currentLogLevel.Store(logLevelInfo)
+	logWarnThrottled("test-filtered", "should appear")
+	if got := errOut.String(); got != "WARN should appear\n" {
+		t.Fatalf("filtered throttled warning consumed the window: stderr = %q", got)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("unexpected stdout: %q", out.String())
+	}
 }

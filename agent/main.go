@@ -790,7 +790,7 @@ func detectNvidiaGPU() ([]string, []GPUInfo) {
 		"--format=csv,noheader,nounits",
 	)
 	if err != nil {
-		logWarnf("nvidia-smi query failed: %v", err)
+		logWarnThrottled("nvidia-smi-query", "nvidia-smi query failed: %v", err)
 		return nil, nil
 	}
 
@@ -907,7 +907,7 @@ func detectAMDGPU() ([]string, []GPUInfo) {
 
 	output, err := runBoundedCommand(context.Background(), auxiliaryCommandTimeout, rocmSmi, "--showproductname", "--showmeminfo", "vram", "--showuse", "--showtemp")
 	if err != nil {
-		logWarnf("rocm-smi query failed: %v", err)
+		logWarnThrottled("rocm-smi-query", "rocm-smi query failed: %v", err)
 		return nil, nil
 	}
 
@@ -1133,7 +1133,7 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 	ips, err := resolvePublicIPsForPing(resolveCtx, target)
 	cancelResolve()
 	if err != nil {
-		logWarnf("ICMP target resolution failed for %q: %v", target, err)
+		logWarnThrottled("icmp-resolve-"+target, "ICMP target resolution failed for %q: %v", target, err)
 		return -1
 	}
 	var lastOutput []byte
@@ -1144,7 +1144,7 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 		}
 		program, args, err := icmpPingCommand(runtime.GOOS, ip, timeout)
 		if err != nil {
-			logWarnf("ICMP command unavailable for %q: %v", target, err)
+			logWarnThrottled("icmp-command", "ICMP command unavailable for %q: %v", target, err)
 			return -1
 		}
 		started := time.Now()
@@ -1159,7 +1159,8 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 		}
 		lastOutput, lastErr = output, err
 	}
-	logWarnf("ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, lastErr, strings.TrimSpace(string(lastOutput)))
+	// 单次探测超时是每轮例行的可自愈失败；按 DEBUG 记录，避免刷屏。
+	logDebugf("ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, lastErr, strings.TrimSpace(string(lastOutput)))
 	return -1
 }
 
@@ -1174,7 +1175,8 @@ func executeTCPPingWithContext(ctx context.Context, target string, timeoutMS int
 	value, err := executeTCPProbeWithContext(ctx, target, timeout)
 	if err != nil {
 		if ctx.Err() == nil {
-			logWarnf("TCP ping failed for %q (timeout %s): %v", target, timeout, err)
+			// 单次连接超时同样属于可自愈的例行失败。
+			logDebugf("TCP ping failed for %q (timeout %s): %v", target, timeout, err)
 		}
 		return -1
 	}
@@ -1353,7 +1355,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 					logInfof("HTTP reporter stopped")
 					return
 				}
-				logWarnf("HTTP policy fetch failed: %v", err)
+				logWarnThrottled("http-policy-fetch", "HTTP policy fetch failed: %v", err)
 				// An expired active policy must not keep installer cadence (3s)
 				// running indefinitely while the control plane is unavailable.
 				currentSampleInterval = 120 * time.Second
@@ -3287,7 +3289,7 @@ func sendHTTPReports(ctx context.Context, reports []Report) error {
 	defer cancel()
 	resp, err := postJSONResponse(ctx, endpoint, payload, token)
 	if err != nil {
-		logWarnf("HTTP report failed: %v", err)
+		logWarnThrottled("http-report-delivery", "HTTP report failed: %v", err)
 		return err
 	}
 	defer resp.Body.Close()
@@ -3590,7 +3592,8 @@ func readWebSocketMessagesWithRetries(conn *safeWebSocketConn, done chan<- error
 
 		var message serverMessage
 		if err := json.Unmarshal(raw, &message); err != nil {
-			logWarnf("WebSocket message: %s", string(raw))
+			// 不打印原始载荷：可能有敏感字段，也容易被日志注入。
+			logWarnThrottled("ws-message", "WebSocket message rejected: invalid JSON (%d bytes)", len(raw))
 			continue
 		}
 		if message.Type == "error" && message.Retryable && retries != nil {
@@ -3633,7 +3636,7 @@ func readWebSocketMessagesWithRetries(conn *safeWebSocketConn, done chan<- error
 			select {
 			case policies <- message:
 			default:
-				logWarnf("WebSocket policy dropped: queue full")
+				logWarnThrottled("ws-policy-queue", "WebSocket policy dropped: queue full")
 			}
 			continue
 		}

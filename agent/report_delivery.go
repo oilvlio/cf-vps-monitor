@@ -114,7 +114,9 @@ func (s *pingReportState) queuePingResultsLocked(results []PingResult) {
 		s.nextResultID++
 		queue = append(queue, &queuedPingResult{result: result, sequence: s.nextResultID})
 		if len(queue) > maxBufferedPingResultsPerTask {
-			logWarnf("ping task %d: %d results are waiting for delivery; dropping the oldest", result.TaskID, len(queue))
+			// 丢弃最旧结果意味着数据丢失，用 ERROR 并节流；持续溢出不能刷满 stderr。
+			logErrorThrottled(fmt.Sprintf("ping-backlog-%d", result.TaskID),
+				"ping task %d: %d results are waiting for delivery; dropping the oldest", result.TaskID, len(queue))
 			queue = append(queue[:0], queue[len(queue)-maxBufferedPingResultsPerTask:]...)
 		}
 		s.pendingPing[result.TaskID] = queue
@@ -312,7 +314,7 @@ func deliverHTTPReportsContext(ctx context.Context, state *pingReportState, repo
 			return err
 		}
 		if err := sendHTTPReports(ctx, batch); err != nil {
-			logWarnf("HTTP report not accepted; probe results retained: %v", err)
+			logWarnThrottled("http-report-delivery", "HTTP report not accepted; probe results retained: %v", err)
 			state.retryReports(reports)
 			return err
 		}

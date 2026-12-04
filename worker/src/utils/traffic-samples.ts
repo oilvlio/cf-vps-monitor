@@ -175,10 +175,30 @@ export function selectDueSamples(samples: TrafficSample[], lastAppliedTs: number
   return due;
 }
 
+const REBOOT_BOOT_DELTA_SECONDS = 60;
+const REBOOT_UPTIME_WINDOW_SECONDS = 10 * 60;
+
+/**
+ * 判断开机时间变化是否真的代表重启。boot 是墙上时钟推导值，NTP / 手动校时也会
+ * 整体移动它，所以还要求计数器确实回退，或样本显示机器刚启动不久（uptime 很小）。
+ * 规则与 cfm_traffic_apply_samples 保持一致。
+ */
+function isTrafficReboot(base: TrafficSample, current: TrafficSample): boolean {
+  if (!(current.boot > 0 && base.boot > 0)) return false;
+  if (Math.abs(current.boot - base.boot) <= REBOOT_BOOT_DELTA_SECONDS) return false;
+  const uptime = Math.floor(current.ts / 1000) - current.boot;
+  if (uptime >= 0 && uptime <= REBOOT_UPTIME_WINDOW_SECONDS) return true;
+  for (const [name, now] of Object.entries(current.interfaces)) {
+    const prev = base.interfaces[name];
+    if (prev && (now.up < prev.up || now.down < prev.down)) return true;
+  }
+  return false;
+}
+
 /**
  * 估算「当前样本」相对「已落库的基线样本」还没入库的增量，规则与 cfm_traffic_apply_samples 逐条一致：
  *   * scope 不同 / 没有基线：只起基线，增量为 0（数据库同样不记）；
- *   * 开机时间相差 60 秒以上：视为重启，当前读数整体都是增量；
+ *   * 开机时间相差 60 秒以上，且计数器回退或样本显示刚开机不久：视为重启，当前读数整体都是增量；
  *   * 否则逐网卡逐方向：读数不小于基线取差值，变小视为回绕 / 清零，取当前读数；
  *   * 基线里没有的网卡（新出现）不计；当前样本里没有的网卡忽略。
  * 只用于展示：两次落库之间让月度总量跟着每份 report 一起走，不写库，落库后由数据库的精确合计取代。
@@ -186,7 +206,7 @@ export function selectDueSamples(samples: TrafficSample[], lastAppliedTs: number
 export function estimateTrafficDelta(base: TrafficSample | undefined, current: TrafficSample): TrafficCounterPair {
   const zero = { up: 0, down: 0 };
   if (!base || base.scope !== current.scope || current.ts <= base.ts) return zero;
-  const reboot = current.boot > 0 && base.boot > 0 && Math.abs(current.boot - base.boot) > 60;
+  const reboot = isTrafficReboot(base, current);
   let up = 0;
   let down = 0;
   for (const [name, now] of Object.entries(current.interfaces)) {

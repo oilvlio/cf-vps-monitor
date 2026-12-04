@@ -173,6 +173,23 @@ test('estimateTrafficDelta mirrors the SQL rules: diff, wrap, reboot, new nic, s
   assert.deepEqual(estimateTrafficDelta(base, mk(1000, 560, 900)), { up: 0, down: 0 });
 });
 
+test('a wall-clock step is not a reboot while counters keep growing', () => {
+  const baseTs = 1_800_000_000_000;
+  const base = mk(baseTs, 500, 800, { boot: 1_780_000_000 });
+  // 时钟整体前进 1 小时，boot 跟着偏移；计数器只增长，说明机器没重启。
+  assert.deepEqual(estimateTrafficDelta(base, mk(baseTs + 60_000, 560, 900, { boot: 1_780_003_600 })), { up: 60, down: 100 });
+});
+
+test('a reboot is confirmed by counter regression or a recent boot, not by boot time alone', () => {
+  const baseTs = 1_800_000_000_000;
+  const base = mk(baseTs, 500, 800, { boot: 1_780_000_000 });
+  // 计数器回退：真实重启，整体都是增量。
+  assert.deepEqual(estimateTrafficDelta(base, mk(baseTs + 60_000, 40, 50, { boot: 1_780_003_600 })), { up: 40, down: 50 });
+  // 计数器没有回退，但样本显示刚开机 2 分钟：仍按重启计。
+  const recentBoot = Math.floor((baseTs + 60_000) / 1000) - 120;
+  assert.deepEqual(estimateTrafficDelta(base, mk(baseTs + 60_000, 560, 900, { boot: recentBoot })), { up: 560, down: 900 });
+});
+
 test('nextTrafficBase keeps the last valid boot when the applied sample has none (same as the SQL state)', () => {
   const previous = mk(1000, 1, 1);
   assert.equal(nextTrafficBase(previous, mk(2000, 2, 2, { boot: 0 })).boot, 1780000000);

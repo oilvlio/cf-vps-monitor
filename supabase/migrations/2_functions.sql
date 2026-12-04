@@ -3375,6 +3375,7 @@ declare
   d_up bigint;
   d_down bigint;
   v_reboot boolean;
+  v_counter_regressed boolean;
   applied integer := 0;
   now_ms bigint := (extract(epoch from now()) * 1000)::bigint;
   total_up numeric;
@@ -3426,7 +3427,35 @@ begin
       d_up := 0;
       d_down := 0;
       if st_last_ts > 0 and st_scope = v_scope then
-        v_reboot := v_boot > 0 and st_boot > 0 and abs(v_boot - st_boot) > 60;
+        -- boot 是由墙上时钟推导的开机时刻，NTP / 手动校时可能把它整体移动。
+        -- 只有「计数器确实回退」或「样本显示刚开机不久」才当作重启；否则一次
+        -- 时钟步进会把网卡自开机以来的整段累计值重复计入当天流量。
+        v_counter_regressed := false;
+        for v_name, v_cur in select key, value from jsonb_each(v_ifaces) loop
+          if jsonb_typeof(v_cur) is distinct from 'object' then
+            continue;
+          end if;
+          v_prev := st_ifaces -> v_name;
+          if jsonb_typeof(v_prev) is distinct from 'object' then
+            continue;
+          end if;
+          cur_up := case when jsonb_typeof(v_cur -> 'up') = 'number'
+            then least(greatest(floor((v_cur ->> 'up')::numeric), 0), 1000000000000000)::bigint end;
+          cur_down := case when jsonb_typeof(v_cur -> 'down') = 'number'
+            then least(greatest(floor((v_cur ->> 'down')::numeric), 0), 1000000000000000)::bigint end;
+          prev_up := case when jsonb_typeof(v_prev -> 'up') = 'number'
+            then least(greatest(floor((v_prev ->> 'up')::numeric), 0), 1000000000000000)::bigint end;
+          prev_down := case when jsonb_typeof(v_prev -> 'down') = 'number'
+            then least(greatest(floor((v_prev ->> 'down')::numeric), 0), 1000000000000000)::bigint end;
+          if cur_up is not null and cur_down is not null and prev_up is not null and prev_down is not null
+            and (cur_up < prev_up or cur_down < prev_down) then
+            v_counter_regressed := true;
+            exit;
+          end if;
+        end loop;
+
+        v_reboot := v_boot > 0 and st_boot > 0 and abs(v_boot - st_boot) > 60
+          and (v_counter_regressed or (v_ts / 1000 - v_boot) between 0 and 600);
         for v_name, v_cur in select key, value from jsonb_each(v_ifaces) loop
           if jsonb_typeof(v_cur) is distinct from 'object' then
             continue;

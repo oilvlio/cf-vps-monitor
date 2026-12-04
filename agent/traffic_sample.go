@@ -56,8 +56,10 @@ func trafficCounterScope() string {
 	return shortHash(counterBasisVersion + "\n" + strings.TrimSpace(nicInclude) + "\n" + strings.TrimSpace(nicExclude))
 }
 
-// trafficBootUnix 返回开机时间（Unix 秒）。host.BootTime 在 Linux 上读 /proc/stat 的 btime，
-// 并带缓存，开销远小于 host.Info。取不到返回 0（服务端此时只靠计数器回绕识别重启）。
+// trafficBootUnix 返回开机时间（Unix 秒）。host.BootTime 在 Linux 上读 /proc/stat 的 btime；
+// gopsutil 默认不缓存，所以每次上报都会重新读取。注意 btime 是由墙上时钟推导的，
+// 时钟步进会改变它，服务端不能仅凭 boot 差值判定重启。
+// 取不到返回 0（服务端此时只靠计数器回绕识别重启）。
 func trafficBootUnix() int64 {
 	boot, err := host.BootTime()
 	if err != nil || boot == 0 {

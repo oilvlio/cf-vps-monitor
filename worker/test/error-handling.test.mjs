@@ -60,6 +60,21 @@ for (const [path, methodName, message] of [
   });
 }
 
+test('client reorder: a database failure is a 500 with context, validation failures stay 400', async () => {
+  const capture = capturedConsole();
+  const { adminRoutes } = createWorkerLoader({ globals: { console: capture.console }, db: {
+    getClientsByIds: async () => { throw new Error('synthetic database failure'); },
+  } }).load('worker/src/routes/admin.ts');
+  const post = body => adminRoutes.request('/clients/reorder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, {});
+  const failed = await post({ uuids: ['node-a', 'node-b'] });
+  assert.equal(failed.status, 500);
+  assert.deepEqual(await failed.json(), { error: '排序失败' });
+  assert.ok(capture.logs.some(line => line.includes('synthetic database failure')));
+  for (const body of [{ uuids: [] }, { uuids: ['node-a', 'node-a'] }]) {
+    assert.equal((await post(body)).status, 400, JSON.stringify(body));
+  }
+});
+
 test('Ping reorder keeps validation failures at 400 without database calls', async () => {
   const { adminRoutes } = createWorkerLoader({ db: { reorderPingTasks: async () => { assert.fail('invalid input reached database'); } } }).load('worker/src/routes/admin.ts');
   for (const body of [{ ids: [] }, { ids: [1, 1] }]) {

@@ -4,7 +4,8 @@ type JsonObject = Record<string, unknown>;
 
 export type MonitorReportPayload = JsonObject & {
   cpu: number;
-  gpu: number;
+  // null = 探针检测到 GPU 但一张卡都读不到利用率；缺字段（旧探针、没有 GPU）仍按 0。
+  gpu: number | null;
   ram: number;
   ram_total: number;
   swap: number;
@@ -135,7 +136,7 @@ export function normalizeMonitorReport(input: unknown): MonitorReportPayload {
   const normalized: MonitorReportPayload = {
     ...report,
     cpu: boundedNumber(0, MAX_PERCENT, report.cpu, cpu.usage),
-    gpu: boundedNumber(0, MAX_PERCENT, report.gpu, gpuData.average_usage),
+    gpu: boundedNullableNumber(0, MAX_PERCENT, report.gpu, gpuData.average_usage),
     ram: boundedNumber(0, MAX_COUNTER_VALUE, report.ram, ram.used),
     ram_total: boundedNumber(0, MAX_COUNTER_VALUE, report.ram_total, ram.total),
     swap: boundedNumber(0, MAX_COUNTER_VALUE, report.swap, swap.used),
@@ -171,7 +172,7 @@ export function toMonitorRecord(client: string, time: string, input: unknown): M
     client,
     time,
     cpu: report.cpu || 0,
-    gpu: report.gpu || 0,
+    gpu: report.gpu ?? null,
     ram: report.ram || 0,
     ram_total: report.ram_total || 0,
     swap: report.swap || 0,

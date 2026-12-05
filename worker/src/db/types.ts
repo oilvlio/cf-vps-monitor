@@ -64,7 +64,8 @@ export interface MonitorRecord {
   client: string;
   time: string;
   cpu: number;
-  gpu: number;
+  // null = 探针检测到 GPU 但读不到利用率，不是 0%。
+  gpu: number | null;
   ram: number;
   ram_total: number;
   swap: number;

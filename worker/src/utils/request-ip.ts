@@ -8,6 +8,9 @@ type HeaderReader = {
 export function normalizeRateLimitIp(value: string): string {
   const ip = value.trim().toLowerCase();
   if (!ip.includes(':')) return ip || 'unknown';
+  // 已经是归一化结果（xxxx:xxxx:xxxx:xxxx::/64）时原样返回：重复归一化必须是幂等的，
+  // 否则调用链上多一层归一化就会把它变成 'unknown'，所有人共用一个限流桶。
+  if (/^[0-9a-f]{1,4}(:[0-9a-f]{1,4}){3}::\/64$/.test(ip)) return ip;
   try {
     const canonical = new URL(`http://[${ip.replace(/^\[|\]$/g, '')}]/`).hostname.slice(1, -1);
     const [left, right = ''] = canonical.split('::');
@@ -19,6 +22,11 @@ export function normalizeRateLimitIp(value: string): string {
     }
     return `${parts.slice(0, 4).map(part => parseInt(part, 16).toString(16)).join(':')}::/64`;
   } catch { return 'unknown'; }
+}
+
+/** 限流用的客户端标识：IPv6 归一到 /64，IPv4-mapped 还原成 IPv4。不要把它用于审计或展示。 */
+export function getRateLimitClientIp(c: HeaderReader, fallback = 'unknown'): string {
+  return normalizeRateLimitIp(getCloudflareClientIp(c, fallback));
 }
 
 export function getCloudflareClientIp(c: HeaderReader, fallback = 'unknown'): string {

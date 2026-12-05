@@ -3660,7 +3660,8 @@ begin
     client_id,
     observed_at,
     coalesce((input_record->>'cpu')::double precision, 0),
-    coalesce((input_record->>'gpu')::double precision, 0),
+    case when jsonb_typeof(input_record->'gpu') = 'null' then null
+      else coalesce((input_record->>'gpu')::double precision, 0) end,
     coalesce((input_record->>'ram')::double precision, 0),
     coalesce((input_record->>'ram_total')::double precision, 0),
     coalesce((input_record->>'swap')::double precision, 0),

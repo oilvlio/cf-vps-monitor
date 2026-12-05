@@ -33,7 +33,7 @@ import type { PublicSettings } from '../settings/schema';
 import { toPublicClient } from '../utils/public-client';
 import type { PublicClient } from '../utils/public-client';
 import { sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
-import { getCloudflareClientIp, normalizeRateLimitIp } from '../utils/request-ip';
+import { getCloudflareClientIp, getRateLimitClientIp, normalizeRateLimitIp } from '../utils/request-ip';
 import { readRateLimitResult } from '../utils/do-response';
 import { readJsonWithLimit } from '../utils/request-body';
 import { liveDataStub } from '../utils/live-data-object';
@@ -705,6 +705,11 @@ function getClientIp(c: PublicContext): string {
   return getCloudflareClientIp(c);
 }
 
+/** 公开接口限流桶的 key：IPv6 归一到 /64，避免靠轮换隐私地址绕过限流。 */
+function getRateLimitIp(c: PublicContext): string {
+  return getRateLimitClientIp(c);
+}
+
 function setPublicCache(c: PublicContext, maxAgeSeconds: number): void {
   c.header(
     'Cache-Control',
@@ -719,7 +724,7 @@ function localPublicApiRateLimit(c: PublicContext, bucket: string, maxRequests: 
     cleanupPublicRateLimitBuckets(nowMs);
   }
 
-  const clientIp = getClientIp(c);
+  const clientIp = getRateLimitIp(c);
   const key = `public:${bucket}:${clientIp}`;
   let state = publicRateLimitBuckets.get(key);
   if (!state || state.resetAt <= nowMs) {
@@ -759,7 +764,7 @@ async function publicNativeRateLimit(
   bucket: string,
   maxRequests: number,
 ): Promise<Response | null> {
-  const clientIp = getClientIp(c);
+  const clientIp = getRateLimitIp(c);
   const check = await checkNativeRateLimit(c.env, bucket, clientIp, maxRequests);
   if (check.outcome === 'allowed') return null;
   if (check.outcome === 'limited') {
@@ -776,7 +781,7 @@ async function publicNativeRateLimit(
  * 只有绑定缺失或异常时才退回本地计数。
  */
 async function adminRecoverySubmitRateLimit(c: PublicContext): Promise<Response | null> {
-  const clientIp = getClientIp(c);
+  const clientIp = getRateLimitIp(c);
   try {
     const namespace = c.env.RATE_LIMIT;
     if (!namespace) {
@@ -832,7 +837,7 @@ export async function guardMonitorMetrics(
   bucket: string,
   maxRequests: number,
 ): Promise<Response | null> {
-  const clientIp = getClientIp(c);
+  const clientIp = getRateLimitIp(c);
   const nativeBucket = `history:${bucket}`;
   const check = await checkNativeRateLimit(c.env, nativeBucket, clientIp, MONITOR_METRICS_RATE_LIMIT_CEILING);
   if (check.outcome === 'limited') {

@@ -33,3 +33,17 @@ assert.equal(normalizeMonitorReport({ gpus: [{ device_name: 'x' }] }).gpus[0].ut
 // 越界值仍然收敛，不是 null
 assert.equal(normalizeMonitorReport({ gpus: [{ utilization: 500 }] }).gpus[0].utilization, 100);
 assert.equal(normalizeMonitorReport({ gpus: [{ utilization: -3 }] }).gpus[0].utilization, 0);
+
+// ── 顶层 gpu（平均利用率）──
+// 探针检测到 GPU 但一张卡都读不到利用率时显式上报 null；缺字段（旧探针、没有 GPU）仍然按 0。
+{
+  const { toMonitorRecord } = await import('../../src/utils/monitor-report.ts');
+  assert.equal(normalizeMonitorReport({ gpu: null, gpus: [{ utilization: null }] }).gpu, null);
+  assert.equal(normalizeMonitorReport({ gpu: 0 }).gpu, 0, '真实测得的 0 仍然是 0');
+  assert.equal(normalizeMonitorReport({ gpu: 42.5 }).gpu, 42.5);
+  assert.equal(normalizeMonitorReport({}).gpu, 0, '旧探针缺字段按 0，行为不变');
+  assert.equal(normalizeMonitorReport({ gpu: 500 }).gpu, 100);
+  assert.equal(toMonitorRecord('node', '2026-10-01T00:00:00Z', { gpu: null }).gpu, null, '落库记录保留 null');
+  assert.equal(toMonitorRecord('node', '2026-10-01T00:00:00Z', { gpu: 12 }).gpu, 12);
+  assert.equal(toMonitorRecord('node', '2026-10-01T00:00:00Z', {}).gpu, 0);
+}

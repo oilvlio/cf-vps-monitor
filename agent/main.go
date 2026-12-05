@@ -188,12 +188,14 @@ type BasicInfo struct {
 }
 
 type Report struct {
-	CPU       float64 `json:"cpu"`
-	GPU       float64 `json:"gpu"`
-	RAM       int64   `json:"ram"`
-	RAMTotal  int64   `json:"ram_total"`
-	Swap      int64   `json:"swap"`
-	SwapTotal int64   `json:"swap_total"`
+	CPU float64 `json:"cpu"`
+	// 顶层 GPU 平均利用率：检测到 GPU 但一张卡都读不到时为 nil（序列化成 null），
+	// 没有 GPU 或未启用采集时仍上报 0，与旧版一致。
+	GPU       *float64 `json:"gpu"`
+	RAM       int64    `json:"ram"`
+	RAMTotal  int64    `json:"ram_total"`
+	Swap      int64    `json:"swap"`
+	SwapTotal int64    `json:"swap_total"`
 	// Load 为空指针表示「本机负载不可取信」（例如 lxcfs 未虚拟化 loadavg 的 LXC
 	// 容器，/proc/loadavg 直接透传宿主机数值）。序列化成 null，服务端据此跳过负载告警。
 	// 不能报 0——0 会被读成「空闲」，比报错值更误导。
@@ -269,6 +271,15 @@ type GPUInfo struct {
 	MemUsed     *int64   `json:"mem_used"`
 	Utilization *float64 `json:"utilization"`
 	Temperature *int     `json:"temperature"`
+}
+
+// gpuReportAverage 是上报里的顶层 gpu 值：一张卡都读不到利用率时返回 nil。
+func gpuReportAverage(gpus []GPUInfo) *float64 {
+	average, ok := averageGPUUtilization(gpus)
+	if !ok {
+		return nil
+	}
+	return &average
 }
 
 // averageGPUUtilization 只统计读得到利用率的卡；全部不可用时返回 false，
@@ -3088,6 +3099,7 @@ func cachedCPUPercent(now time.Time) (float64, bool) {
 func collectReportWithInterval(intervalSec int) Report {
 	now := time.Now()
 	r := Report{Version: Version, ReportInterval: intervalSec, Timestamp: now.UnixMilli()}
+	r.GPU = new(float64)
 	r.IPv4, r.IPv6 = localIPAddresses()
 
 	r.CPU = sampledCPUPercent()
@@ -3125,13 +3137,9 @@ func collectReportWithInterval(intervalSec int) Report {
 		// Refresh GPU data for each report
 		_, gpuDetails := detectGPU()
 		r.GPUs = gpuDetails
-		if len(gpuDetails) > 0 {
-			// 平均利用率只统计读得到的卡；全部不可用时保持 0（服务端该列为 not null），
-			// 逐卡的 null 仍会如实上报。
-			if average, ok := averageGPUUtilization(gpuDetails); ok {
-				r.GPU = average
-			}
-		}
+		// 这个节点配置并检测到了 GPU：平均值只统计读得到利用率的卡；一张都读不到
+		// （包括这轮刷新失败、列表为空）就如实上报「不可用」，而不是 0%。
+		r.GPU = gpuReportAverage(gpuDetails)
 	}
 	gpuDetailsMu.Unlock()
 

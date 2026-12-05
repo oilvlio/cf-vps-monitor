@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isPublicIpAddress } from '../../src/utils/request-ip.ts';
+import { getRateLimitClientIp, isPublicIpAddress, normalizeRateLimitIp } from '../../src/utils/request-ip.ts';
 
 test('public IPv4 and IPv6 baseline', () => {
   for (const ip of ['8.8.8.8', '2001:4860:4860::8888', '2a00:1450:4001:81b::200e']) {
@@ -39,4 +39,22 @@ test('malformed IPv6 is rejected instead of treated as public', () => {
   for (const ip of ['2001:::1', '2001:db8:zzzz::1', '1:2:3:4:5:6:7:8:9', '::ffff:999.1.1.1']) {
     assert.equal(isPublicIpAddress(ip), false, `${ip} should be rejected`);
   }
+});
+
+test('rate limit identity: IPv6 shares a /64, IPv4-mapped collapses to IPv4, and normalizing twice changes nothing', () => {
+  assert.equal(normalizeRateLimitIp('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), '2001:db8:1:2::/64');
+  assert.equal(normalizeRateLimitIp('2001:DB8:1:2::1'), '2001:db8:1:2::/64');
+  assert.equal(normalizeRateLimitIp('::ffff:8.8.4.4'), '8.8.4.4');
+  assert.equal(normalizeRateLimitIp('8.8.4.4'), '8.8.4.4');
+  assert.equal(normalizeRateLimitIp(''), 'unknown');
+  for (const value of ['2001:db8:1:2:aaaa::1', '::ffff:8.8.4.4', '8.8.4.4', '2001:db8::1', 'not-an-ip']) {
+    const once = normalizeRateLimitIp(value);
+    assert.equal(normalizeRateLimitIp(once), once, `${value} -> ${once} must be a fixed point`);
+  }
+});
+
+test('getRateLimitClientIp reads CF-Connecting-IP and normalizes it', () => {
+  const context = ip => ({ req: { header: name => (name === 'CF-Connecting-IP' ? ip : undefined) } });
+  assert.equal(getRateLimitClientIp(context('2001:db8:1:2:aaaa::1')), '2001:db8:1:2::/64');
+  assert.equal(getRateLimitClientIp(context(undefined)), 'unknown');
 });

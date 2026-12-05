@@ -11,7 +11,7 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
 import { createViewerToken, verifyViewerToken } from '../auth/viewer-token';
-import { getCloudflareClientIp } from '../utils/request-ip';
+import { getCloudflareClientIp, getRateLimitClientIp } from '../utils/request-ip';
 import { guardPublicLive, hasAdminSession } from './public';
 import { liveDataStub } from '../utils/live-data-object';
 import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-request';
@@ -55,6 +55,11 @@ function viewerTokenFromProtocol(c: WsContext): string {
 
 function requestIp(c: WsContext): string {
   return getCloudflareClientIp(c);
+}
+
+/** 限流桶的 key：IPv6 隐私地址轮换时仍落在同一个 /64。令牌和 Viewer 记录仍使用原始地址。 */
+function rateLimitIp(c: WsContext): string {
+  return getRateLimitClientIp(c);
 }
 
 function cleanupLocalWsRateLimitBuckets(nowMs: number): void {
@@ -138,8 +143,9 @@ async function enforceViewerTokenRateLimit(c: WsContext, ip: string): Promise<Re
 }
 
 async function enforceMonitorWsRateLimit(c: WsContext, ip: string): Promise<Response | null> {
-  // 建连限流不要求跨机房强一致：本地计数即可省掉一次限流 DO 往返。
-  return localWsRateLimit(
+  // 原生限流绑定按机房计数、没有 Durable Object 往返，不比单 isolate 本地计数贵，
+  // 却不会因为请求被分散到多个 isolate 而把额度放大；绑定缺失或异常时才退回本地计数。
+  return enforceWsRateLimit(
     c,
     'monitor-ws',
     ip,
@@ -166,7 +172,7 @@ wsRoutes.get('/ws', async (c) => {
   if (!requestHasValidOrigin(c)) {
     return c.json({ error: 'Invalid WebSocket Origin' }, 403);
   }
-  const limited = await enforceMonitorWsRateLimit(c, requestIp(c));
+  const limited = await enforceMonitorWsRateLimit(c, rateLimitIp(c));
   if (limited) return limited;
 
   const gzip = c.req.query('gzip') !== undefined && c.req.query('gzip') !== '0';
@@ -198,7 +204,7 @@ wsRoutes.get('/ws/live-token', async (c) => {
   }
 
   const ip = requestIp(c);
-  const limited = await enforceViewerTokenRateLimit(c, ip);
+  const limited = await enforceViewerTokenRateLimit(c, rateLimitIp(c));
   if (limited) return limited;
 
   c.header('Cache-Control', 'no-store');

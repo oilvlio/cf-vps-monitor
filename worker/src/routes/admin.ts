@@ -1195,7 +1195,7 @@ adminRoutes.post('/clients/reorder', async (c) => {
     return c.json({ success: true, updated, missing });
   } catch (error) {
     console.error('[admin] client reorder failed:', sanitizeSetupDiagnosticDetail(error));
-    return c.json({ error: '排序失败' }, 400);
+    return c.json({ error: '排序失败' }, 500);
   }
 });
 

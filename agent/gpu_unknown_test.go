@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -59,5 +60,41 @@ func TestAMDMissingFieldsStayUnavailable(t *testing.T) {
 	}
 	if gpus[0].Temperature != nil || gpus[0].MemTotal != nil || gpus[0].MemUsed != nil {
 		t.Fatalf("fields rocm-smi did not print must stay unavailable, got %+v", gpus[0])
+	}
+}
+
+func TestReportGPUAverageIsNullWhenNoCardReportsUtilization(t *testing.T) {
+	if average := gpuReportAverage([]GPUInfo{{}, {}}); average != nil {
+		t.Fatalf("no readable utilization must not become a measured average, got %v", *average)
+	}
+	if average := gpuReportAverage(nil); average != nil {
+		t.Fatalf("a failed refresh (no cards) must be unavailable, got %v", *average)
+	}
+	forty := 40.0
+	if average := gpuReportAverage([]GPUInfo{{Utilization: &forty}, {}}); average == nil || *average != 40 {
+		t.Fatalf("known cards are averaged, got %v", average)
+	}
+	zero := 0.0
+	if average := gpuReportAverage([]GPUInfo{{Utilization: &zero}}); average == nil || *average != 0 {
+		t.Fatalf("a measured zero stays a measured zero, got %v", average)
+	}
+}
+
+func TestReportGPUJSONContract(t *testing.T) {
+	// 没有 GPU 的节点：collectReport 把 GPU 初始化成 0，线路上仍是 "gpu":0。
+	zero := 0.0
+	withoutGPU, err := json.Marshal(Report{GPU: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(withoutGPU), `"gpu":0,`) {
+		t.Fatalf("a node without a GPU keeps reporting 0, got %s", withoutGPU)
+	}
+	unavailable, err := json.Marshal(Report{GPU: nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(unavailable), `"gpu":null`) {
+		t.Fatalf("an unreadable GPU must be an explicit null, got %s", unavailable)
 	}
 }

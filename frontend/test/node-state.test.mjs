@@ -17,6 +17,13 @@ test('node state: an offline snapshot retains only public last readings without 
   assert.deepEqual(value.data, {});
 });
 
+test('node state: an unreadable GPU stays null in offline last readings instead of becoming 0%', () => {
+  const value = normalizeLiveDataResponse(snapshot({ last_known: { a: { ...last, gpu: null } } }));
+  assert.equal(value.last_known?.a?.gpu, null);
+  const measuredZero = normalizeLiveDataResponse(snapshot({ last_known: { a: { ...last, gpu: 0 } } }));
+  assert.equal(measuredZero.last_known?.a?.gpu, 0);
+});
+
 test('node state: malformed last readings cannot supply another node or a fabricated sampling time', () => {
   const value = normalizeLiveDataResponse(snapshot({ last_known: { a: { ...last, uuid: 'b' }, b: { ...last, uuid: 'b', lastReportTime: null } } }));
   assert.deepEqual(value.last_known, {});

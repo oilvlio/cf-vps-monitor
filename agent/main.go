@@ -188,12 +188,14 @@ type BasicInfo struct {
 }
 
 type Report struct {
-	CPU       float64 `json:"cpu"`
-	GPU       float64 `json:"gpu"`
-	RAM       int64   `json:"ram"`
-	RAMTotal  int64   `json:"ram_total"`
-	Swap      int64   `json:"swap"`
-	SwapTotal int64   `json:"swap_total"`
+	CPU float64 `json:"cpu"`
+	// 顶层 GPU 平均利用率：检测到 GPU 但一张卡都读不到时为 nil（序列化成 null），
+	// 没有 GPU 或未启用采集时仍上报 0，与旧版一致。
+	GPU       *float64 `json:"gpu"`
+	RAM       int64    `json:"ram"`
+	RAMTotal  int64    `json:"ram_total"`
+	Swap      int64    `json:"swap"`
+	SwapTotal int64    `json:"swap_total"`
 	// Load 为空指针表示「本机负载不可取信」（例如 lxcfs 未虚拟化 loadavg 的 LXC
 	// 容器，/proc/loadavg 直接透传宿主机数值）。序列化成 null，服务端据此跳过负载告警。
 	// 不能报 0——0 会被读成「空闲」，比报错值更误导。
@@ -261,12 +263,41 @@ type memorySnapshot struct {
 }
 
 type GPUInfo struct {
-	DeviceIndex int     `json:"device_index"`
-	DeviceName  string  `json:"device_name"`
-	MemTotal    int64   `json:"mem_total"`
-	MemUsed     int64   `json:"mem_used"`
-	Utilization float64 `json:"utilization"`
-	Temperature int     `json:"temperature"`
+	DeviceIndex int    `json:"device_index"`
+	DeviceName  string `json:"device_name"`
+	// 下面四项为 nil 表示该指标不可用，序列化为 null；不能用 0 代替，
+	// 否则「读不到」会被展示成 0% 利用率或 0°C。
+	MemTotal    *int64   `json:"mem_total"`
+	MemUsed     *int64   `json:"mem_used"`
+	Utilization *float64 `json:"utilization"`
+	Temperature *int     `json:"temperature"`
+}
+
+// gpuReportAverage 是上报里的顶层 gpu 值：一张卡都读不到利用率时返回 nil。
+func gpuReportAverage(gpus []GPUInfo) *float64 {
+	average, ok := averageGPUUtilization(gpus)
+	if !ok {
+		return nil
+	}
+	return &average
+}
+
+// averageGPUUtilization 只统计读得到利用率的卡；全部不可用时返回 false，
+// 调用方据此不要把 0 当成测得的平均值。
+func averageGPUUtilization(gpus []GPUInfo) (float64, bool) {
+	var total float64
+	var known int
+	for _, gpu := range gpus {
+		if gpu.Utilization == nil {
+			continue
+		}
+		total += *gpu.Utilization
+		known++
+	}
+	if known == 0 {
+		return 0, false
+	}
+	return total / float64(known), true
 }
 
 type PingTask struct {
@@ -445,7 +476,7 @@ func init() {
 	flag.IntVar(&reconnectInterval, "reconnect-interval", 5, "WebSocket reconnect interval in seconds")
 	flag.IntVar(&pingInterval, "ping-interval", defaultPingIntervalSec, "Ping task poll interval in seconds")
 	flag.StringVar(&mountInclude, "mount-include", "", "Comma-separated mountpoint/device patterns to include in disk totals, for example /,/data,/dev/sd*")
-	flag.StringVar(&mountExclude, "mount-exclude", "", "Comma-separated mountpoint/device patterns to exclude from disk totals, for example /boot,tmpfs,/run")
+	flag.StringVar(&mountExclude, "mount-exclude", "", "Comma-separated mountpoint/device patterns to exclude from disk totals, for example /boot,tmpfs,/run; a mountpoint pattern also excludes the mounts below it (/boot covers /boot/efi but not /bootstrap)")
 	flag.StringVar(&nicInclude, "nic-include", "", "Comma-separated network interface patterns to include in traffic totals, for example eth*,ens*")
 	flag.BoolVar(&allowHostLoad, "allow-host-load", true, "In containers whose /proc/loadavg is the host's (no lxcfs loadavg), report the host load average; pass --allow-host-load=false to leave load unavailable there")
 	flag.IntVar(&hostCPUCores, "host-cpu-cores", 0, "Host CPU core count; with --allow-host-load, host load is scaled to this container's core count so load/cores reflects host utilization (0 = report the raw host load)")
@@ -461,7 +492,7 @@ func main() {
 	applyEnvDefaults()
 	applyPublicIPProbeURLs()
 	if level, err := parseLogLevel(logLevelName); err != nil {
-		logFatalf("%v", err)
+		logFatalf("[config] %v", err)
 	} else {
 		currentLogLevel.Store(level)
 	}
@@ -478,34 +509,35 @@ func main() {
 
 	normalizedServer, err := normalizeServerURL(serverURL)
 	if err != nil {
-		logFatalf("invalid server URL: %v", err)
+		logFatalf("[config] invalid server URL: %v", err)
 	}
 	serverURL = normalizedServer
 	reportMode = strings.ToLower(strings.TrimSpace(reportMode))
 
 	if token == "" {
-		logFatalf("missing token: pass --token or set CF_MONITOR_TOKEN")
+		logFatalf("[config] missing token: pass --token or set CF_MONITOR_TOKEN")
 	}
 	legacyImport = loadLegacyTrafficImport(trafficStatePath(), time.Now())
 
 	logInfof("CF VPS Monitor Agent %s", Version)
-	logInfof("server: %s", serverURL)
-	logInfof("interval: %ds", reportInterval)
-	logInfof("mode: %s", reportMode)
-	logInfof("ping interval: every %ds", pingInterval)
-	logInfof("traffic: counters are reported as-is; daily totals and the reset day are kept on the server")
+	logInfof("[config] server: %s", serverURL)
+	logInfof("[config] interval: %ds", reportInterval)
+	logInfof("[config] mode: %s", reportMode)
+	logInfof("[config] ping interval: every %ds", pingInterval)
+	logInfof("[config] traffic: counters are reported as-is; daily totals and the reset day are kept on the server")
 	logFilter("disk include", mountInclude)
 	logFilter("disk exclude", mountExclude)
 	logFilter("network include", nicInclude)
 	logFilter("network exclude", nicExclude)
 	if enableGPU {
-		logInfof("GPU collection enabled (--enable-gpu)")
+		logInfof("[gpu] GPU collection enabled (--enable-gpu)")
 	}
 
 	// Cancellation from SIGINT/SIGTERM is propagated into the reporter loops so
 	// sampling and reconnect waits exit promptly instead of sleeping out.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	defer stopCPUSampler()
 
 	switch reportMode {
 	case "websocket", "ws":
@@ -513,7 +545,7 @@ func main() {
 	case "http":
 		runHTTPReporter(ctx)
 	default:
-		logFatalf("unsupported mode %q, expected websocket or http", reportMode)
+		logFatalf("[config] unsupported mode %q, expected websocket or http", reportMode)
 	}
 	logInfof("shutdown complete")
 }
@@ -588,7 +620,7 @@ func parseProbeURLList(raw string) []string {
 		}
 		parsed, err := url.Parse(item)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			logWarnf("ignoring invalid public IP probe URL %q", item)
+			logWarnf("[config] ignoring invalid public IP probe URL %q", item)
 			continue
 		}
 		if _, ok := seen[item]; ok {
@@ -622,7 +654,7 @@ func flagWasSet(name string) bool {
 func logFilter(label string, value string) {
 	value = strings.TrimSpace(value)
 	if value != "" {
-		logInfof("%s: %s", label, value)
+		logInfof("[config] %s: %s", label, value)
 	}
 }
 
@@ -695,7 +727,7 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 			continue
 		}
 		// 单项字段不可用（常见于虚拟 GPU、消费卡的 ECC/温度或利用率）时
-		// 只把该字段记为 0，不能因此丢掉整张卡。
+		// 只把该字段记为「不可用」（null），不能因此丢掉整张卡，也不能记成 0。
 		memTotal, memTotalOK := parseOptionalGPUInt(parts[2])
 		memUsed, memUsedOK := parseOptionalGPUInt(parts[3])
 		util, utilOK := parseOptionalGPUFloat(parts[4])
@@ -708,22 +740,54 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 		} {
 			if !ok {
 				logWarnThrottled("nvidia-gpu-field-"+field,
-					"nvidia-smi returned no usable %s for GPU[%d] %s; reporting 0", field, index, name)
+					"[gpu] nvidia-smi returned no usable %s for GPU[%d] %s; reporting it as unavailable", field, index, name)
 			}
 		}
 
+		info := GPUInfo{DeviceIndex: index, DeviceName: name}
+		if memTotalOK {
+			value := memTotal * 1024 * 1024 // MiB to bytes
+			info.MemTotal = &value
+		}
+		if memUsedOK {
+			value := memUsed * 1024 * 1024
+			info.MemUsed = &value
+		}
+		if utilOK {
+			info.Utilization = &util
+		}
+		if tempOK {
+			value := int(temp)
+			info.Temperature = &value
+		}
 		names = append(names, name)
-		details = append(details, GPUInfo{
-			DeviceIndex: index,
-			DeviceName:  name,
-			MemTotal:    memTotal * 1024 * 1024, // MiB to bytes
-			MemUsed:     memUsed * 1024 * 1024,
-			Utilization: util,
-			Temperature: int(temp),
-		})
+		details = append(details, info)
 	}
 
 	return names, details
+}
+
+// GPU 指标允许为 nil（读不到时序列化为 null），日志里要按「不可用」打印，
+// 不能直接解引用，否则一张虚拟卡就能让整个 agent 编译失败/崩溃。
+func formatOptionalFloat(value *float64) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.FormatFloat(*value, 'f', 1, 64)
+}
+
+func formatOptionalMiB(value *int64) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.FormatInt(*value/1024/1024, 10)
+}
+
+func formatOptionalInt(value *int) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.Itoa(*value)
 }
 
 func detectNvidiaGPU() ([]string, []GPUInfo) {
@@ -737,19 +801,20 @@ func detectNvidiaGPU() ([]string, []GPUInfo) {
 		"--format=csv,noheader,nounits",
 	)
 	if err != nil {
-		logWarnf("nvidia-smi query failed: %v", err)
+		logFailure("nvidia-smi", "[gpu] nvidia-smi query", err)
 		return nil, nil
 	}
+	logRecovered("nvidia-smi", "[gpu] nvidia-smi query")
 
 	names, details := parseNvidiaGPUOutput(string(output))
 	for _, detail := range details {
-		logDebugf("GPU[%d] %s: util=%.1f%% mem=%d/%dMiB temp=%dC",
+		logDebugf("[gpu] GPU[%d] %s: util=%s%% mem=%s/%sMiB temp=%sC",
 			detail.DeviceIndex,
 			detail.DeviceName,
-			detail.Utilization,
-			detail.MemUsed/1024/1024,
-			detail.MemTotal/1024/1024,
-			detail.Temperature,
+			formatOptionalFloat(detail.Utilization),
+			formatOptionalMiB(detail.MemUsed),
+			formatOptionalMiB(detail.MemTotal),
+			formatOptionalInt(detail.Temperature),
 		)
 	}
 
@@ -808,19 +873,20 @@ func parseAMDGPUOutput(output string) ([]string, []GPUInfo) {
 			}
 		case strings.EqualFold(fieldName, "GPU use (%)"):
 			if value, err := parseNumberPrefix(fieldValue); err == nil {
-				gpu.Utilization = value
+				gpu.Utilization = &value
 			}
 		case strings.EqualFold(fieldName, "VRAM Total Used Memory (B)"):
 			if value, err := parseIntPrefix(fieldValue); err == nil {
-				gpu.MemUsed = value
+				gpu.MemUsed = &value
 			}
 		case strings.EqualFold(fieldName, "VRAM Total Memory (B)"):
 			if value, err := parseIntPrefix(fieldValue); err == nil {
-				gpu.MemTotal = value
+				gpu.MemTotal = &value
 			}
 		case strings.HasPrefix(fieldName, "Temperature") && strings.Contains(fieldName, "(C)"):
 			if value, err := parseNumberPrefix(fieldValue); err == nil {
-				gpu.Temperature = int(value)
+				temperature := int(value)
+				gpu.Temperature = &temperature
 			}
 		}
 	}
@@ -853,9 +919,10 @@ func detectAMDGPU() ([]string, []GPUInfo) {
 
 	output, err := runBoundedCommand(context.Background(), auxiliaryCommandTimeout, rocmSmi, "--showproductname", "--showmeminfo", "vram", "--showuse", "--showtemp")
 	if err != nil {
-		logWarnf("rocm-smi query failed: %v", err)
+		logFailure("rocm-smi", "[gpu] rocm-smi query", err)
 		return nil, nil
 	}
+	logRecovered("rocm-smi", "[gpu] rocm-smi query")
 
 	return parseAMDGPUOutput(string(output))
 }
@@ -903,7 +970,7 @@ func (s *pingReportState) applyPolicy(policy agentPolicy) {
 	s.policyVersion = policy.PingPolicyVersion
 	s.signalProbeScheduler()
 	if changed && (len(tasks) > 0 || hadTasks) {
-		logInfof("policy updated: %d ping task(s), interval=%ds, version=%s", len(tasks), s.intervalSec, s.policyVersion)
+		logInfof("[probe] policy updated: %d ping task(s), interval=%ds, version=%s", len(tasks), s.intervalSec, s.policyVersion)
 	}
 }
 
@@ -1079,7 +1146,7 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 	ips, err := resolvePublicIPsForPing(resolveCtx, target)
 	cancelResolve()
 	if err != nil {
-		logWarnf("ICMP target resolution failed for %q: %v", target, err)
+		logWarnThrottled("icmp-resolve-"+target, "[probe] ICMP target resolution failed for %q: %v", target, err)
 		return -1
 	}
 	var lastOutput []byte
@@ -1090,7 +1157,7 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 		}
 		program, args, err := icmpPingCommand(runtime.GOOS, ip, timeout)
 		if err != nil {
-			logWarnf("ICMP command unavailable for %q: %v", target, err)
+			logWarnThrottled("icmp-command", "[probe] ICMP command unavailable for %q: %v", target, err)
 			return -1
 		}
 		started := time.Now()
@@ -1105,7 +1172,8 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 		}
 		lastOutput, lastErr = output, err
 	}
-	logWarnf("ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, lastErr, strings.TrimSpace(string(lastOutput)))
+	// 单次探测超时是每轮例行的可自愈失败；按 DEBUG 记录，避免刷屏。
+	logDebugf("[probe] ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, lastErr, strings.TrimSpace(string(lastOutput)))
 	return -1
 }
 
@@ -1120,7 +1188,8 @@ func executeTCPPingWithContext(ctx context.Context, target string, timeoutMS int
 	value, err := executeTCPProbeWithContext(ctx, target, timeout)
 	if err != nil {
 		if ctx.Err() == nil {
-			logWarnf("TCP ping failed for %q (timeout %s): %v", target, timeout, err)
+			// 单次连接超时同样属于可自愈的例行失败。
+			logDebugf("[probe] TCP ping failed for %q (timeout %s): %v", target, timeout, err)
 		}
 		return -1
 	}
@@ -1233,7 +1302,7 @@ func runHTTPReporter(ctx context.Context) {
 }
 
 func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) {
-	logInfof("HTTP reporter started")
+	logInfof("[transport] HTTP reporter started")
 	pingState := newPingReportState()
 	defer pingState.close()
 	currentSampleInterval := normalizeReportDuration(time.Duration(reportInterval) * time.Second)
@@ -1249,12 +1318,13 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 
 	for {
 		if ctx.Err() != nil {
-			logInfof("HTTP reporter stopped")
+			logInfof("[transport] HTTP reporter stopped")
 			return
 		}
 		collected := false
 		if time.Now().After(policyExpiresAt) {
 			if newPolicy, err := fetchAgentPolicy(ctx); err == nil {
+				logRecovered("http-policy-fetch", "[transport] HTTP policy fetch")
 				policy = newPolicy
 				// Pick TTL: use service-provided value, otherwise default idle=120s active=30s.
 				ttl := policy.IdlePolicyTTL
@@ -1276,7 +1346,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 					reportInterval = int(currentSampleInterval / time.Second)
 					nextSampleAt = time.Now()
 					nextUploadAt = time.Now().Add(currentUploadInterval)
-					logInfof("HTTP policy: mode=%s sample=%s upload=%s viewers=%d ttl=%ds cache=%ds",
+					logInfof("[transport] HTTP policy: mode=%s sample=%s upload=%s viewers=%d ttl=%ds cache=%ds",
 						policy.Mode,
 						currentSampleInterval,
 						currentUploadInterval,
@@ -1296,10 +1366,10 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 				}
 			} else {
 				if ctx.Err() != nil {
-					logInfof("HTTP reporter stopped")
+					logInfof("[transport] HTTP reporter stopped")
 					return
 				}
-				logWarnf("HTTP policy fetch failed: %v", err)
+				logFailure("http-policy-fetch", "[transport] HTTP policy fetch", err)
 				// An expired active policy must not keep installer cadence (3s)
 				// running indefinitely while the control plane is unavailable.
 				currentSampleInterval = 120 * time.Second
@@ -1327,7 +1397,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 		}
 		nextSampleAt = nextReportDeadline(nextSampleAt, currentSampleInterval, time.Now())
 		if !waitForContext(ctx, time.Until(nextSampleAt)) {
-			logInfof("HTTP reporter stopped")
+			logInfof("[transport] HTTP reporter stopped")
 			return
 		}
 	}
@@ -1336,10 +1406,10 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 func runWebSocketReporter(ctx context.Context) {
 	endpoint, err := webSocketEndpoint(serverURL, token)
 	if err != nil {
-		logFatalf("invalid WebSocket endpoint: %v", err)
+		logFatalf("[config] invalid WebSocket endpoint: %v", err)
 	}
 
-	logInfof("WebSocket reporter started: %s", endpoint)
+	logInfof("[transport] WebSocket reporter started: %s", endpoint)
 	preparer := &reportPreparer{}
 	pingState := newPingReportState()
 	defer pingState.close()
@@ -1347,22 +1417,23 @@ func runWebSocketReporter(ctx context.Context) {
 
 	for {
 		if ctx.Err() != nil {
-			logInfof("WebSocket reporter stopped")
+			logInfof("[transport] WebSocket reporter stopped")
 			return
 		}
 		conn, err := connectWebSocket(endpoint, token)
 		if err != nil {
 			delay := webSocketReconnectDelayForAttempt(err, connectAttempt)
 			connectAttempt++
-			logWarnf("WebSocket connect failed: %v; reconnecting in %s", err, delay)
+			logFailure("ws-connect", "[transport] WebSocket connect", fmt.Errorf("%w; reconnecting in %s", err, delay))
 			if !waitForContext(ctx, delay) {
-				logInfof("WebSocket reporter stopped")
+				logInfof("[transport] WebSocket reporter stopped")
 				return
 			}
 			continue
 		}
 
-		logInfof("WebSocket connected")
+		logRecovered("ws-connect", "[transport] WebSocket connect")
+		logInfof("[transport] WebSocket connected")
 		connectedAt := time.Now()
 		err = runWebSocketSession(
 			ctx,
@@ -1373,10 +1444,10 @@ func runWebSocketReporter(ctx context.Context) {
 			30*time.Second,
 		)
 		if err != nil && ctx.Err() == nil {
-			logWarnf("WebSocket session ended: %v", err)
+			logWarnThrottled("ws-session-end", "[transport] WebSocket session ended: %v", err)
 		}
 		if ctx.Err() != nil {
-			logInfof("WebSocket reporter stopped")
+			logInfof("[transport] WebSocket reporter stopped")
 			return
 		}
 		// 稳定连接过一段时间才清零退避；反复握手后立刻断开也应继续退避。
@@ -1385,9 +1456,9 @@ func runWebSocketReporter(ctx context.Context) {
 		}
 		delay := webSocketReconnectDelayForAttempt(err, connectAttempt)
 		connectAttempt++
-		logInfof("reconnecting in %s", delay)
+		logInfof("[transport] reconnecting in %s", delay)
 		if !waitForContext(ctx, delay) {
-			logInfof("WebSocket reporter stopped")
+			logInfof("[transport] WebSocket reporter stopped")
 			return
 		}
 	}
@@ -1406,7 +1477,8 @@ func webSocketReconnectDelay(err error) time.Duration {
 func webSocketReconnectDelayForAttempt(err error, attempt int) time.Duration {
 	var handshake *webSocketHandshakeError
 	if errors.As(err, &handshake) && handshake.retryAfter > 0 {
-		return handshake.retryAfter
+		// 只做正向抖动：可以晚一点，但绝不能早于 Retry-After 再撞一次限流。
+		return addPositiveJitter(handshake.retryAfter, 20)
 	}
 	base := webSocketReconnectDelay(err)
 	if base >= 10*time.Minute {
@@ -1435,6 +1507,19 @@ func webSocketReconnectDelayForAttempt(err error, attempt int) time.Duration {
 		delay = time.Second
 	}
 	return delay
+}
+
+// addPositiveJitter 在延迟上加入 [0, percent]% 的随机增量。
+// 用于 Retry-After：多个 Agent 同时被限流时错开重连，但不会提前于服务端允许的时间。
+func addPositiveJitter(delay time.Duration, percent int64) time.Duration {
+	if delay <= 0 || percent <= 0 {
+		return delay
+	}
+	jitterRange := delay * time.Duration(percent) / 100
+	if jitterRange <= 0 {
+		return delay
+	}
+	return delay + time.Duration(rand.Int64N(int64(jitterRange)+1))
 }
 
 func runWebSocketSession(
@@ -2191,6 +2276,40 @@ func partitionMatchesFilter(partition disk.PartitionStat, filters []string) bool
 		matchFilter(partition.Fstype, filters)
 }
 
+// partitionExcluded 是排除规则的匹配：设备名、文件系统类型仍按整串匹配，
+// 挂载点则按路径边界匹配——规则 /boot 会同时排除 /boot 和 /boot/efi，
+// 但不会误伤 /bootstrap；通配符规则（例如 /mnt/*）同样作用于更深层的子挂载点。
+// 根目录 "/" 只匹配根挂载点本身，不会当成所有挂载点的祖先。
+func partitionExcluded(partition disk.PartitionStat, filters []string) bool {
+	if len(filters) == 0 {
+		return false
+	}
+	if matchFilter(partition.Device, filters) || matchFilter(partition.Fstype, filters) {
+		return true
+	}
+	cleaned := make([]string, 0, len(filters))
+	for _, filter := range filters {
+		if trimmed := strings.TrimRight(filter, `/\`); trimmed != "" {
+			filter = trimmed
+		}
+		cleaned = append(cleaned, filter)
+	}
+	if matchFilter(partition.Mountpoint, cleaned) {
+		return true
+	}
+	for dir := filepath.Dir(partition.Mountpoint); dir != "" && dir != "."; {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break // dir 已是根目录，不作为祖先参与匹配
+		}
+		if matchFilter(dir, cleaned) {
+			return true
+		}
+		dir = parent
+	}
+	return false
+}
+
 func selectDiskPartitions(partitions []disk.PartitionStat, include string, exclude string) []disk.PartitionStat {
 	includeFilters := parseFilterList(include)
 	excludeFilters := parseFilterList(exclude)
@@ -2202,7 +2321,7 @@ func selectDiskPartitions(partitions []disk.PartitionStat, include string, exclu
 		if len(includeFilters) == 0 && !isKomariPhysicalDisk(partition) {
 			continue
 		}
-		if partitionMatchesFilter(partition, excludeFilters) {
+		if partitionExcluded(partition, excludeFilters) {
 			continue
 		}
 		selected = append(selected, partition)
@@ -2528,9 +2647,9 @@ func trafficInterfaceSelection(counters []gnet.IOCountersStat) map[string]bool {
 
 	if changed {
 		if fingerprint == "" {
-			logInfof("traffic interfaces: none matched (check --nic-include/--nic-exclude)")
+			logInfof("[config] traffic interfaces: none matched (check --nic-include/--nic-exclude)")
 		} else {
-			logInfof("traffic interfaces: %s", fingerprint)
+			logInfof("[config] traffic interfaces: %s", fingerprint)
 		}
 	}
 	return selected
@@ -2733,9 +2852,9 @@ func loadAverageTrusted() bool {
 	if !trusted && !loadAverageTrustLogged {
 		loadAverageTrustLogged = true
 		if allowHostLoad {
-			logInfof("load average is not container-local (%s); --allow-host-load is set, reporting host load", detail)
+			logInfof("[capacity] load average is not container-local (%s); --allow-host-load is set, reporting host load", detail)
 		} else {
-			logWarnf("load average is not container-local (%s); reporting load as unavailable", detail)
+			logWarnf("[capacity] load average is not container-local (%s); reporting load as unavailable", detail)
 		}
 	}
 	if trusted {
@@ -2887,43 +3006,100 @@ var (
 	gpuDetailsMu     sync.Mutex
 
 	cpuSampleBits  atomic.Uint64
+	cpuSampleAt    atomic.Int64
 	cpuSampleReady atomic.Bool
-	cpuSamplerOnce sync.Once
+
+	cpuSamplerMu     sync.Mutex
+	cpuSamplerCancel context.CancelFunc
+	cpuSamplerDone   chan struct{}
+)
+
+const (
+	cpuSampleInterval   = 250 * time.Millisecond
+	cpuSampleWindow     = time.Second
+	cpuSampleStaleAfter = 3 * time.Second
 )
 
 // startCPUSampler 在后台持续采样 CPU 利用率。
 // cpu.Percent(time.Second, false) 会阻塞整整一秒，直接放在采集函数里
 // 会把上报循环和 Ping 调度一起拖慢；后台采样只暴露最近一次结果。
 func startCPUSampler() {
-	cpuSamplerOnce.Do(func() {
-		go func() {
-			for {
-				if percent, err := cpu.Percent(time.Second, false); err == nil && len(percent) > 0 {
-					cpuSampleBits.Store(math.Float64bits(percent[0]))
-					cpuSampleReady.Store(true)
-				}
-				time.Sleep(250 * time.Millisecond)
+	cpuSamplerMu.Lock()
+	defer cpuSamplerMu.Unlock()
+	if cpuSamplerCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	cpuSamplerCancel = cancel
+	cpuSamplerDone = done
+	go func() {
+		defer close(done)
+		for {
+			if percent, err := cpu.PercentWithContext(ctx, cpuSampleWindow, false); err == nil && len(percent) > 0 {
+				cpuSampleBits.Store(math.Float64bits(percent[0]))
+				cpuSampleAt.Store(time.Now().UnixNano())
+				cpuSampleReady.Store(true)
 			}
-		}()
-	})
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(cpuSampleInterval):
+			}
+		}
+	}()
+}
+
+// stopCPUSampler 停止后台采样并清空样本，供进程退出和测试使用。
+// 停止后可以再次调用 startCPUSampler（例如测试里先后启动多个 Agent 采集器）。
+func stopCPUSampler() {
+	cpuSamplerMu.Lock()
+	cancel := cpuSamplerCancel
+	done := cpuSamplerDone
+	cpuSamplerCancel = nil
+	cpuSamplerDone = nil
+	cpuSamplerMu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(cpuSampleWindow + cpuSampleInterval):
+	}
+	cpuSampleReady.Store(false)
+	cpuSampleAt.Store(0)
 }
 
 func sampledCPUPercent() float64 {
 	startCPUSampler()
-	if cpuSampleReady.Load() {
-		return math.Float64frombits(cpuSampleBits.Load())
+	if value, ok := cachedCPUPercent(time.Now()); ok {
+		return value
 	}
-	// 启动后的第一份报告还没有后台样本：用不阻塞的窗口读一次，
-	// 拿不到就报 0，避免为了一个采样点阻塞整条上报链路。
+	// 启动后的第一份报告，或后台采样连续失败/卡住导致样本过期：
+	// 用不阻塞的窗口读一次，拿不到就报 0，避免为了一个采样点阻塞整条上报链路。
 	if percent, err := cpu.Percent(0, false); err == nil && len(percent) > 0 {
 		return percent[0]
 	}
 	return 0
 }
 
+// cachedCPUPercent 只在样本足够新时返回后台结果；采样失败后不能一直沿用旧值。
+func cachedCPUPercent(now time.Time) (float64, bool) {
+	if !cpuSampleReady.Load() {
+		return 0, false
+	}
+	sampledAt := cpuSampleAt.Load()
+	if sampledAt <= 0 || now.Sub(time.Unix(0, sampledAt)) > cpuSampleStaleAfter {
+		return 0, false
+	}
+	return math.Float64frombits(cpuSampleBits.Load()), true
+}
+
 func collectReportWithInterval(intervalSec int) Report {
 	now := time.Now()
 	r := Report{Version: Version, ReportInterval: intervalSec, Timestamp: now.UnixMilli()}
+	r.GPU = new(float64)
 	r.IPv4, r.IPv6 = localIPAddresses()
 
 	r.CPU = sampledCPUPercent()
@@ -2961,14 +3137,9 @@ func collectReportWithInterval(intervalSec int) Report {
 		// Refresh GPU data for each report
 		_, gpuDetails := detectGPU()
 		r.GPUs = gpuDetails
-		if len(gpuDetails) > 0 {
-			// Average utilization across all GPUs
-			var totalUtil float64
-			for _, g := range gpuDetails {
-				totalUtil += g.Utilization
-			}
-			r.GPU = totalUtil / float64(len(gpuDetails))
-		}
+		// 这个节点配置并检测到了 GPU：平均值只统计读得到利用率的卡；一张都读不到
+		// （包括这轮刷新失败、列表为空）就如实上报「不可用」，而不是 0%。
+		r.GPU = gpuReportAverage(gpuDetails)
 	}
 	gpuDetailsMu.Unlock()
 
@@ -3130,7 +3301,6 @@ func sendHTTPReports(ctx context.Context, reports []Report) error {
 	defer cancel()
 	resp, err := postJSONResponse(ctx, endpoint, payload, token)
 	if err != nil {
-		logWarnf("HTTP report failed: %v", err)
 		return err
 	}
 	defer resp.Body.Close()
@@ -3153,7 +3323,7 @@ func sendHTTPReports(ctx context.Context, reports []Report) error {
 	if len(reports) == 1 {
 		logReport("HTTP report accepted", reports[0])
 	} else {
-		logDebugf("HTTP report batch accepted: %d reports", len(reports))
+		logDebugf("[transport] HTTP report batch accepted: %d reports", len(reports))
 	}
 	return nil
 }
@@ -3209,12 +3379,12 @@ func sendWebSocketReports(conn *safeWebSocketConn, reports []Report) error {
 	if err := conn.WriteJSON(reportsEnvelope{Type: "reports", Reports: reports}); err != nil {
 		return err
 	}
-	logDebugf("WebSocket report batch sent: %d reports", len(reports))
+	logDebugf("[transport] WebSocket report batch sent: %d reports", len(reports))
 	return nil
 }
 
 func logReport(prefix string, report Report) {
-	logDebugf("%s: CPU %.1f%%, RAM %s/%s, Net in=%dB/s out=%dB/s",
+	logDebugf("[transport] %s: CPU %.1f%%, RAM %s/%s, Net in=%dB/s out=%dB/s",
 		prefix,
 		report.CPU,
 		formatMemoryBytes(report.RAM),
@@ -3433,7 +3603,8 @@ func readWebSocketMessagesWithRetries(conn *safeWebSocketConn, done chan<- error
 
 		var message serverMessage
 		if err := json.Unmarshal(raw, &message); err != nil {
-			logWarnf("WebSocket message: %s", string(raw))
+			// 不打印原始载荷：可能有敏感字段，也容易被日志注入。
+			logWarnThrottled("ws-message", "[transport] WebSocket message rejected: invalid JSON (%d bytes)", len(raw))
 			continue
 		}
 		if message.Type == "error" && message.Retryable && retries != nil {
@@ -3460,7 +3631,7 @@ func readWebSocketMessagesWithRetries(conn *safeWebSocketConn, done chan<- error
 			}
 		}
 		if message.Type == "ack" {
-			logDebugf("WebSocket ack received: %d", message.Timestamp)
+			logDebugf("[transport] WebSocket ack received: %d", message.Timestamp)
 			if message.TrafficImported {
 				legacyImport.finish()
 			}
@@ -3476,10 +3647,10 @@ func readWebSocketMessagesWithRetries(conn *safeWebSocketConn, done chan<- error
 			select {
 			case policies <- message:
 			default:
-				logWarnf("WebSocket policy dropped: queue full")
+				logWarnThrottled("ws-policy-queue", "[transport] WebSocket policy dropped: queue full")
 			}
 			continue
 		}
-		logDebugf("WebSocket message type=%s", message.Type)
+		logDebugf("[transport] WebSocket message type=%s", message.Type)
 	}
 }

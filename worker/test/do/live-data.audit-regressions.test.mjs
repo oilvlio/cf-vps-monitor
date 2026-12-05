@@ -153,3 +153,59 @@ test('a delayed network metadata write cannot repopulate a recreated node cache'
   const snapshot = await (await f.object.fetch(new Request('https://do/admin-clients-snapshot'))).json();
   assert.equal(snapshot.clients[0].ipv4, '8.8.8.8');
 });
+
+test('WebSocket snapshots are throttled to volatile-only changes, structural changes write immediately', async () => {
+  const f = fixture();
+  const socket = createSocket({ role: 'agent', clientId: 'node', clientName: 'Node', hidden: false });
+  f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+  let writes = 0;
+  const put = f.storage.state.storage.put.bind(f.storage.state.storage);
+  f.storage.state.storage.put = async (key, ...rest) => {
+    if (key === 'http-live:node') writes++;
+    return put(key, ...rest);
+  };
+  const report = (patch = {}) => f.object.webSocketMessage(socket.ws, JSON.stringify({ type: 'report', data: { timestamp: f.now, cpu: 10, ram: 100, ipv4: '8.8.8.8', ...patch } }));
+
+  await report();
+  assert.equal(writes, 1, 'the first report after a cold start always persists');
+  for (let i = 1; i <= 9; i++) {
+    f.advance(3000);
+    await report({ cpu: 10 + i, ram: 100 + i });
+  }
+  await f.storage.drain();
+  assert.equal(writes, 1, 'nine 3-second reports that only change metrics stay in memory');
+  assert.equal(f.storage.values.get('http-live:node').lastReport.cpu, 10);
+
+  f.advance(3000);
+  await report({ cpu: 50, ipv4: '1.1.1.1' });
+  await f.storage.drain();
+  assert.equal(writes, 2, 'a changed address is a structural change and persists immediately');
+  assert.equal(f.storage.values.get('http-live:node').lastReport.ipv4, '1.1.1.1');
+
+  f.advance(30_000);
+  await report({ cpu: 60 });
+  await f.storage.drain();
+  assert.equal(writes, 3, 'after the window a metrics-only report refreshes the stored snapshot');
+  assert.equal(f.storage.values.get('http-live:node').lastReport.cpu, 60);
+});
+
+test('HTTP snapshots keep the shorter window for metric-only changes', async () => {
+  const f = fixture();
+  await f.post('/client-meta', { uuid: 'node', client: { uuid: 'node', name: 'Node', hidden: false } });
+  let writes = 0;
+  const put = f.storage.state.storage.put.bind(f.storage.state.storage);
+  f.storage.state.storage.put = async (key, ...rest) => {
+    if (key === 'http-live:node') writes++;
+    return put(key, ...rest);
+  };
+  const send = cpu => f.post('/client-report', { uuid: 'node', report: { timestamp: f.now, cpu, ipv4: '8.8.8.8' } });
+  await send(10);
+  f.advance(2000);
+  await send(20);
+  await f.storage.drain();
+  assert.equal(writes, 1, 'a metrics-only HTTP report inside 5 seconds is not rewritten');
+  f.advance(3000);
+  await send(30);
+  await f.storage.drain();
+  assert.equal(writes, 2);
+});

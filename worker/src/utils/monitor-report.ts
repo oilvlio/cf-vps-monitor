@@ -4,7 +4,8 @@ type JsonObject = Record<string, unknown>;
 
 export type MonitorReportPayload = JsonObject & {
   cpu: number;
-  gpu: number;
+  // null = 探针检测到 GPU 但一张卡都读不到利用率；缺字段（旧探针、没有 GPU）仍按 0。
+  gpu: number | null;
   ram: number;
   ram_total: number;
   swap: number;
@@ -103,15 +104,17 @@ function normalizeGpuList(rawGpu: JsonObject, rawGpus: unknown): GPUInfo[] {
 
   return list.map((item, index) => {
     const gpu = asObject(item);
-    const memTotal = boundedNumber(0, MAX_COUNTER_VALUE, gpu.mem_total, gpu.memory_total);
-    const memUsedMax = memTotal > 0 ? memTotal : MAX_COUNTER_VALUE;
+    // 探针显式送 null（或缺字段）表示读不到：保持 null，不能折成 0，
+    // 否则第三方主题会把「不可用」显示成 0% 利用率或 0°C。
+    const memTotal = measuredNumber(0, MAX_COUNTER_VALUE, gpu.mem_total, gpu.memory_total);
+    const memUsedMax = memTotal !== null && memTotal > 0 ? memTotal : MAX_COUNTER_VALUE;
     return {
       device_index: boundedInteger(0, MAX_DEVICE_INDEX, gpu.device_index, gpu.index, index),
       device_name: boundedString(gpu.device_name || gpu.name || '', MAX_GPU_DEVICE_NAME_LENGTH),
       mem_total: memTotal,
-      mem_used: boundedNumber(0, memUsedMax, gpu.mem_used, gpu.memory_used),
-      utilization: boundedNumber(0, MAX_PERCENT, gpu.utilization),
-      temperature: boundedNumber(0, MAX_TEMPERATURE_C, gpu.temperature),
+      mem_used: measuredNumber(0, memUsedMax, gpu.mem_used, gpu.memory_used),
+      utilization: measuredNumber(0, MAX_PERCENT, gpu.utilization),
+      temperature: measuredNumber(0, MAX_TEMPERATURE_C, gpu.temperature),
     };
   });
 }
@@ -133,7 +136,7 @@ export function normalizeMonitorReport(input: unknown): MonitorReportPayload {
   const normalized: MonitorReportPayload = {
     ...report,
     cpu: boundedNumber(0, MAX_PERCENT, report.cpu, cpu.usage),
-    gpu: boundedNumber(0, MAX_PERCENT, report.gpu, gpuData.average_usage),
+    gpu: boundedNullableNumber(0, MAX_PERCENT, report.gpu, gpuData.average_usage),
     ram: boundedNumber(0, MAX_COUNTER_VALUE, report.ram, ram.used),
     ram_total: boundedNumber(0, MAX_COUNTER_VALUE, report.ram_total, ram.total),
     swap: boundedNumber(0, MAX_COUNTER_VALUE, report.swap, swap.used),
@@ -169,7 +172,7 @@ export function toMonitorRecord(client: string, time: string, input: unknown): M
     client,
     time,
     cpu: report.cpu || 0,
-    gpu: report.gpu || 0,
+    gpu: report.gpu ?? null,
     ram: report.ram || 0,
     ram_total: report.ram_total || 0,
     swap: report.swap || 0,

@@ -17,8 +17,11 @@ import {
 } from '../contract';
 import { resolveHistoryWindow } from '../../utils/history-bucket';
 import { loadAggregatedHostHistory, loadPingHistory, loadPingWindowStats } from '../../services/read/history';
+import { RAW_RETENTION_MIN_HOURS, RECORD_RETENTION_DEFAULT_HOURS, RECORD_RETENTION_MAX_HOURS } from '../../settings/schema';
 import { TtlCache } from '../cache/ttl-cache';
 import { ReadUnavailableError } from '../../services/read/failure';
+
+const monitorClientIndexes = new WeakMap<readonly PublicClient[], ReadonlyMap<number, PublicClient>>();
 
 /** 契约里的 id 是整数哈希：按同一套映射把路径参数还原成节点。 */
 export function findMonitorClient(
@@ -27,7 +30,18 @@ export function findMonitorClient(
 ): PublicClient | undefined {
   const numericId = Number(idText);
   if (!Number.isInteger(numericId)) return undefined;
-  return clients.find(candidate => monitorNumericId(candidate.uuid) === numericId);
+  let index = monitorClientIndexes.get(clients);
+  if (!index) {
+    const built = new Map<number, PublicClient>();
+    for (const candidate of clients) {
+      const id = monitorNumericId(candidate.uuid);
+      // 与 Array.find 一致：哈希冲突时保留第一个节点。
+      if (!built.has(id)) built.set(id, candidate);
+    }
+    index = built;
+    monitorClientIndexes.set(clients, index);
+  }
+  return index.get(numericId);
 }
 
 export type MonitorMetricsPayload = {
@@ -53,7 +67,9 @@ async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistoryS
     const value = Number(settings[RECORD_SAMPLE_SETTING_KEY]);
     const hours = (key: string) => {
       const value = Number(settings[key]);
-      return Number.isFinite(value) && value > 0 ? Math.min(720, Math.max(48, Math.floor(value))) : 168;
+      return Number.isFinite(value) && value > 0
+        ? Math.min(RECORD_RETENTION_MAX_HOURS, Math.max(RAW_RETENTION_MIN_HOURS, Math.floor(value)))
+        : RECORD_RETENTION_DEFAULT_HOURS;
     };
     return {
       sampleSec: Number.isFinite(value) ? Math.min(MAX_RECORD_SAMPLE_SEC, Math.max(MIN_RECORD_SAMPLE_SEC, Math.floor(value))) : DEFAULT_RECORD_SAMPLE_SEC,

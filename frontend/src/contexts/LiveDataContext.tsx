@@ -26,7 +26,8 @@ import { useAuth } from './AuthContext';
 
 export interface LiveRecord {
   cpu: number;
-  gpu?: number;
+  // null = 探针检测到 GPU 但一张卡都读不到利用率；没有 GPU / 旧探针缺字段时仍是 0。
+  gpu?: number | null;
   ram: number;
   ram_total: number;
   swap: number;

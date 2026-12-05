@@ -4,7 +4,6 @@ const {
   MAX_PING_INTERVAL_SEC,
   MAX_PING_TASKS,
   MIN_PING_INTERVAL_SEC,
-  normalizePingIntervalSeconds,
   pingTaskLimitError,
   validatePingTaskInput,
 } = await import('../../src/utils/ping-task.ts');
@@ -85,16 +84,19 @@ assert.equal(
   assert.deepEqual(planClientPingAssignment(tasks, 'a', [], [99]), { ok: true, updates: [] });
 }
 
-// 检测间隔：缺省/非法取最小值，小数截断，超出范围夹到上下限
+// 检测间隔：越界或非整数必须被校验拒绝，而不是被悄悄改写后通过
 {
-  assert.equal(normalizePingIntervalSeconds(undefined), MIN_PING_INTERVAL_SEC);
-  assert.equal(normalizePingIntervalSeconds('abc'), MIN_PING_INTERVAL_SEC);
-  assert.equal(normalizePingIntervalSeconds(0), MIN_PING_INTERVAL_SEC);
-  assert.equal(normalizePingIntervalSeconds(10), MIN_PING_INTERVAL_SEC);
-  assert.equal(normalizePingIntervalSeconds(90.9), 90);
-  assert.equal(normalizePingIntervalSeconds(120), 120);
-  assert.equal(normalizePingIntervalSeconds(MAX_PING_INTERVAL_SEC + 1), MAX_PING_INTERVAL_SEC);
-  assert.equal(normalizePingIntervalSeconds('3600'), 3600);
+  for (const interval of [0, 10, 90.5, 'abc', MAX_PING_INTERVAL_SEC + 1]) {
+    const result = validatePingTaskInput({ ...baseTask, target: 'example.com', interval_sec: interval });
+    assert.equal(result.ok, false, `interval ${interval} must be rejected`);
+    assert.ok(result.errors.some(message => message.includes('检测间隔')), String(interval));
+  }
+  assert.equal(validatePingTaskInput({ ...baseTask, target: 'example.com', interval_sec: MIN_PING_INTERVAL_SEC }).ok, true);
+  assert.equal(validatePingTaskInput({ ...baseTask, target: 'example.com', interval_sec: MAX_PING_INTERVAL_SEC }).ok, true);
+  const { interval_sec: _unused, ...withoutInterval } = baseTask;
+  const omitted = validatePingTaskInput({ ...withoutInterval, target: 'example.com' });
+  assert.equal(omitted.ok, true, 'the interval may be omitted');
+  assert.equal(omitted.task.interval_sec, 60, 'a missing interval is the stored placeholder');
 }
 
 // 任务数量上限：达到上限后拒绝继续新建

@@ -135,7 +135,9 @@ create table if not exists records (
   client text not null,
   time timestamptz not null,
   cpu double precision not null default 0,
-  gpu double precision not null default 0,
+  -- gpu 允许 null：探针检测到 GPU 但一张卡都读不到利用率时显式上报「不可用」，
+  -- 不能记成 0%。没有 GPU 的节点和旧探针仍然按 0 写入。
+  gpu double precision,
   ram bigint not null default 0,
   ram_total bigint not null default 0,
   swap bigint not null default 0,
@@ -849,6 +851,14 @@ alter table public.records
 comment on column public.records.load5 is 'CPU 1/5/15 分钟负载中的 5 分钟值；null = 探针报告本机负载不可取信，不是 0。';
 
 comment on column public.records.load15 is 'CPU 1/5/15 分钟负载中的 15 分钟值；null = 探针报告本机负载不可取信，不是 0。';
+
+-- records.gpu 放宽为可空（存量库不会因 create table if not exists 而改列定义，所以单独 alter；
+-- 对已经可空的库是空操作，可重复执行）。
+alter table public.records alter column gpu drop not null;
+
+alter table public.records alter column gpu drop default;
+
+comment on column public.records.gpu is 'GPU 平均利用率；null = 探针检测到 GPU 但读不到利用率，不是 0%。没有 GPU 的节点上报 0。';
 
 -- 流量统计（vnstat 式按天累计）。
 --

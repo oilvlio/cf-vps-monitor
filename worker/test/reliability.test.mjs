@@ -96,3 +96,23 @@ test('anonymous _fresh cannot bypass metadata cache and site logo is cached and 
   allow = false;
   assert.equal((await get('https://test/site-logo')).status, 429);
 });
+
+test('public metadata limiter keys an IPv6 /64 as one client, in the native binding and in the local fallback', async () => {
+  const keys = [];
+  const loader = createWorkerLoader({ db: {
+    getSettingsByKeys: async () => ({ site_logo_data: 'aGk=', site_logo_type: 'image/png' }),
+  }, globals: { caches: { default: { match: async () => undefined, put: async () => {} } } } });
+  const { publicRoutes } = loader.load('worker/src/routes/public.ts');
+  const env = { RATE_LIMIT_120: { limit: async ({ key }) => { keys.push(key); return { success: true }; } } };
+  const get = (ip, withEnv = env) => publicRoutes.fetch(
+    new Request('https://test/site-logo', { headers: { 'CF-Connecting-IP': ip } }), withEnv, { waitUntil: () => {} },
+  );
+  await get('2001:db8:1:2:aaaa::1');
+  await get('2001:db8:1:2:bbbb::9');
+  assert.deepEqual(keys, ['metadata:site-logo:2001:db8:1:2::/64', 'metadata:site-logo:2001:db8:1:2::/64']);
+
+  // 没有原生绑定时走本地计数：同一个 /64 内轮换地址不能绕过额度
+  const statuses = [];
+  for (let i = 0; i < 125; i++) statuses.push((await get(`2001:db8:7:7:${(i + 1).toString(16)}::1`, {})).status);
+  assert.equal(statuses.filter(status => status === 429).length >= 1, true, 'rotating inside one /64 must hit the limit');
+});

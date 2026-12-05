@@ -9,8 +9,12 @@ test('rotating an auth snapshot revokes the old hash and removal revokes the new
   const post = (path, body) => object.fetch(new Request(`https://do${path}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }));
+  const epoch = async () => (await (await object.fetch(new Request('https://do/agent-auth/epoch'))).json()).epoch;
+  const initialEpoch = await epoch();
   const client = { uuid: 'node', name: 'node', hidden: false, token_hash: 'old' };
   await post('/agent-auth', { client });
+  const upsertEpoch = await epoch();
+  assert.ok(upsertEpoch > initialEpoch, 'control-plane auth writes must advance the cache epoch');
   await post('/agent-auth', { client: { ...client, token_hash: 'new' } });
   assert.equal((await post('/agent-auth/lookup', { token_hash: 'old' })).status, 404);
   assert.equal((await post('/agent-auth/lookup', { token_hash: 'new' })).status, 200);
@@ -20,4 +24,5 @@ test('rotating an auth snapshot revokes the old hash and removal revokes the new
   assert.equal(storage.values.has('agent-auth:orphan'), false);
   await post('/agent-auth/remove', { uuid: 'node' });
   assert.equal((await post('/agent-auth/lookup', { token_hash: 'new' })).status, 404);
+  assert.ok(await epoch() > upsertEpoch, 'removal must advance the cache epoch');
 });

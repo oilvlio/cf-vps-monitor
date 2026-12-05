@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os"
 	"path"
@@ -189,9 +190,19 @@ func (s nodeMetricSource) diskUsageTotals(include, exclude string) (*int64, *int
 	explicitInclude := strings.TrimSpace(include) != ""
 	var samples []*disk.UsageStat
 	deviceMap := map[string]*disk.UsageStat{}
+	type failedMount struct {
+		deviceID   string
+		mountpoint string
+		err        error
+	}
+	var failed []failedMount
 	for _, partition := range selected {
 		usage, err := s.diskUsage(partition.Mountpoint)
 		if err != nil || usage == nil {
+			if err == nil {
+				err = errors.New("empty statfs result")
+			}
+			failed = append(failed, failedMount{deviceID: diskDeviceID(partition), mountpoint: partition.Mountpoint, err: err})
 			continue
 		}
 		if usage.Used > math.MaxInt64 || usage.Total > math.MaxInt64 {
@@ -211,7 +222,19 @@ func (s nodeMetricSource) diskUsageTotals(include, exclude string) (*int64, *int
 	for _, usage := range deviceMap {
 		samples = append(samples, usage)
 	}
-	if len(samples) == 0 && len(selected) > 0 {
+	// 读不到的挂载点不能悄悄从总量里消失：剩下的挂载点加起来会得到一个偏小的
+	// 容量，看起来像真实数据。默认模式下同一块设备的绑定挂载只要有一个读成功，
+	// 就不算丢；其余情况整体按「不可用」上报，并记一条节流的告警说明是哪个挂载点。
+	var lost []string
+	for _, mount := range failed {
+		if _, covered := deviceMap[mount.deviceID]; covered && !explicitInclude {
+			continue
+		}
+		lost = append(lost, mount.mountpoint)
+		logWarnThrottled("disk-incomplete-"+mount.mountpoint,
+			"[disk] disk usage for %s could not be read (%v); reporting disk totals as unavailable instead of a partial sum", mount.mountpoint, mount.err)
+	}
+	if len(lost) > 0 || (len(samples) == 0 && len(selected) > 0) {
 		return nil, nil
 	}
 

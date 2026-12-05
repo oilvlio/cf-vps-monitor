@@ -163,9 +163,12 @@ func TestWebSocketReconnectDelayForAttempt(t *testing.T) {
 		t.Fatalf("auth failure delay = %s, want 10m", got)
 	}
 
-	// 429 握手的 Retry-After 优先于退避。
+	// 429 握手的 Retry-After 优先于退避，并只做正向抖动（不能早于服务端允许的时间）。
 	handshake := &webSocketHandshakeError{status: "429 Too Many Requests", statusCode: 429, retryAfter: 2 * time.Minute}
-	if got := webSocketReconnectDelayForAttempt(handshake, 3); got != 2*time.Minute {
-		t.Fatalf("429 Retry-After delay = %s, want 2m", got)
+	for i := 0; i < 20; i++ {
+		got := webSocketReconnectDelayForAttempt(handshake, 3)
+		if got < 2*time.Minute || got > 2*time.Minute+24*time.Second {
+			t.Fatalf("429 Retry-After delay = %s, want within [2m, 2m24s]", got)
+		}
 	}
 }

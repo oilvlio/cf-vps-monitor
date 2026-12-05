@@ -30,16 +30,6 @@ function isPingTaskType(value: string): value is PingTaskType {
   return (PING_TASK_TYPES as readonly string[]).includes(value);
 }
 
-/** 把管理端提交的检测间隔限制在允许范围内，缺省 60 秒。 */
-export function normalizePingIntervalSeconds(value: unknown): number {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return MIN_PING_INTERVAL_SEC;
-  return Math.min(
-    Math.max(Math.trunc(parsed), MIN_PING_INTERVAL_SEC),
-    MAX_PING_INTERVAL_SEC,
-  );
-}
-
 export function pingTaskLimitError(existingCount: number): string | null {
   return existingCount >= MAX_PING_TASKS
     ? `Ping 任务数量已达到上限 ${MAX_PING_TASKS}`

@@ -18,7 +18,6 @@ import { getCloudflareClientIp, normalizeRateLimitIp } from '../utils/request-ip
 import {
   MAX_PING_TIMEOUT_MS,
   MIN_PING_TIMEOUT_MS,
-  normalizePingIntervalSeconds,
   pingTaskLimitError,
   validatePingTaskInput,
 } from '../utils/ping-task';
@@ -1142,7 +1141,7 @@ adminRoutes.post('/clients/:uuid/token/rotate', async (c) => {
 
     const updatedClient = await db.rotateClientToken(database, uuid, token);
     invalidateAdminClientsCache();
-    void invalidateAdminPublicMetadata(c);
+    invalidateAdminPublicMetadata(c).catch(() => undefined);
     invalidateAgentClientAuthCache(client);
     invalidateAgentClientAuthCache({ uuid, token });
     await disconnectLiveClient(c, uuid);
@@ -1191,12 +1190,12 @@ adminRoutes.post('/clients/reorder', async (c) => {
         }),
       ]);
     }
-    void invalidateAdminPublicMetadata(c);
+    invalidateAdminPublicMetadata(c).catch(() => undefined);
     await db.insertAuditLog(database, c.get('username')!, 'client_reorder', `调整客户端排序: ${existingUuids.join(',')}; missing=${missing.join(',')}`);
     return c.json({ success: true, updated, missing });
   } catch (error) {
     console.error('[admin] client reorder failed:', sanitizeSetupDiagnosticDetail(error));
-    return c.json({ error: '排序失败' }, 400);
+    return c.json({ error: '排序失败' }, 500);
   }
 });
 
@@ -1224,7 +1223,7 @@ adminRoutes.post('/clients/batch-hide', async (c) => {
     if (updated > 0) {
       invalidateAdminClientsCache();
       await purgeAdminClientsEdgeCache(c);
-      void invalidateAdminPublicMetadata(c);
+      invalidateAdminPublicMetadata(c).catch(() => undefined);
     }
     await db.insertAuditLog(database, c.get('username')!, 'client_batch_hide', `批量隐藏客户端: ${uuids.join(',')}; updated=${updated}; missing=${missing.join(',')}`);
     return c.json({ success: true, updated, changed, missing });
@@ -1258,7 +1257,7 @@ adminRoutes.post('/clients/batch-remove', async (c) => {
     if (removed > 0) {
       invalidateAdminClientsCache();
       await purgeAdminClientsEdgeCache(c);
-      void invalidateAdminPublicMetadata(c);
+      invalidateAdminPublicMetadata(c).catch(() => undefined);
       invalidateAgentClientAuthCache();
       invalidateAllowedClientIdsCache();
       await refreshLivePingTasks(c);
@@ -1299,12 +1298,7 @@ adminRoutes.post('/ping/add', async (c) => {
     const parsed = await timed(metrics, 'parse_body', () => readAdminJsonObject(c));
     if (!parsed.ok) return parsed.response;
     const body = parsed.body;
-    const intervalSec = normalizePingIntervalSeconds(body.interval_sec ?? body.interval);
-    const candidate: Record<string, unknown> = {
-      ...body,
-      interval: intervalSec,
-      interval_sec: intervalSec,
-    };
+    const candidate: Record<string, unknown> = { ...body };
     const database = getDatabase(c.env);
     const existingTasks = await timed(metrics, 'db_count_ping', () => db.listPingTasks(database, true));
     const limitError = pingTaskLimitError(existingTasks.length);
@@ -1320,7 +1314,7 @@ adminRoutes.post('/ping/add', async (c) => {
     const task = await timed(metrics, 'db_create_ping', () => db.createPingTask(database, validated.task));
     invalidateAdminPingTasksCache();
     purgeAdminPingTasksEdgeCache(c);
-    void invalidateAdminPublicMetadata(c);
+    invalidateAdminPublicMetadata(c).catch(() => undefined);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_add', pingTaskAuditDetail('添加 Ping 任务', task)));
     setServerTiming(c, metrics);
@@ -1343,12 +1337,7 @@ adminRoutes.post('/ping/edit', async (c) => {
     }
 
     const database = getDatabase(c.env);
-    const intervalSec = normalizePingIntervalSeconds(body.interval_sec ?? body.interval);
-    const candidate: Record<string, unknown> = {
-      ...body,
-      interval: intervalSec,
-      interval_sec: intervalSec,
-    };
+    const candidate: Record<string, unknown> = { ...body };
     const allowedClientIds = candidate.all_clients ? undefined : await timed(metrics, 'db_allowed_clients', () => getAllowedClientIdsForPingTask(database, candidate));
     const validated = validatePingTaskInput(candidate, allowedClientIds);
     if (!validated.ok) {
@@ -1359,7 +1348,7 @@ adminRoutes.post('/ping/edit', async (c) => {
     if (!task) return c.json({ error: 'Ping 任务不存在' }, 404);
     invalidateAdminPingTasksCache();
     purgeAdminPingTasksEdgeCache(c);
-    void invalidateAdminPublicMetadata(c);
+    invalidateAdminPublicMetadata(c).catch(() => undefined);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(
       database,
@@ -1433,7 +1422,7 @@ adminRoutes.post('/ping/assign', async (c) => {
     if (updated.length > 0 || timeoutChanged > 0) {
       invalidateAdminPingTasksCache();
       purgeAdminPingTasksEdgeCache(c);
-      void invalidateAdminPublicMetadata(c);
+      invalidateAdminPublicMetadata(c).catch(() => undefined);
       runAdminBackground(c, refreshLivePingTasks(c));
       runAdminBackground(c, db.insertAuditLog(
         database,
@@ -1471,7 +1460,7 @@ adminRoutes.post('/ping/reorder', async (c) => {
     const updated = await timed(metrics, 'db_reorder_ping', () => db.reorderPingTasks(database, ids));
     invalidateAdminPingTasksCache();
     purgeAdminPingTasksEdgeCache(c);
-    void invalidateAdminPublicMetadata(c);
+    invalidateAdminPublicMetadata(c).catch(() => undefined);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_reorder', `调整 Ping 任务排序: ${ids.join(',')}`));
     setServerTiming(c, metrics);
@@ -1499,7 +1488,7 @@ adminRoutes.post('/ping/delete', async (c) => {
     if (!deleted) return c.json({ error: 'Ping 任务不存在' }, 404);
     invalidateAdminPingTasksCache();
     purgeAdminPingTasksEdgeCache(c);
-    void invalidateAdminPublicMetadata(c);
+    invalidateAdminPublicMetadata(c).catch(() => undefined);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_delete', pingTaskAuditDetail(`删除 Ping 任务 ${id}`, deleted)));
     setServerTiming(c, metrics);
@@ -1730,7 +1719,7 @@ adminRoutes.post('/settings', async (c) => {
     const background: Promise<unknown>[] = [];
     if (changedKeys.some((key) => SETTING_SCHEMA[key as keyof typeof SETTING_SCHEMA]?.public)
       || changedKeys.some(key => HISTORY_RETENTION_SETTING_KEYS.has(key))) {
-      void invalidateAdminPublicMetadata(c);
+      invalidateAdminPublicMetadata(c).catch(() => undefined);
     }
     if (changedKeys.some(key => HISTORY_RETENTION_SETTING_KEYS.has(key))) {
       clearMetricsMetaCache();

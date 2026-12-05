@@ -153,6 +153,8 @@ cd agent && go test ./...
 
 Agent 通过 `/api/clients/report` 上报、`/api/clients/policy` 获取 HTTP 策略，并使用请求头 `Authorization: Bearer <节点 Token>` 认证。WebSocket `REPORT_REJECTED` 会立即结束会话并触发重连，不等待约 90 秒的 ACK 超时；未确认 Ping 结果会重发，普通指标仍是尽力投递。ACK 在落库前发出以保护实时数据，但已确认的 Ping 批次落库失败时，DO 会按指数退避重放（每个节点最多 5 次、最多保留 500 条待写样本），数据库短暂故障不再直接造成 Ping 历史缺口。
 
+日志等级、输出位置、节流与连续失败升级规则见 [docs/agent-logging.md](docs/agent-logging.md)。
+
 ## 与上游差异
 
 <details>
@@ -166,7 +168,7 @@ Agent 通过 `/api/clients/report` 上报、`/api/clients/policy` 获取 HTTP �
 - **Agent 参数**：`--allow-host-load`（默认开，`--no-host-load` 关闭）/ `--host-cpu-cores` 用于容器上报宿主负载；`--enable-gpu`（GPU 探测默认关闭）；`--log-level debug|info|warn|error`（默认 info）。容器磁盘直接按 statfs 上报。
 - **历史保留**：Host、Ping 原始数据默认保留 168 小时（范围 48–720）；共用 30 分钟 rollup 默认保留 2160 小时（范围 168–8760，且须比原始保留期至少多 2 小时）。写入预算依据真实分区树占用，达到预算后暂停新的历史写入，读取不受影响；设置页的占用预测是线性估算，不是容量保证。
 - **数据库**：迁移收敛为 `1_schema.sql` 与 `2_functions.sql`；records、Ping 快照按日分区，rollup 按周分区，过期分区按完整分区回收，实际保留受分区边界影响。Ping 快照按落库间隔全量保存。
-- **流量统计**：改为 vnstat 式按天存增量，全部在服务端完成。Agent 只上报网卡内核累计读数，不再有本地流量状态文件，`--traffic-reset-day` 参数已移除；Supabase 按 Agent 本地日期累计到 `traffic_daily`，月度流量为当前计费周期内日增量之和，因此修改重置日只是换求和区间，不会清零。月度总量约每 2 分钟精确落库，期间由 Worker 在内存中估算；仅当落库失败期间节点恰好重启，才会丢失最后一次落库到重启之间的流量。日增量保留约 400 天。
+- **流量统计**：改为 vnstat 式按天存增量，全部在服务端完成。Agent 只上报网卡内核累计读数，不再有本地流量状态文件，`--traffic-reset-day` 参数已移除；Supabase 按 Agent 本地日期累计到 `traffic_daily`，月度流量为当前计费周期内日增量之和，因此修改重置日只是换求和区间，不会清零。月度总量约每 2 分钟精确落库，期间由 Worker 在内存中估算；仅当落库失败期间节点恰好重启，才会丢失最后一次落库到重启之间的流量。日增量保留约 400 天。重启判定会同时要求开机时间变化与计数器回退（或样本显示刚启动），避免 NTP / 手动校时把整段累计值重复计入。
 - **升级顺序**：先部署 Worker 并重新执行 `/db-init`（幂等），再升级 Agent；旧 Agent 的本地流量历史会随第一批上报一次性导入，旧服务需重跑安装命令更新服务单元。Agent 先于 Worker 升级时，面板会暂时显示“开机以来”的累计值，待服务端就绪后自动恢复。
 - **安全基线**：Go 1.26.11、undici 7.30.1、sharp 0.35.5。
 

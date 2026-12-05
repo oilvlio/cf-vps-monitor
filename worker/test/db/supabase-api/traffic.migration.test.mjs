@@ -154,6 +154,35 @@ test('boot time jitter of a few seconds is not mistaken for a reboot', async () 
   }
 });
 
+test('a wall-clock step with growing counters is not mistaken for a reboot', async () => {
+  const database = await setup();
+  try {
+    await apply(database, [sample(BASE + 1 * HOUR, { eth0: [1000, 2000] }, { boot: 1_780_000_000 })]);
+    // boot 前进 1 小时（NTP / 手动校时），但计数器仍在增长：只计差值。
+    let totals = await apply(database, [sample(BASE + 2 * HOUR, { eth0: [1100, 2100] }, { boot: 1_780_003_600 })]);
+    assert.deepEqual([totals.up, totals.down], [100, 100], 'not 1100/2100');
+    // 反向步进同样不能触发重启：只再增加 100/100，而不是全量 1200/2200。
+    totals = await apply(database, [sample(BASE + 3 * HOUR, { eth0: [1200, 2200] }, { boot: 1_780_000_000 })]);
+    assert.deepEqual([totals.up, totals.down], [200, 200], 'not 1200/2200');
+  } finally {
+    await database.close();
+  }
+});
+
+test('a recent boot is trusted even when counters already exceed the old baseline', async () => {
+  const database = await setup();
+  try {
+    await apply(database, [sample(BASE + 1 * HOUR, { eth0: [100, 200] }, { boot: 1_780_000_000 })]);
+    const ts = BASE + 2 * HOUR;
+    const recentBoot = Math.floor(ts / 1000) - 120; // 样本时刚开机 2 分钟
+    // 两个方向都大于旧基线（没有计数器回退），但 uptime 很小：仍按重启计全量。
+    const totals = await apply(database, [sample(ts, { eth0: [700, 800] }, { boot: recentBoot })]);
+    assert.deepEqual([totals.up, totals.down], [700, 800]);
+  } finally {
+    await database.close();
+  }
+});
+
 test('changing the counter scope re-baselines instead of inflating, and keeps recorded days', async () => {
   const database = await setup();
   try {

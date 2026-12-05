@@ -135,7 +135,7 @@ func TestContainerMetricsDiskReadFailures(t *testing.T) {
 		{"zero total", 0, 0},
 		{"used exceeds total", 101, 100},
 		{"overflow", 0, 0},
-		{"partial multiple disks", 20, 100},
+		{"partial multiple disks", 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := containerMetricFixture(t, independentContainerMount)
@@ -166,9 +166,9 @@ func TestContainerMetricsDiskReadFailures(t *testing.T) {
 				}
 			}
 			used, total := source.diskUsageTotals("", "")
-			if tc.name == "partitions" || tc.name == "usage" {
+			if tc.name == "partitions" || tc.name == "usage" || tc.name == "partial multiple disks" {
 				if used != nil || total != nil {
-					t.Fatal("failed disk read must be unavailable")
+					t.Fatal("a failed disk read, including a partial sum, must be unavailable")
 				}
 				return
 			}

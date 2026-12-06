@@ -3,6 +3,7 @@
  */
 
 import { Hono } from 'hono';
+import { verifyLoginTurnstile } from '../auth/turnstile.ts';
 import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
@@ -40,7 +41,7 @@ import { liveDataStub } from '../utils/live-data-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
 import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
 import { base64ToBytes } from '../utils/theme-package';
-import { historyBucketSec, PING_ROLLUP_RANGE_MS, resolveHistoryWindow } from '../utils/history-bucket';
+import { historyBucketSec, resolveHistoryWindow } from '../utils/history-bucket';
 import { buildMonitorMe, monitorHours, monitorStep, MONITOR_METRICS_RATE_LIMIT_CEILING } from '../monitor/contract';
 import { loadLiveSnapshot } from '../services/read/live';
 import { publicNodeList, type PublicNode } from '../services/read/nodes';
@@ -942,13 +943,10 @@ function validateRecoveryUsername(username: string): string | null {
   return null;
 }
 
-function loginRateLimitBuckets(ip: string, username: string): string[] {
+function loginRateLimitBuckets(ip: string, _username: string): string[] {
   ip = normalizeRateLimitIp(ip);
-  const normalizedUsername = normalizeLoginUsername(username);
   return [
     `login:ip:${ip}`,
-    `login:user:${normalizedUsername}`,
-    `login:ip-user:${ip}:${normalizedUsername}`,
   ];
 }
 
@@ -1233,6 +1231,12 @@ publicRoutes.post('/login', async (c) => {
     await timed(metrics, 'audit_failure', () => auditLoginFailure(database, username, clientIp, 'rate_limited', nowMs));
     setServerTiming(c, metrics);
     return c.json({ error: `登录尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
+  }
+
+  const turnstile = await db.getSettingsByKeys(database, ['turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key'], true);
+  if (!await verifyLoginTurnstile(turnstile, body.turnstile_token, new URL(c.req.url).hostname, clientIp)) {
+    await recordLoginFailure(database, rateLimitBuckets, Date.now());
+    return c.json({ error: '人机验证未通过，请重新验证后再试', code: 'TURNSTILE_FAILED' }, 403);
   }
 
   const user = await timed(metrics, 'db_user', () => db.getUserByUsername(database, username));
@@ -1690,10 +1694,12 @@ publicRoutes.get('/records/ping', async (c) => {
 
   if (start || end) {
     const rangeMs = start && end ? Date.parse(end) - Date.parse(start) : 0;
+    const legacy = await db.getSettingsByKeys(database, ['ping_rollup_legacy_until']);
+    const legacyUntil = Date.parse(legacy.ping_rollup_legacy_until || '') || 0;
     const plan = pingHistoryPlan(rangeMs, {
       rangeStartMs: start ? Date.parse(start) : undefined,
       rawRetentionHours: retentionHours,
-      minimumRollupRangeMs: PING_ROLLUP_RANGE_MS,
+      rollupBucketSec: start && Date.parse(start) < legacyUntil ? 1800 : 360,
     });
     const result = await loadPingHistory(database, {
       uuid, taskIds: [taskId], start, end, limit, plan,
@@ -1737,10 +1743,12 @@ publicRoutes.get('/records/ping/batch', async (c) => {
   const records = start || end
     ? await (async () => {
       const rangeMs = start && end ? Date.parse(end) - Date.parse(start) : 0;
+      const legacy = await db.getSettingsByKeys(database, ['ping_rollup_legacy_until']);
+      const legacyUntil = Date.parse(legacy.ping_rollup_legacy_until || '') || 0;
       const plan = pingHistoryPlan(rangeMs, {
         rangeStartMs: start ? Date.parse(start) : undefined,
         rawRetentionHours: retentionHours,
-        minimumRollupRangeMs: PING_ROLLUP_RANGE_MS,
+        rollupBucketSec: start && Date.parse(start) < legacyUntil ? 1800 : 360,
       });
       return loadPingHistory(database, { uuid, taskIds, start, end, limit, plan });
     })()
@@ -1766,7 +1774,11 @@ publicRoutes.get('/records/ping/window', async (c) => {
   const retentionHours = await publicRawRetentionHours(
     database, 'ping_record_preserve_time', PING_RAW_RETENTION_DEFAULT_HOURS, PING_RAW_RETENTION_MAX_HOURS,
   );
-  const { start, end, plan } = resolveHistoryWindow(hours * 3_600_000, requestedStep, retentionHours);
+  const historyNow = Date.now();
+  const legacySettings = await db.getSettingsByKeys(database, ['ping_rollup_legacy_until']);
+  const legacyUntil = Date.parse(legacySettings.ping_rollup_legacy_until || '') || 0;
+  const rollupBucketSec = historyNow - hours * 3_600_000 < legacyUntil ? 1800 : 360;
+  const { start, end, plan } = resolveHistoryWindow(hours * 3_600_000, requestedStep, retentionHours, historyNow, historyNow, rollupBucketSec);
   const prepared = await preparePublicHistoryRequest(c, database, uuid, 'records-ping-window', `${retentionHours}|${start}`);
   if (prepared.response) return prepared.response;
   if (!prepared.visible) return publicHistoryResult(c, prepared, { tasks: [], records: {}, stats: {}, start, end, step: plan.stepSec });

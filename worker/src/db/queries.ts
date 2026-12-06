@@ -235,7 +235,7 @@ export async function setSettings(database: QueryDatabase, settings: Record<stri
 }
 
 export async function getAllSettings(database: QueryDatabase, _fresh = false): Promise<Record<string, string>> {
-  return sba.getSupabasePublicSettings(database.env);
+  return sba.getSupabaseAllSettings(database.env);
 }
 
 export async function listThemes(database: QueryDatabase): Promise<t.Theme[]> {

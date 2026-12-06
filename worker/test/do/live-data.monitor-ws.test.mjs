@@ -635,6 +635,48 @@ test('viewer leases restored from attachments keep the client-renewed deadline',
   assert.equal((await restored.buildAgentPolicy(f.now, false)).mode, 'active');
 });
 
+test('viewer renewal bursts are ignored before authorization and writes, including after hibernation', async () => {
+  for (const role of ['monitor', 'viewer']) {
+    const f = fixture();
+    await ready(f.object);
+    await upgrade(f.object, role, `renew-limit-${role}`);
+    await f.storage.drain();
+    const socket = f.storage.sockets[0];
+    let writes = 0;
+    let alarms = 0;
+    let validations = 0;
+    const serialize = socket.serializeAttachment.bind(socket);
+    socket.serializeAttachment = value => { writes++; serialize(value); };
+    f.storage.state.storage.setAlarm = async () => { alarms++; };
+    const renew = object => object.webSocketMessage(socket, JSON.stringify({ type: 'viewer_renew' }));
+    // Exercise private viewer authorization without depending on its own cache.
+    serialize({ ...socket.deserializeAttachment(), admin: true });
+    f.object.validatePrivateViewer = async () => { validations++; return true; };
+    await Promise.all(Array.from({ length: 20 }, () => renew(f.object)));
+    assert.equal(validations, 1);
+    const deadline = socket.deserializeAttachment().viewerExpiresAt;
+    const counts = { writes, alarms };
+    f.advance(9_999);
+    await renew(f.object);
+    assert.deepEqual({ writes, alarms }, counts);
+    assert.equal(validations, 1);
+    assert.equal(socket.deserializeAttachment().viewerExpiresAt, deadline);
+
+    const restored = f.cold();
+    await ready(restored);
+    await f.storage.drain();
+    restored.validatePrivateViewer = async () => { validations++; return true; };
+    const restoredCounts = { writes, alarms };
+    await renew(restored);
+    assert.deepEqual({ writes, alarms }, restoredCounts);
+    assert.equal(validations, 1);
+    f.advance(1);
+    await renew(restored);
+    assert.equal(validations, 2);
+    assert.equal(socket.deserializeAttachment().viewerExpiresAt, f.now + 90_000);
+  }
+});
+
 test('long-lived viewers retain their quota and closing them releases it during the grace period', async () => {
   const f = fixture();
   await ready(f.object);

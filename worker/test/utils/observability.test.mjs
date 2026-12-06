@@ -23,8 +23,8 @@ function createScheduledHealthFixture({ failLoad = false } = {}) {
   const historyMaintenanceStatus = {
     checked_at: '2026-09-06T12:00:00.000Z',
     rollups: { host: { watermark: null, lag_seconds: null, dirty_buckets: 0, oldest_dirty_at: null, oldest_dirty_age_seconds: null } },
-    partitions: { 'public.records': { min_start: null, max_end: null, runway_seconds: 3600, gate_family: 'host', gate_watermark: null, gate_clearance_seconds: null } },
-    partition_maintenance: { updated_at: '2026-09-06T11:59:00.000Z', pending_partitions: 2, lock_timeouts: 3 },
+    retention: { records: '2026-08-07T12:00:00.000Z', ping_snapshots: '2026-08-30T12:00:00.000Z', rollups: '2026-06-08T12:00:00.000Z' },
+    last_prune: { checked_at: '2026-09-06T11:59:00.000Z', deleted_rows: 3, deleted: { records: 3 } },
   };
   const loader = createWorkerLoader({
     globals: { Date: FixedDate, console: { ...console, error: (...args) => errors.push(args.join(' ')) } },
@@ -210,14 +210,14 @@ test('注册表里没有无人写入的孤儿组件', () => {
 
 test('正式定时阶段写入的健康状态完整出现在健康接口', async () => {
   assert.deepEqual(scheduledHealth.errors, [], '定时阶段必须真实执行成功，不能把测试环境错误当成正常写入');
-  assert.deepEqual(scheduledHealth.rollupFamilies, ['host', 'ping'], 'the cron builder must advance every rollup family');
+  assert.deepEqual(scheduledHealth.rollupFamilies, ['host', 'ping'], 'the default 720h host window no longer needs a rollup builder');
   const written = scheduledHealth.writtenComponents().sort();
   assert.deepEqual(written, [...STORED_HEALTH_COMPONENTS].filter(name => name.startsWith('cron_')).sort());
   const response = await scheduledHealth.health();
   const body = await response.json();
   assert.equal(response.status, 200, JSON.stringify(body));
   assert.equal(body.ok, true);
-  assert.equal(body.history_maintenance.partition_maintenance.lock_timeouts, 3);
+  assert.ok(body.history_maintenance.checked_at);
   assert.equal(body.history_maintenance.rollups.host.dirty_buckets, 0);
   for (const component of written) {
     const stored = JSON.parse(scheduledHealth.settings.get(`health:${component}`));

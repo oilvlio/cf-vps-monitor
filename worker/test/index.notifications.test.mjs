@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createTestDatabase, ensureHistoryFixturePartitions, rpc } from '../../scripts/test-support/postgres.mjs';
+import { createTestDatabase, rpc } from '../../scripts/test-support/postgres.mjs';
 import { notificationHarness } from '../../scripts/test-support/notifications.mjs';
 
 async function seededDatabase() {
@@ -79,7 +79,7 @@ for (const fixture of [{ threshold: 0, ratio: 1 }, { threshold: 80, ratio: 0 }])
   test(`AUD-50 load evaluation preserves threshold=${fixture.threshold}, ratio=${fixture.ratio}`, async () => {
     const database = await createTestDatabase();
     try {
-      await ensureHistoryFixturePartitions(database, ['2026-09-05T00:00:00Z']);
+
       await database.exec(`
         insert into clients(uuid,name) values ('node-a','A');
         insert into records(client,time,cpu) values ('node-a','2026-09-05T23:58:00Z',10),('node-a','2026-09-05T23:59:00Z',10);

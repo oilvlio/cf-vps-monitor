@@ -19,10 +19,10 @@
 import type { MonitorMetricsBucket, MonitorTrafficTotals, PingHistoryRecord, PingTask } from '../db/types';
 import { RECORD_RETENTION_MAX_HOURS } from '../settings/schema';
 import { toPublicClient, type PublicClient } from '../utils/public-client';
-import { resolveHistoryPlan } from '../utils/history-bucket';
 
 // 公开历史窗口上限为 30 天（RECORD_RETENTION_MAX_HOURS = 720h）。原始记录默认保留
-// 168h，更早的数据由 rollup 提供；实际可查记录仍取决于保留设置与采集时间。
+// host 720h、Ping 168h；较短保留期的旧部署仍由 rollup 补足历史。
+// 实际可查记录仍取决于保留设置与采集时间。
 // monitor 的 history_days 和 hours 上限都用这个窗口上限。
 // 后台把保留时间调低时 history_days 仍报这个值（与保留上限对齐，不随设置动态变化）。
 export const MONITOR_HISTORY_DAYS = RECORD_RETENTION_MAX_HOURS / 24;
@@ -105,8 +105,8 @@ export function monitorHours(raw: unknown): number {
  * 与 hub 的 span()（api.rs）一致：
  *   budget = min(max(points || 1440, 60), 1440)
  *   hours <= 7d：unit = 60s，step = 60 * max(1, ceil(hours*3600 / 60 / budget))
- *   hours >  7d：unit = 3600s（读 30 分钟 rollup 后合并），step = 3600 * max(1, ceil(hours / budget))
- * 长窗口步长取整小时，保证 rollup 桶合并后不会跨两个输出点。
+ * All windows use a minute grid here. The read planner aligns this requested
+ * resolution to the selected storage tier, rather than a fixed seven-day cutoff.
  */
 export function monitorStep(hoursInput: number, pointsInput?: unknown): number {
   const hours = monitorHours(hoursInput);
@@ -116,9 +116,9 @@ export function monitorStep(hoursInput: number, pointsInput?: unknown): number {
     MONITOR_POINTS_MIN,
     MONITOR_POINTS_MAX,
   );
-  const unit = hours > MONITOR_DETAIL_DAYS * 24 ? 3600 : 60;
+  const unit = 60;
   const requestedStepSec = unit * Math.max(1, Math.ceil((hours * 3600) / unit / budget));
-  return resolveHistoryPlan(hours * 3_600_000, { requestedStepSec, consumer: 'monitor' }).stepSec;
+  return requestedStepSec;
 }
 
 /**

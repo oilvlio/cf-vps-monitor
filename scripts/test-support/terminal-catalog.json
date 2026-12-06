@@ -2,17 +2,6 @@
   "functions": [
     {
       "schema": "cfm_internal",
-      "name": "ensure_partition_policies",
-      "args": "",
-      "result": "void",
-      "security_definer": false,
-      "volatility": "v",
-      "strict": false,
-      "source": "\n  -- Drop rows whose relation disappeared or became a child partition. This\n  -- keeps the policy table correct when an earlier migration replaces a heap\n  -- with a partitioned parent under the same name.\n  delete from cfm_internal.partition_policy pp\n  where not exists (select 1 from pg_class c where c.oid = pp.parent)\n     or exists (select 1 from pg_inherits i where i.inhrelid = pp.parent);\n\n  insert into cfm_internal.partition_policy(parent, grain, runway_days, retention_key, gate_family)\n  select to_regclass(v.name), v.grain, v.runway_days, v.retention_key, v.gate_family\n  from (values\n    ('public.records', 'day', 2, 'record_preserve_time', 'host'),\n    ('public.ping_snapshots', 'day', 2, 'ping_record_preserve_time', 'ping'),\n    ('public.host_rollup', 'week', 14, 'rollup_preserve_time', null),\n    ('public.ping_rollup', 'week', 14, 'rollup_preserve_time', null)\n  ) as v(name, grain, runway_days, retention_key, gate_family)\n  where to_regclass(v.name) is not null\n  on conflict (parent) do nothing;\n",
-      "grants": []
-    },
-    {
-      "schema": "cfm_internal",
       "name": "notification_delivery_entity_exists",
       "args": "input_key text, input_lock boolean",
       "result": "boolean",
@@ -45,24 +34,13 @@
     },
     {
       "schema": "cfm_internal",
-      "name": "partition_children",
-      "args": "input_parent regclass",
-      "result": "TABLE(relname text, range_start timestamp with time zone, range_end timestamp with time zone)",
-      "security_definer": false,
-      "volatility": "s",
-      "strict": false,
-      "source": "\n  select\n    c.relname,\n    (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'FROM \\(''([^'']+)''\\)'))[1]::timestamptz,\n    (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'TO \\(''([^'']+)''\\)'))[1]::timestamptz\n  from pg_inherits i\n  join pg_class c on c.oid = i.inhrelid\n  where i.inhparent = input_parent\n  order by 2 nulls first, 1;\n",
-      "grants": []
-    },
-    {
-      "schema": "cfm_internal",
       "name": "raw_write_allowed",
       "args": "p_parent regclass, p_time timestamp with time zone",
       "result": "boolean",
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  -- Ask the partition tree itself, not the cached partition_bounds row: a raw\n  -- write is allowed exactly when some existing child can hold the row. This\n  -- keeps the guard correct right after a partition is created, before the\n  -- next maintenance pass refreshes partition_bounds.\n  select exists (\n    select 1\n    from cfm_internal.partition_children(p_parent) pc\n    where (pc.range_start is null or p_time >= pc.range_start)\n      and (pc.range_end is null or p_time < pc.range_end)\n  );\n",
+      "source": "\n  select p_time >= now() - make_interval(hours => cfm_internal.retention_hours(\n    case when p_parent = 'public.ping_snapshots'::regclass then 'ping_record_preserve_time'\n    else 'record_preserve_time' end)) and p_time <= now() + interval '1 day';\n",
       "grants": []
     },
     {
@@ -93,7 +71,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  select case\n    when input_key = 'rollup_preserve_time'\n      then cfm_internal.setting_hours('rollup_preserve_time', 2160, 168, 8760)\n    else cfm_internal.setting_hours(coalesce(input_key, 'record_preserve_time'), 168, 48, 720)\n  end;\n",
+      "source": "\n  select case\n    when input_key = 'rollup_preserve_time'\n      then cfm_internal.setting_hours('rollup_preserve_time', 2160, 168, 8760)\n    when input_key = 'ping_record_preserve_time'\n      then cfm_internal.setting_hours(input_key, 168, 48, 720)\n    else cfm_internal.setting_hours(coalesce(input_key, 'record_preserve_time'), 720, 48, 720)\n  end;\n",
       "grants": [
         {
           "grantee": "cf_monitor_app",
@@ -156,7 +134,7 @@
       "security_definer": false,
       "volatility": "v",
       "strict": false,
-      "source": "\ndeclare\n  has_raw boolean := false;\n  bucket_end timestamptz := p_bucket_start + interval '30 minutes';\nbegin\n  if p_family = 'host' then\n    select exists (\n      select 1 from public.records\n      where client = p_client and time >= p_bucket_start and time < bucket_end\n    ) into has_raw;\n  elsif p_family = 'ping' then\n    select exists (\n      select 1 from public.ping_snapshots\n      where client = p_client and time >= p_bucket_start and time < bucket_end\n        and values_json ? p_task_id::text\n    ) into has_raw;\n  else\n    raise exception 'unknown rollup family: %', p_family using errcode = '22023';\n  end if;\n\n  -- Raw rows can disappear only when the partition gate has already moved past\n  -- the bucket. Keeping the existing rollup is safer than deleting it.\n  if not has_raw then\n    return 0;\n  end if;\n\n  return cfm_internal.rollup_range(\n    p_family,\n    p_bucket_start,\n    bucket_end,\n    p_client,\n    case when p_family = 'ping' then nullif(p_task_id, 0) else null end\n  );\nend;\n",
+      "source": "\ndeclare\n  has_raw boolean := false;\n  bucket_end timestamptz := p_bucket_start + case when p_family='ping' then interval '6 minutes' else interval '30 minutes' end;\nbegin\n  if p_family = 'host' then\n    select exists (\n      select 1 from public.records\n      where client = p_client and time >= p_bucket_start and time < bucket_end\n    ) into has_raw;\n  elsif p_family = 'ping' then\n    select exists (\n      select 1 from public.ping_snapshots\n      where client = p_client and time >= p_bucket_start and time < bucket_end\n        and values_json ? p_task_id::text\n    ) into has_raw;\n  else\n    raise exception 'unknown rollup family: %', p_family using errcode = '22023';\n  end if;\n\n  -- Raw rows can disappear only when the prune watermark has already moved past\n  -- the bucket. Keeping the existing rollup is safer than deleting it.\n  if not has_raw then\n    return 0;\n  end if;\n\n  return cfm_internal.rollup_range(\n    p_family,\n    p_bucket_start,\n    bucket_end,\n    p_client,\n    case when p_family = 'ping' then nullif(p_task_id, 0) else null end\n  );\nend;\n",
       "grants": []
     },
     {
@@ -167,7 +145,7 @@
       "security_definer": false,
       "volatility": "v",
       "strict": false,
-      "source": "\ndeclare\n  inserted integer := 0;\nbegin\n  if p_to <= p_from then\n    return 0;\n  end if;\n\n  if p_family = 'host' then\n    delete from public.host_rollup\n    where bucket_start >= p_from and bucket_start < p_to\n      and (p_client is null or client = p_client);\n\n    insert into public.host_rollup(\n      client, bucket_start, sample_count,\n      sum_cpu, min_cpu, max_cpu,\n      sum_ram, min_ram, max_ram,\n      sum_disk, min_disk, max_disk,\n      sum_swap, min_swap, max_swap,\n      sum_net_in, min_net_in, max_net_in,\n      sum_net_out, min_net_out, max_net_out,\n      sum_connections, min_connections, max_connections,\n      sum_connections_udp, min_connections_udp, max_connections_udp,\n      sum_process_count, min_process_count, max_process_count,\n      first_time, last_time, last_record, disk_samples\n    )\n    select\n      r.client,\n      date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01'),\n      count(*)::integer,\n      sum(r.cpu), min(r.cpu), max(r.cpu),\n      sum(r.ram), min(r.ram), max(r.ram),\n      coalesce(sum(r.disk), 0), min(r.disk), max(r.disk),\n      sum(r.swap), min(r.swap), max(r.swap),\n      sum(r.net_in), min(r.net_in), max(r.net_in),\n      sum(r.net_out), min(r.net_out), max(r.net_out),\n      sum(r.connections), min(r.connections), max(r.connections),\n      sum(r.connections_udp), min(r.connections_udp), max(r.connections_udp),\n      sum(r.process_count), min(r.process_count), max(r.process_count),\n      min(r.time), max(r.time),\n      (select to_jsonb(latest) from public.records latest\n        where latest.client = r.client and latest.time = max(r.time)), count(r.disk)::integer\n    from public.records r\n    where r.time >= p_from and r.time < p_to\n      and (p_client is null or r.client = p_client)\n    group by r.client, date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01')\n    on conflict (client, bucket_start) do update set\n      sample_count = excluded.sample_count,\n      sum_cpu = excluded.sum_cpu, min_cpu = excluded.min_cpu, max_cpu = excluded.max_cpu,\n      sum_ram = excluded.sum_ram, min_ram = excluded.min_ram, max_ram = excluded.max_ram,\n      sum_disk = excluded.sum_disk, min_disk = excluded.min_disk, max_disk = excluded.max_disk,\n      sum_swap = excluded.sum_swap, min_swap = excluded.min_swap, max_swap = excluded.max_swap,\n      sum_net_in = excluded.sum_net_in, min_net_in = excluded.min_net_in, max_net_in = excluded.max_net_in,\n      sum_net_out = excluded.sum_net_out, min_net_out = excluded.min_net_out, max_net_out = excluded.max_net_out,\n      sum_connections = excluded.sum_connections,\n      min_connections = excluded.min_connections, max_connections = excluded.max_connections,\n      sum_connections_udp = excluded.sum_connections_udp,\n      min_connections_udp = excluded.min_connections_udp, max_connections_udp = excluded.max_connections_udp,\n      sum_process_count = excluded.sum_process_count,\n      min_process_count = excluded.min_process_count, max_process_count = excluded.max_process_count,\n      first_time = excluded.first_time, last_time = excluded.last_time,\n      last_record = excluded.last_record, disk_samples = excluded.disk_samples;\n    get diagnostics inserted = row_count;\n\n  elsif p_family = 'ping' then\n    delete from public.ping_rollup\n    where bucket_start >= p_from and bucket_start < p_to\n      and (p_client is null or client = p_client)\n      and (p_task_id is null or task_id = p_task_id);\n\n    with expanded as (\n      select s.client, s.time, t.id as task_id, item.value as raw_value\n      from public.ping_snapshots s\n      cross join lateral jsonb_each_text(\n        case when jsonb_typeof(s.values_json) = 'object' then s.values_json else '{}'::jsonb end\n      ) item\n      join public.ping_tasks t\n        on t.id = case when item.key ~ '^[0-9]{1,9}$' then item.key::integer end\n      join public.clients c on c.uuid = s.client\n      where s.time >= p_from and s.time < p_to\n        and (p_client is null or s.client = p_client)\n        and (p_task_id is null or t.id = p_task_id)\n      for key share of t, c\n    ), typed as (\n      select client, time, task_id,\n        case when raw_value ~ '^-?[0-9]{1,10}$'\n          then case when raw_value::numeric between -2147483648 and 2147483647\n            then raw_value::integer end\n        end as value\n      from expanded\n    )\n    insert into public.ping_rollup(\n      client, task_id, bucket_start, sample_count, success_count, loss_count,\n      sum_latency, sumsq_latency, min_latency, max_latency, p50_latency, p75_latency\n    )\n    select\n      client, task_id,\n      date_bin(interval '30 minutes', time, timestamptz '1970-01-01'),\n      count(*)::integer,\n      count(*) filter (where value >= 0)::integer,\n      count(*) filter (where value < 0)::integer,\n      coalesce(sum(value) filter (where value >= 0), 0),\n      coalesce(sum(value::double precision * value::double precision) filter (where value >= 0), 0),\n      min(value) filter (where value >= 0),\n      max(value) filter (where value >= 0),\n      percentile_cont(0.5) within group (order by value) filter (where value >= 0),\n      percentile_cont(0.75) within group (order by value) filter (where value >= 0)\n    from typed\n    where value is not null\n    group by client, task_id, date_bin(interval '30 minutes', time, timestamptz '1970-01-01')\n    on conflict (client, task_id, bucket_start) do update set\n      sample_count = excluded.sample_count,\n      success_count = excluded.success_count,\n      loss_count = excluded.loss_count,\n      sum_latency = excluded.sum_latency,\n      sumsq_latency = excluded.sumsq_latency,\n      min_latency = excluded.min_latency,\n      max_latency = excluded.max_latency,\n      p50_latency = excluded.p50_latency,\n      p75_latency = excluded.p75_latency;\n    get diagnostics inserted = row_count;\n\n  else\n    raise exception 'unknown rollup family: %', p_family using errcode = '22023';\n  end if;\n\n  return inserted;\nend;\n",
+      "source": "\ndeclare\n  inserted integer := 0;\nbegin\n  if p_to <= p_from then\n    return 0;\n  end if;\n\n  if p_family = 'host' then\n    delete from public.host_rollup\n    where bucket_start >= p_from and bucket_start < p_to\n      and (p_client is null or client = p_client);\n\n    insert into public.host_rollup(\n      client, bucket_start, sample_count,\n      sum_cpu, min_cpu, max_cpu,\n      sum_ram, min_ram, max_ram,\n      sum_disk, min_disk, max_disk,\n      sum_swap, min_swap, max_swap,\n      sum_net_in, min_net_in, max_net_in,\n      sum_net_out, min_net_out, max_net_out,\n      sum_connections, min_connections, max_connections,\n      sum_connections_udp, min_connections_udp, max_connections_udp,\n      sum_process_count, min_process_count, max_process_count,\n      first_time, last_time, last_record, disk_samples\n    )\n    select\n      r.client,\n      date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01'),\n      count(*)::integer,\n      sum(r.cpu), min(r.cpu), max(r.cpu),\n      sum(r.ram), min(r.ram), max(r.ram),\n      coalesce(sum(r.disk), 0), min(r.disk), max(r.disk),\n      sum(r.swap), min(r.swap), max(r.swap),\n      sum(r.net_in), min(r.net_in), max(r.net_in),\n      sum(r.net_out), min(r.net_out), max(r.net_out),\n      sum(r.connections), min(r.connections), max(r.connections),\n      sum(r.connections_udp), min(r.connections_udp), max(r.connections_udp),\n      sum(r.process_count), min(r.process_count), max(r.process_count),\n      min(r.time), max(r.time),\n      (select to_jsonb(latest) from public.records latest\n        where latest.client = r.client and latest.time = max(r.time)), count(r.disk)::integer\n    from public.records r\n    where r.time >= p_from and r.time < p_to\n      and (p_client is null or r.client = p_client)\n    group by r.client, date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01')\n    on conflict (client, bucket_start) do update set\n      sample_count = excluded.sample_count,\n      sum_cpu = excluded.sum_cpu, min_cpu = excluded.min_cpu, max_cpu = excluded.max_cpu,\n      sum_ram = excluded.sum_ram, min_ram = excluded.min_ram, max_ram = excluded.max_ram,\n      sum_disk = excluded.sum_disk, min_disk = excluded.min_disk, max_disk = excluded.max_disk,\n      sum_swap = excluded.sum_swap, min_swap = excluded.min_swap, max_swap = excluded.max_swap,\n      sum_net_in = excluded.sum_net_in, min_net_in = excluded.min_net_in, max_net_in = excluded.max_net_in,\n      sum_net_out = excluded.sum_net_out, min_net_out = excluded.min_net_out, max_net_out = excluded.max_net_out,\n      sum_connections = excluded.sum_connections,\n      min_connections = excluded.min_connections, max_connections = excluded.max_connections,\n      sum_connections_udp = excluded.sum_connections_udp,\n      min_connections_udp = excluded.min_connections_udp, max_connections_udp = excluded.max_connections_udp,\n      sum_process_count = excluded.sum_process_count,\n      min_process_count = excluded.min_process_count, max_process_count = excluded.max_process_count,\n      first_time = excluded.first_time, last_time = excluded.last_time,\n      last_record = excluded.last_record, disk_samples = excluded.disk_samples;\n    get diagnostics inserted = row_count;\n\n  elsif p_family = 'ping' then\n    delete from public.ping_rollup\n    where bucket_start >= p_from and bucket_start < p_to\n      and bucket_start + make_interval(secs=>bucket_sec) <= p_to\n      and (bucket_sec=360 or bucket_start >= (select min(s.time)\n        from public.ping_snapshots s where s.client=ping_rollup.client))\n      and (p_client is null or client = p_client)\n      and (p_task_id is null or task_id = p_task_id);\n\n    with expanded as (\n      select s.client, s.time, t.id as task_id, item.value as raw_value\n      from public.ping_snapshots s\n      cross join lateral jsonb_each_text(\n        case when jsonb_typeof(s.values_json) = 'object' then s.values_json else '{}'::jsonb end\n      ) item\n      join public.ping_tasks t\n        on t.id = case when item.key ~ '^[0-9]{1,9}$' then item.key::integer end\n      join public.clients c on c.uuid = s.client\n      where s.time >= p_from and s.time < p_to\n        and not exists (select 1 from public.ping_rollup old\n          where old.client=s.client and old.task_id=t.id and old.bucket_sec=1800\n            and s.time >= old.bucket_start and s.time < old.bucket_start + interval '30 minutes')\n        and (p_client is null or s.client = p_client)\n        and (p_task_id is null or t.id = p_task_id)\n      for key share of t, c\n    ), typed as (\n      select client, time, task_id,\n        case when raw_value ~ '^-?[0-9]{1,10}$'\n          then case when raw_value::numeric between -2147483648 and 2147483647\n            then raw_value::integer end\n        end as value\n      from expanded\n    )\n    insert into public.ping_rollup(\n      client, task_id, bucket_start, sample_count, success_count, loss_count,\n      sum_latency, sumsq_latency, min_latency, max_latency, p50_latency, p75_latency\n    )\n    select\n      client, task_id,\n      date_bin(interval '6 minutes', time, timestamptz '1970-01-01'),\n      count(*)::integer,\n      count(*) filter (where value >= 0)::integer,\n      count(*) filter (where value < 0)::integer,\n      coalesce(sum(value) filter (where value >= 0), 0),\n      coalesce(sum(value::double precision * value::double precision) filter (where value >= 0), 0),\n      min(value) filter (where value >= 0),\n      max(value) filter (where value >= 0),\n      percentile_cont(0.5) within group (order by value) filter (where value >= 0),\n      percentile_cont(0.75) within group (order by value) filter (where value >= 0)\n    from typed\n    where value is not null\n    group by client, task_id, date_bin(interval '6 minutes', time, timestamptz '1970-01-01')\n    on conflict (client, task_id, bucket_start) do update set\n      bucket_sec = 360,\n      sample_count = excluded.sample_count,\n      success_count = excluded.success_count,\n      loss_count = excluded.loss_count,\n      sum_latency = excluded.sum_latency,\n      sumsq_latency = excluded.sumsq_latency,\n      min_latency = excluded.min_latency,\n      max_latency = excluded.max_latency,\n      p50_latency = excluded.p50_latency,\n      p75_latency = excluded.p75_latency;\n    get diagnostics inserted = row_count;\n\n  else\n    raise exception 'unknown rollup family: %', p_family using errcode = '22023';\n  end if;\n\n  return inserted;\nend;\n",
       "grants": []
     },
     {
@@ -214,7 +192,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  select to_jsonb(row_data)\n  from (\n    select *\n    from clients\n    where token_hash = input_token_hash\n       or (coalesce(input_token, '') <> '' and token = input_token)\n    limit 1\n  ) row_data;\n",
+      "source": "\n  select to_jsonb(row_data)\n  from (\n    select *\n    from clients\n    where token_hash = input_token_hash and input_token_hash <> ''\n    limit 1\n  ) row_data;\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -230,7 +208,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  select to_jsonb(row_data)\n  from (\n    select uuid, coalesce(token, '') as token, token_last_used_ip, token_rotated_at, created_at, name, hidden\n    from clients\n    where token_hash = input_token_hash\n       or (coalesce(input_token, '') <> '' and token = input_token)\n    limit 1\n  ) row_data;\n",
+      "source": "\n  select to_jsonb(row_data)\n  from (\n    select uuid, coalesce(token, '') as token, token_last_used_ip, token_rotated_at, created_at, name, hidden\n    from clients\n    where token_hash = input_token_hash and input_token_hash <> ''\n    limit 1\n  ) row_data;\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -262,7 +240,7 @@
       "security_definer": true,
       "volatility": "v",
       "strict": false,
-      "source": "\ndeclare\n  fam text := lower(coalesce(input_family, ''));\n  step constant interval := interval '30 minutes';\n  max_buckets integer := least(greatest(coalesce(input_max_buckets, 48), 1), 96);\n  retention_hours integer;\n  watermark timestamptz;\n  earliest timestamptz;\n  work_from timestamptz;\n  work_to timestamptz;\n  floor_now timestamptz;\n  dirty record;\n  dirty_processed integer := 0;\n  buckets integer := 0;\n  failed_buckets integer := 0;\n  bucket_start_ts timestamptz;\nbegin\n  if fam not in ('host', 'ping') then\n    raise exception 'unknown rollup family: %', input_family using errcode = '22023';\n  end if;\n\n  perform pg_advisory_xact_lock(hashtext('cfm_build_rollup:' || fam));\n  perform public.cfm_partition_maintain(input_now);\n\n  for dirty in\n    select * from cfm_internal.rollup_dirty\n    where family = fam\n    order by bucket_start\n    limit max_buckets\n  loop\n    -- Keep failed work queued; successful buckets can still commit independently.\n    begin\n      perform cfm_internal.rollup_bucket(fam, dirty.client, dirty.task_id, dirty.bucket_start);\n      delete from cfm_internal.rollup_dirty\n      where family = fam\n        and client = dirty.client\n        and task_id = dirty.task_id\n        and bucket_start = dirty.bucket_start;\n      dirty_processed := dirty_processed + 1;\n    exception when others then\n      failed_buckets := failed_buckets + 1;\n    end;\n  end loop;\n\n  retention_hours := cfm_internal.retention_hours('rollup_preserve_time');\n  floor_now := date_bin(step, input_now, timestamptz '1970-01-01');\n\n  select rs.watermark into watermark\n  from cfm_internal.rollup_state rs\n  where rs.family = fam\n  for update;\n\n  if watermark is null then\n    if fam = 'host' then\n      select min(r.time) into earliest from public.records r;\n    else\n      select min(s.time) into earliest from public.ping_snapshots s;\n    end if;\n\n    watermark := greatest(\n      date_bin(step, coalesce(earliest, input_now), timestamptz '1970-01-01'),\n      date_bin(step, input_now - make_interval(hours => retention_hours), timestamptz '1970-01-01')\n    );\n\n    insert into cfm_internal.rollup_state(family, watermark)\n    values (fam, watermark)\n    on conflict (family) do nothing;\n\n    select rs.watermark into watermark\n    from cfm_internal.rollup_state rs\n    where rs.family = fam\n    for update;\n  end if;\n\n  work_to := least(floor_now, watermark + max_buckets * step);\n\n  if work_to > watermark then\n    work_from := watermark - interval '2 hours';\n    begin\n      perform cfm_internal.rollup_range(fam, work_from, work_to);\n    exception when others then\n      -- Advance only through a contiguous successful prefix. A failed bucket\n      -- must remain reachable on the next pass, including the overlap window.\n      bucket_start_ts := work_from;\n      while bucket_start_ts < work_to loop\n        begin\n          perform cfm_internal.rollup_range(fam, bucket_start_ts, bucket_start_ts + step);\n        exception when others then\n          failed_buckets := failed_buckets + 1;\n          work_to := greatest(watermark, bucket_start_ts);\n          exit;\n        end;\n        bucket_start_ts := bucket_start_ts + step;\n      end loop;\n    end;\n    buckets := floor(extract(epoch from (work_to - watermark)) / 1800)::integer;\n    update cfm_internal.rollup_state\n    set watermark = work_to, updated_at = input_now\n    where family = fam;\n  end if;\n\n  select rs.watermark into watermark\n  from cfm_internal.rollup_state rs\n  where rs.family = fam;\n\n  return jsonb_build_object(\n    'family', fam,\n    'watermark', watermark,\n    'buckets', buckets,\n    'dirty', dirty_processed,\n    'failed_buckets', failed_buckets,\n    'has_more', watermark < floor_now or exists (select 1 from cfm_internal.rollup_dirty where family = fam)\n  );\nend;\n",
+      "source": "\ndeclare\n  fam text := lower(coalesce(input_family, ''));\n  step interval := case when lower(input_family)='ping' then interval '6 minutes' else interval '30 minutes' end;\n  max_buckets integer := least(greatest(coalesce(input_max_buckets, 48), 1), 96);\n  retention_hours integer;\n  watermark timestamptz;\n  earliest timestamptz;\n  work_from timestamptz;\n  work_to timestamptz;\n  floor_now timestamptz;\n  dirty record;\n  dirty_processed integer := 0;\n  buckets integer := 0;\n  failed_buckets integer := 0;\n  bucket_start_ts timestamptz;\nbegin\n  if fam not in ('host', 'ping') then\n    raise exception 'unknown rollup family: %', input_family using errcode = '22023';\n  end if;\n\n  perform pg_advisory_xact_lock(hashtext('cfm_build_rollup:' || fam));\n\n\n  for dirty in\n    select * from cfm_internal.rollup_dirty\n    where family = fam\n    order by bucket_start\n    limit max_buckets\n  loop\n    -- Keep failed work queued; successful buckets can still commit independently.\n    begin\n      perform cfm_internal.rollup_bucket(fam, dirty.client, dirty.task_id, dirty.bucket_start);\n      delete from cfm_internal.rollup_dirty\n      where family = fam\n        and client = dirty.client\n        and task_id = dirty.task_id\n        and bucket_start = dirty.bucket_start;\n      dirty_processed := dirty_processed + 1;\n    exception when others then\n      failed_buckets := failed_buckets + 1;\n    end;\n  end loop;\n\n  retention_hours := cfm_internal.retention_hours('rollup_preserve_time');\n  floor_now := date_bin(step, input_now, timestamptz '1970-01-01');\n\n  select rs.watermark into watermark\n  from cfm_internal.rollup_state rs\n  where rs.family = fam\n  for update;\n\n  if watermark is null then\n    if fam = 'host' then\n      select min(r.time) into earliest from public.records r;\n    else\n      select min(s.time) into earliest from public.ping_snapshots s;\n    end if;\n\n    watermark := greatest(\n      date_bin(step, coalesce(earliest, input_now), timestamptz '1970-01-01'),\n      date_bin(step, input_now - make_interval(hours => retention_hours), timestamptz '1970-01-01')\n    );\n\n    insert into cfm_internal.rollup_state(family, watermark)\n    values (fam, watermark)\n    on conflict (family) do nothing;\n\n    select rs.watermark into watermark\n    from cfm_internal.rollup_state rs\n    where rs.family = fam\n    for update;\n  end if;\n\n  work_to := least(floor_now, watermark + max_buckets * step);\n\n  if work_to > watermark then\n    work_from := watermark - interval '2 hours';\n    begin\n      perform cfm_internal.rollup_range(fam, work_from, work_to);\n    exception when others then\n      -- Advance only through a contiguous successful prefix. A failed bucket\n      -- must remain reachable on the next pass, including the overlap window.\n      bucket_start_ts := work_from;\n      while bucket_start_ts < work_to loop\n        begin\n          perform cfm_internal.rollup_range(fam, bucket_start_ts, bucket_start_ts + step);\n        exception when others then\n          failed_buckets := failed_buckets + 1;\n          work_to := greatest(watermark, bucket_start_ts);\n          exit;\n        end;\n        bucket_start_ts := bucket_start_ts + step;\n      end loop;\n    end;\n    buckets := floor(extract(epoch from (work_to - watermark)) / extract(epoch from step))::integer;\n    update cfm_internal.rollup_state\n    set watermark = work_to, updated_at = input_now\n    where family = fam;\n  end if;\n\n  select rs.watermark into watermark\n  from cfm_internal.rollup_state rs\n  where rs.family = fam;\n\n  perform public.cfm_history_prune(input_now);\n\n  return jsonb_build_object(\n    'family', fam,\n    'watermark', watermark,\n    'buckets', buckets,\n    'dirty', dirty_processed,\n    'failed_buckets', failed_buckets,\n    'has_more', watermark < floor_now or exists (select 1 from cfm_internal.rollup_dirty where family = fam)\n  );\nend;\n",
       "grants": [
         {
           "grantee": "cf_monitor_app",
@@ -378,7 +356,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  select case\n    when exists (select 1 from clients where uuid = input_uuid) then 'uuid'\n    when exists (\n      select 1\n      from clients\n      where token_hash = input_token_hash\n         or (coalesce(input_token, '') <> '' and token = input_token)\n    ) then 'token'\n    else null\n  end;\n",
+      "source": "\n  select case\n    when exists (select 1 from clients where uuid = input_uuid) then 'uuid'\n    when exists (\n      select 1\n      from clients\n      where token_hash = input_token_hash and input_token_hash <> ''\n    ) then 'token'\n    else null\n  end;\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -410,7 +388,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  select exists (\n    select 1\n    from clients\n    where token_hash = input_token_hash\n       or (coalesce(input_token, '') <> '' and token = input_token)\n    limit 1\n  );\n",
+      "source": "\n  select exists (\n    select 1\n    from clients\n    where token_hash = input_token_hash and input_token_hash <> ''\n    limit 1\n  );\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -426,7 +404,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  select to_jsonb(row_data)\n  from (\n    select uuid, coalesce(token, '') as token, coalesce(token_hash, '') as token_hash, name\n    from clients\n    where uuid = input_uuid\n    limit 1\n  ) row_data;\n",
+      "source": "\n  select to_jsonb(row_data)\n  from (\n    select uuid, null::text as token, coalesce(token_hash, '') as token_hash, name\n    from clients\n    where uuid = input_uuid\n    limit 1\n  ) row_data;\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -506,7 +484,7 @@
       "security_definer": false,
       "volatility": "v",
       "strict": false,
-      "source": "\n  insert into clients (\n    uuid, token, token_hash, token_rotated_at, name, sort_order,\n    traffic_limit_type, traffic_reset_day\n  )\n  values (\n    coalesce(nullif(input_client->>'uuid', ''), gen_random_uuid()::text),\n    input_client->>'token',\n    input_client->>'token_hash',\n    now(),\n    coalesce(input_client->>'name', ''),\n    coalesce((input_client->>'sort_order')::integer, (select coalesce(max(sort_order), 0) + 1 from clients)),\n    coalesce(nullif(input_client->>'traffic_limit_type', ''), 'sum'),\n    least(greatest(coalesce((input_client->>'traffic_reset_day')::smallint, 1), 1), 31)\n  )\n  returning to_jsonb(clients);\n",
+      "source": "\n  insert into clients (\n    uuid, token, token_hash, token_rotated_at, name, sort_order,\n    traffic_limit_type, traffic_reset_day\n  )\n  values (\n    coalesce(nullif(input_client->>'uuid', ''), gen_random_uuid()::text),\n    null,\n    case when input_client ? 'token_hash' and input_client->>'token_hash' ~ '^sha256:[0-9a-f]{64}$'\n      then input_client->>'token_hash' else null end,\n    now(),\n    coalesce(input_client->>'name', ''),\n    coalesce((input_client->>'sort_order')::integer, (select coalesce(max(sort_order), 0) + 1 from clients)),\n    coalesce(nullif(input_client->>'traffic_limit_type', ''), 'sum'),\n    least(greatest(coalesce((input_client->>'traffic_reset_day')::smallint, 1), 1), 31)\n  )\n  returning to_jsonb(clients);\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -692,6 +670,22 @@
     },
     {
       "schema": "public",
+      "name": "cfm_encrypt_legacy_setting",
+      "args": "input_key text, input_previous text, input_encrypted text",
+      "result": "void",
+      "security_definer": false,
+      "volatility": "v",
+      "strict": false,
+      "source": "\n  update settings set value = input_encrypted\n  where key = input_key and value = input_previous\n    and input_encrypted like 'enc:settings:v1:%'\n    and input_key in ('telegram_bot_token','telegram_chat_id','webhook_url','webhook_secret',\n      'webhook_password','webhook_headers_json','webhook_body_template','webhook_username','turnstile_secret_key');\n",
+      "grants": [
+        {
+          "grantee": "service_role",
+          "privilege": "EXECUTE"
+        }
+      ]
+    },
+    {
+      "schema": "public",
       "name": "cfm_expiry_notifications",
       "args": "",
       "result": "jsonb",
@@ -714,8 +708,28 @@
       "security_definer": true,
       "volatility": "s",
       "strict": false,
-      "source": "\n  with clock as (\n    select statement_timestamp() as at\n  ), rollup_families(family) as (\n    values ('host'::text), ('ping'::text)\n  ), dirty as (\n    select family, count(*)::bigint as dirty_buckets, min(queued_at) as oldest_dirty_at\n    from cfm_internal.rollup_dirty\n    group by family\n  ), rollups as (\n    select coalesce(jsonb_object_agg(f.family, jsonb_build_object(\n      'watermark', rs.watermark,\n      'lag_seconds', case when rs.watermark is null then null\n        else greatest(0, floor(extract(epoch from (c.at - rs.watermark))))::bigint end,\n      'dirty_buckets', coalesce(d.dirty_buckets, 0),\n      'oldest_dirty_at', d.oldest_dirty_at,\n      'oldest_dirty_age_seconds', case when d.oldest_dirty_at is null then null\n        else greatest(0, floor(extract(epoch from (c.at - d.oldest_dirty_at))))::bigint end\n    )), '{}'::jsonb) as value\n    from rollup_families f\n    cross join clock c\n    left join cfm_internal.rollup_state rs on rs.family = f.family\n    left join dirty d on d.family = f.family\n  ), partitions as (\n    select coalesce(jsonb_object_agg(format('%I.%I', pn.nspname, pc.relname), jsonb_build_object(\n      'min_start', pb.min_start,\n      'max_end', pb.max_end,\n      'runway_seconds', case when pb.max_end is null then null\n        else floor(extract(epoch from (pb.max_end - c.at)))::bigint end,\n      'gate_family', pp.gate_family,\n      'gate_watermark', rs.watermark,\n      'gate_clearance_seconds', case when pp.gate_family is null or rs.watermark is null or pb.max_end is null then null\n        else floor(extract(epoch from (rs.watermark - pp.gate_lag - pb.max_end)))::bigint end\n    )), '{}'::jsonb) as value\n    from cfm_internal.partition_policy pp\n    join pg_class pc on pc.oid = pp.parent\n    join pg_namespace pn on pn.oid = pc.relnamespace\n    cross join clock c\n    left join cfm_internal.partition_bounds pb on pb.parent = pp.parent\n    left join cfm_internal.rollup_state rs on rs.family = pp.gate_family\n  ), maintenance as (\n    select jsonb_build_object(\n      'updated_at', s.updated_at,\n      'pending_partitions', coalesce(s.pending_partitions, 0),\n      'lock_timeouts', coalesce(s.lock_timeouts, 0)\n    ) as value\n    from (select 1) singleton\n    left join cfm_internal.partition_maintenance_state s on s.singleton\n  )\n  select jsonb_build_object(\n    'checked_at', c.at,\n    'rollups', r.value,\n    'partitions', p.value,\n    'partition_maintenance', m.value\n  )\n  from clock c cross join rollups r cross join partitions p cross join maintenance m;\n",
+      "source": "\n  select jsonb_build_object(\n    'checked_at',statement_timestamp(),\n    'retention',jsonb_build_object(\n      'records',now()-make_interval(hours=>cfm_internal.retention_hours('record_preserve_time')),\n      'ping_snapshots',now()-make_interval(hours=>cfm_internal.retention_hours('ping_record_preserve_time')),\n      'rollups',now()-make_interval(hours=>cfm_internal.retention_hours('rollup_preserve_time'))),\n    'rollups',(select jsonb_object_agg(f.family,jsonb_build_object(\n      'watermark',rs.watermark,\n      'lag_seconds',case when rs.watermark is null then null else greatest(0,extract(epoch from now()-rs.watermark))::bigint end,\n      'dirty_buckets',(select count(*) from cfm_internal.rollup_dirty d where d.family=f.family),\n      'oldest_dirty_at',(select min(queued_at) from cfm_internal.rollup_dirty d where d.family=f.family),\n      'oldest_dirty_age_seconds',(select extract(epoch from now()-min(queued_at))::bigint from cfm_internal.rollup_dirty d where d.family=f.family)))\n      from (values ('host'),('ping')) f(family) left join cfm_internal.rollup_state rs using(family)),\n    'last_prune',(select value::jsonb from public.settings where key='history_last_prune'));\n",
       "grants": [
+        {
+          "grantee": "service_role",
+          "privilege": "EXECUTE"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "cfm_history_prune",
+      "args": "input_now timestamp with time zone, input_batch integer",
+      "result": "jsonb",
+      "security_definer": true,
+      "volatility": "v",
+      "strict": false,
+      "source": "\ndeclare\n  fam record;\n  client_id text;\n  cutoff timestamptz;\n  wm timestamptz;\n  n integer;\n  total bigint := 0;\n  counts jsonb := '{}'::jsonb;\n  family_total bigint;\n  safe_batch integer := least(greatest(coalesce(input_batch,5000),1),50000);\n  result jsonb;\nbegin\n  if not pg_try_advisory_xact_lock(hashtext('cfm_history_prune')) then\n    return jsonb_build_object('deleted_rows',0,'deleted',counts);\n  end if;\n  for fam in select * from (values\n    ('records','time','record_preserve_time','host'),\n    ('ping_snapshots','time','ping_record_preserve_time','ping'),\n    ('host_rollup','bucket_start','rollup_preserve_time',null),\n    ('ping_rollup','bucket_start','rollup_preserve_time',null)\n  ) as v(tbl,col,retention_key,gate_family) loop\n    cutoff := input_now - make_interval(hours => cfm_internal.retention_hours(fam.retention_key));\n    if fam.gate_family is not null then\n      select rs.watermark into wm from cfm_internal.rollup_state rs where rs.family=fam.gate_family;\n      cutoff := least(cutoff,coalesce(wm,'-infinity'::timestamptz)-interval '2 hours');\n    end if;\n    family_total := 0;\n    for client_id in select uuid from public.clients order by uuid loop\n      -- Exactly one capped deletion per node/table. No retry loop, backlog\n      -- scan or continuation state; the next scheduled prune makes progress.\n      execute format('delete from public.%I where ctid in\n        (select ctid from public.%I where client=$1 and %I < $2 limit $3)',\n        fam.tbl,fam.tbl,fam.col) using client_id,cutoff,safe_batch;\n      get diagnostics n = row_count;\n      family_total := family_total+n;\n    end loop;\n    total := total+family_total;\n    counts := counts || jsonb_build_object(fam.tbl,family_total);\n  end loop;\n  result := jsonb_build_object('deleted_rows',total,'deleted',counts);\n  insert into public.settings(key,value) values ('history_last_prune',\n    (result || jsonb_build_object('checked_at',input_now))::text)\n  on conflict(key) do update set value=excluded.value;\n  return result;\nend;\n",
+      "grants": [
+        {
+          "grantee": "cf_monitor_app",
+          "privilege": "EXECUTE"
+        },
         {
           "grantee": "service_role",
           "privilege": "EXECUTE"
@@ -730,7 +744,7 @@
       "security_definer": true,
       "volatility": "s",
       "strict": false,
-      "source": "\n  select jsonb_build_object(\n    'records', public.cfm_partition_tree_total_bytes('public.records'::regclass),\n    'ping_snapshots', public.cfm_partition_tree_total_bytes('public.ping_snapshots'::regclass),\n    'ping_rollup', public.cfm_partition_tree_total_bytes('public.ping_rollup'::regclass),\n    'host_rollup', public.cfm_partition_tree_total_bytes('public.host_rollup'::regclass),\n    'total',\n      public.cfm_partition_tree_total_bytes('public.records'::regclass)\n      + public.cfm_partition_tree_total_bytes('public.ping_snapshots'::regclass)\n      + public.cfm_partition_tree_total_bytes('public.host_rollup'::regclass)\n      + public.cfm_partition_tree_total_bytes('public.ping_rollup'::regclass)\n  ) || jsonb_build_object('allocated_bytes',\n      public.cfm_partition_tree_total_bytes('public.records'::regclass)\n      + public.cfm_partition_tree_total_bytes('public.ping_snapshots'::regclass)\n      + public.cfm_partition_tree_total_bytes('public.host_rollup'::regclass)\n      + public.cfm_partition_tree_total_bytes('public.ping_rollup'::regclass));\n",
+      "source": "\n  select jsonb_build_object(\n    'records', pg_total_relation_size('public.records'::regclass),\n    'ping_snapshots', pg_total_relation_size('public.ping_snapshots'::regclass),\n    'ping_rollup', pg_total_relation_size('public.ping_rollup'::regclass),\n    'host_rollup', pg_total_relation_size('public.host_rollup'::regclass),\n    'total',\n      pg_total_relation_size('public.records'::regclass)\n      + pg_total_relation_size('public.ping_snapshots'::regclass)\n      + pg_total_relation_size('public.host_rollup'::regclass)\n      + pg_total_relation_size('public.ping_rollup'::regclass)\n  ) || jsonb_build_object('allocated_bytes',\n      pg_total_relation_size('public.records'::regclass)\n      + pg_total_relation_size('public.ping_snapshots'::regclass)\n      + pg_total_relation_size('public.host_rollup'::regclass)\n      + pg_total_relation_size('public.ping_rollup'::regclass)) || jsonb_build_object(\n    'measurement','relation-bytes',\n    'live_rows',(select count(*) from records)+(select count(*) from ping_snapshots)+(select count(*) from host_rollup)+(select count(*) from ping_rollup),\n    'row_counts',jsonb_build_object('records',(select count(*) from records),'ping_snapshots',(select count(*) from ping_snapshots),'host_rollup',(select count(*) from host_rollup),'ping_rollup',(select count(*) from ping_rollup)));\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -818,7 +832,7 @@
       "security_definer": true,
       "volatility": "v",
       "strict": false,
-      "source": "\ndeclare\n  values_json jsonb;\n  observed_at timestamptz;\n  bucket_start timestamptz;\n  watermark timestamptz;\n  late_window interval;\n  changed integer;\nbegin\n  if input_client is null or input_results is null or jsonb_typeof(input_results) <> 'array' then\n    return;\n  end if;\n\n  observed_at := coalesce(input_time::timestamptz, now());\n  -- Ping uses the agent's observedAt, but a future clock must not create future\n  -- buckets. Clamp it forward in time only.\n  observed_at := least(observed_at, now());\n\n  late_window := make_interval(hours => greatest(\n    2,\n    cfm_internal.retention_hours('ping_record_preserve_time') - 24\n  ));\n  if observed_at < now() - late_window then\n    return;\n  end if;\n\n  if not cfm_internal.raw_write_allowed('public.ping_snapshots'::regclass, observed_at) then\n    return;\n  end if;\n\n  select coalesce(jsonb_object_agg(\n      item->>'taskId',\n      round((item->>'value')::numeric)::integer\n    ), '{}'::jsonb)\n  into values_json\n  from jsonb_array_elements(input_results) item\n  where (item->>'taskId') ~ '^[0-9]{1,9}$'\n    and (item->>'value') is not null\n    and (item->>'value') ~ '^-?[0-9]+(\\.[0-9]+)?$'\n    and (item->>'value')::numeric between -2147483648 and 2147483647;\n\n  if values_json = '{}'::jsonb then\n    return;\n  end if;\n\n  insert into public.ping_snapshots (client, time, values_json)\n  values (input_client, observed_at, values_json)\n  on conflict (client, time) do update\n    set values_json = ping_snapshots.values_json || excluded.values_json\n    where not (ping_snapshots.values_json @> excluded.values_json);\n  get diagnostics changed = row_count;\n  -- A byte-identical retransmission must not churn the row nor re-queue the\n  -- bucket, so the dirty enqueue below only runs when something changed.\n  if changed = 0 then\n    return;\n  end if;\n\n  bucket_start := date_bin(interval '30 minutes', observed_at, timestamptz '1970-01-01');\n  select rs.watermark into watermark\n  from cfm_internal.rollup_state rs\n  where rs.family = 'ping';\n\n  if watermark is not null and bucket_start + interval '30 minutes' <= watermark then\n    insert into cfm_internal.rollup_dirty(family, client, task_id, bucket_start)\n    select 'ping', input_client, t.id::integer, bucket_start\n    from jsonb_object_keys(values_json) as key\n    join public.ping_tasks t on t.id::text = key\n    where t.id between 1 and 2147483647\n    on conflict do nothing;\n  end if;\nend;\n",
+      "source": "\ndeclare\n  values_json jsonb;\n  observed_at timestamptz;\n  bucket_start timestamptz;\n  watermark timestamptz;\n  late_window interval;\n  changed integer;\nbegin\n  if input_client is null or input_results is null or jsonb_typeof(input_results) <> 'array' then\n    return;\n  end if;\n\n  observed_at := coalesce(input_time::timestamptz, now());\n  -- Ping uses the agent's observedAt, but a future clock must not create future\n  -- buckets. Clamp it forward in time only.\n  observed_at := least(observed_at, now());\n\n  late_window := make_interval(hours => greatest(\n    2,\n    cfm_internal.retention_hours('ping_record_preserve_time') - 24\n  ));\n  if observed_at < now() - late_window then\n    return;\n  end if;\n\n  if not cfm_internal.raw_write_allowed('public.ping_snapshots'::regclass, observed_at) then\n    return;\n  end if;\n\n  select coalesce(jsonb_object_agg(\n      item->>'taskId',\n      round((item->>'value')::numeric)::integer\n    ), '{}'::jsonb)\n  into values_json\n  from jsonb_array_elements(input_results) item\n  where (item->>'taskId') ~ '^[0-9]{1,9}$'\n    and (item->>'value') is not null\n    and (item->>'value') ~ '^-?[0-9]+(\\.[0-9]+)?$'\n    and (item->>'value')::numeric between -2147483648 and 2147483647;\n\n  if values_json = '{}'::jsonb then\n    return;\n  end if;\n\n  insert into public.ping_snapshots (client, time, values_json)\n  values (input_client, observed_at, values_json)\n  on conflict (client, time) do update\n    set values_json = ping_snapshots.values_json || excluded.values_json\n    where not (ping_snapshots.values_json @> excluded.values_json);\n  get diagnostics changed = row_count;\n  -- A byte-identical retransmission must not churn the row nor re-queue the\n  -- bucket, so the dirty enqueue below only runs when something changed.\n  if changed = 0 then\n    return;\n  end if;\n\n  bucket_start := date_bin(interval '6 minutes', observed_at, timestamptz '1970-01-01');\n  select rs.watermark into watermark\n  from cfm_internal.rollup_state rs\n  where rs.family = 'ping';\n\n  if watermark is not null and bucket_start + interval '6 minutes' <= watermark then\n    insert into cfm_internal.rollup_dirty(family, client, task_id, bucket_start)\n    select 'ping', input_client, t.id::integer, bucket_start\n    from jsonb_object_keys(values_json) as key\n    join public.ping_tasks t on t.id::text = key\n    where t.id between 1 and 2147483647\n    on conflict do nothing;\n  end if;\nend;\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -1036,46 +1050,6 @@
     },
     {
       "schema": "public",
-      "name": "cfm_partition_maintain",
-      "args": "input_now timestamp with time zone",
-      "result": "jsonb",
-      "security_definer": true,
-      "volatility": "v",
-      "strict": false,
-      "source": "\ndeclare\n  policy record;\n  retention_hours integer;\n  horizon timestamptz;\n  target timestamptz;\n  frontier timestamptz;\n  cursor_ts timestamptz;\n  step interval;\n  child_name text;\n  parent_name text;\n  created integer := 0;\n  dropped integer := 0;\n  pending integer := 0;\n  skipped integer := 0;\n  lock_timeouts integer := 0;\n  dropped_by_parent jsonb := '{}'::jsonb;\n  watermark timestamptz;\n  previous_lock_timeout text := current_setting('lock_timeout');\nbegin\n  perform cfm_internal.ensure_partition_policies();\n\n  if not pg_try_advisory_xact_lock(hashtext('cfm_partition_maintain')) then\n    return jsonb_build_object('created', 0, 'dropped', 0, 'pending', 0, 'skipped', 0, 'locked', true);\n  end if;\n\n  perform set_config('lock_timeout', '5s', true);\n\n  for policy in select * from cfm_internal.partition_policy order by parent::text loop\n    if (select relkind from pg_class where oid = policy.parent) is distinct from 'p' then\n      skipped := skipped + 1;\n      continue;\n    end if;\n\n    begin\n      retention_hours := cfm_internal.retention_hours(policy.retention_key);\n      step := case policy.grain when 'week' then interval '7 days' else interval '1 day' end;\n      horizon := input_now - make_interval(hours => retention_hours);\n      target := input_now + make_interval(days => policy.runway_days);\n      parent_name := format('%s.%s',\n        (select n.nspname from pg_namespace n join pg_class c on c.relnamespace = n.oid where c.oid = policy.parent),\n        (select c.relname from pg_class c where c.oid = policy.parent));\n\n      select max(pc.range_end) into frontier\n      from cfm_internal.partition_children(policy.parent) pc;\n\n      if frontier is null or frontier <= horizon then\n        cursor_ts := date_trunc(policy.grain, horizon, 'UTC');\n      else\n        cursor_ts := frontier;\n      end if;\n\n      while cursor_ts < target loop\n        if exists (\n          select 1\n          from cfm_internal.partition_children(policy.parent) pc\n          where pc.range_start is not null\n            and pc.range_start < cursor_ts + step\n            and pc.range_end > cursor_ts\n        ) then\n          cursor_ts := cursor_ts + step;\n          skipped := skipped + 1;\n          continue;\n        end if;\n\n        child_name := regexp_replace(parent_name, '^.*\\.', '')\n          || '_' || to_char(cursor_ts at time zone 'UTC', 'YYYYMMDD');\n        begin\n          execute format(\n            'create table if not exists public.%I partition of %s for values from (%L) to (%L)',\n            child_name, policy.parent, cursor_ts, cursor_ts + step\n          );\n          execute format('alter table public.%I enable row level security', child_name);\n          execute format('alter table public.%I force row level security', child_name);\n          execute format('revoke all on table public.%I from public, anon, authenticated', child_name);\n          execute format('grant select, insert, update, delete on table public.%I to cf_monitor_app, service_role', child_name);\n          execute format('grant truncate on table public.%I to service_role', child_name);\n          if not exists (select 1 from pg_policy where polrelid = to_regclass(format('public.%I', child_name))\n            and polname = 'cf_monitor_app_all') then\n            execute format('create policy cf_monitor_app_all on public.%I for all to cf_monitor_app using (true) with check (true)', child_name);\n          end if;\n          created := created + 1;\n        exception when duplicate_table then\n          null;\n        end;\n        cursor_ts := cursor_ts + step;\n      end loop;\n\n      for child_name in\n        select pc.relname\n        from cfm_internal.partition_children(policy.parent) pc\n        where pc.range_end is not null and pc.range_end <= horizon\n        order by pc.range_end\n      loop\n        if policy.gate_family is not null then\n          select rs.watermark into watermark\n          from cfm_internal.rollup_state rs\n          where rs.family = policy.gate_family;\n\n          if watermark is null or (watermark - policy.gate_lag) < (\n            select pc.range_end\n            from cfm_internal.partition_children(policy.parent) pc\n            where pc.relname = child_name\n          ) then\n            continue;\n          end if;\n        end if;\n\n        begin\n          execute format('drop table public.%I', child_name);\n          dropped := dropped + 1;\n          dropped_by_parent := jsonb_set(dropped_by_parent, array[parent_name],\n            to_jsonb(coalesce((dropped_by_parent->>parent_name)::integer, 0) + 1));\n        exception\n          when lock_not_available then\n            pending := pending + 1;\n            lock_timeouts := lock_timeouts + 1;\n          when undefined_table then null;\n        end;\n      end loop;\n\n      -- A MINVALUE child means \"no lower bound\"; a MAXVALUE child means \"no\n      -- upper bound\". min()/max() would silently skip the NULL and turn an open\n      -- bound into a closed one, so track it explicitly.\n      insert into cfm_internal.partition_bounds(parent, min_start, max_end, updated_at)\n      select\n        policy.parent,\n        case when bool_or(pc.range_start is null) then null else min(pc.range_start) end,\n        case when bool_or(pc.range_end is null) then null else max(pc.range_end) end,\n        input_now\n      from cfm_internal.partition_children(policy.parent) pc\n      on conflict (parent) do update\n        set min_start = excluded.min_start,\n            max_end = excluded.max_end,\n            updated_at = excluded.updated_at;\n    exception\n      when lock_not_available then\n        pending := pending + 1;\n        lock_timeouts := lock_timeouts + 1;\n    end;\n  end loop;\n\n  perform set_config('lock_timeout', previous_lock_timeout, true);\n\n  insert into cfm_internal.partition_maintenance_state(\n    singleton, updated_at, pending_partitions, lock_timeouts\n  ) values (true, input_now, pending, lock_timeouts)\n  on conflict (singleton) do update set\n    updated_at = excluded.updated_at,\n    pending_partitions = excluded.pending_partitions,\n    lock_timeouts = excluded.lock_timeouts;\n\n  return jsonb_build_object(\n    'created', created,\n    'dropped', dropped,\n    'dropped_by_parent', dropped_by_parent,\n    'pending', pending,\n    'skipped', skipped,\n    'locked', false\n  );\nend;\n",
-      "grants": [
-        {
-          "grantee": "cf_monitor_app",
-          "privilege": "EXECUTE"
-        },
-        {
-          "grantee": "service_role",
-          "privilege": "EXECUTE"
-        }
-      ]
-    },
-    {
-      "schema": "public",
-      "name": "cfm_partition_tree_total_bytes",
-      "args": "input_table regclass",
-      "result": "bigint",
-      "security_definer": true,
-      "volatility": "s",
-      "strict": false,
-      "source": "\n  with recursive tree(relid) as (\n    select input_table::oid\n    union all\n    select i.inhrelid from pg_inherits i join tree t on t.relid=i.inhparent\n  ) select coalesce(sum(pg_total_relation_size(relid)),0)::bigint from tree;\n",
-      "grants": [
-        {
-          "grantee": "cf_monitor_app",
-          "privilege": "EXECUTE"
-        },
-        {
-          "grantee": "service_role",
-          "privilege": "EXECUTE"
-        }
-      ]
-    },
-    {
-      "schema": "public",
       "name": "cfm_ping_records",
       "args": "input_client text, input_task_id integer, input_limit integer",
       "result": "jsonb",
@@ -1130,7 +1104,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\ndeclare\n  tid integer;\n  -- 与分桶读取保持同一个上限：调用方（公开 /records/ping）允许请求到 1500 行，\n  -- 这里再截到 1000 会让“请求多少就返回多少”的边界悄悄失效。\n  safe_limit integer := least(greatest(coalesce(input_limit, 1000), 1), 2000);\n  result jsonb := '{}'::jsonb;\nbegin\n  for tid in\n    select distinct value::integer\n    from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids) = 'array' then input_task_ids else '[]'::jsonb end) as item(value)\n    where value ~ '^[0-9]+$' and value::integer > 0\n  loop\n    result := result || jsonb_build_object(\n      tid::text,\n      coalesce((\n        select jsonb_agg(to_jsonb(row_data) order by time asc)\n        from (\n          select * from (\n            select client, tid as task_id, time, (values_json ->> tid::text)::double precision as value\n            from ping_snapshots\n            where client = input_client and values_json ? tid::text\n              and (input_start is null or time >= input_start::timestamptz)\n              and (input_end is null or time <= input_end::timestamptz)\n            union all\n            select r.client, r.task_id, r.bucket_start, coalesce(r.p50_latency, -1)\n            from ping_rollup r\n            where r.client = input_client and r.task_id = tid\n              and (input_start is null or r.bucket_start >= input_start::timestamptz)\n              and (input_end is null or r.bucket_start + interval '30 minutes' <= input_end::timestamptz)\n              and not exists (select 1 from ping_snapshots s where s.client = r.client\n                and s.values_json ? r.task_id::text\n                and s.time >= r.bucket_start and s.time < r.bucket_start + interval '30 minutes')\n          ) available\n          order by time desc\n          limit safe_limit\n        ) row_data\n      ), '[]'::jsonb)\n    );\n  end loop;\n  return result;\nend;\n",
+      "source": "\ndeclare\n  tid integer;\n  -- 与分桶读取保持同一个上限：调用方（公开 /records/ping）允许请求到 1500 行，\n  -- 这里再截到 1000 会让“请求多少就返回多少”的边界悄悄失效。\n  safe_limit integer := least(greatest(coalesce(input_limit, 1000), 1), 2000);\n  result jsonb := '{}'::jsonb;\nbegin\n  for tid in\n    select distinct value::integer\n    from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids) = 'array' then input_task_ids else '[]'::jsonb end) as item(value)\n    where value ~ '^[0-9]+$' and value::integer > 0\n  loop\n    result := result || jsonb_build_object(\n      tid::text,\n      coalesce((\n        select jsonb_agg(to_jsonb(row_data) order by time asc)\n        from (\n          select * from (\n            select client, tid as task_id, time, (values_json ->> tid::text)::double precision as value\n            from ping_snapshots\n            where client = input_client and values_json ? tid::text\n              and (input_start is null or time >= input_start::timestamptz)\n              and (input_end is null or time <= input_end::timestamptz)\n            union all\n            select r.client, r.task_id, r.bucket_start, coalesce(r.p50_latency, -1)\n            from ping_rollup r\n            where r.client = input_client and r.task_id = tid\n              and (input_start is null or r.bucket_start >= input_start::timestamptz)\n               and (input_end is null or r.bucket_start + make_interval(secs=>r.bucket_sec) <= input_end::timestamptz)\n              and not exists (select 1 from ping_snapshots s where s.client = r.client\n                and s.values_json ? r.task_id::text\n                 and s.time >= r.bucket_start and s.time < r.bucket_start + make_interval(secs=>r.bucket_sec))\n          ) available\n          order by time desc\n          limit safe_limit\n        ) row_data\n      ), '[]'::jsonb)\n    );\n  end loop;\n  return result;\nend;\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -1146,7 +1120,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\ndeclare\n  tid integer;\n  -- 桶宽上限给到一天：monitor 兼容层的 step 可达 10080（7 天窗口 + points 下限 60），\n  -- 桶宽被压到 3600 时 SQL 的桶和适配器的网格对不上。\n  safe_bucket integer := least(greatest(coalesce(input_bucket_sec, 900), 60), 86400);\n  -- monitor 的点预算是 1440，窗口两端还会各多一个不完整的桶，所以上限必须高于\n  -- 1500；截到 1000 会静默丢掉最老的桶，窗口 loss 也会只覆盖返回的那一段。\n  safe_limit integer := least(greatest(coalesce(input_limit, 1000), 1), 2000);\n  result jsonb := '{}'::jsonb;\nbegin\n  for tid in\n    select distinct value::integer\n    from jsonb_array_elements_text(\n      case when jsonb_typeof(input_task_ids) = 'array' then input_task_ids else '[]'::jsonb end\n    ) as item(value)\n    where value ~ '^[0-9]+$' and value::integer > 0\n  loop\n    result := result || jsonb_build_object(\n      tid::text,\n      coalesce((\n        select jsonb_agg(to_jsonb(row_data) order by time asc)\n        from (\n          select time, task_id,\n            coalesce(sum(p50_latency * success_count) / nullif(sum(success_count), 0), -1) as value,\n            sum(sample_count)::integer as sample_count,\n            sum(success_count)::integer as success_count,\n            sum(loss_count)::integer as loss_count,\n            sum(avg_latency * success_count) / nullif(sum(success_count), 0) as avg_latency,\n            min(min_latency) as min_latency, max(max_latency) as max_latency,\n            sum(p50_latency * success_count) / nullif(sum(success_count), 0) as p50_latency,\n            sum(p75_latency * success_count) / nullif(sum(success_count), 0) as p75_latency\n          from (select\n            to_timestamp(bucket_start) as time,\n            tid as task_id,\n            -- 代表值 value 是桶内中位数（不取整）：单个重传/抖动尖峰不会拉高整个桶，\n            -- 平均值另给 avg_latency。桶内没有成功样本时 value 为 -1（丢包）。\n            coalesce(percentile_cont(0.5) within group (order by raw_value) filter (where raw_value >= 0), -1) as value,\n            count(*)::integer as sample_count,\n            count(*) filter (where raw_value >= 0)::integer as success_count,\n            count(*) filter (where raw_value < 0)::integer as loss_count,\n            avg(nullif(raw_value, -1)) filter (where raw_value >= 0) as avg_latency,\n            min(nullif(raw_value, -1)) filter (where raw_value >= 0) as min_latency,\n            max(nullif(raw_value, -1)) filter (where raw_value >= 0) as max_latency,\n            percentile_cont(0.5) within group (order by raw_value) filter (where raw_value >= 0) as p50_latency,\n            percentile_cont(0.75) within group (order by raw_value) filter (where raw_value >= 0) as p75_latency\n          from (\n            select\n              floor(extract(epoch from time) / safe_bucket)::bigint * safe_bucket as bucket_start,\n              (values_json ->> tid::text)::integer as raw_value\n            from ping_snapshots\n            where client = input_client\n              and values_json ? tid::text\n              and (input_start is null or time >= input_start::timestamptz)\n              and (input_end is null or time <= input_end::timestamptz)\n          ) raw\n          group by bucket_start\n          union all\n          -- Increasing raw retention cannot resurrect pruned rows. Keep their\n          -- existing 30-minute rollups visible without counting raw twice.\n          select to_timestamp(floor(extract(epoch from r.bucket_start) / safe_bucket) * safe_bucket) as time,\n            tid as task_id, coalesce(r.p50_latency, -1) as value,\n            r.sample_count, r.success_count, r.loss_count,\n            r.sum_latency / nullif(r.success_count, 0) as avg_latency,\n            r.min_latency, r.max_latency, r.p50_latency, r.p75_latency\n          from ping_rollup r\n          where r.client = input_client and r.task_id = tid\n            and (input_start is null or r.bucket_start >= input_start::timestamptz)\n            and (input_end is null or r.bucket_start + interval '30 minutes' <= input_end::timestamptz)\n            and not exists (select 1 from ping_snapshots s where s.client = r.client\n              and s.values_json ? tid::text\n              and s.time >= r.bucket_start and s.time < r.bucket_start + interval '30 minutes')\n          ) available\n          group by time, task_id\n          -- 超出 limit 时丢最老的桶、保留最新的（与 metrics 的 cfm_records_range_aggregated\n          -- 一致）：图表右侧的最新数据不能因为截断消失。外层 jsonb_agg 仍按时间升序输出。\n          order by time desc\n          limit safe_limit\n        ) row_data\n      ), '[]'::jsonb)\n    );\n  end loop;\n  return result;\nend;\n",
+      "source": "\ndeclare\n  tid integer;\n  -- 桶宽上限给到一天：monitor 兼容层的 step 可达 10080（7 天窗口 + points 下限 60），\n  -- 桶宽被压到 3600 时 SQL 的桶和适配器的网格对不上。\n  safe_bucket integer := least(greatest(coalesce(input_bucket_sec, 900), 60), 86400);\n  -- monitor 的点预算是 1440，窗口两端还会各多一个不完整的桶，所以上限必须高于\n  -- 1500；截到 1000 会静默丢掉最老的桶，窗口 loss 也会只覆盖返回的那一段。\n  safe_limit integer := least(greatest(coalesce(input_limit, 1000), 1), 2000);\n  result jsonb := '{}'::jsonb;\nbegin\n  for tid in\n    select distinct value::integer\n    from jsonb_array_elements_text(\n      case when jsonb_typeof(input_task_ids) = 'array' then input_task_ids else '[]'::jsonb end\n    ) as item(value)\n    where value ~ '^[0-9]+$' and value::integer > 0\n  loop\n    result := result || jsonb_build_object(\n      tid::text,\n      coalesce((\n        select jsonb_agg(to_jsonb(row_data) order by time asc)\n        from (\n          select time, task_id,\n            coalesce(sum(p50_latency * success_count) / nullif(sum(success_count), 0), -1) as value,\n            sum(sample_count)::integer as sample_count,\n            sum(success_count)::integer as success_count,\n            sum(loss_count)::integer as loss_count,\n            sum(avg_latency * success_count) / nullif(sum(success_count), 0) as avg_latency,\n            min(min_latency) as min_latency, max(max_latency) as max_latency,\n            sum(p50_latency * success_count) / nullif(sum(success_count), 0) as p50_latency,\n            sum(p75_latency * success_count) / nullif(sum(success_count), 0) as p75_latency\n          from (select\n            to_timestamp(bucket_start) as time,\n            tid as task_id,\n            -- 代表值 value 是桶内中位数（不取整）：单个重传/抖动尖峰不会拉高整个桶，\n            -- 平均值另给 avg_latency。桶内没有成功样本时 value 为 -1（丢包）。\n            coalesce(percentile_cont(0.5) within group (order by raw_value) filter (where raw_value >= 0), -1) as value,\n            count(*)::integer as sample_count,\n            count(*) filter (where raw_value >= 0)::integer as success_count,\n            count(*) filter (where raw_value < 0)::integer as loss_count,\n            avg(nullif(raw_value, -1)) filter (where raw_value >= 0) as avg_latency,\n            min(nullif(raw_value, -1)) filter (where raw_value >= 0) as min_latency,\n            max(nullif(raw_value, -1)) filter (where raw_value >= 0) as max_latency,\n            percentile_cont(0.5) within group (order by raw_value) filter (where raw_value >= 0) as p50_latency,\n            percentile_cont(0.75) within group (order by raw_value) filter (where raw_value >= 0) as p75_latency\n          from (\n            select\n              floor(extract(epoch from time) / safe_bucket)::bigint * safe_bucket as bucket_start,\n              (values_json ->> tid::text)::integer as raw_value\n            from ping_snapshots\n            where client = input_client\n              and values_json ? tid::text\n              and (input_start is null or time >= input_start::timestamptz)\n              and (input_end is null or time <= input_end::timestamptz)\n          ) raw\n          group by bucket_start\n          union all\n          -- Increasing raw retention cannot resurrect pruned rows. Keep their\n          -- existing 30-minute rollups visible without counting raw twice.\n          select to_timestamp(floor(extract(epoch from r.bucket_start) / safe_bucket) * safe_bucket) as time,\n            tid as task_id, coalesce(r.p50_latency, -1) as value,\n            r.sample_count, r.success_count, r.loss_count,\n            r.sum_latency / nullif(r.success_count, 0) as avg_latency,\n            r.min_latency, r.max_latency, r.p50_latency, r.p75_latency\n          from ping_rollup r\n          where r.client = input_client and r.task_id = tid\n            and (input_start is null or r.bucket_start >= input_start::timestamptz)\n            and (input_end is null or r.bucket_start + make_interval(secs=>r.bucket_sec) <= input_end::timestamptz)\n            and not exists (select 1 from ping_snapshots s where s.client = r.client\n              and s.values_json ? tid::text\n              and s.time >= r.bucket_start and s.time < r.bucket_start + make_interval(secs=>r.bucket_sec))\n          ) available\n          group by time, task_id\n          -- 超出 limit 时丢最老的桶、保留最新的（与 metrics 的 cfm_records_range_aggregated\n          -- 一致）：图表右侧的最新数据不能因为截断消失。外层 jsonb_agg 仍按时间升序输出。\n          order by time desc\n          limit safe_limit\n        ) row_data\n      ), '[]'::jsonb)\n    );\n  end loop;\n  return result;\nend;\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -1178,7 +1152,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  with args as (\n    select input_client client, coalesce(input_start::timestamptz, now() - interval '30 days') start_at, coalesce(input_end::timestamptz, now()) end_at,\n      least(86400::numeric, ceil(greatest(coalesce(input_step_sec,1800),1800)::numeric / 1800) * 1800)::integer step_sec,\n      least(greatest(coalesce(input_limit,1500),1),2000) lim,\n      coalesce((select watermark from cfm_internal.rollup_state where family = 'ping'), '-infinity'::timestamptz) watermark\n  ), ids as (\n    select distinct value::integer task_id\n    from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids)='array' then input_task_ids else '[]'::jsonb end) x(value)\n    where value ~ '^[0-9]{1,9}$' and value::integer > 0\n  ), raw_expanded as (\n    select s.client, s.time, item.key task_key, item.value raw_value\n    from ping_snapshots s\n    cross join lateral jsonb_each_text(case when jsonb_typeof(s.values_json)='object' then s.values_json else '{}'::jsonb end) item\n    cross join args a\n  where s.client=a.client and s.time >= a.start_at and s.time <= a.end_at\n    and (s.time >= a.watermark - interval '2 hours'\n      or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') < a.start_at\n      or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') + interval '30 minutes' > a.end_at)\n  ), raw_typed as (\n    select client, time,\n      case when task_key ~ '^[0-9]{1,9}$' then task_key::integer end task_id,\n      case when raw_value ~ '^-?[0-9]{1,10}$'\n        then case when raw_value::numeric between -2147483648 and 2147483647 then raw_value::integer end\n      end value\n    from raw_expanded\n  ), base as (\n    select r.task_id, r.bucket_start time, r.sample_count, r.success_count, r.loss_count,\n      r.sum_latency, r.sumsq_latency, r.min_latency, r.max_latency, r.p50_latency, r.p75_latency\n    from ping_rollup r cross join args a\n    join ids i on i.task_id=r.task_id\n    where r.client=a.client and r.bucket_start >= a.start_at\n      and r.bucket_start + interval '30 minutes' <= a.end_at\n      and r.bucket_start + interval '30 minutes' <= a.watermark - interval '2 hours'\n    union all\n    select i.task_id, s.time, 1,\n      case when s.value >= 0 then 1 else 0 end,\n      case when s.value < 0 then 1 else 0 end,\n      case when s.value >= 0 then s.value else 0 end,\n      case when s.value >= 0 then s.value::double precision * s.value::double precision else 0 end,\n      case when s.value >= 0 then s.value end,\n      case when s.value >= 0 then s.value end,\n      case when s.value >= 0 then s.value::double precision end,\n      case when s.value >= 0 then s.value::double precision end\n    from raw_typed s\n    join ids i on i.task_id=s.task_id\n    cross join args a\n    where s.value is not null and (\n      date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') < a.start_at\n      or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') + interval '30 minutes' > a.end_at\n      or s.time >= a.watermark - interval '2 hours'\n    )\n  ), grouped as (\n    select task_id,\n      date_bin(make_interval(secs => a.step_sec), time, timestamptz '1970-01-01') bucket_start,\n      sum(sample_count)::integer sample_count, sum(success_count)::integer success_count,\n      sum(loss_count)::integer loss_count, sum(sum_latency) sum_latency, sum(sumsq_latency) sumsq_latency,\n      min(min_latency) min_latency, max(max_latency) max_latency,\n      case when a.step_sec = 1800\n        then percentile_cont(0.5) within group (order by p50_latency) filter (where p50_latency is not null)\n        else sum(p50_latency * success_count) filter (where p50_latency is not null) / nullif(sum(success_count) filter (where p50_latency is not null),0)\n      end p50_latency,\n      case when a.step_sec = 1800\n        then percentile_cont(0.75) within group (order by p75_latency) filter (where p75_latency is not null)\n        else sum(p75_latency * success_count) filter (where p75_latency is not null) / nullif(sum(success_count) filter (where p75_latency is not null),0)\n      end p75_latency\n    from base cross join args a group by task_id, a.step_sec,\n      date_bin(make_interval(secs => a.step_sec), time, timestamptz '1970-01-01')\n  ), ranked as (\n    select *, row_number() over(partition by task_id order by bucket_start desc) rn from grouped\n  )\n  select coalesce(jsonb_object_agg(task_id::text, rows), '{}'::jsonb) from (\n    select task_id, jsonb_agg(jsonb_build_object(\n      'time', bucket_start, 'task_id', task_id, 'value', coalesce(p50_latency,-1),\n      'sample_count',sample_count,'success_count',success_count,'loss_count',loss_count,\n      'avg_latency',sum_latency/nullif(success_count,0),'min_latency',min_latency,'max_latency',max_latency,\n      'p50_latency',p50_latency,'p75_latency',p75_latency\n    ) order by bucket_start) rows\n    from ranked cross join args where rn <= args.lim group by task_id\n  ) result;\n",
+      "source": "\n  with args as (\n    select input_client client, coalesce(input_start::timestamptz, now() - interval '30 days') start_at, coalesce(input_end::timestamptz, now()) end_at,\n      least(86400::numeric, ceil(greatest(coalesce(input_step_sec,360),360)::numeric / 360) * 360)::integer step_sec,\n      least(greatest(coalesce(input_limit,1500),1),2000) lim,\n      coalesce((select watermark from cfm_internal.rollup_state where family = 'ping'), '-infinity'::timestamptz) watermark\n  ), ids as (\n    select distinct value::integer task_id\n    from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids)='array' then input_task_ids else '[]'::jsonb end) x(value)\n    where value ~ '^[0-9]{1,9}$' and value::integer > 0\n  ), covered as materialized (\n    select r.* from ping_rollup r cross join args a join ids i on i.task_id=r.task_id\n    where r.client=a.client and r.bucket_start >= a.start_at\n      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.end_at\n      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.watermark - interval '2 hours'\n      and a.step_sec % r.bucket_sec = 0\n      and not exists (select 1 from cfm_internal.rollup_dirty d where d.family='ping'\n        and d.client=r.client and d.task_id=r.task_id and d.bucket_start=r.bucket_start)\n  ), covered_slots as materialized (\n    select c.task_id, slot from covered c cross join lateral generate_series(\n      c.bucket_start,c.bucket_start+make_interval(secs=>c.bucket_sec)-interval '6 minutes',interval '6 minutes') slot\n  ), raw_expanded as (\n    select s.client, s.time, i.task_id::text task_key, s.values_json->>i.task_id::text raw_value\n    from args a cross join ids i\n    cross join lateral generate_series(date_bin(interval '6 minutes',a.start_at,timestamptz '1970-01-01'),\n      a.end_at,interval '6 minutes') g(slot_start)\n    join ping_snapshots s on s.client=a.client and s.time>=greatest(g.slot_start,a.start_at)\n      and s.time<g.slot_start+interval '6 minutes' and s.time<=a.end_at and s.values_json ? i.task_id::text\n    where not exists(select 1 from covered_slots c where c.task_id=i.task_id and c.slot=g.slot_start)\n  ), raw_typed as (\n    select client, time,\n      case when task_key ~ '^[0-9]{1,9}$' then task_key::integer end task_id,\n      case when raw_value ~ '^-?[0-9]{1,10}$'\n        then case when raw_value::numeric between -2147483648 and 2147483647 then raw_value::integer end\n      end value\n    from raw_expanded\n  ), base as (\n    select r.task_id, r.bucket_start time, r.sample_count, r.success_count, r.loss_count,\n      r.sum_latency, r.sumsq_latency, r.min_latency, r.max_latency, r.p50_latency, r.p75_latency\n    from covered r\n    union all\n    select i.task_id, date_bin(make_interval(secs=>a.step_sec),s.time,timestamptz '1970-01-01'), count(*)::integer,\n      count(*) filter(where s.value>=0)::integer,\n      count(*) filter(where s.value<0)::integer,\n      coalesce(sum(s.value) filter(where s.value>=0),0),\n      coalesce(sum(s.value::double precision*s.value) filter(where s.value>=0),0),\n      min(s.value) filter(where s.value>=0), max(s.value) filter(where s.value>=0),\n      percentile_cont(.5) within group(order by s.value) filter(where s.value>=0),\n      percentile_cont(.75) within group(order by s.value) filter(where s.value>=0)\n    from raw_typed s\n    join ids i on i.task_id=s.task_id\n    cross join args a\n    where s.value is not null\n    group by i.task_id,a.step_sec,date_bin(make_interval(secs=>a.step_sec),s.time,timestamptz '1970-01-01')\n  ), grouped as (\n    select task_id,\n      date_bin(make_interval(secs => a.step_sec), time, timestamptz '1970-01-01') bucket_start,\n      sum(sample_count)::integer sample_count, sum(success_count)::integer success_count,\n      sum(loss_count)::integer loss_count, sum(sum_latency) sum_latency, sum(sumsq_latency) sumsq_latency,\n      min(min_latency) min_latency, max(max_latency) max_latency,\n      sum(p50_latency * success_count) filter (where p50_latency is not null) / nullif(sum(success_count) filter (where p50_latency is not null),0) p50_latency,\n      sum(p75_latency * success_count) filter (where p75_latency is not null) / nullif(sum(success_count) filter (where p75_latency is not null),0) p75_latency\n    from base cross join args a group by task_id, a.step_sec,\n      date_bin(make_interval(secs => a.step_sec), time, timestamptz '1970-01-01')\n  ), ranked as (\n    select *, row_number() over(partition by task_id order by bucket_start desc) rn from grouped\n  )\n  select coalesce(jsonb_object_agg(task_id::text, rows), '{}'::jsonb) from (\n    select task_id, jsonb_agg(jsonb_build_object(\n      'time', bucket_start, 'task_id', task_id, 'value', coalesce(p50_latency,-1),\n      'sample_count',sample_count,'success_count',success_count,'loss_count',loss_count,\n      'avg_latency',sum_latency/nullif(success_count,0),'min_latency',min_latency,'max_latency',max_latency,\n      'p50_latency',p50_latency,'p75_latency',p75_latency\n    ) order by bucket_start) rows\n    from ranked cross join args where rn <= args.lim group by task_id\n  ) result;\n",
       "grants": [
         {
           "grantee": "cf_monitor_app",
@@ -1198,7 +1172,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  with ids as (\n    select distinct value::integer as tid\n    from jsonb_array_elements_text(\n      case when jsonb_typeof(input_task_ids) = 'array' then input_task_ids else '[]'::jsonb end\n    ) as item(value)\n    where value ~ '^[0-9]{1,9}$' and value::integer > 0\n    limit 50\n  ),\n  raw_from as (\n    select cfm_internal.read_raw_from('ping_record_preserve_time', input_start::timestamptz) as at\n  ),\n  recent_raw as (\n    select i.tid, (s.values_json ->> i.tid::text)::integer as v\n    from ids i\n    join ping_snapshots s\n      on s.client = input_client\n     and s.values_json ? i.tid::text\n     and (input_start is null or s.time >= input_start::timestamptz)\n     and (input_end is null or s.time <= input_end::timestamptz)\n     and s.time >= (select at from raw_from)\n  ),\n  -- Same fallback as host reads: use raw rows for old 30-minute buckets that\n  -- have no rollup row, otherwise the stale raw copy would double count.\n  old_raw_fallback as (\n    select i.tid, (s.values_json ->> i.tid::text)::integer as v\n    from ids i\n    join ping_snapshots s\n      on s.client = input_client\n     and s.values_json ? i.tid::text\n     and (input_start is null or s.time >= input_start::timestamptz)\n     and (input_end is null or s.time <= input_end::timestamptz)\n     and s.time < (select at from raw_from)\n     and not exists (\n       select 1 from ping_rollup r\n       where r.client = s.client\n         and r.task_id = i.tid\n         and r.bucket_start = date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01')\n     )\n  ),\n  raw_agg as (\n    select\n      tid,\n      count(*)::integer as samples,\n      count(*) filter (where v >= 0)::integer as success_count,\n      count(*) filter (where v < 0)::integer as loss_count,\n      coalesce(sum(v) filter (where v >= 0), 0) as sum_latency,\n      coalesce(sum(v::double precision * v::double precision) filter (where v >= 0), 0) as sumsq_latency,\n      min(v) filter (where v >= 0) as min_latency,\n      max(v) filter (where v >= 0) as max_latency,\n      percentile_cont(0.5) within group (order by v) filter (where v >= 0) as p50_latency,\n      percentile_cont(0.75) within group (order by v) filter (where v >= 0) as p75_latency\n    from (select * from recent_raw union all select * from old_raw_fallback) raw\n    group by tid\n  ),\n  old_agg as (\n    select\n      r.task_id as tid,\n      sum(r.sample_count)::integer as samples,\n      sum(r.success_count)::integer as success_count,\n      sum(r.loss_count)::integer as loss_count,\n      sum(r.sum_latency) as sum_latency,\n      sum(r.sumsq_latency) as sumsq_latency,\n      min(r.min_latency) as min_latency,\n      max(r.max_latency) as max_latency,\n      sum(r.p50_latency * r.success_count) filter (where r.p50_latency is not null)\n        / nullif(sum(r.success_count) filter (where r.p50_latency is not null), 0) as p50_latency,\n      sum(r.p75_latency * r.success_count) filter (where r.p75_latency is not null)\n        / nullif(sum(r.success_count) filter (where r.p75_latency is not null), 0) as p75_latency\n    from ping_rollup r\n    join ids i on i.tid = r.task_id\n    cross join raw_from rf\n    where r.client = input_client\n      and (input_start is null or r.bucket_start >= input_start::timestamptz)\n      and (input_end is null or r.bucket_start + interval '30 minutes' <= input_end::timestamptz)\n      and (r.bucket_start + interval '30 minutes' <= rf.at\n        or not exists (select 1 from ping_snapshots s where s.client = r.client\n          and s.values_json ? r.task_id::text\n          and s.time >= r.bucket_start and s.time < r.bucket_start + interval '30 minutes'))\n    group by r.task_id\n  ),\n  merged as (\n    select tid, samples, success_count, loss_count, sum_latency, sumsq_latency,\n      min_latency, max_latency, p50_latency, p75_latency\n    from raw_agg\n    union all\n    select tid, samples, success_count, loss_count, sum_latency, sumsq_latency,\n      min_latency, max_latency, p50_latency, p75_latency\n    from old_agg\n  ),\n  agg as (\n    select\n      tid,\n      sum(samples)::integer as samples,\n      sum(success_count)::integer as success_count,\n      sum(loss_count)::integer as loss_count,\n      sum(sum_latency) as sum_latency,\n      sum(sumsq_latency) as sumsq_latency,\n      min(min_latency) as min_latency,\n      max(max_latency) as max_latency,\n      sum(p50_latency * success_count) filter (where p50_latency is not null)\n        / nullif(sum(success_count) filter (where p50_latency is not null), 0) as p50_latency,\n      sum(p75_latency * success_count) filter (where p75_latency is not null)\n        / nullif(sum(success_count) filter (where p75_latency is not null), 0) as p75_latency\n    from merged\n    group by tid\n  )\n  select coalesce(\n    jsonb_object_agg(\n      tid::text,\n      jsonb_build_object(\n        'samples', samples,\n        'success_count', success_count,\n        'loss_count', loss_count,\n        'loss_rate', case when samples > 0 then loss_count::double precision * 100 / samples else null end,\n        'avg_latency', case when success_count > 0 then sum_latency / success_count end,\n        'min_latency', min_latency,\n        'max_latency', max_latency,\n        'p50_latency', p50_latency,\n        'p75_latency', p75_latency,\n        'jitter', case when success_count > 1 then sqrt(greatest(0,\n          (sumsq_latency - sum_latency * sum_latency / success_count) / (success_count - 1))) end\n      )\n    ),\n    '{}'::jsonb\n  )\n  from agg;\n",
+      "source": "\n  with ids as (\n    select distinct value::integer as tid\n    from jsonb_array_elements_text(\n      case when jsonb_typeof(input_task_ids) = 'array' then input_task_ids else '[]'::jsonb end\n    ) as item(value)\n    where value ~ '^[0-9]{1,9}$' and value::integer > 0\n    limit 50\n  ),\n  raw_from as (\n    select cfm_internal.read_raw_from('ping_record_preserve_time', input_start::timestamptz) as at\n  ),\n  recent_raw as (\n    select i.tid, (s.values_json ->> i.tid::text)::integer as v\n    from ids i\n    join ping_snapshots s\n      on s.client = input_client\n     and s.values_json ? i.tid::text\n     and (input_start is null or s.time >= input_start::timestamptz)\n     and (input_end is null or s.time <= input_end::timestamptz)\n     and s.time >= (select at from raw_from)\n  ),\n  -- Same fallback as host reads: use raw rows for old 30-minute buckets that\n  -- have no rollup row, otherwise the stale raw copy would double count.\n  old_raw_fallback as (\n    select i.tid, (s.values_json ->> i.tid::text)::integer as v\n    from ids i\n    join ping_snapshots s\n      on s.client = input_client\n     and s.values_json ? i.tid::text\n     and (input_start is null or s.time >= input_start::timestamptz)\n     and (input_end is null or s.time <= input_end::timestamptz)\n     and s.time < (select at from raw_from)\n     and not exists (\n       select 1 from ping_rollup r\n       where r.client = s.client\n         and r.task_id = i.tid\n          and s.time >= r.bucket_start and s.time < r.bucket_start + make_interval(secs=>r.bucket_sec)\n     )\n  ),\n  raw_agg as (\n    select\n      tid,\n      count(*)::integer as samples,\n      count(*) filter (where v >= 0)::integer as success_count,\n      count(*) filter (where v < 0)::integer as loss_count,\n      coalesce(sum(v) filter (where v >= 0), 0) as sum_latency,\n      coalesce(sum(v::double precision * v::double precision) filter (where v >= 0), 0) as sumsq_latency,\n      min(v) filter (where v >= 0) as min_latency,\n      max(v) filter (where v >= 0) as max_latency,\n      percentile_cont(0.5) within group (order by v) filter (where v >= 0) as p50_latency,\n      percentile_cont(0.75) within group (order by v) filter (where v >= 0) as p75_latency\n    from (select * from recent_raw union all select * from old_raw_fallback) raw\n    group by tid\n  ),\n  old_agg as (\n    select\n      r.task_id as tid,\n      sum(r.sample_count)::integer as samples,\n      sum(r.success_count)::integer as success_count,\n      sum(r.loss_count)::integer as loss_count,\n      sum(r.sum_latency) as sum_latency,\n      sum(r.sumsq_latency) as sumsq_latency,\n      min(r.min_latency) as min_latency,\n      max(r.max_latency) as max_latency,\n      sum(r.p50_latency * r.success_count) filter (where r.p50_latency is not null)\n        / nullif(sum(r.success_count) filter (where r.p50_latency is not null), 0) as p50_latency,\n      sum(r.p75_latency * r.success_count) filter (where r.p75_latency is not null)\n        / nullif(sum(r.success_count) filter (where r.p75_latency is not null), 0) as p75_latency\n    from ping_rollup r\n    join ids i on i.tid = r.task_id\n    cross join raw_from rf\n    where r.client = input_client\n      and (input_start is null or r.bucket_start >= input_start::timestamptz)\n       and (input_end is null or r.bucket_start + make_interval(secs=>r.bucket_sec) <= input_end::timestamptz)\n       and (r.bucket_start + make_interval(secs=>r.bucket_sec) <= rf.at\n        or not exists (select 1 from ping_snapshots s where s.client = r.client\n          and s.values_json ? r.task_id::text\n           and s.time >= r.bucket_start and s.time < r.bucket_start + make_interval(secs=>r.bucket_sec)))\n    group by r.task_id\n  ),\n  merged as (\n    select tid, samples, success_count, loss_count, sum_latency, sumsq_latency,\n      min_latency, max_latency, p50_latency, p75_latency\n    from raw_agg\n    union all\n    select tid, samples, success_count, loss_count, sum_latency, sumsq_latency,\n      min_latency, max_latency, p50_latency, p75_latency\n    from old_agg\n  ),\n  agg as (\n    select\n      tid,\n      sum(samples)::integer as samples,\n      sum(success_count)::integer as success_count,\n      sum(loss_count)::integer as loss_count,\n      sum(sum_latency) as sum_latency,\n      sum(sumsq_latency) as sumsq_latency,\n      min(min_latency) as min_latency,\n      max(max_latency) as max_latency,\n      sum(p50_latency * success_count) filter (where p50_latency is not null)\n        / nullif(sum(success_count) filter (where p50_latency is not null), 0) as p50_latency,\n      sum(p75_latency * success_count) filter (where p75_latency is not null)\n        / nullif(sum(success_count) filter (where p75_latency is not null), 0) as p75_latency\n    from merged\n    group by tid\n  )\n  select coalesce(\n    jsonb_object_agg(\n      tid::text,\n      jsonb_build_object(\n        'samples', samples,\n        'success_count', success_count,\n        'loss_count', loss_count,\n        'loss_rate', case when samples > 0 then loss_count::double precision * 100 / samples else null end,\n        'avg_latency', case when success_count > 0 then sum_latency / success_count end,\n        'min_latency', min_latency,\n        'max_latency', max_latency,\n        'p50_latency', p50_latency,\n        'p75_latency', p75_latency,\n        'jitter', case when success_count > 1 then sqrt(greatest(0,\n          (sumsq_latency - sum_latency * sum_latency / success_count) / (success_count - 1))) end\n      )\n    ),\n    '{}'::jsonb\n  )\n  from agg;\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -1214,7 +1188,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  with args as (\n    select input_client client, input_start::timestamptz start_at, input_end::timestamptz end_at,\n      coalesce((select watermark from cfm_internal.rollup_state where family = 'ping'), '-infinity'::timestamptz) watermark\n  ), ids as (\n    select distinct value::integer task_id\n    from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids)='array' then input_task_ids else '[]'::jsonb end) x(value)\n    where value ~ '^[0-9]{1,9}$' and value::integer > 0 limit 50\n  ), raw_expanded as (\n    select s.client, s.time, item.key task_key, item.value raw_value\n    from ping_snapshots s\n    cross join lateral jsonb_each_text(case when jsonb_typeof(s.values_json)='object' then s.values_json else '{}'::jsonb end) item\n    cross join args a\n    where s.client=a.client and s.time >= a.start_at and s.time <= a.end_at\n      and (s.time >= a.watermark - interval '2 hours'\n        or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') < a.start_at\n        or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') + interval '30 minutes' > a.end_at)\n  ), raw_typed as (\n    select client, time,\n      case when task_key ~ '^[0-9]{1,9}$' then task_key::integer end task_id,\n      case when raw_value ~ '^-?[0-9]{1,10}$'\n        then case when raw_value::numeric between -2147483648 and 2147483647 then raw_value::integer end\n      end value\n    from raw_expanded\n  ), base as (\n    select r.task_id, r.bucket_start time, r.sample_count, r.success_count, r.loss_count,\n      r.sum_latency, r.sumsq_latency, r.min_latency, r.max_latency, r.p50_latency, r.p75_latency\n    from ping_rollup r cross join args a\n    join ids i on i.task_id=r.task_id\n    where r.client=a.client and r.bucket_start >= a.start_at\n      and r.bucket_start + interval '30 minutes' <= a.end_at\n      and r.bucket_start + interval '30 minutes' <= a.watermark - interval '2 hours'\n    union all\n    -- Compute raw percentiles before merging with historical bucket summaries.\n    -- Treating each raw value as a one-sample \"percentile\" and averaging them\n    -- makes both P50 and P75 equal to the arithmetic mean.\n    select i.task_id, min(s.time), count(*)::integer,\n      count(*) filter (where s.value >= 0)::integer,\n      count(*) filter (where s.value < 0)::integer,\n      coalesce(sum(s.value) filter (where s.value >= 0), 0),\n      coalesce(sum(s.value::double precision * s.value::double precision) filter (where s.value >= 0), 0),\n      min(s.value) filter (where s.value >= 0),\n      max(s.value) filter (where s.value >= 0),\n      percentile_cont(0.5) within group (order by s.value) filter (where s.value >= 0),\n      percentile_cont(0.75) within group (order by s.value) filter (where s.value >= 0)\n    from raw_typed s\n    join ids i on i.task_id=s.task_id\n    cross join args a\n    where s.value is not null and (\n      date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') < a.start_at\n      or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') + interval '30 minutes' > a.end_at\n      or s.time >= a.watermark - interval '2 hours'\n    )\n    group by i.task_id\n  ), agg as (\n    select task_id, sum(sample_count)::integer samples, sum(success_count)::integer success_count,\n      sum(loss_count)::integer loss_count, sum(sum_latency) sum_latency, sum(sumsq_latency) sumsq_latency,\n      min(min_latency) min_latency, max(max_latency) max_latency,\n      sum(p50_latency * success_count) filter (where p50_latency is not null)\n        / nullif(sum(success_count) filter (where p50_latency is not null),0) p50_latency,\n      sum(p75_latency * success_count) filter (where p75_latency is not null)\n        / nullif(sum(success_count) filter (where p75_latency is not null),0) p75_latency\n    from base group by task_id\n  )\n  select coalesce(jsonb_object_agg(task_id::text,jsonb_build_object(\n    'samples',samples,'success_count',success_count,'loss_count',loss_count,\n    'loss_rate',case when samples>0 then loss_count::double precision*100/samples end,\n    'avg_latency',sum_latency/nullif(success_count,0),'min_latency',min_latency,'max_latency',max_latency,\n    'p50_latency',p50_latency,'p75_latency',p75_latency,\n    'jitter',case when success_count>1 then sqrt(greatest(0,\n      (sumsq_latency - sum_latency*sum_latency/success_count)/(success_count-1))) end\n  )), '{}'::jsonb) from agg;\n",
+      "source": "\n  with args as (\n    select input_client client, input_start::timestamptz start_at, input_end::timestamptz end_at,\n      coalesce((select watermark from cfm_internal.rollup_state where family = 'ping'), '-infinity'::timestamptz) watermark\n  ), ids as (\n    select distinct value::integer task_id\n    from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids)='array' then input_task_ids else '[]'::jsonb end) x(value)\n    where value ~ '^[0-9]{1,9}$' and value::integer > 0 limit 50\n  ), covered as materialized (\n    select r.* from ping_rollup r cross join args a join ids i on i.task_id=r.task_id\n    where r.client=a.client and r.bucket_start >= a.start_at\n      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.end_at\n      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.watermark - interval '2 hours'\n      and not exists (select 1 from cfm_internal.rollup_dirty d where d.family='ping'\n        and d.client=r.client and d.task_id=r.task_id and d.bucket_start=r.bucket_start)\n  ), covered_slots as materialized (\n    select c.task_id, slot from covered c cross join lateral generate_series(\n      c.bucket_start,c.bucket_start+make_interval(secs=>c.bucket_sec)-interval '6 minutes',interval '6 minutes') slot\n  ), raw_expanded as (\n    select s.client, s.time, i.task_id::text task_key, s.values_json->>i.task_id::text raw_value\n    from args a cross join ids i\n    cross join lateral generate_series(date_bin(interval '6 minutes',a.start_at,timestamptz '1970-01-01'),\n      a.end_at,interval '6 minutes') g(slot_start)\n    join ping_snapshots s on s.client=a.client and s.time>=greatest(g.slot_start,a.start_at)\n      and s.time<g.slot_start+interval '6 minutes' and s.time<=a.end_at and s.values_json ? i.task_id::text\n    where not exists(select 1 from covered_slots c where c.task_id=i.task_id and c.slot=g.slot_start)\n  ), raw_typed as (\n    select client, time,\n      case when task_key ~ '^[0-9]{1,9}$' then task_key::integer end task_id,\n      case when raw_value ~ '^-?[0-9]{1,10}$'\n        then case when raw_value::numeric between -2147483648 and 2147483647 then raw_value::integer end\n      end value\n    from raw_expanded\n  ), base as (\n    select r.task_id, r.bucket_start time, r.sample_count, r.success_count, r.loss_count,\n      r.sum_latency, r.sumsq_latency, r.min_latency, r.max_latency, r.p50_latency, r.p75_latency\n    from covered r\n    union all\n    -- Compute raw percentiles before merging with historical bucket summaries.\n    -- Treating each raw value as a one-sample \"percentile\" and averaging them\n    -- makes both P50 and P75 equal to the arithmetic mean.\n    select i.task_id, min(s.time), count(*)::integer,\n      count(*) filter (where s.value >= 0)::integer,\n      count(*) filter (where s.value < 0)::integer,\n      coalesce(sum(s.value) filter (where s.value >= 0), 0),\n      coalesce(sum(s.value::double precision * s.value::double precision) filter (where s.value >= 0), 0),\n      min(s.value) filter (where s.value >= 0),\n      max(s.value) filter (where s.value >= 0),\n      percentile_cont(0.5) within group (order by s.value) filter (where s.value >= 0),\n      percentile_cont(0.75) within group (order by s.value) filter (where s.value >= 0)\n    from raw_typed s\n    join ids i on i.task_id=s.task_id\n    cross join args a\n    where s.value is not null\n    group by i.task_id\n  ), agg as (\n    select task_id, sum(sample_count)::integer samples, sum(success_count)::integer success_count,\n      sum(loss_count)::integer loss_count, sum(sum_latency) sum_latency, sum(sumsq_latency) sumsq_latency,\n      min(min_latency) min_latency, max(max_latency) max_latency,\n      sum(p50_latency * success_count) filter (where p50_latency is not null)\n        / nullif(sum(success_count) filter (where p50_latency is not null),0) p50_latency,\n      sum(p75_latency * success_count) filter (where p75_latency is not null)\n        / nullif(sum(success_count) filter (where p75_latency is not null),0) p75_latency\n    from base group by task_id\n  )\n  select coalesce(jsonb_object_agg(task_id::text,jsonb_build_object(\n    'samples',samples,'success_count',success_count,'loss_count',loss_count,\n    'loss_rate',case when samples>0 then loss_count::double precision*100/samples end,\n    'avg_latency',sum_latency/nullif(success_count,0),'min_latency',min_latency,'max_latency',max_latency,\n    'p50_latency',p50_latency,'p75_latency',p75_latency,\n    'jitter',case when success_count>1 then sqrt(greatest(0,\n      (sumsq_latency - sum_latency*sum_latency/success_count)/(success_count-1))) end\n  )), '{}'::jsonb) from agg;\n",
       "grants": [
         {
           "grantee": "cf_monitor_app",
@@ -1314,7 +1288,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)\n  from settings;\n",
+      "source": "\n  select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)\n  from settings\n  where key = any(array[\n    'turnstile_enabled','turnstile_site_key','site_title','site_subtitle','site_description',\n    'language','script_domain','site_logo_url','ping_record_persist_interval_sec',\n    'live_poll_active_interval_sec','live_poll_idle_interval_sec',\n    'live_poll_active_max_duration_sec','active_theme','theme_bg_desktop',\n    'theme_bg_mobile','theme_content_width'\n  ]);\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -1378,7 +1352,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\ndeclare\n  -- 桶宽上限给到一天：monitor 兼容层的 step 可达 10080（7 天窗口 + points 下限 60），\n  -- 桶宽被压到 3600 时 SQL 的桶和适配器的网格对不上。\n  safe_bucket integer := least(greatest(coalesce(input_bucket_sec, 60), 60), 86400);\n  safe_limit integer := least(greatest(coalesce(input_limit, 2000), 1), 4000);\n  safe_sample integer := least(greatest(coalesce(input_sample_sec, 60), 3), 3600);\n  raw_from timestamptz := cfm_internal.read_raw_from('record_preserve_time', input_start::timestamptz);\nbegin\n  return coalesce((\n    with old_rollup as (\n      select\n        (floor(extract(epoch from h.bucket_start) / safe_bucket)::bigint * safe_bucket) as bucket_ts,\n        sum(h.sample_count)::integer as samples,\n        sum(h.sum_cpu) as cpu_sum, max(h.max_cpu) as cpu_max,\n        sum(h.sum_ram) as ram_sum,\n        sum(case when h.disk_samples is not null then h.sum_disk else 0 end) as disk_sum,\n        sum(h.sum_swap) as swap_sum,\n        sum(coalesce(h.disk_samples, 0)) as disk_samples,\n        sum(h.sum_net_in) as net_rx_sum, sum(h.sum_net_out) as net_tx_sum,\n        max(h.max_net_in) as net_rx_max, max(h.max_net_out) as net_tx_max,\n        sum(h.sum_connections) as tcp_sum, sum(h.sum_connections_udp) as udp_sum,\n        sum(h.sum_process_count) as procs_sum\n      from public.host_rollup h\n      where h.client = input_client\n        and h.bucket_start >= input_start::timestamptz\n        and h.bucket_start + interval '30 minutes' <= input_end::timestamptz\n        and (h.bucket_start + interval '30 minutes' <= raw_from\n          or not exists (select 1 from records r where r.client = h.client\n            and r.time >= h.bucket_start and r.time < h.bucket_start + interval '30 minutes'))\n      group by 1\n    ),\n    recent_raw as (\n      select\n        (floor(extract(epoch from r.time) / safe_bucket)::bigint * safe_bucket) as bucket_ts,\n        count(*)::integer as samples,\n        sum(r.cpu) as cpu_sum, max(r.cpu) as cpu_max,\n        sum(r.ram) as ram_sum, sum(r.disk) as disk_sum, sum(r.swap) as swap_sum,\n        count(r.disk) as disk_samples,\n        sum(r.net_in) as net_rx_sum, sum(r.net_out) as net_tx_sum,\n        max(r.net_in) as net_rx_max, max(r.net_out) as net_tx_max,\n        sum(r.connections) as tcp_sum, sum(r.connections_udp) as udp_sum,\n        sum(r.process_count) as procs_sum\n      from records r\n      where r.client = input_client\n        and r.time >= input_start::timestamptz\n        and r.time >= raw_from\n        and r.time <= input_end::timestamptz\n      group by bucket_ts\n    ),\n    -- Keep raw rows for incomplete edge buckets even when a rollup exists:\n    -- the rollup represents the whole 30-minute bucket and cannot be clipped.\n    old_raw_fallback as (\n      select\n        (floor(extract(epoch from r.time) / safe_bucket)::bigint * safe_bucket) as bucket_ts,\n        count(*)::integer as samples,\n        sum(r.cpu) as cpu_sum, max(r.cpu) as cpu_max,\n        sum(r.ram) as ram_sum, sum(r.disk) as disk_sum, sum(r.swap) as swap_sum,\n        count(r.disk) as disk_samples,\n        sum(r.net_in) as net_rx_sum, sum(r.net_out) as net_tx_sum,\n        max(r.net_in) as net_rx_max, max(r.net_out) as net_tx_max,\n        sum(r.connections) as tcp_sum, sum(r.connections_udp) as udp_sum,\n        sum(r.process_count) as procs_sum\n      from records r\n      where r.client = input_client\n        and r.time >= input_start::timestamptz\n        and r.time < raw_from\n        and r.time <= input_end::timestamptz\n        and (\n          date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01') < input_start::timestamptz\n          or date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01') + interval '30 minutes' > input_end::timestamptz\n          or not exists (\n            select 1 from public.host_rollup h\n            where h.client = r.client\n              and h.bucket_start = date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01')\n          )\n        )\n      group by bucket_ts\n    ),\n    aggregate_parts as (\n      select * from old_rollup\n      union all select * from recent_raw\n      union all select * from old_raw_fallback\n    ),\n    aggregated as (\n      select bucket_ts,\n        sum(samples)::integer as samples,\n        sum(cpu_sum) / nullif(sum(samples), 0) as cpu,\n        max(cpu_max) as cpu_max,\n        cast(sum(ram_sum) / nullif(sum(samples), 0) as bigint) as mem_used,\n        cast(sum(disk_sum) / nullif(sum(disk_samples), 0) as bigint) as disk_used,\n        cast(sum(swap_sum) / nullif(sum(samples), 0) as bigint) as swap_used,\n        cast(sum(net_rx_sum) / nullif(sum(samples), 0) as bigint) as net_rx,\n        cast(sum(net_tx_sum) / nullif(sum(samples), 0) as bigint) as net_tx,\n        max(net_rx_max) as net_rx_max, max(net_tx_max) as net_tx_max,\n        cast(round(sum(tcp_sum) / nullif(sum(samples), 0)) as bigint) as tcp,\n        cast(round(sum(udp_sum) / nullif(sum(samples), 0)) as bigint) as udp,\n        cast(round(sum(procs_sum) / nullif(sum(samples), 0)) as bigint) as procs\n      from aggregate_parts\n      group by bucket_ts\n    ),\n    limited as (\n      select * from aggregated order by bucket_ts desc limit safe_limit\n    )\n    select jsonb_agg(jsonb_build_object(\n      'ts', bucket_ts,\n      'samples', samples,\n      'minutes', least(safe_bucket / 60, greatest(1, round(samples * safe_sample / 60.0)::integer)),\n      'cpu', cpu,\n      'cpu_max', cpu_max,\n      'mem_used', mem_used,\n      'disk_used', disk_used,\n      'net_rx', net_rx,\n      'net_tx', net_tx,\n      'net_rx_max', net_rx_max,\n      'net_tx_max', net_tx_max,\n      'swap_used', swap_used,\n      'tcp', tcp,\n      'udp', udp,\n      'procs', procs\n    ) order by bucket_ts asc)\n    from limited\n  ), '[]'::jsonb);\nend;\n",
+      "source": "\ndeclare\n  -- 桶宽上限给到一天：monitor 兼容层的 step 可达 10080（7 天窗口 + points 下限 60），\n  -- 桶宽被压到 3600 时 SQL 的桶和适配器的网格对不上。\n  safe_bucket integer := least(greatest(coalesce(input_bucket_sec, 60), 60), 86400);\n  safe_limit integer := least(greatest(coalesce(input_limit, 2000), 1), 4000);\n  safe_sample integer := least(greatest(coalesce(input_sample_sec, 60), 3), 3600);\n  raw_from timestamptz := cfm_internal.read_raw_from('record_preserve_time', input_start::timestamptz);\nbegin\n  -- Retention can be extended before older raw history has accumulated.\n  -- Only bypass retained rollups when this client's raw reaches the window\n  -- start (allow one persistence interval for sample alignment).\n  if input_start is not null and raw_from <= input_start::timestamptz\n    and exists (select 1 from public.records r where r.client = input_client\n      and r.time <= input_start::timestamptz + make_interval(secs => safe_sample)) then\n    return public.cfm_records_range_aggregated_raw(\n      input_client, input_start, input_end, input_bucket_sec, input_limit, input_sample_sec);\n  end if;\n  return coalesce((\n    with old_rollup as (\n      select\n        (floor(extract(epoch from h.bucket_start) / safe_bucket)::bigint * safe_bucket) as bucket_ts,\n        sum(h.sample_count)::integer as samples,\n        sum(h.sum_cpu) as cpu_sum, max(h.max_cpu) as cpu_max,\n        sum(h.sum_ram) as ram_sum,\n        sum(case when h.disk_samples is not null then h.sum_disk else 0 end) as disk_sum,\n        sum(h.sum_swap) as swap_sum,\n        sum(coalesce(h.disk_samples, 0)) as disk_samples,\n        sum(h.sum_net_in) as net_rx_sum, sum(h.sum_net_out) as net_tx_sum,\n        max(h.max_net_in) as net_rx_max, max(h.max_net_out) as net_tx_max,\n        sum(h.sum_connections) as tcp_sum, sum(h.sum_connections_udp) as udp_sum,\n        sum(h.sum_process_count) as procs_sum\n      from public.host_rollup h\n      where h.client = input_client\n        and h.bucket_start >= input_start::timestamptz\n        and h.bucket_start + interval '30 minutes' <= input_end::timestamptz\n        and (h.bucket_start + interval '30 minutes' <= raw_from\n          or not exists (select 1 from records r where r.client = h.client\n            and r.time >= h.bucket_start and r.time < h.bucket_start + interval '30 minutes'))\n      group by 1\n    ),\n    recent_raw as (\n      select\n        (floor(extract(epoch from r.time) / safe_bucket)::bigint * safe_bucket) as bucket_ts,\n        count(*)::integer as samples,\n        sum(r.cpu) as cpu_sum, max(r.cpu) as cpu_max,\n        sum(r.ram) as ram_sum, sum(r.disk) as disk_sum, sum(r.swap) as swap_sum,\n        count(r.disk) as disk_samples,\n        sum(r.net_in) as net_rx_sum, sum(r.net_out) as net_tx_sum,\n        max(r.net_in) as net_rx_max, max(r.net_out) as net_tx_max,\n        sum(r.connections) as tcp_sum, sum(r.connections_udp) as udp_sum,\n        sum(r.process_count) as procs_sum\n      from records r\n      where r.client = input_client\n        and r.time >= input_start::timestamptz\n        and r.time >= raw_from\n        and r.time <= input_end::timestamptz\n      group by bucket_ts\n    ),\n    -- Keep raw rows for incomplete edge buckets even when a rollup exists:\n    -- the rollup represents the whole 30-minute bucket and cannot be clipped.\n    old_raw_fallback as (\n      select\n        (floor(extract(epoch from r.time) / safe_bucket)::bigint * safe_bucket) as bucket_ts,\n        count(*)::integer as samples,\n        sum(r.cpu) as cpu_sum, max(r.cpu) as cpu_max,\n        sum(r.ram) as ram_sum, sum(r.disk) as disk_sum, sum(r.swap) as swap_sum,\n        count(r.disk) as disk_samples,\n        sum(r.net_in) as net_rx_sum, sum(r.net_out) as net_tx_sum,\n        max(r.net_in) as net_rx_max, max(r.net_out) as net_tx_max,\n        sum(r.connections) as tcp_sum, sum(r.connections_udp) as udp_sum,\n        sum(r.process_count) as procs_sum\n      from records r\n      where r.client = input_client\n        and r.time >= input_start::timestamptz\n        and r.time < raw_from\n        and r.time <= input_end::timestamptz\n        and (\n          date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01') < input_start::timestamptz\n          or date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01') + interval '30 minutes' > input_end::timestamptz\n          or not exists (\n            select 1 from public.host_rollup h\n            where h.client = r.client\n              and h.bucket_start = date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01')\n          )\n        )\n      group by bucket_ts\n    ),\n    aggregate_parts as (\n      select * from old_rollup\n      union all select * from recent_raw\n      union all select * from old_raw_fallback\n    ),\n    aggregated as (\n      select bucket_ts,\n        sum(samples)::integer as samples,\n        sum(cpu_sum) / nullif(sum(samples), 0) as cpu,\n        max(cpu_max) as cpu_max,\n        cast(sum(ram_sum) / nullif(sum(samples), 0) as bigint) as mem_used,\n        cast(sum(disk_sum) / nullif(sum(disk_samples), 0) as bigint) as disk_used,\n        cast(sum(swap_sum) / nullif(sum(samples), 0) as bigint) as swap_used,\n        cast(sum(net_rx_sum) / nullif(sum(samples), 0) as bigint) as net_rx,\n        cast(sum(net_tx_sum) / nullif(sum(samples), 0) as bigint) as net_tx,\n        max(net_rx_max) as net_rx_max, max(net_tx_max) as net_tx_max,\n        cast(round(sum(tcp_sum) / nullif(sum(samples), 0)) as bigint) as tcp,\n        cast(round(sum(udp_sum) / nullif(sum(samples), 0)) as bigint) as udp,\n        cast(round(sum(procs_sum) / nullif(sum(samples), 0)) as bigint) as procs\n      from aggregate_parts\n      group by bucket_ts\n    ),\n    limited as (\n      select * from aggregated order by bucket_ts desc limit safe_limit\n    )\n    select jsonb_agg(jsonb_build_object(\n      'ts', bucket_ts,\n      'samples', samples,\n      'minutes', least(safe_bucket / 60, greatest(1, round(samples * safe_sample / 60.0)::integer)),\n      'cpu', cpu,\n      'cpu_max', cpu_max,\n      'mem_used', mem_used,\n      'disk_used', disk_used,\n      'net_rx', net_rx,\n      'net_tx', net_tx,\n      'net_rx_max', net_rx_max,\n      'net_tx_max', net_tx_max,\n      'swap_used', swap_used,\n      'tcp', tcp,\n      'udp', udp,\n      'procs', procs\n    ) order by bucket_ts asc)\n    from limited\n  ), '[]'::jsonb);\nend;\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -1538,7 +1512,7 @@
       "security_definer": false,
       "volatility": "v",
       "strict": false,
-      "source": "\n  update clients\n  set token = input_token,\n      token_hash = input_token_hash,\n      token_last_used_at = null,\n      token_last_used_ip = '',\n      token_rotated_at = now(),\n      updated_at = now()\n  where uuid = input_uuid\n  returning to_jsonb(clients);\n",
+      "source": "\n  update clients\n  set token = null,\n      token_hash = input_token_hash,\n      token_last_used_at = null,\n      token_last_used_ip = '',\n      token_rotated_at = now(),\n      updated_at = now()\n  where uuid = input_uuid\n  returning to_jsonb(clients);\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -1702,7 +1676,7 @@
       "security_definer": false,
       "volatility": "v",
       "strict": false,
-      "source": "\nbegin\n  if input_settings is null or jsonb_typeof(input_settings) <> 'object' then\n    raise exception 'input_settings must be a JSON object';\n  end if;\n\n  insert into settings (key, value)\n  select key, value\n  from jsonb_each_text(input_settings)\n  on conflict (key) do update set value = excluded.value;\nend;\n",
+      "source": "\nbegin\n  if input_settings is null or jsonb_typeof(input_settings) <> 'object' then\n    raise exception 'input_settings must be a JSON object';\n  end if;\n\n  if exists (\n    select 1 from jsonb_each_text(input_settings) incoming\n    where incoming.key in ('telegram_bot_token','telegram_chat_id','webhook_url','webhook_secret',\n      'webhook_password','webhook_headers_json','webhook_body_template','webhook_username','turnstile_secret_key')\n      and incoming.value <> '' and incoming.value not like 'enc:settings:v1:%'\n  ) then\n    raise exception 'encrypted credential update must use Worker settings API';\n  end if;\n\n  insert into settings (key, value)\n  select key, value\n  from jsonb_each_text(input_settings)\n  on conflict (key) do update set value = excluded.value;\nend;\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -1718,7 +1692,7 @@
       "security_definer": false,
       "volatility": "s",
       "strict": false,
-      "source": "\n  select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)\n  from settings\n  where key = any(coalesce(input_keys, array[]::text[]));\n",
+      "source": "\n  select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)\n  from settings\n   where input_keys is null or key = any(input_keys);\n",
       "grants": [
         {
           "grantee": "service_role",
@@ -2118,134 +2092,6 @@
           "default": null,
           "identity": "",
           "not_null": false
-        }
-      ]
-    },
-    {
-      "schema": "cfm_internal",
-      "name": "partition_bounds",
-      "kind": "r",
-      "rls_enabled": false,
-      "rls_forced": false,
-      "partition_key": null,
-      "columns": [
-        {
-          "name": "parent",
-          "type": "regclass",
-          "default": null,
-          "identity": "",
-          "not_null": true
-        },
-        {
-          "name": "min_start",
-          "type": "timestamp with time zone",
-          "default": null,
-          "identity": "",
-          "not_null": false
-        },
-        {
-          "name": "max_end",
-          "type": "timestamp with time zone",
-          "default": null,
-          "identity": "",
-          "not_null": false
-        },
-        {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "default": null,
-          "identity": "",
-          "not_null": true
-        }
-      ]
-    },
-    {
-      "schema": "cfm_internal",
-      "name": "partition_maintenance_state",
-      "kind": "r",
-      "rls_enabled": false,
-      "rls_forced": false,
-      "partition_key": null,
-      "columns": [
-        {
-          "name": "singleton",
-          "type": "boolean",
-          "default": "true",
-          "identity": "",
-          "not_null": true
-        },
-        {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "default": null,
-          "identity": "",
-          "not_null": true
-        },
-        {
-          "name": "pending_partitions",
-          "type": "integer",
-          "default": "0",
-          "identity": "",
-          "not_null": true
-        },
-        {
-          "name": "lock_timeouts",
-          "type": "integer",
-          "default": "0",
-          "identity": "",
-          "not_null": true
-        }
-      ]
-    },
-    {
-      "schema": "cfm_internal",
-      "name": "partition_policy",
-      "kind": "r",
-      "rls_enabled": false,
-      "rls_forced": false,
-      "partition_key": null,
-      "columns": [
-        {
-          "name": "parent",
-          "type": "regclass",
-          "default": null,
-          "identity": "",
-          "not_null": true
-        },
-        {
-          "name": "grain",
-          "type": "text",
-          "default": null,
-          "identity": "",
-          "not_null": true
-        },
-        {
-          "name": "runway_days",
-          "type": "integer",
-          "default": "2",
-          "identity": "",
-          "not_null": true
-        },
-        {
-          "name": "retention_key",
-          "type": "text",
-          "default": null,
-          "identity": "",
-          "not_null": true
-        },
-        {
-          "name": "gate_family",
-          "type": "text",
-          "default": null,
-          "identity": "",
-          "not_null": false
-        },
-        {
-          "name": "gate_lag",
-          "type": "interval",
-          "default": "'02:00:00'::interval",
-          "identity": "",
-          "not_null": true
         }
       ]
     },
@@ -2718,10 +2564,10 @@
     {
       "schema": "public",
       "name": "host_rollup",
-      "kind": "p",
+      "kind": "r",
       "rls_enabled": true,
       "rls_forced": true,
-      "partition_key": "RANGE (bucket_start)",
+      "partition_key": null,
       "columns": [
         {
           "name": "client",
@@ -3167,10 +3013,10 @@
     {
       "schema": "public",
       "name": "ping_rollup",
-      "kind": "p",
+      "kind": "r",
       "rls_enabled": true,
       "rls_forced": true,
-      "partition_key": "RANGE (bucket_start)",
+      "partition_key": null,
       "columns": [
         {
           "name": "client",
@@ -3255,16 +3101,23 @@
           "default": null,
           "identity": "",
           "not_null": false
+        },
+        {
+          "name": "bucket_sec",
+          "type": "integer",
+          "default": "360",
+          "identity": "",
+          "not_null": true
         }
       ]
     },
     {
       "schema": "public",
       "name": "ping_snapshots",
-      "kind": "p",
+      "kind": "r",
       "rls_enabled": true,
       "rls_forced": true,
-      "partition_key": "RANGE (\"time\")",
+      "partition_key": null,
       "columns": [
         {
           "name": "client",
@@ -3396,10 +3249,10 @@
     {
       "schema": "public",
       "name": "records",
-      "kind": "p",
+      "kind": "r",
       "rls_enabled": true,
       "rls_forced": true,
-      "partition_key": "RANGE (\"time\")",
+      "partition_key": null,
       "columns": [
         {
           "name": "client",
@@ -3934,24 +3787,6 @@
     },
     {
       "schema": "cfm_internal",
-      "table_name": "partition_bounds",
-      "index_name": "partition_bounds_pkey",
-      "definition": "CREATE UNIQUE INDEX partition_bounds_pkey ON cfm_internal.partition_bounds USING btree (parent)"
-    },
-    {
-      "schema": "cfm_internal",
-      "table_name": "partition_maintenance_state",
-      "index_name": "partition_maintenance_state_pkey",
-      "definition": "CREATE UNIQUE INDEX partition_maintenance_state_pkey ON cfm_internal.partition_maintenance_state USING btree (singleton)"
-    },
-    {
-      "schema": "cfm_internal",
-      "table_name": "partition_policy",
-      "index_name": "partition_policy_pkey",
-      "definition": "CREATE UNIQUE INDEX partition_policy_pkey ON cfm_internal.partition_policy USING btree (parent)"
-    },
-    {
-      "schema": "cfm_internal",
       "table_name": "rollup_dirty",
       "index_name": "rollup_dirty_pkey",
       "definition": "CREATE UNIQUE INDEX rollup_dirty_pkey ON cfm_internal.rollup_dirty USING btree (family, client, task_id, bucket_start)"
@@ -4014,7 +3849,7 @@
       "schema": "public",
       "table_name": "host_rollup",
       "index_name": "host_rollup_pkey",
-      "definition": "CREATE UNIQUE INDEX host_rollup_pkey ON ONLY public.host_rollup USING btree (client, bucket_start)"
+      "definition": "CREATE UNIQUE INDEX host_rollup_pkey ON public.host_rollup USING btree (client, bucket_start)"
     },
     {
       "schema": "public",
@@ -4050,13 +3885,13 @@
       "schema": "public",
       "table_name": "ping_rollup",
       "index_name": "ping_rollup_pkey",
-      "definition": "CREATE UNIQUE INDEX ping_rollup_pkey ON ONLY public.ping_rollup USING btree (client, task_id, bucket_start)"
+      "definition": "CREATE UNIQUE INDEX ping_rollup_pkey ON public.ping_rollup USING btree (client, task_id, bucket_start)"
     },
     {
       "schema": "public",
       "table_name": "ping_snapshots",
       "index_name": "ping_snapshots_pkey",
-      "definition": "CREATE UNIQUE INDEX ping_snapshots_pkey ON ONLY public.ping_snapshots USING btree (client, \"time\")"
+      "definition": "CREATE UNIQUE INDEX ping_snapshots_pkey ON public.ping_snapshots USING btree (client, \"time\")"
     },
     {
       "schema": "public",
@@ -4080,7 +3915,7 @@
       "schema": "public",
       "table_name": "records",
       "index_name": "records_pkey",
-      "definition": "CREATE UNIQUE INDEX records_pkey ON ONLY public.records USING btree (client, \"time\")"
+      "definition": "CREATE UNIQUE INDEX records_pkey ON public.records USING btree (client, \"time\")"
     },
     {
       "schema": "public",
@@ -4153,62 +3988,6 @@
       "name": "notification_delivery_state_status_check",
       "type": "c",
       "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'failed'::text, 'sent'::text])))"
-    },
-    {
-      "schema": "cfm_internal",
-      "table_name": "partition_bounds",
-      "name": "partition_bounds_pkey",
-      "type": "p",
-      "definition": "PRIMARY KEY (parent)"
-    },
-    {
-      "schema": "cfm_internal",
-      "table_name": "partition_maintenance_state",
-      "name": "partition_maintenance_state_lock_timeouts_check",
-      "type": "c",
-      "definition": "CHECK ((lock_timeouts >= 0))"
-    },
-    {
-      "schema": "cfm_internal",
-      "table_name": "partition_maintenance_state",
-      "name": "partition_maintenance_state_pending_partitions_check",
-      "type": "c",
-      "definition": "CHECK ((pending_partitions >= 0))"
-    },
-    {
-      "schema": "cfm_internal",
-      "table_name": "partition_maintenance_state",
-      "name": "partition_maintenance_state_pkey",
-      "type": "p",
-      "definition": "PRIMARY KEY (singleton)"
-    },
-    {
-      "schema": "cfm_internal",
-      "table_name": "partition_maintenance_state",
-      "name": "partition_maintenance_state_singleton_check",
-      "type": "c",
-      "definition": "CHECK (singleton)"
-    },
-    {
-      "schema": "cfm_internal",
-      "table_name": "partition_policy",
-      "name": "partition_policy_grain_check",
-      "type": "c",
-      "definition": "CHECK ((grain = ANY (ARRAY['day'::text, 'week'::text])))"
-    },
-    {
-      "schema": "cfm_internal",
-      "table_name": "partition_policy",
-      "name": "partition_policy_pkey",
-      "type": "p",
-      "definition": "PRIMARY KEY (parent)"
-    },
-    {
-      "schema": "cfm_internal",
-      "table_name": "partition_policy",
-      "name": "partition_policy_runway_days_check",
-      "type": "c",
-      "definition": "CHECK ((runway_days >= 0))"
     },
     {
       "schema": "cfm_internal",
@@ -4797,87 +4576,6 @@
     },
     {
       "schema": "cfm_internal",
-      "name": "partition_bounds",
-      "kind": "r",
-      "grants": [
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "DELETE"
-        },
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "INSERT"
-        },
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "SELECT"
-        },
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "UPDATE"
-        }
-      ]
-    },
-    {
-      "schema": "cfm_internal",
-      "name": "partition_maintenance_state",
-      "kind": "r",
-      "grants": [
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "DELETE"
-        },
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "INSERT"
-        },
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "SELECT"
-        },
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "UPDATE"
-        }
-      ]
-    },
-    {
-      "schema": "cfm_internal",
-      "name": "partition_policy",
-      "kind": "r",
-      "grants": [
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "DELETE"
-        },
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "INSERT"
-        },
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "SELECT"
-        },
-        {
-          "grantee": "service_role",
-          "grantable": false,
-          "privilege": "UPDATE"
-        }
-      ]
-    },
-    {
-      "schema": "cfm_internal",
       "name": "rollup_dirty",
       "kind": "r",
       "grants": [
@@ -5208,7 +4906,7 @@
     {
       "schema": "public",
       "name": "host_rollup",
-      "kind": "p",
+      "kind": "r",
       "grants": [
         {
           "grantee": "cf_monitor_app",
@@ -5545,7 +5243,7 @@
     {
       "schema": "public",
       "name": "ping_rollup",
-      "kind": "p",
+      "kind": "r",
       "grants": [
         {
           "grantee": "cf_monitor_app",
@@ -5607,7 +5305,7 @@
     {
       "schema": "public",
       "name": "ping_snapshots",
-      "kind": "p",
+      "kind": "r",
       "grants": [
         {
           "grantee": "cf_monitor_app",
@@ -5820,7 +5518,7 @@
     {
       "schema": "public",
       "name": "records",
-      "kind": "p",
+      "kind": "r",
       "grants": [
         {
           "grantee": "cf_monitor_app",

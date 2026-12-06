@@ -43,8 +43,8 @@ assert.equal(monitorStep(24, 1440), 60);
 assert.equal(monitorStep(24, 120), 720);
 assert.equal(monitorStep(168, 1440), 420);   // 7d 仍是分钟步长（DETAIL_DAYS 边界，含）
 assert.equal(monitorStep(168, 60), 10080);   // 7d 窗口 + points 下限 60 → 2.8h 步长
-assert.equal(monitorStep(169, 1440), 3600);  // 刚过 7d：小时级，整小时步长
-assert.equal(monitorStep(720, 1440), 3600);  // 30d：720 个 1 小时点，与 hub 一致
+assert.equal(monitorStep(169, 1440), 480);
+assert.equal(monitorStep(720, 1440), 1800);
 assert.equal(monitorStep(720, 720), 3600);
 assert.equal(monitorStep(720, 60), 43200);   // 30d 窗口 + points 下限 60 → 12h 步长
 assert.equal(monitorStep(1, 30), 60);        // points 低于下限被夹到 60
@@ -67,7 +67,6 @@ for (const hours of [1, 6, 24, 72, 168, 169, 336, 720, 99999]) {
     assert.equal(step % 60, 0, `step ${step} 应是 60 的整数倍`);
     assert.ok(step >= 60, 'step 至少一分钟');
     assert.ok(step <= 86400, `step ${step} 不能超过 SQL 桶宽上限（一天）`);
-    if (hours > 168) assert.equal(step % 3600, 0, `hours=${hours} 的 step ${step} 应是整小时`);
     // 点数预算：窗口内的桶数不超过预算（向上取整后只会更少）。
     const windowHours = Math.min(hours, 720);
     assert.ok((windowHours * 3600) / step <= Math.max(60, Math.min(points, 1440)) + 1e-9, `hours=${hours} points=${points} 超出点数预算`);

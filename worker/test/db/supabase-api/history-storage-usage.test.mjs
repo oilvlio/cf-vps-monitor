@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createTestDatabase, rpc } from '../../../../scripts/test-support/postgres.mjs';
 
-// Capacity uses only actual allocated bytes from the partition trees.
-test('capacity counts partition-tree allocation and drops ghost relation keys', async () => {
+// Relation bytes are diagnostic; capacity protection uses live row counts.
+test('storage reports heap allocation and capacity uses live rows', async () => {
   const database = await createTestDatabase();
   try {
     await database.exec(`insert into clients(uuid) values ('synthetic-node')`);
@@ -22,21 +22,22 @@ test('capacity counts partition-tree allocation and drops ghost relation keys', 
     assert.ok(after.records > before.records, 'records bytes grow with retained rows');
     assert.equal(after.total,
       after.records + after.ping_snapshots + after.host_rollup + after.ping_rollup,
-      'total is the sum of the live history partition trees');
+      'total is the sum of the live history relations');
     assert.equal(Object.hasOwn(after, 'gpu_records'), false);
     assert.equal(Object.hasOwn(after, 'ping_records'), false);
+    assert.equal(after.live_rows, 20003);
     assert.equal(after.allocated_bytes, after.total);
 
     const { evaluateHistoryCapacity } = await import('../../../src/utils/history-capacity.ts');
-    const usage = { allocated_bytes: after.allocated_bytes };
+    const usage = { live_rows: after.live_rows };
     assert.equal(evaluateHistoryCapacity(usage, {
-      byteLimit: after.total,
+      rowLimit: after.live_rows,
     }).blocked, true, 'byte limit blocks');
     assert.equal(evaluateHistoryCapacity(usage, {
-      byteLimit: after.total * 2,
+      rowLimit: after.live_rows * 2,
     }).blocked, false);
-    assert.equal(evaluateHistoryCapacity({ allocated_bytes: after.total * 0.5 }, {
-      byteLimit: after.total, wasBlocked: true,
+    assert.equal(evaluateHistoryCapacity({ live_rows: after.live_rows * 0.5 }, {
+      rowLimit: after.live_rows, wasBlocked: true,
     }).blocked, false, 'recovery below the 80% low-water mark clears the fuse');
   } finally { await database.close(); }
 });

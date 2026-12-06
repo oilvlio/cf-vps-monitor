@@ -9,9 +9,7 @@ test('AUD-17 narrow settings readers transfer only the requested keys from the d
   const originalFetch = globalThis.fetch;
   const payloads = [];
   try {
-    await rpc(database, 'cfm_set_settings', { input_settings: {
-      record_enabled: 'true', site_logo_data: 'A'.repeat(1_000_000), webhook_password: 'synthetic-private-value',
-    } });
+    await database.query("insert into settings(key,value) values ('record_enabled','true'),('site_logo_data',$1),('webhook_password','synthetic-private-value') on conflict(key) do update set value=excluded.value", ['A'.repeat(1_000_000)]);
     globalThis.fetch = async (url, init) => {
       const functionName = new URL(url).pathname.split('/').at(-1);
       const body = JSON.parse(init.body);
@@ -24,7 +22,7 @@ test('AUD-17 narrow settings readers transfer only the requested keys from the d
     const queries = await loadTypeScriptFunctions(new URL('../../../src/db/queries.ts', import.meta.url), [
       'filterSettings', 'getSetting', 'getSettingsByKeys', 'getAllSettings',
     ], { sba });
-    const connection = { provider: 'supabase-api', env: { SUPABASE_URL: 'https://synthetic.invalid', SUPABASE_SECRET_KEY: 'sb_secret_synthetic' } };
+    const connection = { provider: 'supabase-api', env: { SETTINGS_ENCRYPTION_KEY: 'synthetic-settings-encryption-key-1234567890', SUPABASE_URL: 'https://synthetic.invalid', SUPABASE_SECRET_KEY: 'sb_secret_synthetic' } };
     assert.equal(await queries.getSetting(connection, 'record_enabled'), 'true');
     assert.deepEqual(Object.keys(payloads.at(-1)).sort(), ['record_enabled'], 'logo and unrelated secrets must not cross the RPC response boundary');
     assert.deepEqual(await queries.getSettingsByKeys(connection, ['record_enabled', 'missing']), { record_enabled: 'true' });

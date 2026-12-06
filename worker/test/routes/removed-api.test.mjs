@@ -16,13 +16,17 @@ test('unused API routes are no longer registered', async () => {
   }
 });
 
-test('current install Token endpoint returns the stored secret without rotating it', async () => {
+test('install Token endpoint never returns stored legacy plaintext', async () => {
   let client = { token: 'synthetic-token' };
   const { adminRoutes } = createWorkerLoader({ db: {
     getClientTokenMeta: async () => client,
   } }).load('worker/src/routes/admin.ts');
   const request = () => adminRoutes.request('/clients/node/token/install', { method: 'POST' }, {});
-  for (let i = 0; i < 2; i++) assert.deepEqual(await (await request()).json(), { token: 'synthetic-token', rotated: false });
+  for (let i = 0; i < 2; i++) {
+    const response = await request();
+    assert.equal(response.status, 409);
+    assert.ok(!JSON.stringify(await response.json()).includes('synthetic-token'));
+  }
   client = { token_hash: 'hash' };
   assert.equal((await request()).status, 409);
   client = null;

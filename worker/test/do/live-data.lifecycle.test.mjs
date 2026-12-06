@@ -47,8 +47,7 @@ function fixture({ recordEnabled = false } = {}) {
   const records = [];
   const db = {
     getSettingsByKeys: async () => ({ record_enabled: String(recordEnabled), record_persist_interval_sec: '120' }),
-    getHistoryStorageBytes: async () => ({ total: 420 }),
-    getHistoryStorageBytes: async () => ({ allocated_bytes: 420, total: 420 }),
+    getHistoryStorageBytes: async () => ({ live_rows: 420, allocated_bytes: 420, total: 420 }),
     insertRecord: async (_db, record) => records.push(record), insertGPURecords: async () => {},
     updateClient: async () => {}, listPingTasks: async () => [],
     getSetting: async () => null, setSetting: async () => {}, tryClaimAuditThrottle: async () => true, insertAuditLog: async () => {},

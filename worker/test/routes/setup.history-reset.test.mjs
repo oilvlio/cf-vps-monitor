@@ -15,6 +15,10 @@ test('history reset preflight detects the same layouts as the destructive schema
     await database.exec('create table public.gpu_records (client text)');
     assert.equal(await historyResetRequired('project', 'token'), true);
     await database.exec('drop table public.gpu_records');
+    await database.exec(`drop table host_rollup;
+      create table host_rollup(client text,bucket_start timestamptz) partition by range(bucket_start)`);
+    assert.equal(await historyResetRequired('project', 'token'), true);
+    await database.exec('drop table host_rollup');
     await database.exec('alter table public.ping_snapshots add column batch_hash text');
     assert.equal(await historyResetRequired('project', 'token'), true);
     const source = await readFile(new URL('../../src/routes/setup.ts', import.meta.url), 'utf8');

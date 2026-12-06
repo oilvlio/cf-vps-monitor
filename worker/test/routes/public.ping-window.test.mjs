@@ -48,8 +48,8 @@ function fixture({ retention = 168, hidden = false, admin = false, tasks = [task
 
 for (const [hours, points, retention, source] of [
   [4, 1440, 168, 'raw'], [12, 1440, 168, 'raw'], [72, 1440, 168, 'raw'],
-  [72, 1440, 48, 'rollup'], [168, 400, 168, 'raw'],
-  [720, 1440, 168, 'rollup'], [720, 1440, 720, 'raw'],
+  [72, 1440, 48, 'rollup'], [168, 400, 168, 'rollup'],
+  [720, 1440, 168, 'rollup'], [720, 1440, 720, 'rollup'],
   [720, 60, 168, 'rollup'], [4, 1, 168, 'raw'], [4, 99999, 168, 'raw'],
 ]) {
   test(`Ping window matches Monitor grid and full-window statistics: ${hours}h/${points} points/${retention}h retention`, async () => {

@@ -3,6 +3,31 @@
 -- 结构在 1_schema.sql；不要在这里新增表/列 DDL。
 set local search_path = public;
 
+-- Upgrade legacy Agent credentials without requiring agents to change tokens.
+-- PostgreSQL's built-in SHA-256 matches hashAgentToken in the Worker.
+do $$
+begin
+  if exists (
+    select 1 from public.clients
+    where token is not null and token <> ''
+    group by coalesce(nullif(token_hash, ''), 'sha256:' || encode(sha256(convert_to(token, 'UTF8')), 'hex'))
+    having count(*) > 1
+  ) then
+    raise exception 'Agent token hash collision; resolve duplicate Agent credentials before upgrading';
+  end if;
+end $$;
+update public.clients
+set token_hash = 'sha256:' || encode(sha256(convert_to(token, 'UTF8')), 'hex'), token = null
+where token is not null and token <> '';
+update public.clients set token = null where token = '';
+
+-- Retired partition lifecycle; new installations contain no partition metadata.
+drop function if exists public.cfm_partition_maintain(timestamp with time zone);
+drop function if exists cfm_internal.ensure_partition_policies();
+drop function if exists cfm_internal.partition_children(regclass);
+drop function if exists public.cfm_partition_tree_total_bytes(regclass);
+
+
 -- 旧版本安装残留的签名（旧目录减新目录）。逐个 drop 让升级安装与全新安装
 -- 得到同一个函数目录；这些名字在终态里不再存在。
 drop function if exists public.cfm_audit_logs_paged(integer, integer);
@@ -12,7 +37,7 @@ drop function if exists public.cfm_mark_client_token_used(text, text);
 drop function if exists public.cfm_build_history_rollup(text);
 drop function if exists public.cfm_build_ping_rollup(text, integer);
 drop table if exists public.ping_rollup_state cascade;
--- 生命周期统一走 cfm_partition_maintain；下面这些按行删除与独立 prune 入口退役。
+-- 生命周期统一走 cfm_history_prune；下面这些按行删除与独立 prune 入口退役。
 drop function if exists public.cfm_delete_old_records(text, integer);
 drop function if exists public.cfm_delete_old_ping_records(text, integer);
 drop function if exists public.cfm_delete_old_ping_rollup(text, integer);
@@ -41,7 +66,14 @@ CREATE OR REPLACE FUNCTION public.cfm_public_settings()
  SET search_path TO 'public'
 AS $function$
   select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
-  from settings;
+  from settings
+  where key = any(array[
+    'turnstile_enabled','turnstile_site_key','site_title','site_subtitle','site_description',
+    'language','script_domain','site_logo_url','ping_record_persist_interval_sec',
+    'live_poll_active_interval_sec','live_poll_idle_interval_sec',
+    'live_poll_active_max_duration_sec','active_theme','theme_bg_desktop',
+    'theme_bg_mobile','theme_content_width'
+  ]);
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_settings_by_keys(input_keys text[])
@@ -52,7 +84,7 @@ CREATE OR REPLACE FUNCTION public.cfm_settings_by_keys(input_keys text[])
 AS $function$
   select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
   from settings
-  where key = any(coalesce(input_keys, array[]::text[]));
+   where input_keys is null or key = any(input_keys);
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_set_settings(input_settings jsonb)
@@ -65,11 +97,32 @@ begin
     raise exception 'input_settings must be a JSON object';
   end if;
 
+  if exists (
+    select 1 from jsonb_each_text(input_settings) incoming
+    where incoming.key in ('telegram_bot_token','telegram_chat_id','webhook_url','webhook_secret',
+      'webhook_password','webhook_headers_json','webhook_body_template','webhook_username','turnstile_secret_key')
+      and incoming.value <> '' and incoming.value not like 'enc:settings:v1:%'
+  ) then
+    raise exception 'encrypted credential update must use Worker settings API';
+  end if;
+
   insert into settings (key, value)
   select key, value
   from jsonb_each_text(input_settings)
   on conflict (key) do update set value = excluded.value;
 end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_encrypt_legacy_setting(input_key text, input_previous text, input_encrypted text)
+ RETURNS void
+ LANGUAGE sql
+ SET search_path TO 'public'
+AS $function$
+  update settings set value = input_encrypted
+  where key = input_key and value = input_previous
+    and input_encrypted like 'enc:settings:v1:%'
+    and input_key in ('telegram_bot_token','telegram_chat_id','webhook_url','webhook_secret',
+      'webhook_password','webhook_headers_json','webhook_body_template','webhook_username','turnstile_secret_key');
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_public_clients()
@@ -177,7 +230,7 @@ CREATE OR REPLACE FUNCTION public.cfm_client_token_meta(input_uuid text)
 AS $function$
   select to_jsonb(row_data)
   from (
-    select uuid, coalesce(token, '') as token, coalesce(token_hash, '') as token_hash, name
+    select uuid, null::text as token, coalesce(token_hash, '') as token_hash, name
     from clients
     where uuid = input_uuid
     limit 1
@@ -221,8 +274,7 @@ AS $function$
   from (
     select *
     from clients
-    where token_hash = input_token_hash
-       or (coalesce(input_token, '') <> '' and token = input_token)
+    where token_hash = input_token_hash and input_token_hash <> ''
     limit 1
   ) row_data;
 $function$;
@@ -236,8 +288,7 @@ AS $function$
   select exists (
     select 1
     from clients
-    where token_hash = input_token_hash
-       or (coalesce(input_token, '') <> '' and token = input_token)
+    where token_hash = input_token_hash and input_token_hash <> ''
     limit 1
   );
 $function$;
@@ -253,8 +304,7 @@ AS $function$
     when exists (
       select 1
       from clients
-      where token_hash = input_token_hash
-         or (coalesce(input_token, '') <> '' and token = input_token)
+      where token_hash = input_token_hash and input_token_hash <> ''
     ) then 'token'
     else null
   end;
@@ -271,8 +321,9 @@ AS $function$
   )
   values (
     coalesce(nullif(input_client->>'uuid', ''), gen_random_uuid()::text),
-    input_client->>'token',
-    input_client->>'token_hash',
+    null,
+    case when input_client ? 'token_hash' and input_client->>'token_hash' ~ '^sha256:[0-9a-f]{64}$'
+      then input_client->>'token_hash' else null end,
     now(),
     coalesce(input_client->>'name', ''),
     coalesce((input_client->>'sort_order')::integer, (select coalesce(max(sort_order), 0) + 1 from clients)),
@@ -292,8 +343,7 @@ AS $function$
   from (
     select uuid, coalesce(token, '') as token, token_last_used_ip, token_rotated_at, created_at, name, hidden
     from clients
-    where token_hash = input_token_hash
-       or (coalesce(input_token, '') <> '' and token = input_token)
+    where token_hash = input_token_hash and input_token_hash <> ''
     limit 1
   ) row_data;
 $function$;
@@ -344,7 +394,7 @@ CREATE OR REPLACE FUNCTION public.cfm_rotate_client_token(input_uuid text, input
  SET search_path TO 'public'
 AS $function$
   update clients
-  set token = input_token,
+  set token = null,
       token_hash = input_token_hash,
       token_last_used_at = null,
       token_last_used_ip = '',
@@ -1062,30 +1112,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION cfm_internal.ensure_partition_policies()
- RETURNS void
- LANGUAGE sql
- SET search_path TO 'public', 'pg_temp'
-AS $function$
-  -- Drop rows whose relation disappeared or became a child partition. This
-  -- keeps the policy table correct when an earlier migration replaces a heap
-  -- with a partitioned parent under the same name.
-  delete from cfm_internal.partition_policy pp
-  where not exists (select 1 from pg_class c where c.oid = pp.parent)
-     or exists (select 1 from pg_inherits i where i.inhrelid = pp.parent);
-
-  insert into cfm_internal.partition_policy(parent, grain, runway_days, retention_key, gate_family)
-  select to_regclass(v.name), v.grain, v.runway_days, v.retention_key, v.gate_family
-  from (values
-    ('public.records', 'day', 2, 'record_preserve_time', 'host'),
-    ('public.ping_snapshots', 'day', 2, 'ping_record_preserve_time', 'ping'),
-    ('public.host_rollup', 'week', 14, 'rollup_preserve_time', null),
-    ('public.ping_rollup', 'week', 14, 'rollup_preserve_time', null)
-  ) as v(name, grain, runway_days, retention_key, gate_family)
-  where to_regclass(v.name) is not null
-  on conflict (parent) do nothing;
-$function$;
-
 CREATE OR REPLACE FUNCTION cfm_internal.setting_hours(input_key text, input_default integer, input_min integer, input_max integer)
  RETURNS integer
  LANGUAGE sql
@@ -1111,7 +1137,9 @@ AS $function$
   select case
     when input_key = 'rollup_preserve_time'
       then cfm_internal.setting_hours('rollup_preserve_time', 2160, 168, 8760)
-    else cfm_internal.setting_hours(coalesce(input_key, 'record_preserve_time'), 168, 48, 720)
+    when input_key = 'ping_record_preserve_time'
+      then cfm_internal.setting_hours(input_key, 168, 48, 720)
+    else cfm_internal.setting_hours(coalesce(input_key, 'record_preserve_time'), 720, 48, 720)
   end;
 $function$;
 
@@ -1134,187 +1162,56 @@ AS $function$
   );
 $function$;
 
-CREATE OR REPLACE FUNCTION cfm_internal.partition_children(input_parent regclass)
- RETURNS TABLE(relname text, range_start timestamp with time zone, range_end timestamp with time zone)
- LANGUAGE sql
- STABLE
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-  select
-    c.relname,
-    (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'FROM \(''([^'']+)''\)'))[1]::timestamptz,
-    (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'TO \(''([^'']+)''\)'))[1]::timestamptz
-  from pg_inherits i
-  join pg_class c on c.oid = i.inhrelid
-  where i.inhparent = input_parent
-  order by 2 nulls first, 1;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_partition_maintain(input_now timestamp with time zone DEFAULT now())
+CREATE OR REPLACE FUNCTION public.cfm_history_prune(input_now timestamp with time zone DEFAULT now(), input_batch integer DEFAULT 5000)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'public', 'pg_temp'
 AS $function$
 declare
-  policy record;
-  retention_hours integer;
-  horizon timestamptz;
-  target timestamptz;
-  frontier timestamptz;
-  cursor_ts timestamptz;
-  step interval;
-  child_name text;
-  parent_name text;
-  created integer := 0;
-  dropped integer := 0;
-  pending integer := 0;
-  skipped integer := 0;
-  lock_timeouts integer := 0;
-  dropped_by_parent jsonb := '{}'::jsonb;
-  watermark timestamptz;
-  previous_lock_timeout text := current_setting('lock_timeout');
+  fam record;
+  client_id text;
+  cutoff timestamptz;
+  wm timestamptz;
+  n integer;
+  total bigint := 0;
+  counts jsonb := '{}'::jsonb;
+  family_total bigint;
+  safe_batch integer := least(greatest(coalesce(input_batch,5000),1),50000);
+  result jsonb;
 begin
-  perform cfm_internal.ensure_partition_policies();
-
-  if not pg_try_advisory_xact_lock(hashtext('cfm_partition_maintain')) then
-    return jsonb_build_object('created', 0, 'dropped', 0, 'pending', 0, 'skipped', 0, 'locked', true);
+  if not pg_try_advisory_xact_lock(hashtext('cfm_history_prune')) then
+    return jsonb_build_object('deleted_rows',0,'deleted',counts);
   end if;
-
-  perform set_config('lock_timeout', '5s', true);
-
-  for policy in select * from cfm_internal.partition_policy order by parent::text loop
-    if (select relkind from pg_class where oid = policy.parent) is distinct from 'p' then
-      skipped := skipped + 1;
-      continue;
+  for fam in select * from (values
+    ('records','time','record_preserve_time','host'),
+    ('ping_snapshots','time','ping_record_preserve_time','ping'),
+    ('host_rollup','bucket_start','rollup_preserve_time',null),
+    ('ping_rollup','bucket_start','rollup_preserve_time',null)
+  ) as v(tbl,col,retention_key,gate_family) loop
+    cutoff := input_now - make_interval(hours => cfm_internal.retention_hours(fam.retention_key));
+    if fam.gate_family is not null then
+      select rs.watermark into wm from cfm_internal.rollup_state rs where rs.family=fam.gate_family;
+      cutoff := least(cutoff,coalesce(wm,'-infinity'::timestamptz)-interval '2 hours');
     end if;
-
-    begin
-      retention_hours := cfm_internal.retention_hours(policy.retention_key);
-      step := case policy.grain when 'week' then interval '7 days' else interval '1 day' end;
-      horizon := input_now - make_interval(hours => retention_hours);
-      target := input_now + make_interval(days => policy.runway_days);
-      parent_name := format('%s.%s',
-        (select n.nspname from pg_namespace n join pg_class c on c.relnamespace = n.oid where c.oid = policy.parent),
-        (select c.relname from pg_class c where c.oid = policy.parent));
-
-      select max(pc.range_end) into frontier
-      from cfm_internal.partition_children(policy.parent) pc;
-
-      if frontier is null or frontier <= horizon then
-        cursor_ts := date_trunc(policy.grain, horizon, 'UTC');
-      else
-        cursor_ts := frontier;
-      end if;
-
-      while cursor_ts < target loop
-        if exists (
-          select 1
-          from cfm_internal.partition_children(policy.parent) pc
-          where pc.range_start is not null
-            and pc.range_start < cursor_ts + step
-            and pc.range_end > cursor_ts
-        ) then
-          cursor_ts := cursor_ts + step;
-          skipped := skipped + 1;
-          continue;
-        end if;
-
-        child_name := regexp_replace(parent_name, '^.*\.', '')
-          || '_' || to_char(cursor_ts at time zone 'UTC', 'YYYYMMDD');
-        begin
-          execute format(
-            'create table if not exists public.%I partition of %s for values from (%L) to (%L)',
-            child_name, policy.parent, cursor_ts, cursor_ts + step
-          );
-          execute format('alter table public.%I enable row level security', child_name);
-          execute format('alter table public.%I force row level security', child_name);
-          execute format('revoke all on table public.%I from public, anon, authenticated', child_name);
-          execute format('grant select, insert, update, delete on table public.%I to cf_monitor_app, service_role', child_name);
-          execute format('grant truncate on table public.%I to service_role', child_name);
-          if not exists (select 1 from pg_policy where polrelid = to_regclass(format('public.%I', child_name))
-            and polname = 'cf_monitor_app_all') then
-            execute format('create policy cf_monitor_app_all on public.%I for all to cf_monitor_app using (true) with check (true)', child_name);
-          end if;
-          created := created + 1;
-        exception when duplicate_table then
-          null;
-        end;
-        cursor_ts := cursor_ts + step;
-      end loop;
-
-      for child_name in
-        select pc.relname
-        from cfm_internal.partition_children(policy.parent) pc
-        where pc.range_end is not null and pc.range_end <= horizon
-        order by pc.range_end
-      loop
-        if policy.gate_family is not null then
-          select rs.watermark into watermark
-          from cfm_internal.rollup_state rs
-          where rs.family = policy.gate_family;
-
-          if watermark is null or (watermark - policy.gate_lag) < (
-            select pc.range_end
-            from cfm_internal.partition_children(policy.parent) pc
-            where pc.relname = child_name
-          ) then
-            continue;
-          end if;
-        end if;
-
-        begin
-          execute format('drop table public.%I', child_name);
-          dropped := dropped + 1;
-          dropped_by_parent := jsonb_set(dropped_by_parent, array[parent_name],
-            to_jsonb(coalesce((dropped_by_parent->>parent_name)::integer, 0) + 1));
-        exception
-          when lock_not_available then
-            pending := pending + 1;
-            lock_timeouts := lock_timeouts + 1;
-          when undefined_table then null;
-        end;
-      end loop;
-
-      -- A MINVALUE child means "no lower bound"; a MAXVALUE child means "no
-      -- upper bound". min()/max() would silently skip the NULL and turn an open
-      -- bound into a closed one, so track it explicitly.
-      insert into cfm_internal.partition_bounds(parent, min_start, max_end, updated_at)
-      select
-        policy.parent,
-        case when bool_or(pc.range_start is null) then null else min(pc.range_start) end,
-        case when bool_or(pc.range_end is null) then null else max(pc.range_end) end,
-        input_now
-      from cfm_internal.partition_children(policy.parent) pc
-      on conflict (parent) do update
-        set min_start = excluded.min_start,
-            max_end = excluded.max_end,
-            updated_at = excluded.updated_at;
-    exception
-      when lock_not_available then
-        pending := pending + 1;
-        lock_timeouts := lock_timeouts + 1;
-    end;
+    family_total := 0;
+    for client_id in select uuid from public.clients order by uuid loop
+      -- Exactly one capped deletion per node/table. No retry loop, backlog
+      -- scan or continuation state; the next scheduled prune makes progress.
+      execute format('delete from public.%I where ctid in
+        (select ctid from public.%I where client=$1 and %I < $2 limit $3)',
+        fam.tbl,fam.tbl,fam.col) using client_id,cutoff,safe_batch;
+      get diagnostics n = row_count;
+      family_total := family_total+n;
+    end loop;
+    total := total+family_total;
+    counts := counts || jsonb_build_object(fam.tbl,family_total);
   end loop;
-
-  perform set_config('lock_timeout', previous_lock_timeout, true);
-
-  insert into cfm_internal.partition_maintenance_state(
-    singleton, updated_at, pending_partitions, lock_timeouts
-  ) values (true, input_now, pending, lock_timeouts)
-  on conflict (singleton) do update set
-    updated_at = excluded.updated_at,
-    pending_partitions = excluded.pending_partitions,
-    lock_timeouts = excluded.lock_timeouts;
-
-  return jsonb_build_object(
-    'created', created,
-    'dropped', dropped,
-    'dropped_by_parent', dropped_by_parent,
-    'pending', pending,
-    'skipped', skipped,
-    'locked', false
-  );
+  result := jsonb_build_object('deleted_rows',total,'deleted',counts);
+  insert into public.settings(key,value) values ('history_last_prune',
+    (result || jsonb_build_object('checked_at',input_now))::text)
+  on conflict(key) do update set value=excluded.value;
+  return result;
 end;
 $function$;
 
@@ -1324,61 +1221,20 @@ CREATE OR REPLACE FUNCTION public.cfm_history_maintenance_status()
  STABLE SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'public', 'pg_temp'
 AS $function$
-  with clock as (
-    select statement_timestamp() as at
-  ), rollup_families(family) as (
-    values ('host'::text), ('ping'::text)
-  ), dirty as (
-    select family, count(*)::bigint as dirty_buckets, min(queued_at) as oldest_dirty_at
-    from cfm_internal.rollup_dirty
-    group by family
-  ), rollups as (
-    select coalesce(jsonb_object_agg(f.family, jsonb_build_object(
-      'watermark', rs.watermark,
-      'lag_seconds', case when rs.watermark is null then null
-        else greatest(0, floor(extract(epoch from (c.at - rs.watermark))))::bigint end,
-      'dirty_buckets', coalesce(d.dirty_buckets, 0),
-      'oldest_dirty_at', d.oldest_dirty_at,
-      'oldest_dirty_age_seconds', case when d.oldest_dirty_at is null then null
-        else greatest(0, floor(extract(epoch from (c.at - d.oldest_dirty_at))))::bigint end
-    )), '{}'::jsonb) as value
-    from rollup_families f
-    cross join clock c
-    left join cfm_internal.rollup_state rs on rs.family = f.family
-    left join dirty d on d.family = f.family
-  ), partitions as (
-    select coalesce(jsonb_object_agg(format('%I.%I', pn.nspname, pc.relname), jsonb_build_object(
-      'min_start', pb.min_start,
-      'max_end', pb.max_end,
-      'runway_seconds', case when pb.max_end is null then null
-        else floor(extract(epoch from (pb.max_end - c.at)))::bigint end,
-      'gate_family', pp.gate_family,
-      'gate_watermark', rs.watermark,
-      'gate_clearance_seconds', case when pp.gate_family is null or rs.watermark is null or pb.max_end is null then null
-        else floor(extract(epoch from (rs.watermark - pp.gate_lag - pb.max_end)))::bigint end
-    )), '{}'::jsonb) as value
-    from cfm_internal.partition_policy pp
-    join pg_class pc on pc.oid = pp.parent
-    join pg_namespace pn on pn.oid = pc.relnamespace
-    cross join clock c
-    left join cfm_internal.partition_bounds pb on pb.parent = pp.parent
-    left join cfm_internal.rollup_state rs on rs.family = pp.gate_family
-  ), maintenance as (
-    select jsonb_build_object(
-      'updated_at', s.updated_at,
-      'pending_partitions', coalesce(s.pending_partitions, 0),
-      'lock_timeouts', coalesce(s.lock_timeouts, 0)
-    ) as value
-    from (select 1) singleton
-    left join cfm_internal.partition_maintenance_state s on s.singleton
-  )
   select jsonb_build_object(
-    'checked_at', c.at,
-    'rollups', r.value,
-    'partitions', p.value,
-    'partition_maintenance', m.value
-  )
-  from clock c cross join rollups r cross join partitions p cross join maintenance m;
+    'checked_at',statement_timestamp(),
+    'retention',jsonb_build_object(
+      'records',now()-make_interval(hours=>cfm_internal.retention_hours('record_preserve_time')),
+      'ping_snapshots',now()-make_interval(hours=>cfm_internal.retention_hours('ping_record_preserve_time')),
+      'rollups',now()-make_interval(hours=>cfm_internal.retention_hours('rollup_preserve_time'))),
+    'rollups',(select jsonb_object_agg(f.family,jsonb_build_object(
+      'watermark',rs.watermark,
+      'lag_seconds',case when rs.watermark is null then null else greatest(0,extract(epoch from now()-rs.watermark))::bigint end,
+      'dirty_buckets',(select count(*) from cfm_internal.rollup_dirty d where d.family=f.family),
+      'oldest_dirty_at',(select min(queued_at) from cfm_internal.rollup_dirty d where d.family=f.family),
+      'oldest_dirty_age_seconds',(select extract(epoch from now()-min(queued_at))::bigint from cfm_internal.rollup_dirty d where d.family=f.family)))
+      from (values ('host'),('ping')) f(family) left join cfm_internal.rollup_state rs using(family)),
+    'last_prune',(select value::jsonb from public.settings where key='history_last_prune'));
 $function$;
 
 
@@ -1810,16 +1666,9 @@ CREATE OR REPLACE FUNCTION cfm_internal.raw_write_allowed(p_parent regclass, p_t
  STABLE
  SET search_path TO 'pg_catalog', 'public', 'pg_temp'
 AS $function$
-  -- Ask the partition tree itself, not the cached partition_bounds row: a raw
-  -- write is allowed exactly when some existing child can hold the row. This
-  -- keeps the guard correct right after a partition is created, before the
-  -- next maintenance pass refreshes partition_bounds.
-  select exists (
-    select 1
-    from cfm_internal.partition_children(p_parent) pc
-    where (pc.range_start is null or p_time >= pc.range_start)
-      and (pc.range_end is null or p_time < pc.range_end)
-  );
+  select p_time >= now() - make_interval(hours => cfm_internal.retention_hours(
+    case when p_parent = 'public.ping_snapshots'::regclass then 'ping_record_preserve_time'
+    else 'record_preserve_time' end)) and p_time <= now() + interval '1 day';
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_insert_ping_snapshot(input_client text, input_time text, input_results jsonb)
@@ -1884,12 +1733,12 @@ begin
     return;
   end if;
 
-  bucket_start := date_bin(interval '30 minutes', observed_at, timestamptz '1970-01-01');
+  bucket_start := date_bin(interval '6 minutes', observed_at, timestamptz '1970-01-01');
   select rs.watermark into watermark
   from cfm_internal.rollup_state rs
   where rs.family = 'ping';
 
-  if watermark is not null and bucket_start + interval '30 minutes' <= watermark then
+  if watermark is not null and bucket_start + interval '6 minutes' <= watermark then
     insert into cfm_internal.rollup_dirty(family, client, task_id, bucket_start)
     select 'ping', input_client, t.id::integer, bucket_start
     from jsonb_object_keys(values_json) as key
@@ -2109,19 +1958,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_partition_tree_total_bytes(input_table regclass)
- RETURNS bigint
- LANGUAGE sql
- STABLE SECURITY DEFINER
- SET search_path TO 'public', 'pg_temp'
-AS $function$
-  with recursive tree(relid) as (
-    select input_table::oid
-    union all
-    select i.inhrelid from pg_inherits i join tree t on t.relid=i.inhparent
-  ) select coalesce(sum(pg_total_relation_size(relid)),0)::bigint from tree;
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_history_storage_bytes()
  RETURNS jsonb
  LANGUAGE sql
@@ -2129,20 +1965,23 @@ CREATE OR REPLACE FUNCTION public.cfm_history_storage_bytes()
  SET search_path TO 'pg_catalog', 'public', 'pg_temp'
 AS $function$
   select jsonb_build_object(
-    'records', public.cfm_partition_tree_total_bytes('public.records'::regclass),
-    'ping_snapshots', public.cfm_partition_tree_total_bytes('public.ping_snapshots'::regclass),
-    'ping_rollup', public.cfm_partition_tree_total_bytes('public.ping_rollup'::regclass),
-    'host_rollup', public.cfm_partition_tree_total_bytes('public.host_rollup'::regclass),
+    'records', pg_total_relation_size('public.records'::regclass),
+    'ping_snapshots', pg_total_relation_size('public.ping_snapshots'::regclass),
+    'ping_rollup', pg_total_relation_size('public.ping_rollup'::regclass),
+    'host_rollup', pg_total_relation_size('public.host_rollup'::regclass),
     'total',
-      public.cfm_partition_tree_total_bytes('public.records'::regclass)
-      + public.cfm_partition_tree_total_bytes('public.ping_snapshots'::regclass)
-      + public.cfm_partition_tree_total_bytes('public.host_rollup'::regclass)
-      + public.cfm_partition_tree_total_bytes('public.ping_rollup'::regclass)
+      pg_total_relation_size('public.records'::regclass)
+      + pg_total_relation_size('public.ping_snapshots'::regclass)
+      + pg_total_relation_size('public.host_rollup'::regclass)
+      + pg_total_relation_size('public.ping_rollup'::regclass)
   ) || jsonb_build_object('allocated_bytes',
-      public.cfm_partition_tree_total_bytes('public.records'::regclass)
-      + public.cfm_partition_tree_total_bytes('public.ping_snapshots'::regclass)
-      + public.cfm_partition_tree_total_bytes('public.host_rollup'::regclass)
-      + public.cfm_partition_tree_total_bytes('public.ping_rollup'::regclass));
+      pg_total_relation_size('public.records'::regclass)
+      + pg_total_relation_size('public.ping_snapshots'::regclass)
+      + pg_total_relation_size('public.host_rollup'::regclass)
+      + pg_total_relation_size('public.ping_rollup'::regclass)) || jsonb_build_object(
+    'measurement','relation-bytes',
+    'live_rows',(select count(*) from records)+(select count(*) from ping_snapshots)+(select count(*) from host_rollup)+(select count(*) from ping_rollup),
+    'row_counts',jsonb_build_object('records',(select count(*) from records),'ping_snapshots',(select count(*) from ping_snapshots),'host_rollup',(select count(*) from host_rollup),'ping_rollup',(select count(*) from ping_rollup)));
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_public_ping_tasks()
@@ -3064,10 +2903,10 @@ begin
             from ping_rollup r
             where r.client = input_client and r.task_id = tid
               and (input_start is null or r.bucket_start >= input_start::timestamptz)
-              and (input_end is null or r.bucket_start + interval '30 minutes' <= input_end::timestamptz)
+               and (input_end is null or r.bucket_start + make_interval(secs=>r.bucket_sec) <= input_end::timestamptz)
               and not exists (select 1 from ping_snapshots s where s.client = r.client
                 and s.values_json ? r.task_id::text
-                and s.time >= r.bucket_start and s.time < r.bucket_start + interval '30 minutes')
+                 and s.time >= r.bucket_start and s.time < r.bucket_start + make_interval(secs=>r.bucket_sec))
           ) available
           order by time desc
           limit safe_limit
@@ -3152,10 +2991,10 @@ begin
           from ping_rollup r
           where r.client = input_client and r.task_id = tid
             and (input_start is null or r.bucket_start >= input_start::timestamptz)
-            and (input_end is null or r.bucket_start + interval '30 minutes' <= input_end::timestamptz)
+            and (input_end is null or r.bucket_start + make_interval(secs=>r.bucket_sec) <= input_end::timestamptz)
             and not exists (select 1 from ping_snapshots s where s.client = r.client
               and s.values_json ? tid::text
-              and s.time >= r.bucket_start and s.time < r.bucket_start + interval '30 minutes')
+              and s.time >= r.bucket_start and s.time < r.bucket_start + make_interval(secs=>r.bucket_sec))
           ) available
           group by time, task_id
           -- 超出 limit 时丢最老的桶、保留最新的（与 metrics 的 cfm_records_range_aggregated
@@ -3212,7 +3051,7 @@ AS $function$
        select 1 from ping_rollup r
        where r.client = s.client
          and r.task_id = i.tid
-         and r.bucket_start = date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01')
+          and s.time >= r.bucket_start and s.time < r.bucket_start + make_interval(secs=>r.bucket_sec)
      )
   ),
   raw_agg as (
@@ -3249,11 +3088,11 @@ AS $function$
     cross join raw_from rf
     where r.client = input_client
       and (input_start is null or r.bucket_start >= input_start::timestamptz)
-      and (input_end is null or r.bucket_start + interval '30 minutes' <= input_end::timestamptz)
-      and (r.bucket_start + interval '30 minutes' <= rf.at
+       and (input_end is null or r.bucket_start + make_interval(secs=>r.bucket_sec) <= input_end::timestamptz)
+       and (r.bucket_start + make_interval(secs=>r.bucket_sec) <= rf.at
         or not exists (select 1 from ping_snapshots s where s.client = r.client
           and s.values_json ? r.task_id::text
-          and s.time >= r.bucket_start and s.time < r.bucket_start + interval '30 minutes'))
+           and s.time >= r.bucket_start and s.time < r.bucket_start + make_interval(secs=>r.bucket_sec)))
     group by r.task_id
   ),
   merged as (
@@ -3890,6 +3729,15 @@ declare
   safe_sample integer := least(greatest(coalesce(input_sample_sec, 60), 3), 3600);
   raw_from timestamptz := cfm_internal.read_raw_from('record_preserve_time', input_start::timestamptz);
 begin
+  -- Retention can be extended before older raw history has accumulated.
+  -- Only bypass retained rollups when this client's raw reaches the window
+  -- start (allow one persistence interval for sample alignment).
+  if input_start is not null and raw_from <= input_start::timestamptz
+    and exists (select 1 from public.records r where r.client = input_client
+      and r.time <= input_start::timestamptz + make_interval(secs => safe_sample)) then
+    return public.cfm_records_range_aggregated_raw(
+      input_client, input_start, input_end, input_bucket_sec, input_limit, input_sample_sec);
+  end if;
   return coalesce((
     with old_rollup as (
       select
@@ -4177,6 +4025,9 @@ begin
   elsif p_family = 'ping' then
     delete from public.ping_rollup
     where bucket_start >= p_from and bucket_start < p_to
+      and bucket_start + make_interval(secs=>bucket_sec) <= p_to
+      and (bucket_sec=360 or bucket_start >= (select min(s.time)
+        from public.ping_snapshots s where s.client=ping_rollup.client))
       and (p_client is null or client = p_client)
       and (p_task_id is null or task_id = p_task_id);
 
@@ -4190,6 +4041,9 @@ begin
         on t.id = case when item.key ~ '^[0-9]{1,9}$' then item.key::integer end
       join public.clients c on c.uuid = s.client
       where s.time >= p_from and s.time < p_to
+        and not exists (select 1 from public.ping_rollup old
+          where old.client=s.client and old.task_id=t.id and old.bucket_sec=1800
+            and s.time >= old.bucket_start and s.time < old.bucket_start + interval '30 minutes')
         and (p_client is null or s.client = p_client)
         and (p_task_id is null or t.id = p_task_id)
       for key share of t, c
@@ -4207,7 +4061,7 @@ begin
     )
     select
       client, task_id,
-      date_bin(interval '30 minutes', time, timestamptz '1970-01-01'),
+      date_bin(interval '6 minutes', time, timestamptz '1970-01-01'),
       count(*)::integer,
       count(*) filter (where value >= 0)::integer,
       count(*) filter (where value < 0)::integer,
@@ -4219,8 +4073,9 @@ begin
       percentile_cont(0.75) within group (order by value) filter (where value >= 0)
     from typed
     where value is not null
-    group by client, task_id, date_bin(interval '30 minutes', time, timestamptz '1970-01-01')
+    group by client, task_id, date_bin(interval '6 minutes', time, timestamptz '1970-01-01')
     on conflict (client, task_id, bucket_start) do update set
+      bucket_sec = 360,
       sample_count = excluded.sample_count,
       success_count = excluded.success_count,
       loss_count = excluded.loss_count,
@@ -4247,7 +4102,7 @@ CREATE OR REPLACE FUNCTION cfm_internal.rollup_bucket(p_family text, p_client te
 AS $function$
 declare
   has_raw boolean := false;
-  bucket_end timestamptz := p_bucket_start + interval '30 minutes';
+  bucket_end timestamptz := p_bucket_start + case when p_family='ping' then interval '6 minutes' else interval '30 minutes' end;
 begin
   if p_family = 'host' then
     select exists (
@@ -4264,7 +4119,7 @@ begin
     raise exception 'unknown rollup family: %', p_family using errcode = '22023';
   end if;
 
-  -- Raw rows can disappear only when the partition gate has already moved past
+  -- Raw rows can disappear only when the prune watermark has already moved past
   -- the bucket. Keeping the existing rollup is safer than deleting it.
   if not has_raw then
     return 0;
@@ -4288,7 +4143,7 @@ CREATE OR REPLACE FUNCTION public.cfm_build_rollup(input_family text, input_now 
 AS $function$
 declare
   fam text := lower(coalesce(input_family, ''));
-  step constant interval := interval '30 minutes';
+  step interval := case when lower(input_family)='ping' then interval '6 minutes' else interval '30 minutes' end;
   max_buckets integer := least(greatest(coalesce(input_max_buckets, 48), 1), 96);
   retention_hours integer;
   watermark timestamptz;
@@ -4307,7 +4162,7 @@ begin
   end if;
 
   perform pg_advisory_xact_lock(hashtext('cfm_build_rollup:' || fam));
-  perform public.cfm_partition_maintain(input_now);
+
 
   for dirty in
     select * from cfm_internal.rollup_dirty
@@ -4380,7 +4235,7 @@ begin
         bucket_start_ts := bucket_start_ts + step;
       end loop;
     end;
-    buckets := floor(extract(epoch from (work_to - watermark)) / 1800)::integer;
+    buckets := floor(extract(epoch from (work_to - watermark)) / extract(epoch from step))::integer;
     update cfm_internal.rollup_state
     set watermark = work_to, updated_at = input_now
     where family = fam;
@@ -4389,6 +4244,8 @@ begin
   select rs.watermark into watermark
   from cfm_internal.rollup_state rs
   where rs.family = fam;
+
+  perform public.cfm_history_prune(input_now);
 
   return jsonb_build_object(
     'family', fam,
@@ -4402,7 +4259,7 @@ end;
 $function$;
 
 
-CREATE OR REPLACE FUNCTION public.cfm_ping_rollup_range(input_client text, input_task_ids jsonb, input_start text DEFAULT NULL::text, input_end text DEFAULT NULL::text, input_step_sec integer DEFAULT 1800, input_limit integer DEFAULT 1500)
+CREATE OR REPLACE FUNCTION public.cfm_ping_rollup_range(input_client text, input_task_ids jsonb, input_start text DEFAULT NULL::text, input_end text DEFAULT NULL::text, input_step_sec integer DEFAULT 360, input_limit integer DEFAULT 1500)
  RETURNS jsonb
  LANGUAGE sql
  STABLE
@@ -4410,22 +4267,32 @@ CREATE OR REPLACE FUNCTION public.cfm_ping_rollup_range(input_client text, input
 AS $function$
   with args as (
     select input_client client, coalesce(input_start::timestamptz, now() - interval '30 days') start_at, coalesce(input_end::timestamptz, now()) end_at,
-      least(86400::numeric, ceil(greatest(coalesce(input_step_sec,1800),1800)::numeric / 1800) * 1800)::integer step_sec,
+      least(86400::numeric, ceil(greatest(coalesce(input_step_sec,360),360)::numeric / 360) * 360)::integer step_sec,
       least(greatest(coalesce(input_limit,1500),1),2000) lim,
       coalesce((select watermark from cfm_internal.rollup_state where family = 'ping'), '-infinity'::timestamptz) watermark
   ), ids as (
     select distinct value::integer task_id
     from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids)='array' then input_task_ids else '[]'::jsonb end) x(value)
     where value ~ '^[0-9]{1,9}$' and value::integer > 0
+  ), covered as materialized (
+    select r.* from ping_rollup r cross join args a join ids i on i.task_id=r.task_id
+    where r.client=a.client and r.bucket_start >= a.start_at
+      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.end_at
+      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.watermark - interval '2 hours'
+      and a.step_sec % r.bucket_sec = 0
+      and not exists (select 1 from cfm_internal.rollup_dirty d where d.family='ping'
+        and d.client=r.client and d.task_id=r.task_id and d.bucket_start=r.bucket_start)
+  ), covered_slots as materialized (
+    select c.task_id, slot from covered c cross join lateral generate_series(
+      c.bucket_start,c.bucket_start+make_interval(secs=>c.bucket_sec)-interval '6 minutes',interval '6 minutes') slot
   ), raw_expanded as (
-    select s.client, s.time, item.key task_key, item.value raw_value
-    from ping_snapshots s
-    cross join lateral jsonb_each_text(case when jsonb_typeof(s.values_json)='object' then s.values_json else '{}'::jsonb end) item
-    cross join args a
-  where s.client=a.client and s.time >= a.start_at and s.time <= a.end_at
-    and (s.time >= a.watermark - interval '2 hours'
-      or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') < a.start_at
-      or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') + interval '30 minutes' > a.end_at)
+    select s.client, s.time, i.task_id::text task_key, s.values_json->>i.task_id::text raw_value
+    from args a cross join ids i
+    cross join lateral generate_series(date_bin(interval '6 minutes',a.start_at,timestamptz '1970-01-01'),
+      a.end_at,interval '6 minutes') g(slot_start)
+    join ping_snapshots s on s.client=a.client and s.time>=greatest(g.slot_start,a.start_at)
+      and s.time<g.slot_start+interval '6 minutes' and s.time<=a.end_at and s.values_json ? i.task_id::text
+    where not exists(select 1 from covered_slots c where c.task_id=i.task_id and c.slot=g.slot_start)
   ), raw_typed as (
     select client, time,
       case when task_key ~ '^[0-9]{1,9}$' then task_key::integer end task_id,
@@ -4436,43 +4303,29 @@ AS $function$
   ), base as (
     select r.task_id, r.bucket_start time, r.sample_count, r.success_count, r.loss_count,
       r.sum_latency, r.sumsq_latency, r.min_latency, r.max_latency, r.p50_latency, r.p75_latency
-    from ping_rollup r cross join args a
-    join ids i on i.task_id=r.task_id
-    where r.client=a.client and r.bucket_start >= a.start_at
-      and r.bucket_start + interval '30 minutes' <= a.end_at
-      and r.bucket_start + interval '30 minutes' <= a.watermark - interval '2 hours'
+    from covered r
     union all
-    select i.task_id, s.time, 1,
-      case when s.value >= 0 then 1 else 0 end,
-      case when s.value < 0 then 1 else 0 end,
-      case when s.value >= 0 then s.value else 0 end,
-      case when s.value >= 0 then s.value::double precision * s.value::double precision else 0 end,
-      case when s.value >= 0 then s.value end,
-      case when s.value >= 0 then s.value end,
-      case when s.value >= 0 then s.value::double precision end,
-      case when s.value >= 0 then s.value::double precision end
+    select i.task_id, date_bin(make_interval(secs=>a.step_sec),s.time,timestamptz '1970-01-01'), count(*)::integer,
+      count(*) filter(where s.value>=0)::integer,
+      count(*) filter(where s.value<0)::integer,
+      coalesce(sum(s.value) filter(where s.value>=0),0),
+      coalesce(sum(s.value::double precision*s.value) filter(where s.value>=0),0),
+      min(s.value) filter(where s.value>=0), max(s.value) filter(where s.value>=0),
+      percentile_cont(.5) within group(order by s.value) filter(where s.value>=0),
+      percentile_cont(.75) within group(order by s.value) filter(where s.value>=0)
     from raw_typed s
     join ids i on i.task_id=s.task_id
     cross join args a
-    where s.value is not null and (
-      date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') < a.start_at
-      or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') + interval '30 minutes' > a.end_at
-      or s.time >= a.watermark - interval '2 hours'
-    )
+    where s.value is not null
+    group by i.task_id,a.step_sec,date_bin(make_interval(secs=>a.step_sec),s.time,timestamptz '1970-01-01')
   ), grouped as (
     select task_id,
       date_bin(make_interval(secs => a.step_sec), time, timestamptz '1970-01-01') bucket_start,
       sum(sample_count)::integer sample_count, sum(success_count)::integer success_count,
       sum(loss_count)::integer loss_count, sum(sum_latency) sum_latency, sum(sumsq_latency) sumsq_latency,
       min(min_latency) min_latency, max(max_latency) max_latency,
-      case when a.step_sec = 1800
-        then percentile_cont(0.5) within group (order by p50_latency) filter (where p50_latency is not null)
-        else sum(p50_latency * success_count) filter (where p50_latency is not null) / nullif(sum(success_count) filter (where p50_latency is not null),0)
-      end p50_latency,
-      case when a.step_sec = 1800
-        then percentile_cont(0.75) within group (order by p75_latency) filter (where p75_latency is not null)
-        else sum(p75_latency * success_count) filter (where p75_latency is not null) / nullif(sum(success_count) filter (where p75_latency is not null),0)
-      end p75_latency
+      sum(p50_latency * success_count) filter (where p50_latency is not null) / nullif(sum(success_count) filter (where p50_latency is not null),0) p50_latency,
+      sum(p75_latency * success_count) filter (where p75_latency is not null) / nullif(sum(success_count) filter (where p75_latency is not null),0) p75_latency
     from base cross join args a group by task_id, a.step_sec,
       date_bin(make_interval(secs => a.step_sec), time, timestamptz '1970-01-01')
   ), ranked as (
@@ -4502,15 +4355,24 @@ AS $function$
     select distinct value::integer task_id
     from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids)='array' then input_task_ids else '[]'::jsonb end) x(value)
     where value ~ '^[0-9]{1,9}$' and value::integer > 0 limit 50
+  ), covered as materialized (
+    select r.* from ping_rollup r cross join args a join ids i on i.task_id=r.task_id
+    where r.client=a.client and r.bucket_start >= a.start_at
+      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.end_at
+      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.watermark - interval '2 hours'
+      and not exists (select 1 from cfm_internal.rollup_dirty d where d.family='ping'
+        and d.client=r.client and d.task_id=r.task_id and d.bucket_start=r.bucket_start)
+  ), covered_slots as materialized (
+    select c.task_id, slot from covered c cross join lateral generate_series(
+      c.bucket_start,c.bucket_start+make_interval(secs=>c.bucket_sec)-interval '6 minutes',interval '6 minutes') slot
   ), raw_expanded as (
-    select s.client, s.time, item.key task_key, item.value raw_value
-    from ping_snapshots s
-    cross join lateral jsonb_each_text(case when jsonb_typeof(s.values_json)='object' then s.values_json else '{}'::jsonb end) item
-    cross join args a
-    where s.client=a.client and s.time >= a.start_at and s.time <= a.end_at
-      and (s.time >= a.watermark - interval '2 hours'
-        or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') < a.start_at
-        or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') + interval '30 minutes' > a.end_at)
+    select s.client, s.time, i.task_id::text task_key, s.values_json->>i.task_id::text raw_value
+    from args a cross join ids i
+    cross join lateral generate_series(date_bin(interval '6 minutes',a.start_at,timestamptz '1970-01-01'),
+      a.end_at,interval '6 minutes') g(slot_start)
+    join ping_snapshots s on s.client=a.client and s.time>=greatest(g.slot_start,a.start_at)
+      and s.time<g.slot_start+interval '6 minutes' and s.time<=a.end_at and s.values_json ? i.task_id::text
+    where not exists(select 1 from covered_slots c where c.task_id=i.task_id and c.slot=g.slot_start)
   ), raw_typed as (
     select client, time,
       case when task_key ~ '^[0-9]{1,9}$' then task_key::integer end task_id,
@@ -4521,11 +4383,7 @@ AS $function$
   ), base as (
     select r.task_id, r.bucket_start time, r.sample_count, r.success_count, r.loss_count,
       r.sum_latency, r.sumsq_latency, r.min_latency, r.max_latency, r.p50_latency, r.p75_latency
-    from ping_rollup r cross join args a
-    join ids i on i.task_id=r.task_id
-    where r.client=a.client and r.bucket_start >= a.start_at
-      and r.bucket_start + interval '30 minutes' <= a.end_at
-      and r.bucket_start + interval '30 minutes' <= a.watermark - interval '2 hours'
+    from covered r
     union all
     -- Compute raw percentiles before merging with historical bucket summaries.
     -- Treating each raw value as a one-sample "percentile" and averaging them
@@ -4542,11 +4400,7 @@ AS $function$
     from raw_typed s
     join ids i on i.task_id=s.task_id
     cross join args a
-    where s.value is not null and (
-      date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') < a.start_at
-      or date_bin(interval '30 minutes', s.time, timestamptz '1970-01-01') + interval '30 minutes' > a.end_at
-      or s.time >= a.watermark - interval '2 hours'
-    )
+    where s.value is not null
     group by i.task_id
   ), agg as (
     select task_id, sum(sample_count)::integer samples, sum(success_count)::integer success_count,
@@ -4604,8 +4458,8 @@ begin
 end $$;
 
 -- 应用角色额外需要的 public RPC（service_role 已由上面的循环授权）。
-grant execute on function public.cfm_partition_maintain(timestamp with time zone) to cf_monitor_app;
-grant execute on function public.cfm_partition_tree_total_bytes(regclass) to cf_monitor_app;
+grant execute on function public.cfm_history_prune(timestamp with time zone, integer) to cf_monitor_app;
+
 grant execute on function public.cfm_home_ping_assignments() to cf_monitor_app;
 grant execute on function public.cfm_set_home_ping_task(text, bigint) to cf_monitor_app;
 grant execute on function public.cfm_home_ping_rows(text, text, integer) to cf_monitor_app;
@@ -4634,8 +4488,6 @@ for each row execute function cfm_internal.retire_entity_notification_deliveries
 create or replace trigger cfm_load_delivery_retirement after delete or update on public.load_notifications
 for each row execute function cfm_internal.retire_entity_notification_deliveries();
 
--- 安装引导（幂等）：填充 partition_bounds 并预建原始分区。
--- 必须放在函数定义之后：全新安装执行 1_schema 时维护函数尚不存在。
-do $$ begin perform public.cfm_partition_maintain(now()); end $$;
+
 
 notify pgrst, 'reload schema';

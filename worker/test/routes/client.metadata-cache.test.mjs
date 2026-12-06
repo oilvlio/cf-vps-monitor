@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createWorkerLoader, createDurableState, createSocket } from '../../test-support/worker-module.mjs';
 
-async function fixture() {
+async function fixture(ipv6 = '') {
   const token = 'a'.repeat(64);
-  let row = { uuid: 'audit', name: 'audit', token, hidden: false, ipv4: '1.1.1.1', ipv6: '', region: 'US', os: 'Old OS', version: 'old', cpu_name: 'Old CPU', cpu_cores: 1, mem_total: 100, swap_total: 0, disk_total: 100 };
+  let row = { uuid: 'audit', name: 'audit', token, hidden: false, ipv4: '1.1.1.1', ipv6, region: 'US', os: 'Old OS', version: 'old', cpu_name: 'Old CPU', cpu_cores: 1, mem_total: 100, swap_total: 0, disk_total: 100 };
   const writes = [], audits = [];
   const state = createDurableState([['admin-clients:snapshot', { clients: [row], complete: true, updatedAt: Date.now() - 1, removed: [] }]]);
   const loader = createWorkerLoader({ db: {
@@ -60,3 +60,28 @@ test('WS transport fallback and private addresses do not trigger public IP notif
   }
   assert.equal(f.audits.filter(x => x[2] === 'ip_change').length, 0);
 });
+
+for (const transport of ['HTTP', 'WS']) {
+  test(`${transport} IP change audit preserves full IPv6 addresses with the same prefix`, async () => {
+    const before = '2409:8a34:1234:5678:abcd:ef01:2345:6789';
+    const after = '2409:8a34:1234:5678:abcd:ef01:2345:6790';
+    const f = await fixture(before);
+    if (transport === 'HTTP') {
+      const { clientRoutes } = f.loader.load('worker/src/routes/client.ts');
+      const response = await clientRoutes.fetch(new Request('https://audit/report', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${f.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ cpu: 2, ipv6: after }),
+      }), f.env, { waitUntil: p => f.state.state.waitUntil(p) });
+      assert.equal(response.status, 200);
+    } else {
+      const agent = createSocket({ role: 'agent', clientId: 'audit', clientName: 'audit', hidden: false });
+      f.object.registerSession(agent.ws, agent.ws.deserializeAttachment());
+      await f.object.webSocketMessage(agent.ws, JSON.stringify({ type: 'report', data: { cpu: 2, ipv6: after } }));
+    }
+    await f.state.drain();
+    const changes = f.audits.filter(x => x[2] === 'ip_change');
+    assert.equal(changes.length, 1);
+    assert.equal(changes[0][3], `IP 变更: audit IPv6: ${before} → ${after}`);
+  });
+}

@@ -76,20 +76,6 @@ export async function applyApplicationMigrations(client) {
   }
 }
 
-/** Add only the dated partitions required by explicit historical test fixtures. */
-export async function ensureHistoryFixturePartitions(client, times) {
-  const dates = [...new Set(times.map(value => new Date(value).toISOString().slice(0, 10)))];
-  for (const table of ['records', 'ping_snapshots']) {
-    for (const day of dates) {
-      const next = new Date(`${day}T00:00:00.000Z`);
-      next.setUTCDate(next.getUTCDate() + 1);
-      const end = next.toISOString().slice(0, 10);
-      const name = `${table}_${day.replaceAll('-', '')}`;
-      await client.query(`create table if not exists public."${name}" partition of public.${table}
-        for values from ('${day} 00:00:00+00') to ('${end} 00:00:00+00')`);
-    }
-  }
-}
 
 /** Apply one migration by version. Mirrors `/db-init` re-running a changed file. */
 export async function applyMigration(client, version) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { createTestDatabase, ensureHistoryFixturePartitions, rpc } from '../../scripts/test-support/postgres.mjs';
+import { createTestDatabase, rpc } from '../../scripts/test-support/postgres.mjs';
 import { loadTypeScriptFunctions } from '../../scripts/test-support/typescript.mjs';
 import { ScheduledBudget, ScheduledBudgetExceeded } from '../src/utils/scheduled-budget.ts';
 
@@ -25,6 +25,12 @@ test('R-D06 the daily cleanup gate runs audit deletion before stamping completio
   assert.ok(deletedRows > lastRunWrite);
 });
 
+async function cleanupSettings(database, keys) {
+  return (await database.query(
+    'select public.cfm_settings_by_keys($1::text[]) as value', [keys],
+  )).rows[0].value;
+}
+
 async function cleanupHarness(database) {
   let maintenanceCalls = 0;
   const { runRecordCleanup } = await loadTypeScriptFunctions(new URL('../src/index.ts', import.meta.url), ['runRecordCleanup'], {
@@ -33,7 +39,7 @@ async function cleanupHarness(database) {
       buildRollup: async () => ({}),
       maintainHistory: async (_connection, now) => {
         maintenanceCalls += 1;
-        return rpc(database, 'cfm_partition_maintain', { input_now: now });
+        return rpc(database, 'cfm_history_prune', { input_now: now });
       },
       deleteOldAuditLogs: (_connection, before, options = {}) => rpc(database, 'cfm_delete_old_audit_logs', {
         input_before_time: before, input_max_batches: options.maxBatches,
@@ -48,7 +54,7 @@ async function cleanupHarness(database) {
     },
   });
   return {
-    run: now => runRecordCleanup({ database: {}, getSettings: () => rpc(database, 'cfm_public_settings') }, now),
+    run: now => runRecordCleanup({ database: {}, getSettings: () => cleanupSettings(database, ['maintenance_last_cleanup_at', 'audit_log_preserve_time']) }, now),
     calls: () => maintenanceCalls,
   };
 }
@@ -56,8 +62,8 @@ async function cleanupHarness(database) {
 test('AUD-07 a full cleanup batch continues next Cron before recording completion', async () => {
   const database = await createTestDatabase();
   try {
-    // v2 raw history expires by whole partition, so the only bounded batch
-    // family left is audit_logs. Keep the continuation contract covered there.
+    // Audit cleanup exposes continuation; capped history deletion resumes on
+    // later scheduled passes without a continuation response.
     await database.exec(`insert into settings (key, value) values ('record_preserve_time', '72'), ('ping_record_preserve_time', '72'), ('audit_log_preserve_time', '72') on conflict (key) do update set value = excluded.value;`);
     await database.exec(`
       insert into audit_logs (time) select '2026-09-01T00:00:00Z'::timestamptz - n * interval '1 second'
@@ -70,12 +76,12 @@ test('AUD-07 a full cleanup batch continues next Cron before recording completio
     const cleanup = await cleanupHarness(database);
     await cleanup.run(new Date('2026-09-06T00:00:00Z'));
     assert.equal(await oldRows(), 16000);
-    assert.equal((await rpc(database, 'cfm_public_settings')).maintenance_last_cleanup_at, undefined,
+    assert.equal((await cleanupSettings(database, ['maintenance_last_cleanup_at'])).maintenance_last_cleanup_at, undefined,
       'unfinished cleanup must not be stamped completed for the next 24 hours');
     await cleanup.run(new Date('2026-09-06T00:02:00Z'));
     assert.equal(cleanup.calls(), 2);
     assert.equal(await oldRows(), 0);
-    assert.equal((await rpc(database, 'cfm_public_settings')).maintenance_last_cleanup_at, '2026-09-06T00:02:00.000Z');
+    assert.equal((await cleanupSettings(database, ['maintenance_last_cleanup_at'])).maintenance_last_cleanup_at, '2026-09-06T00:02:00.000Z');
     await cleanup.run(new Date('2026-09-06T00:04:00Z'));
     assert.equal(cleanup.calls(), 2, 'drained cleanup keeps its low-frequency idle schedule');
   } finally {
@@ -83,14 +89,13 @@ test('AUD-07 a full cleanup batch continues next Cron before recording completio
   }
 });
 
-test('AUD-07 expired raw partitions are dropped whole instead of accumulating rows', async () => {
+test('AUD-07 rollup construction prunes expired raw rows and a repeated prune is idempotent', async () => {
   const database = await createTestDatabase();
   try {
     await database.exec(`insert into settings (key, value) values ('record_preserve_time', '48') on conflict (key) do update set value = excluded.value;`);
     await database.exec("insert into clients (uuid) select 'node-' || n from generate_series(1,50) n;");
     const day = (await database.query("select date_trunc('day', now()) as d")).rows[0].d;
-    // One full day of 50 nodes at 120-second intervals: 36,000 samples in
-    // today's dated partition (the MINVALUE guard is never dropped).
+    // One full day of 50 nodes at 120-second intervals: 36,000 samples.
     await database.query(`
       insert into records (client,time)
       select 'node-' || ((n-1) % 50 + 1), $1::timestamptz + ((n-1) / 50) * interval '120 seconds'
@@ -98,24 +103,26 @@ test('AUD-07 expired raw partitions are dropped whole instead of accumulating ro
     `, [new Date(day).toISOString()]);
     assert.equal((await database.query('select count(*)::integer as count from records')).rows[0].count, 36000);
 
-    // Cron three days later. Raw may only be dropped after the rollup watermark
-    // has passed the partition, so advance host rollup first.
+    // Construction advances the watermark, then prunes. Each node has 720
+    // samples, so the single 5,000-row batch per node clears all expired rows.
     const later = new Date(new Date(day).getTime() + 3 * 86_400_000);
     await rpc(database, 'cfm_build_rollup', {
       input_family: 'host', input_now: later.toISOString(), input_max_buckets: 96,
     });
-    const dropped = await rpc(database, 'cfm_partition_maintain', { input_now: later.toISOString() });
-    assert.ok(dropped.dropped >= 1, 'expired raw partition must be dropped once its rollup is durable');
     assert.equal((await database.query('select count(*)::integer as count from records')).rows[0].count, 0);
+    const status = await rpc(database, 'cfm_history_maintenance_status');
+    assert.equal(status.last_prune.deleted.records, 36000);
+    const repeated = await rpc(database, 'cfm_history_prune', { input_now: later.toISOString() });
+    assert.equal(repeated.deleted_rows, 0, 'no expired rows remain after post-build pruning');
   } finally {
     await database.close();
   }
 });
 
-test('AUD-07 raw history has no row-level backlog; only the heap audit table does', async () => {
+test('AUD-07 raw history cleanup exposes no continuation field and respects the watermark', async () => {
   const database = await createTestDatabase();
   try {
-    await ensureHistoryFixturePartitions(database, ['2026-01-01T00:00:00Z']);
+
     await database.exec(`
       insert into clients (uuid) values ('node-a');
       insert into ping_snapshots (client,time) select 'node-a','2026-01-01'::timestamptz + n * interval '1 minute' from generate_series(1,101) n;
@@ -123,15 +130,15 @@ test('AUD-07 raw history has no row-level backlog; only the heap audit table doe
       update settings set value='48' where key='ping_record_preserve_time';
     `);
 
-    const gated = await rpc(database, 'cfm_partition_maintain', { input_now: '2026-09-01T00:00:00Z' });
-    assert.equal(gated.dropped_by_parent['public.ping_snapshots'] ?? 0, 0,
-      'raw partitions wait for the rollup watermark');
+    const gated = await rpc(database, 'cfm_history_prune', { input_now: '2026-09-01T00:00:00Z' });
+    assert.equal(gated.deleted.ping_snapshots, 0,
+      'raw rows wait for the rollup watermark');
     assert.equal((await database.query('select count(*)::integer count from ping_snapshots')).rows[0].count, 101,
-      'no row-level DELETE runs against raw history');
+      'watermark protection prevents deleting these raw rows');
 
     await database.exec(`insert into cfm_internal.rollup_state(family, watermark) values ('ping','2026-01-03T00:00:00Z') on conflict (family) do update set watermark = excluded.watermark`);
-    const dropped = await rpc(database, 'cfm_partition_maintain', { input_now: '2026-09-01T00:00:00Z' });
-    assert.equal(dropped.dropped_by_parent['public.ping_snapshots'], 1);
+    const dropped = await rpc(database, 'cfm_history_prune', { input_now: '2026-09-01T00:00:00Z' });
+    assert.equal(dropped.deleted_rows, 101);
     assert.equal((await database.query('select count(*)::integer count from ping_snapshots')).rows[0].count, 0);
 
     const auditCleanup = { input_before_time: '2026-09-01', input_max_batches: 1 };
@@ -153,7 +160,7 @@ async function fixture(t) {
     RECORD_CLEANUP_LAST_RUN_KEY: 'maintenance_last_cleanup_at', RECORD_CLEANUP_INTERVAL_MS: 86400000,
     db: {
       buildRollup: async () => ({}),
-      maintainHistory: async () => ({ created: 0, dropped: 0, dropped_by_parent: {}, pending: 0, skipped: 0, locked: false }),
+      maintainHistory: async () => ({ deleted_rows: 0, deleted: {} }),
       deleteOldAuditLogs: history('cfm_delete_old_audit_logs'),
       cleanupNotificationDeliveryState: (_db, now, options = {}) => transport('cfm_cleanup_notification_delivery_state', {
         input_now: now, input_batch_size: options.batchSize, input_max_batches: options.maxBatches,
@@ -162,9 +169,9 @@ async function fixture(t) {
       insertAuditLog: (_db, user, action, detail) => transport('cfm_insert_audit_log', { input_user: user, input_action: action, input_detail: detail }),
     },
   });
-  const run = (now, budget) => runRecordCleanup({ database: {}, budget, getSettings: () => rpc(database, 'cfm_public_settings') }, new Date(now));
+  const run = (now, budget) => runRecordCleanup({ database: {}, budget, getSettings: () => cleanupSettings(database, ['maintenance_last_cleanup_at', 'audit_log_preserve_time']) }, new Date(now));
   const count = async () => (await database.query('select count(*)::int as n from cfm_internal.notification_delivery_state')).rows[0].n;
-  const completion = async () => (await rpc(database, 'cfm_public_settings')).maintenance_last_cleanup_at;
+  const completion = async () => (await cleanupSettings(database, ['maintenance_last_cleanup_at'])).maintenance_last_cleanup_at;
   return { database, calls, run, count, completion };
 }
 

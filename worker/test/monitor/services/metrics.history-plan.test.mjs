@@ -3,8 +3,7 @@ import test from 'node:test';
 import { createWorkerLoader } from '../../../test-support/worker-module.mjs';
 
 const DAY = 86_400_000;
-// Keep the 7d window off the raw-cutoff overlap: wall-clock execution can
-// otherwise land within the retained half-hour bucket and select raw instead.
+// Stable clock keeps expected raw-retention cutoff and six-minute grid aligned.
 const NOW = Date.parse('2026-11-27T12:17:23.456Z');
 class FixedDate extends Date { static now() { return NOW; } }
 
@@ -26,15 +25,15 @@ test('Host-only metrics do not depend on the Ping task catalog', async () => {
 
 for (const [days, requestedStep, hostRetentionHours, pingRetentionHours, expectedStep, expectedSource] of [
   [7, 10080, 168, 168, 10800, 'rollup'],
-  [8, 3601, 168, 168, 7200, 'rollup'],
+  [8, 3601, 168, 168, 5400, 'rollup'],
   [30, 10080, 168, 168, 10800, 'rollup'],
-  [3, 360, 48, 48, 3600, 'rollup'],
-  [3, 360, 168, 168, 360, 'raw'],
-  [8, 3600, 720, 720, 3600, 'raw'],
+  [3, 360, 48, 48, 1800, 'rollup'],
+  [3, 360, 168, 168, 360, 'rollup'],
+  [8, 3600, 720, 720, 3600, 'rollup'],
   [8, 3600, 168, 168, 3600, 'rollup'],
   // Host history rolls up at 48h while Ping is still raw at 168h. The response
   // grid is hourly, so the raw Ping RPC must use that same one-hour bucket.
-  [3, 360, 48, 168, 3600, 'raw'],
+  [3, 360, 48, 168, 1800, 'rollup'],
 ]) {
   test(`Monitor ${days}d host retention=${hostRetentionHours}h Ping retention=${pingRetentionHours}h uses one grid`, async () => {
     const calls = [];

@@ -141,12 +141,8 @@ export type DeleteOldRowsOptions = {
 };
 
 export type HistoryMaintenanceResult = {
-  created: number;
-  dropped: number;
-  dropped_by_parent?: Record<string, number>;
-  pending: number;
-  skipped: number;
-  locked: boolean;
+  deleted_rows: number;
+  deleted: Record<string, number>;
 };
 
 export type HistoryDeleteCounts = {
@@ -415,7 +411,7 @@ export interface OrphanClientDataCleanupResult extends ClientReferenceCleanupRes
   rollup_dirty_deleted: number;
 }
 
-// Historical storage is measured from actual partition-tree allocation.
+// Historical storage is measured from actual heap and index allocation.
 export interface HistoryTableByteSizes {
   records: number;
   ping_snapshots: number;
@@ -423,33 +419,24 @@ export interface HistoryTableByteSizes {
   ping_rollup: number;
   total: number;
   allocated_bytes: number;
+  live_rows: number;
+  row_counts: Record<string, number>;
 }
 
 export interface HistoryStorageUsage extends HistoryTableByteSizes {
   allocated_bytes: number;
-  measurement: 'partition-tree-bytes';
+  measurement: 'relation-bytes';
 }
 
 export interface HistoryMaintenanceStatus {
   checked_at: string;
-  rollups: Record<'host' | 'ping', {
+  rollups: Record<string, {
     watermark: string | null;
     lag_seconds: number | null;
     dirty_buckets: number;
     oldest_dirty_at: string | null;
     oldest_dirty_age_seconds: number | null;
   }>;
-  partitions: Record<string, {
-    min_start: string | null;
-    max_end: string | null;
-    runway_seconds: number | null;
-    gate_family: string | null;
-    gate_watermark: string | null;
-    gate_clearance_seconds: number | null;
-  }>;
-  partition_maintenance: {
-    updated_at: string | null;
-    pending_partitions: number;
-    lock_timeouts: number;
-  };
+  retention: Record<string, string>;
+  last_prune: (HistoryMaintenanceResult & { checked_at: string }) | null;
 }

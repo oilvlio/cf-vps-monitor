@@ -20,23 +20,12 @@ interface HistoryMaintenanceStatus {
     oldest_dirty_at: string | null;
     oldest_dirty_age_seconds: number | null;
   }>;
-  partitions: Record<string, {
-    min_start: string | null;
-    max_end: string | null;
-    runway_seconds: number | null;
-    gate_family: string | null;
-    gate_watermark: string | null;
-    gate_clearance_seconds: number | null;
-  }>;
-  partition_maintenance: {
-    updated_at: string | null;
-    pending_partitions: number;
-    lock_timeouts: number;
-  };
+  retention: Record<string, string>;
+  last_prune: { checked_at: string; deleted_rows: number; deleted: Record<string, number> } | null;
 }
 
 const FAMILY_LABELS: Record<string, string> = { host: 'Host', ping: 'Ping' };
-const PARTITION_LABELS: Record<string, string> = {
+const RETENTION_LABELS: Record<string, string> = {
   'public.records': 'Host 原始',
   'public.ping_snapshots': 'Ping 原始',
   'public.host_rollup': 'Host 汇总',
@@ -50,11 +39,6 @@ function formatAge(seconds: number | null): string {
   if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟`;
   if (seconds < 86400) return `${(seconds / 3600).toFixed(1)} 小时`;
   return `${(seconds / 86400).toFixed(1)} 天`;
-}
-
-function formatGateClearance(seconds: number | null): string {
-  if (seconds === null || !Number.isFinite(seconds)) return '—';
-  return seconds >= 0 ? `已越过 ${formatAge(seconds)}` : `还差 ${formatAge(-seconds)}`;
 }
 
 function formatInstant(value: string | null): string {
@@ -178,7 +162,7 @@ export default function AdminAbout() {
           <div className="admin-parent-title-row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
             <div>
               <h3 className="sa-card-title">历史存储健康</h3>
-              <p className="sa-card-description">汇总水位线、待重算脏桶和分区保留余量</p>
+              <p className="sa-card-description">汇总水位线、待重算脏桶和历史清理状态</p>
             </div>
             <Button variant="outline" size="sm" onClick={() => void refreshHistory()} disabled={historyLoading}>
               <RefreshCw size={15} /> {historyLoading ? '刷新中…' : '刷新'}
@@ -186,9 +170,8 @@ export default function AdminAbout() {
           </div>
           {historyError && <p className="sa-muted" role="alert">读取失败：{historyError}</p>}
           {history && <>
-            <p className="sa-muted">数据检查时间：{formatInstant(history.checked_at)}；分区维护：{formatInstant(history.partition_maintenance.updated_at)}；
-              因锁超时推迟 {history.partition_maintenance.pending_partitions} 个分区（{history.partition_maintenance.lock_timeouts} 次）；
-              最近维护时间指最后一次成功取得维护锁的运行。
+            <p className="sa-muted">数据检查时间：{formatInstant(history.checked_at)}；最近清理：{formatInstant(history.last_prune?.checked_at ?? null)}；
+              删除 {history.last_prune?.deleted_rows ?? 0} 行。
             </p>
             <div className="sa-about-stack">
               {Object.entries(history.rollups).map(([family, state]) => (
@@ -208,19 +191,10 @@ export default function AdminAbout() {
               ))}
             </div>
             <div className="sa-about-stack" style={{ marginTop: 12 }}>
-              {Object.entries(history.partitions).map(([parent, state]) => (
-                <div key={parent} className="sa-about-stack-item">
-                  <span className="sa-about-stack-icon"><Database size={16} aria-hidden="true" /></span>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontWeight: 600 }}>{PARTITION_LABELS[parent] || parent}</div>
-                    <div className="sa-muted" style={{ fontSize: 12.5 }}>
-                      分区上界余量 {formatAge(state.runway_seconds)}
-                      {state.gate_family ? ` · ${FAMILY_LABELS[state.gate_family] || state.gate_family} 水位门限 ${formatGateClearance(state.gate_clearance_seconds)}` : ''}
-                    </div>
-                  </div>
-                  <Badge variant={state.runway_seconds !== null && state.runway_seconds < 0 ? 'warning' : 'secondary'}>
-                    {state.runway_seconds !== null && state.runway_seconds < 0 ? '上界已过期' : '分区范围'}
-                  </Badge>
+              {Object.entries(history.retention).map(([family, cutoff]) => (
+                <div key={family} className="sa-about-stack-item">
+                  <Database size={16} aria-hidden="true" />
+                  <span>{RETENTION_LABELS[`public.${family}`] || family} 保留边界：{formatInstant(cutoff)}</span>
                 </div>
               ))}
             </div>

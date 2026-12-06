@@ -14,7 +14,7 @@ export async function notifyReportedIpChange(
     const before = String(previous[field] || '').trim();
     const after = String(reported[field] || '').trim();
     if (isPublicIpAddress(before) && isPublicIpAddress(after) && before !== after) {
-      parts.push(field === 'ipv4' ? `IPv4: ${before} → ${after}` : `IPv6: ${before.slice(0, 10)}… → ${after.slice(0, 10)}…`);
+      parts.push(`${field === 'ipv4' ? 'IPv4' : 'IPv6'}: ${before} → ${after}`);
     }
   }
   if (!parts.length || !await db.isIpChangeNotificationEnabled(database, uuid).catch(() => false)) return;

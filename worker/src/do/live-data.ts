@@ -66,9 +66,9 @@ const MAX_PING_RECORD_PERSIST_INTERVAL_MS = 3_600_000;
 const RECORD_SETTING_CACHE_MS = 30_000;
 const LIVE_VIEWER_WS_PROTOCOL = 'cf-monitor-viewer';
 // 字节熔断线直接按分区树实际分配空间判断。
-const RECORD_HIGH_WATERMARK_DEFAULT_BYTES = 419_430_400;
-const RECORD_HIGH_WATERMARK_MIN_BYTES = 16_777_216;
-const RECORD_HIGH_WATERMARK_MAX_BYTES = 549_755_813_888;
+const RECORD_HIGH_WATERMARK_DEFAULT_ROWS = 700_000;
+const RECORD_HIGH_WATERMARK_MIN_ROWS = 10_000;
+const RECORD_HIGH_WATERMARK_MAX_ROWS = 100_000_000;
 const RECORD_CAPACITY_CACHE_FAR_MS = 6 * 60 * 60_000;
 const RECORD_CAPACITY_CACHE_NEAR_MS = 10 * 60_000;
 const RECORD_CAPACITY_CACHE_CRITICAL_MS = 60_000;
@@ -88,7 +88,7 @@ const RECORD_PERSISTENCE_SETTING_KEYS = [
   'record_persist_interval_sec',
   'ping_record_persist_interval_sec',
   'ping_record_preserve_time',
-  'record_high_watermark_bytes',
+  'record_high_watermark_rows',
 ];
 const HTTP_CLIENT_MIN_TTL_MS = 30_000;
 const HTTP_LIVE_STATE_PREFIX = 'http-live:';
@@ -116,7 +116,7 @@ const RECORD_PERSIST_BACKOFF_BASE_MS = 5_000;
 const RECORD_PERSIST_BACKOFF_MAX_MS = 5 * 60_000;
 const HTTP_ADMIN_CLIENTS_SNAPSHOT_MAX_BODY_BYTES = 256 * 1024;
 const AGENT_WS_MAX_MESSAGE_BYTES = 512 * 1024;
-// Cloudflare permits 16,384 bytes; leave room for structured-clone overhead.
+// Cloudflare permits 16,384 rows; leave room for structured-clone overhead.
 const AGENT_ATTACHMENT_BUDGET_BYTES = 12 * 1024;
 const AGENT_REPORT_MAX_BATCH = 300;
 const VIEWER_MIN_TTL_MS = 60_000;
@@ -127,6 +127,8 @@ const VIEWER_DEFAULT_TTL_MS = 120 * 1000;
 const PRIVATE_VIEWER_VALIDATE_INTERVAL_MS = 5_000;
 // Visible clients renew every 30s; this is inactivity, not maximum connection age.
 const VIEWER_LEASE_TIMEOUT_MS = 90_000;
+// Drop bursts before authorization, attachment writes and alarm scheduling.
+const VIEWER_RENEW_MIN_INTERVAL_MS = 10_000;
 export function normalizeViewerIp(value?: string): string | undefined {
   if (!value) return undefined;
   if (value.endsWith('::/64')) return value;
@@ -139,8 +141,8 @@ export function normalizeViewerIp(value?: string): string | undefined {
     const parts = canonical.includes('::') ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
     // IPv4-mapped addresses must share their IPv4 quota.
     if (parts.slice(0, 5).every(part => parseInt(part, 16) === 0) && parseInt(parts[5], 16) === 65535) {
-      const bytes = parts.slice(6).flatMap(part => [parseInt(part, 16) >> 8, parseInt(part, 16) & 255]);
-      return bytes.join('.');
+      const rows = parts.slice(6).flatMap(part => [parseInt(part, 16) >> 8, parseInt(part, 16) & 255]);
+      return rows.join('.');
     }
     return `${parts.slice(0, 4).map(part => parseInt(part, 16).toString(16)).join(':')}::/64`;
   } catch { return 'unknown'; }
@@ -386,12 +388,12 @@ interface PingRetrySnapshot {
 }
 
 interface RecordCapacitySnapshot {
-  measurement: 'partition-tree-bytes';
-  bytes: number;
+  measurement: 'live-rows';
+  rows: number;
   blocked: boolean;
   checkedAt: number;
   nextCheckAt: number;
-  highWatermarkBytes: number;
+  highWatermarkRows: number;
 }
 
 interface AdminClientsSnapshot {
@@ -458,6 +460,7 @@ interface SessionAttachment {
    */
   viewerExpiresAt?: number;
   viewerLeaseVersion?: number;
+  viewerLastRenewAt?: number;
   /** 防止同一连接的 close/error 回调重复开启宽限期，也用于休眠恢复。 */
   viewerDisconnected?: boolean;
   reportRetry?: boolean;
@@ -505,8 +508,8 @@ export class LiveDataDO {
   private pingRecordPersistIntervalMs: number = PING_RECORD_PERSIST_INTERVAL_MS;
   private pingObservedMaxAgeMs: number = DEFAULT_PING_OBSERVED_MAX_AGE_MS;
   private recordPersistenceCheckedAt: number = 0;
-  private recordHighWatermarkBytes: number = RECORD_HIGH_WATERMARK_DEFAULT_BYTES;
-  private recordCapacityBytes: number = 0;
+  private recordHighWatermarkRows: number = RECORD_HIGH_WATERMARK_DEFAULT_ROWS;
+  private recordCapacityRows: number = 0;
   private recordCapacityNextCheckAt: number = 0;
   private recordCapacityBlocked: boolean = false;
   private recordCapacityLastAuditAt: number = 0;
@@ -740,6 +743,9 @@ export class LiveDataDO {
         ? value.viewerExpiresAt
         : undefined,
       viewerLeaseVersion: value.viewerLeaseVersion === 1 ? 1 : undefined,
+      viewerLastRenewAt: typeof value.viewerLastRenewAt === 'number' && Number.isFinite(value.viewerLastRenewAt)
+        ? value.viewerLastRenewAt
+        : undefined,
       viewerDisconnected: value.viewerDisconnected === true,
       reportRetry: value.reportRetry === true,
       sourceIp: typeof value.sourceIp === 'string' && value.sourceIp.trim() !== ''
@@ -1121,8 +1127,8 @@ export class LiveDataDO {
   private encodeMonitorFrame(frame: MonitorFrameContent, gzip: boolean): string | ArrayBuffer {
     if (!gzip) return frame.text;
     if (!frame.gzipBuffer) {
-      const bytes = gzipSync(strToU8(frame.text));
-      frame.gzipBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      const rows = gzipSync(strToU8(frame.text));
+      frame.gzipBuffer = rows.buffer.slice(rows.byteOffset, rows.byteOffset + rows.byteLength) as ArrayBuffer;
     }
     return frame.gzipBuffer;
   }
@@ -3029,6 +3035,12 @@ export class LiveDataDO {
         await this.broadcastAgentPolicy(Date.now(), false);
         return;
       }
+      const renewAt = Date.now();
+      if (attachment.viewerLastRenewAt !== undefined &&
+        renewAt - attachment.viewerLastRenewAt < VIEWER_RENEW_MIN_INTERVAL_MS) return;
+      // Reserve synchronously before async authorization so concurrent messages
+      // cannot bypass the interval. Attachments also survive DO hibernation.
+      ws.serializeAttachment({ ...attachment, viewerLastRenewAt: renewAt });
       if ((attachment.includeHidden || attachment.admin) && !await this.validatePrivateViewer(ws, attachment)) return;
       // Re-read after asynchronous authorization so a closed connection cannot revive.
       const current = this.getSessionAttachment(ws);
@@ -3256,13 +3268,13 @@ export class LiveDataDO {
         ? Math.min(Math.max(Math.floor(pingRetentionHours), RAW_RETENTION_MIN_HOURS), PING_RAW_RETENTION_MAX_HOURS)
         : PING_RAW_RETENTION_DEFAULT_HOURS;
       this.pingObservedMaxAgeMs = (boundedPingRetentionHours - 24) * 60 * 60 * 1000;
-      const highWatermarkBytes = Number(settings.record_high_watermark_bytes);
-      this.recordHighWatermarkBytes = Number.isFinite(highWatermarkBytes)
+      const highWatermarkRows = Number(settings.record_high_watermark_rows);
+      this.recordHighWatermarkRows = Number.isFinite(highWatermarkRows)
         ? Math.min(
-          Math.max(Math.floor(highWatermarkBytes), RECORD_HIGH_WATERMARK_MIN_BYTES),
-          RECORD_HIGH_WATERMARK_MAX_BYTES,
+          Math.max(Math.floor(highWatermarkRows), RECORD_HIGH_WATERMARK_MIN_ROWS),
+          RECORD_HIGH_WATERMARK_MAX_ROWS,
         )
-        : RECORD_HIGH_WATERMARK_DEFAULT_BYTES;
+        : RECORD_HIGH_WATERMARK_DEFAULT_ROWS;
       this.recordPersistenceCheckedAt = now;
     } catch (error) {
       console.error('[live-data] record settings lookup failed:', errorDetail(error));
@@ -3281,15 +3293,15 @@ export class LiveDataDO {
 
   private capacityCheckDelayMs(): number {
     if (this.recordCapacityBlocked) return RECORD_CAPACITY_CACHE_CRITICAL_MS;
-    if (this.recordHighWatermarkBytes <= 0) return RECORD_CAPACITY_CACHE_NEAR_MS;
-    const ratio = this.recordCapacityBytes / this.recordHighWatermarkBytes;
+    if (this.recordHighWatermarkRows <= 0) return RECORD_CAPACITY_CACHE_NEAR_MS;
+    const ratio = this.recordCapacityRows / this.recordHighWatermarkRows;
     if (ratio >= 0.95) return RECORD_CAPACITY_CACHE_CRITICAL_MS;
     if (ratio >= 0.8) return RECORD_CAPACITY_CACHE_NEAR_MS;
     return RECORD_CAPACITY_CACHE_FAR_MS;
   }
 
   private applyRecordCapacitySnapshot(snapshot: RecordCapacitySnapshot): void {
-    this.recordCapacityBytes = snapshot.bytes;
+    this.recordCapacityRows = snapshot.rows;
     this.recordCapacityBlocked = snapshot.blocked;
     this.recordCapacityNextCheckAt = snapshot.nextCheckAt;
   }
@@ -3297,17 +3309,17 @@ export class LiveDataDO {
   private normalizeRecordCapacitySnapshot(raw: unknown): RecordCapacitySnapshot | null {
     if (!raw || typeof raw !== 'object') return null;
     const value = raw as Partial<RecordCapacitySnapshot>;
-    const bytes = Number(value.bytes);
+    const rows = Number(value.rows);
     const checkedAt = Number(value.checkedAt);
     const nextCheckAt = Number(value.nextCheckAt);
-    const highWatermarkBytes = Number(value.highWatermarkBytes);
+    const highWatermarkRows = Number(value.highWatermarkRows);
     if (
-      value.measurement !== 'partition-tree-bytes' ||
-      !Number.isFinite(bytes) ||
-      bytes < 0 ||
-      !Number.isFinite(highWatermarkBytes) ||
-      highWatermarkBytes < RECORD_HIGH_WATERMARK_MIN_BYTES ||
-      highWatermarkBytes > RECORD_HIGH_WATERMARK_MAX_BYTES ||
+      value.measurement !== 'live-rows' ||
+      !Number.isFinite(rows) ||
+      rows < 0 ||
+      !Number.isFinite(highWatermarkRows) ||
+      highWatermarkRows < RECORD_HIGH_WATERMARK_MIN_ROWS ||
+      highWatermarkRows > RECORD_HIGH_WATERMARK_MAX_ROWS ||
       !Number.isFinite(checkedAt) ||
       checkedAt <= 0 ||
       !Number.isFinite(nextCheckAt) ||
@@ -3316,17 +3328,17 @@ export class LiveDataDO {
       return null;
     }
     return {
-      measurement: 'partition-tree-bytes',
-      bytes,
+      measurement: 'live-rows',
+      rows,
       blocked: Boolean(value.blocked),
       checkedAt,
       nextCheckAt,
-      highWatermarkBytes,
+      highWatermarkRows,
     };
   }
 
   private isReusableRecordCapacitySnapshot(snapshot: RecordCapacitySnapshot, now: number): boolean {
-    return snapshot.highWatermarkBytes === this.recordHighWatermarkBytes
+    return snapshot.highWatermarkRows === this.recordHighWatermarkRows
       && snapshot.nextCheckAt > now;
   }
 
@@ -3335,7 +3347,7 @@ export class LiveDataDO {
       const snapshot = this.normalizeRecordCapacitySnapshot(
         await this.state.storage.get(RECORD_CAPACITY_SNAPSHOT_KEY),
       );
-      if (snapshot && snapshot.highWatermarkBytes === this.recordHighWatermarkBytes) {
+      if (snapshot && snapshot.highWatermarkRows === this.recordHighWatermarkRows) {
         // Preserve hysteresis across cold starts even when a new measurement is due.
         this.recordCapacityBlocked = snapshot.blocked;
       }
@@ -3356,7 +3368,7 @@ export class LiveDataDO {
 
   private invalidateRecordCapacityMemorySnapshot(): void {
     this.recordCapacityNextCheckAt = 0;
-    this.recordCapacityBytes = 0;
+    this.recordCapacityRows = 0;
     this.recordCapacityBlocked = false;
   }
 
@@ -3375,20 +3387,20 @@ export class LiveDataDO {
 
     try {
       const usage = await db.getHistoryStorageBytes(database);
-      this.recordCapacityBytes = usage.allocated_bytes;
+      this.recordCapacityRows = usage.live_rows;
       const decision = evaluateHistoryCapacity(usage, {
-        byteLimit: this.recordHighWatermarkBytes,
+        rowLimit: this.recordHighWatermarkRows,
         wasBlocked: this.recordCapacityBlocked,
       });
       this.recordCapacityBlocked = decision.blocked;
       this.recordCapacityNextCheckAt = now + this.capacityCheckDelayMs();
       await this.writeRecordCapacitySnapshot({
-        measurement: 'partition-tree-bytes',
-        bytes: this.recordCapacityBytes,
+        measurement: 'live-rows',
+        rows: this.recordCapacityRows,
         blocked: this.recordCapacityBlocked,
         checkedAt: now,
         nextCheckAt: this.recordCapacityNextCheckAt,
-        highWatermarkBytes: this.recordHighWatermarkBytes,
+        highWatermarkRows: this.recordHighWatermarkRows,
       });
       if (this.recordCapacityBlocked && now - this.recordCapacityLastAuditAt >= RECORD_CAPACITY_AUDIT_THROTTLE_MS) {
         this.recordCapacityLastAuditAt = now;
@@ -3397,8 +3409,8 @@ export class LiveDataDO {
           database,
           'do_record_persistence',
           'error',
-          `record persistence paused by history partition allocation: `
-          + `${this.recordCapacityBytes}/${this.recordHighWatermarkBytes} bytes; `
+          `record persistence paused by history live rows: `
+          + `${this.recordCapacityRows}/${this.recordHighWatermarkRows} rows; `
           + 'live data continues without history writes',
           { auditAction: 'do_record_capacity_high_watermark' },
         );

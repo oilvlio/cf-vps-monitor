@@ -4,6 +4,7 @@ import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 
 test('full and every scoped settings response redact all schema-sensitive fields, including cached responses', async () => {
   const stored = {
+    history_last_prune: '{"checked_at":"INTERNAL_PRUNE_MARKER"}',
     telegram_bot_token: '123456:PRIVATE_BOT_TOKEN', telegram_chat_id: '-1234567890123',
     webhook_url: 'https://hooks.example.com/PRIVATE_PATH?token=PRIVATE_QUERY',
     webhook_secret: 'PRIVATE_WEBHOOK_SECRET', webhook_password: 'PRIVATE_WEBHOOK_PASSWORD',
@@ -15,7 +16,9 @@ test('full and every scoped settings response redact all schema-sensitive fields
     getHistoryStorageBytes: async () => null, listClientIds: async () => [],
   }, expose: { 'worker/src/routes/admin.ts': ['SETTINGS_SCOPE_KEYS'] } });
   const { adminRoutes, SETTINGS_SCOPE_KEYS } = loader.load('worker/src/routes/admin.ts');
-  const { SETTING_SCHEMA } = loader.load('worker/src/settings/schema.ts');
+  const { SETTING_SCHEMA, PUBLIC_SETTING_KEYS, buildPublicSettings } = loader.load('worker/src/settings/schema.ts');
+  assert.equal(PUBLIC_SETTING_KEYS.includes('history_last_prune'), false);
+  assert.equal(Object.hasOwn(buildPublicSettings(stored), 'history_last_prune'), false);
   const { redactAdminSettings } = loader.load('worker/src/settings/response.ts');
   const projected = redactAdminSettings(stored);
   assert.equal(projected.webhook_url_host, 'hooks.example.com');
@@ -28,6 +31,7 @@ test('full and every scoped settings response redact all schema-sensitive fields
     assert.equal(response.status, 200, query);
     assert.equal(response.headers.get('Cache-Control'), 'no-store');
     const body = await response.json();
+    assert.equal(Object.hasOwn(body, 'history_last_prune'), false, query);
     for (const [key, definition] of Object.entries(SETTING_SCHEMA)) {
       if (definition.sensitive) assert.equal(Object.hasOwn(body, key), false, `${query}: ${key}`);
     }

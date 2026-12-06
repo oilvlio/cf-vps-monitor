@@ -10,7 +10,7 @@ const wrangler = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 const sourceConfig = join(root, 'wrangler.toml');
 const deployConfig = join(root, 'worker', '.tmp', 'wrangler-deploy.toml');
 const deploySecretsFile = join(root, 'worker', '.tmp', 'wrangler-secrets.json');
-const requiredSecrets = ['JWT_SECRET'];
+const requiredSecrets = ['JWT_SECRET', 'SETTINGS_ENCRYPTION_KEY'];
 const supabaseSecretNames = ['SUPABASE_SECRET_KEY', 'SUPABASE_SERVICE_ROLE_KEY'];
 const deployArgs = process.argv.slice(2);
 const isDryRun = deployArgs.includes('--dry-run');
@@ -164,15 +164,9 @@ function writeDeploySecretsFile() {
       .filter(([, value]) => value),
   );
   if (Object.keys(secrets).length === 0) return false;
-
   const missing = requiredSecrets.filter(name => !secrets[name]);
-  if (missing.length) {
-    fail(`Missing required Worker secrets in build environment: ${missing.join(', ')}`);
-  }
-  if (!supabaseSecretNames.some(name => secrets[name])) {
-    fail('Missing required Worker secret in build environment: SUPABASE_SECRET_KEY');
-  }
-
+  if (missing.length) fail(`Missing required Worker secrets in build environment: ${missing.join(', ')}`);
+  if (!supabaseSecretNames.some(name => secrets[name])) fail('Missing required Worker secret in build environment: SUPABASE_SECRET_KEY');
   mkdirSync(dirname(deploySecretsFile), { recursive: true });
   writeFileSync(deploySecretsFile, JSON.stringify(secrets), { mode: 0o600 });
   return true;
@@ -182,7 +176,7 @@ function checkSecrets() {
   // 按实际目标 Worker 查询，而不是按配置里的 name——CI 可能用 --name 覆盖了目标。
   const result = runWrangler(['secret', 'list', '--name', workerName]);
   if (result.status !== 0) {
-    fail(`Could not list Worker secrets. Set them first with: npx wrangler secret put JWT_SECRET\n${result.stderr || result.stdout}`);
+    fail(`Could not list Worker secrets. Set them first with: npx wrangler secret put JWT_SECRET and npx wrangler secret put SETTINGS_ENCRYPTION_KEY\n${result.stderr || result.stdout}`);
   }
 
   let secrets;
@@ -222,9 +216,7 @@ if (isDryRun) {
   process.exit(deploy.status ?? 1);
 }
 
-if (!keepsExistingVars && !hasDeploySecretsFile) {
-  checkSecrets();
-}
+if (!hasDeploySecretsFile) checkSecrets();
 
 console.log('Deploying Worker. Initialize the database after deploy at /db-init.');
 

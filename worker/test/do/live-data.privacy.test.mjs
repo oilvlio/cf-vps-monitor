@@ -23,8 +23,7 @@ async function fixture({ overrides = {} } = {}) {
   const db = {
     getSettingsByKeys: async () => ({ record_enabled: 'false' }),
     listPublicClientRows: async () => structuredClone([publicClient, hiddenClient]),
-    getHistoryStorageBytes: async () => ({ total: 0 }),
-    getHistoryStorageBytes: async () => ({ allocated_bytes: 0, total: 0 }),
+    getHistoryStorageBytes: async () => ({ live_rows: 0, allocated_bytes: 0, total: 0 }),
     insertRecord: async () => {}, updateClient: async () => {},
     listPingTasks: async () => [],
     ...overrides,

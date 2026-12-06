@@ -79,8 +79,8 @@ test('R-W01: native sensitive routes require MFA on every equivalent path', { ti
     const headers = { ...paired, Cookie: `${cookie}; cf_monitor_mfa_stepup=${stepUp}` };
     for (const path of protectedPaths.filter(path => path.endsWith('/install')).slice(0, 4)) {
       const response = await post(path, headers);
-      assert.equal(response.status, 200);
-      assert.equal((await response.json()).token, 'synthetic-node-token');
+      assert.equal(response.status, 409);
+      assert.match((await response.json()).error, /Token 明文不存在/);
     }
   });
 });

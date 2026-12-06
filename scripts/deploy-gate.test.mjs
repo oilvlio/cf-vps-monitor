@@ -15,7 +15,7 @@ function runDeployment({ verificationStatus = 0, ciGateStatus = 0, buildStatus =
   const writes = [];
   class Exit extends Error { constructor(status) { super('fixture process exit'); this.status = status; } }
   const fakeProcess = { platform: process.platform, execPath: process.execPath, argv: ['node', fileURLToPath(deploymentUrl), ...args],
-    env: { SUPABASE_URL: 'https://synthetic.supabase.co', JWT_SECRET: 'synthetic-jwt-secret', SUPABASE_SECRET_KEY: 'sb_secret_synthetic', ...env },
+    env: { SUPABASE_URL: 'https://synthetic.supabase.co', JWT_SECRET: 'synthetic-jwt-secret', SETTINGS_ENCRYPTION_KEY: 'synthetic-encryption-key-at-least-32-bytes', SUPABASE_SECRET_KEY: 'sb_secret_synthetic', ...env },
     exit: status => { throw new Exit(status); } };
   const spawn = (command, argv) => {
     calls.push({ command, args: argv });

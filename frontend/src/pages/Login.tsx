@@ -6,6 +6,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { hasLocalDisplayThemePreference, useDisplayTheme } from '../contexts/DisplayThemeContext';
 import { toast } from 'sonner';
 import Loading from '../components/Loading';
+import Turnstile from '../components/Turnstile';
 import { removeActiveThemeStylesheet } from '../utils/activeThemeStylesheet';
 import { normalizeDisplayTheme } from '../utils/displayTheme';
 import { fetchPublicSettings } from '../utils/publicSettings';
@@ -40,6 +41,9 @@ export default function Login() {
   const redirectTo = from?.startsWith('/admin') ? from : '/admin';
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileAttempt, setTurnstileAttempt] = useState(0);
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [mfaChallenge, setMfaChallenge] = useState('');
@@ -76,6 +80,7 @@ export default function Login() {
           setDisplayThemeFromSettings(normalizeDisplayTheme(data.active_theme));
         }
         setSiteLogoUrl(safeLogoUrl(data.site_logo_url));
+        setTurnstileSiteKey(data.turnstile_enabled === 'true' ? data.turnstile_site_key : '');
       })
       .catch(() => {});
   }, [setDisplayThemeFromSettings]);
@@ -101,7 +106,9 @@ export default function Login() {
     }
 
     setLoading(true);
-    const result = await login(username, password);
+    const result = await login(username, password, turnstileToken);
+    setTurnstileToken('');
+    setTurnstileAttempt(value => value + 1);
     setLoading(false);
 
     if (result.kind === 'error') {
@@ -258,10 +265,11 @@ export default function Login() {
               </div>
             </label>
 
+            {turnstileSiteKey && <Turnstile key={turnstileAttempt} siteKey={turnstileSiteKey} onToken={setTurnstileToken} />}
             <Button
               type="submit"
               size="3"
-              disabled={loading}
+              disabled={loading || Boolean(turnstileSiteKey && !turnstileToken)}
               style={{
                 marginTop: 8,
                 fontWeight: 600,

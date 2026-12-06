@@ -30,14 +30,7 @@ begin
     )
     or to_regclass('public.gpu_records') is not null
     or to_regclass('public.ping_records') is not null
-    or (
-      to_regclass('public.ping_rollup') is not null
-      and (select relkind from pg_class where oid = to_regclass('public.ping_rollup')) <> 'p'
-    )
-    or (
-      to_regclass('public.records') is not null
-      and (select relkind from pg_class where oid = to_regclass('public.records')) <> 'p'
-    )
+
   into legacy_layout;
 
   if legacy_layout then
@@ -64,6 +57,33 @@ begin
     end if;
     if to_regclass('cfm_internal.rollup_dirty') is not null then
       delete from cfm_internal.rollup_dirty;
+    end if;
+  end if;
+end $$;
+
+-- One-time partitioned-history retirement. History is intentionally reset;
+-- no row copy or data migration. Replays see ordinary tables and preserve new rows.
+do $$
+declare
+  name text;
+  reset_history boolean;
+begin
+  select exists(select 1 from pg_class c join pg_namespace n on n.oid=c.relnamespace
+    where n.nspname='public' and c.relname in
+      ('records','ping_snapshots','host_rollup','ping_rollup') and c.relkind='p') into reset_history;
+  if reset_history then
+    foreach name in array array['records', 'ping_snapshots', 'host_rollup', 'ping_rollup'] loop
+      execute format('drop table if exists public.%I cascade', name);
+    end loop;
+    if to_regclass('cfm_internal.partition_bounds') is not null then
+      delete from cfm_internal.partition_bounds;
+      if to_regclass('cfm_internal.partition_policy') is not null then delete from cfm_internal.partition_policy; end if;
+    end if;
+    if to_regclass('cfm_internal.rollup_state') is not null then
+      truncate cfm_internal.rollup_state;
+    end if;
+    if to_regclass('cfm_internal.rollup_dirty') is not null then
+      truncate cfm_internal.rollup_dirty;
     end if;
   end if;
 end $$;
@@ -159,7 +179,7 @@ create table if not exists records (
   connections_udp integer not null default 0,
   uptime bigint,
   primary key (client, time)
-) partition by range (time);
+);
 
 -- Preserve unknown measurements on upgrades as well as fresh installs.
 alter table public.records alter column disk drop not null, alter column disk drop default;
@@ -257,7 +277,7 @@ create table if not exists ping_snapshots (
   time timestamptz not null,
   values_json jsonb not null default '{}'::jsonb,
   primary key (client, time)
-) partition by range (time);
+);
 
 -- Existing installs kept the old '[]' default; writes have always been objects.
 alter table public.ping_snapshots alter column values_json set default '{}'::jsonb;
@@ -317,7 +337,7 @@ from settings
 where key = 'ping_rollup_preserve_time'
 on conflict (key) do nothing;
 
--- Retired capacity estimator input; the runtime uses allocated partition bytes.
+-- Retired capacity estimator input; capacity protection uses exact row counts.
 delete from settings where key = 'capacity_daily_view_minutes';
 
 -- Retired SMTP email notifications. An install that still had email selected is
@@ -334,30 +354,31 @@ insert into settings (key, value) values
   ('site_description', '服务器监控探针'),
   ('language', 'zh-CN'),
   ('record_enabled', 'true'),
-  ('record_preserve_time', '168'),
+  ('record_preserve_time', '720'),
   ('ping_record_preserve_time', '168'),
   ('rollup_preserve_time', '2160'),
   ('record_persist_interval_sec', '120'),
   ('ping_record_persist_interval_sec', '120'),
-  ('record_high_watermark_bytes', '419430400'),
+  ('record_high_watermark_rows', '700000'),
   ('audit_log_preserve_time', '2160'),
   ('live_poll_active_interval_sec', '3'),
   ('live_poll_idle_interval_sec', '120'),
   ('live_poll_active_max_duration_sec', '120'),
   ('notification_method', 'telegram'),
+  ('turnstile_enabled', 'false'),
+  ('turnstile_site_key', ''),
+  ('turnstile_secret_key', ''),
   ('telegram_bot_token', ''),
   ('telegram_chat_id', ''),
   ('enable_ip_change_notification', 'false'),
   ('active_theme', 'monitor')
 on conflict (key) do nothing;
 
--- v2 settings migration. Historic defaults were 30 days for host raw; the v2
--- contract is 7 days raw plus 90 days rollup. Only the exact old default is
--- rewritten, and only once, so an operator-chosen 720 survives a replay.
+-- Preserve host retention on upgrades; new installs retain the public 30-day
+-- window as raw rows. Only repair legacy values below the raw retention floor.
 do $$
 begin
   if not exists (select 1 from settings where key = 'history_storage_v2_migrated') then
-    update settings set value = '168' where key = 'record_preserve_time' and value = '720';
     -- I1: no raw family may retain less than 48 hours. The read clamp already
     -- enforces this; raise any legacy stored value once so the admin UI agrees.
     update settings set value = '48'
@@ -663,7 +684,7 @@ insert into settings (key, value) values
   ('webhook_retry_count', '1')
 on conflict (key) do nothing;
 
--- v2 rollups: weekly RANGE partitions, no foreign keys. Deletion is explicit
+-- Ordinary rollup tables, no foreign keys. Deletion is explicit
 -- (cfm_delete_clients / orphan sweep), never a cascade.
 -- host_rollup keeps mergeable sufficient statistics (count, sum, min, max);
 -- averages are derived at read time so larger steps merge exactly.
@@ -701,7 +722,7 @@ create table if not exists public.host_rollup (
   first_time timestamptz not null,
   last_time timestamptz not null,
   primary key (client, bucket_start)
-) partition by range (bucket_start);
+);
 
 -- Last accepted sample retains fields not represented by mergeable sums.
 -- NULL disk_samples marks legacy rollups whose original availability is unknown.
@@ -722,59 +743,48 @@ create table if not exists public.ping_rollup (
   p50_latency double precision,
   p75_latency double precision,
   primary key (client, task_id, bucket_start)
-) partition by range (bucket_start);
+);
 
 alter table public.host_rollup enable row level security;
 alter table public.host_rollup force row level security;
 alter table public.ping_rollup enable row level security;
 alter table public.ping_rollup force row level security;
 
+-- Preserve old half-hour summaries where raw history has already expired.
+-- New summaries carry their actual width so readers never split old buckets.
+do $$
+begin
+  if not exists (select 1 from information_schema.columns
+    where table_schema='public' and table_name='ping_rollup' and column_name='bucket_sec') then
+    alter table public.ping_rollup add column bucket_sec integer not null default 1800;
+    insert into public.settings(key,value)
+      select 'ping_rollup_legacy_until',coalesce(max(bucket_start + interval '30 minutes')::text,'') from public.ping_rollup
+      on conflict(key) do update set value=excluded.value;
+    if to_regclass('cfm_internal.rollup_state') is not null then
+      delete from cfm_internal.rollup_state where family='ping';
+    end if;
+    if to_regclass('cfm_internal.rollup_dirty') is not null then
+      delete from cfm_internal.rollup_dirty where family='ping';
+    end if;
+  end if;
+end $$;
+alter table public.ping_rollup alter column bucket_sec set default 360;
+
 grant truncate on table
   public.records, public.ping_snapshots,
   public.host_rollup, public.ping_rollup
 to service_role;
 
--- Bootstrap the weekly rollup runway at install time. Later runs are managed
--- by cfm_partition_maintain. Monday-aligned, UTC.
-do $$
-declare
-  d date;
-  stop date := (date_trunc('week', now() at time zone 'UTC') + interval '14 days')::date;
-  t text;
-begin
-  foreach t in array array['host_rollup', 'ping_rollup'] loop
-    -- Truncate after subtracting the lookback so every cursor lands on a
-    -- Monday, exactly like cfm_partition_maintain's weekly frontier.
-    d := (date_trunc('week', (now() at time zone 'UTC') - interval '90 days'))::date;
-    while d < stop loop
-      execute format(
-        'create table if not exists public.%I partition of public.%I for values from (%L) to (%L)',
-        t || '_' || to_char(d, 'YYYYMMDD'), t,
-        d::text || ' 00:00:00+00',
-        (d + 7)::text || ' 00:00:00+00'
-      );
-      d := d + 7;
-    end loop;
-  end loop;
-end $$;
+-- Per-client retention uses the existing primary keys; no extra time indexes.
+drop index if exists public.idx_records_time;
+drop index if exists public.idx_ping_snapshots_time;
+drop index if exists public.idx_host_rollup_bucket_start;
+drop index if exists public.idx_ping_rollup_bucket_start;
 
--- Partition lifecycle policy. Parent tables are tracked with regclass so a
--- rename/restore resolves through the catalog instead of string matching.
-create table if not exists cfm_internal.partition_policy (
-  parent regclass primary key,
-  grain text not null check (grain in ('day', 'week')),
-  runway_days integer not null default 2 check (runway_days >= 0),
-  retention_key text not null,
-  gate_family text,
-  gate_lag interval not null default interval '2 hours'
-);
-
-create table if not exists cfm_internal.partition_bounds (
-  parent regclass primary key,
-  min_start timestamptz,
-  max_end timestamptz,
-  updated_at timestamptz not null
-);
+-- Retired partition metadata is not used by ordinary history tables.
+drop table if exists cfm_internal.partition_policy;
+drop table if exists cfm_internal.partition_bounds;
+drop table if exists cfm_internal.partition_maintenance_state;
 
 -- rollup_state.watermark is the end of the newest bucket that has been
 -- processed at least once. It only moves forward.
@@ -793,14 +803,6 @@ create table if not exists cfm_internal.rollup_dirty (
   bucket_start timestamptz not null,
   queued_at timestamptz not null default now(),
   primary key (family, client, task_id, bucket_start)
-);
-
--- Last partition-maintenance outcome for the private health/status RPC.
-create table if not exists cfm_internal.partition_maintenance_state (
-  singleton boolean primary key default true check (singleton),
-  updated_at timestamptz not null,
-  pending_partitions integer not null default 0 check (pending_partitions >= 0),
-  lock_timeouts integer not null default 0 check (lock_timeouts >= 0)
 );
 
 -- 首页节点卡片的「首页探测点」：每个节点最多选一个 ping 任务，
@@ -913,8 +915,8 @@ begin
   end loop;
 
   foreach table_name in array array[
-    'notification_delivery_state', 'partition_policy', 'partition_bounds',
-    'rollup_state', 'rollup_dirty', 'partition_maintenance_state'
+    'notification_delivery_state',
+    'rollup_state', 'rollup_dirty'
   ] loop
     execute format('revoke all on table cfm_internal.%I from public, anon, authenticated', table_name);
     execute format('grant select, insert, update, delete on cfm_internal.%I to service_role', table_name);
@@ -943,27 +945,6 @@ begin
         'create policy cf_monitor_app_all on public.%I for all to cf_monitor_app using (true) with check (true)',
         table_name
       );
-    end if;
-  end loop;
-end $$;
-
--- Repair existing children as well as the bootstrap runway. Parent RLS and ACLs
--- do not protect direct access to a partition. Leave unrelated owner defaults alone.
-do $$
-declare child regclass;
-begin
-  for child in
-    select tree.relid from unnest(array['public.records'::regclass, 'public.ping_snapshots'::regclass,
-      'public.host_rollup'::regclass, 'public.ping_rollup'::regclass]) parent
-    cross join lateral pg_partition_tree(parent) tree where tree.level > 0
-  loop
-    execute format('alter table %s enable row level security', child);
-    execute format('alter table %s force row level security', child);
-    execute format('revoke all on table %s from public, anon, authenticated', child);
-    execute format('grant select, insert, update, delete on table %s to cf_monitor_app, service_role', child);
-    execute format('grant truncate on table %s to service_role', child);
-    if not exists (select 1 from pg_policy where polrelid = child and polname = 'cf_monitor_app_all') then
-      execute format('create policy cf_monitor_app_all on %s for all to cf_monitor_app using (true) with check (true)', child);
     end if;
   end loop;
 end $$;

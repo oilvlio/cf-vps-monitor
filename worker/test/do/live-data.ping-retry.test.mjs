@@ -15,7 +15,7 @@ function fixture({ overrides = {} } = {}) {
   const inserts = [];
   const db = {
     getSettingsByKeys: async () => ({ record_enabled: 'true', ping_record_persist_interval_sec: '120' }),
-    getHistoryStorageBytes: async () => ({ allocated_bytes: 0, total: 0 }),
+    getHistoryStorageBytes: async () => ({ live_rows: 0, allocated_bytes: 0, total: 0 }),
     listPingTasks: async () => [{
       id: 1, name: 'Task 1', type: 'tcp', target: 'example.test:443',
       all_clients: true, clients: [], interval_sec: 120,

@@ -289,10 +289,9 @@ select (
   or exists (select 1 from pg_attribute where attrelid = to_regclass('public.ping_snapshots') and attname = 'batch_hash' and not attisdropped)
   or to_regclass('public.gpu_records') is not null
   or to_regclass('public.ping_records') is not null
-  or (to_regclass('public.ping_rollup') is not null
-      and (select relkind from pg_class where oid = to_regclass('public.ping_rollup')) <> 'p')
-  or (to_regclass('public.records') is not null
-      and (select relkind from pg_class where oid = to_regclass('public.records')) <> 'p')
+  or exists (select 1 from pg_class c join pg_namespace n on n.oid=c.relnamespace
+      where n.nspname='public' and c.relname in
+        ('records','ping_snapshots','host_rollup','ping_rollup') and c.relkind='p')
 ) as history_reset_required;
 `);
     const preflightRows = extractQueryRows(preflight);

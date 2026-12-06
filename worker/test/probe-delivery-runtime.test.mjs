@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRuntimeFixture, eventually } from '../test-support/runtime-fixture.mjs';
+import { hashAgentToken } from '../src/utils/client.ts';
 
 function deferred() {
   let resolve;
@@ -25,7 +26,7 @@ test('probe persistence stays asynchronous and repeated observations remain idem
   } });
   t.after(() => f.close());
   const token = 'synthetic-probe-token-'.padEnd(64, '0');
-  await f.database.query("insert into clients(uuid,name,token) values ('probe-node','Synthetic probe fixture',$1)", [token]);
+  await f.database.query("insert into clients(uuid,name,token,token_hash) values ('probe-node','Synthetic probe fixture',null,$1)", [await hashAgentToken(token)]);
   await f.database.query("insert into ping_tasks(id,name,type,target,all_clients,interval_sec) values (1,'Synthetic TCP','tcp','example.test:443',1,120)");
   const getStub = async name => {
     const namespace = await f.mf.getDurableObjectNamespace('LIVE_DATA');

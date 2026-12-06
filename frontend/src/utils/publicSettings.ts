@@ -9,6 +9,8 @@ export interface PublicThemeSettings {
 }
 
 export interface PublicSettings {
+  turnstile_enabled: string;
+  turnstile_site_key: string;
   site_title: string;
   site_subtitle: string;
   site_description: string;
@@ -24,6 +26,8 @@ export interface PublicSettings {
 }
 
 const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
+  turnstile_enabled: 'false',
+  turnstile_site_key: '',
   site_title: 'CF VPS Monitor',
   site_subtitle: '',
   site_description: '服务器监控探针',
@@ -82,6 +86,8 @@ export function normalizePublicSettings(payload: unknown): PublicSettings | null
 
   return {
     site_title: stringSetting(record.site_title, DEFAULT_PUBLIC_SETTINGS.site_title, 128),
+    turnstile_enabled: record.turnstile_enabled === 'true' ? 'true' : 'false',
+    turnstile_site_key: stringSetting(record.turnstile_site_key, '', 128),
     site_subtitle: stringSetting(record.site_subtitle, DEFAULT_PUBLIC_SETTINGS.site_subtitle, 128),
     site_description: stringSetting(record.site_description, DEFAULT_PUBLIC_SETTINGS.site_description, 512),
     language: stringSetting(record.language, DEFAULT_PUBLIC_SETTINGS.language, 32),

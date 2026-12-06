@@ -136,7 +136,7 @@ const loader = createWorkerLoader({
     setSetting: async (_database, key, value) => monitorThemeConfigs.set(key, value),
     getSettingsByKeys: async () => {
       settingsCalls += 1;
-      return { record_persist_interval_sec: '120' };
+      return { record_persist_interval_sec: '120', ping_record_preserve_time: '168' };
     },
     getTrafficTotals: async (_database, clients) => Object.fromEntries(
       clients.map(uuid => [uuid, totalsByClient[uuid] ?? { day_rx: 0, day_tx: 0, total_rx: 0, total_tx: 0 }]),
@@ -157,6 +157,17 @@ const loader = createWorkerLoader({
             client: 'node-1', task_id: 1, time: new Date(NOW - 1_800_000).toISOString(),
             value: -1, sample_count: 2, loss_count: 2,
           },
+        ],
+        2: [{ client: 'node-1', task_id: 2, time: new Date(NOW - 60_000).toISOString(), value: 5, sample_count: 5, loss_count: 0 }],
+        3: [{ client: 'node-1', task_id: 3, time: new Date(NOW - 60_000).toISOString(), value: 15, sample_count: 1, loss_count: 0 }],
+      });
+    },
+    getPingRollupRange: async (_database, _client, taskIds) => {
+      pingRecordTaskIds = taskIds;
+      return ({
+        1: [
+          { client: 'node-1', task_id: 1, time: new Date(NOW - 60_000).toISOString(), value: 42, sample_count: 10, loss_count: 3, min_latency: 30, max_latency: 55 },
+          { client: 'node-1', task_id: 1, time: new Date(NOW - 1_800_000).toISOString(), value: -1, sample_count: 2, loss_count: 2 },
         ],
         2: [{ client: 'node-1', task_id: 2, time: new Date(NOW - 60_000).toISOString(), value: 5, sample_count: 5, loss_count: 0 }],
         3: [{ client: 'node-1', task_id: 3, time: new Date(NOW - 60_000).toISOString(), value: 15, sample_count: 1, loss_count: 0 }],

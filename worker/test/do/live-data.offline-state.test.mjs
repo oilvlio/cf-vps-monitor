@@ -412,8 +412,7 @@ function queuedBatchFixture({ failProbe = false } = {}) {
       return { record_enabled: String(failProbe) };
     },
     listPingTasks: async () => [{ id: 1, name: 'Fixture probe', all_clients: true, clients: [], interval_sec: 120 }],
-    getHistoryStorageBytes: async () => ({ total: 0 }),
-    getHistoryStorageBytes: async () => ({ allocated_bytes: 0, total: 0 }),
+    getHistoryStorageBytes: async () => ({ live_rows: 0, allocated_bytes: 0, total: 0 }),
     insertPingSnapshot: async () => { if (failProbe) throw new Error('Synthetic required Ping snapshot failure'); },
     insertRecord: async () => {}, insertGPURecords: async () => {},
   } });

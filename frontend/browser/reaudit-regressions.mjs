@@ -580,6 +580,7 @@ try {
     await settleRender(page);
     assert.equal(await toggle.evaluate(element => element === document.activeElement), true, 'R-F10: Escape restores the menu trigger');
     await toggle.click();
+    await settleRender(page);
     await page.locator('.admin-sidebar a[href="/admin/about"]').focus();
     await page.keyboard.press('Enter');
     await page.waitForURL('**/admin/about');

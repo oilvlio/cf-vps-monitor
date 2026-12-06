@@ -57,6 +57,7 @@ type RuntimeBindings = {
   SUPABASE_SECRET_KEY?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
   JWT_SECRET?: string;
+  SETTINGS_ENCRYPTION_KEY?: string;
   CURRENT_GIT_COMMIT?: string;
   CF_MONITOR_AGENT_REPOSITORY?: string;
 };
@@ -96,7 +97,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Resource-Policy': 'same-origin',
   'Permissions-Policy': 'camera=(), geolocation=(), microphone=()',
-  'Content-Security-Policy': "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; img-src 'self' data: https:; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; script-src 'self'; connect-src 'self'",
+  'Content-Security-Policy': "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; img-src 'self' data: https:; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com",
 };
 
 function withSecurityHeaders(headers: HeadersInit = {}): Headers {
@@ -600,34 +601,29 @@ async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promis
   const deliveryDeleted = await db.cleanupNotificationDeliveryState(context.database, now.toISOString(), {
     batchSize: 1000, maxBatches: 1,
   });
-  const hasMore = maintenance.pending > 0 || maintenance.locked || auditDeleted.has_more || deliveryDeleted.has_more;
+  const hasMore = auditDeleted.has_more || deliveryDeleted.has_more;
   const deleted = {
-    records: 0,
+    records: maintenance.deleted.records || 0,
     ping_records: 0,
-    ping_snapshots: 0,
-    ping_rollup: 0,
+    ping_snapshots: maintenance.deleted.ping_snapshots || 0,
+    ping_rollup: maintenance.deleted.ping_rollup || 0,
+    host_rollup: maintenance.deleted.host_rollup || 0,
     audit_logs: auditDeleted.audit_logs,
     notification_delivery_state: deliveryDeleted.notification_delivery_state,
   };
-  const droppedPartitions = {
-    records: maintenance.dropped_by_parent?.['public.records'] || 0,
-    ping_snapshots: maintenance.dropped_by_parent?.['public.ping_snapshots'] || 0,
-    ping_rollup: maintenance.dropped_by_parent?.['public.ping_rollup'] || 0,
-  };
-  const droppedPartitionCount = Object.values(droppedPartitions).reduce((sum, value) => sum + value, 0);
-  // A capped batch is progress, not completion. Keep the old timestamp so the
-  // next two-minute Cron continues draining instead of skipping another day.
+  // Audit/delivery cleanup retain their own continuation contracts. History
+  // pruning has no continuation state and also runs after each rollup build.
   if (!hasMore) {
     await db.setSetting(context.database, RECORD_CLEANUP_LAST_RUN_KEY, now.toISOString());
   }
   const deletedRows = Object.values(deleted).reduce((sum, value) => sum + Number(value || 0), 0);
-  if (deletedRows === 0 && droppedPartitionCount === 0) {
+  if (deletedRows === 0) {
     return;
   }
   await db.insertAuditLog(context.database, 'system', 'cron_cleanup', `分批清理${hasMore ? '待续' : '完成'}: ${JSON.stringify({
       before: { audit_logs: auditBefore },
     deleted,
-    dropped_partitions: droppedPartitions,
+    deleted_rows: maintenance.deleted_rows,
     has_more: hasMore,
   })}`);
 }
@@ -1023,12 +1019,11 @@ async function runScheduled(env: Bindings): Promise<void> {
     const context = createScheduledRunContext(env);
     const steps = [
       ['cron_rollup', 'cron_rollup_error', '历史分桶', async () => {
-        // One builder for every family: cfm_build_rollup advances
-        // cfm_internal.rollup_state and drains rollup_dirty. Callers must not
-        // keep a second watermark table per family.
+        // Both families keep watermark and late-sample recomputation.
         const results: Partial<Record<db.RollupFamily, Record<string, unknown>>> = {};
         const failures: string[] = [];
         for (const family of ['host', 'ping'] as const) {
+
           if (!budget.canStart(4)) throw new ScheduledBudgetExceeded();
           try {
             results[family] = await db.buildRollup(

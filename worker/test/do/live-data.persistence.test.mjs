@@ -22,8 +22,7 @@ function fixture({ initial = [], settings = {}, overrides = {} } = {}) {
   const state = createDurableState(initial);
   const db = {
     getSettingsByKeys: async () => ({ record_enabled: 'true', record_persist_interval_sec: '120', ...settings }),
-    getHistoryStorageBytes: async () => ({ total: 420 }),
-    getHistoryStorageBytes: async () => ({ allocated_bytes: 420, total: 420 }),
+    getHistoryStorageBytes: async () => ({ live_rows: 420, allocated_bytes: 420, total: 420 }),
     insertRecord: async (_database, record) => { writes.push(record); },
     updateClient: async () => {}, listPingTasks: async () => [],
     getSetting: async () => null, setSetting: async () => {},

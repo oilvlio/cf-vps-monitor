@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createTestDatabase, ensureHistoryFixturePartitions, rpc } from '../../../scripts/test-support/postgres.mjs';
+import { createTestDatabase, rpc } from '../../../scripts/test-support/postgres.mjs';
 
 /**
  * 原始层与汇总层的等价性闸门。
@@ -11,7 +11,7 @@ import { createTestDatabase, ensureHistoryFixturePartitions, rpc } from '../../.
  * 比较口径：
  * - 计数、最小、最大、时间戳：精确；
  * - 浮点均值/百分位：1e-9 相对误差；
- * - 所有家族的基础桶都是 30 分钟，读取层再按请求步长合并。
+ * - Ping 基础桶为 6 分钟，Host 为 30 分钟；更粗的分位数是摘要近似。
  */
 
 const CLIENT = 'equiv-node';
@@ -22,7 +22,7 @@ const END = '2026-09-01T01:00:00Z';
 
 async function createHistoryDatabase() {
   const database = await createTestDatabase();
-  await ensureHistoryFixturePartitions(database, [START]);
+
   return database;
 }
 
@@ -66,7 +66,7 @@ async function seedPing(database) {
   `);
 }
 
-async function pingRawBuckets(database, client, stepSec = 1800) {
+async function pingRawBuckets(database, client, stepSec = 360) {
   return rpc(database, 'cfm_ping_records_for_tasks_range_bucketed', {
     input_client: client,
     input_task_ids: TASKS,
@@ -77,7 +77,7 @@ async function pingRawBuckets(database, client, stepSec = 1800) {
   });
 }
 
-async function pingRollupBuckets(database, client, stepSec = 1800) {
+async function pingRollupBuckets(database, client, stepSec = 360) {
   return rpc(database, 'cfm_ping_rollup_range', {
     input_client: client,
     input_task_ids: TASKS,
@@ -93,14 +93,14 @@ function withoutEmptyTasks(value) {
   return Object.fromEntries(Object.entries(value).filter(([, rows]) => Array.isArray(rows) && rows.length > 0));
 }
 
-test('Ping raw and 30-minute rollup buckets are equivalent', async () => {
+test('Ping raw and six-minute rollup buckets are equivalent', async () => {
   const database = await createHistoryDatabase();
   try {
     await seedPing(database);
     const built = await rpc(database, 'cfm_build_rollup', {
       input_family: 'ping', input_now: END, input_max_buckets: 48,
     });
-    assert.equal(built.buckets, 2, '一个节点两个半小时桶');
+    assert.equal(built.buckets, 10, 'one hour contains ten six-minute buckets');
 
     // 把水位线推远，强制读取侧只走 rollup。
     await database.exec(`update cfm_internal.rollup_state set watermark = '2026-09-01T03:00:00Z' where family = 'ping'`);
@@ -167,8 +167,8 @@ test('a late Ping sample re-enters the already-built bucket', async () => {
     const raw = withoutEmptyTasks(await pingRawBuckets(database, CLIENT));
     const rolled = withoutEmptyTasks(await pingRollupBuckets(database, CLIENT));
     assert.deepEqual(rolled, raw, '迟到样本必须出现在重算后的汇总桶里');
-    assert.equal(rolled['1'][0].sample_count, 5);
-    assert.equal(rolled['1'][0].max_latency, 900);
+    assert.equal(rolled['1'].reduce((n, row) => n + row.sample_count, 0), 9);
+    assert.equal(Math.max(...rolled['1'].map(row => row.max_latency ?? 0)), 900);
   } finally {
     await database.close();
   }
@@ -292,7 +292,8 @@ test('Host aggregated reads splice rollup and raw at now - R_raw', async () => {
         ('${CLIENT}', now() - interval '60 hours', 10, 1000, 2000, 100, 30, 40, 5, 2, 120),
         ('${CLIENT}', now() - interval '1 hour', 20, 1100, 2100, 110, 31, 41, 6, 3, 121);
     `);
-    await rpc(database, 'cfm_build_rollup', { input_family: 'host', input_now: new Date().toISOString(), input_max_buckets: 96 });
+    // Isolate reader equivalence from the builder's post-build retention prune.
+    await database.query("select cfm_internal.rollup_range('host',now()-interval '72 hours',now())");
     const start = new Date(Date.now() - 72 * 3_600_000).toISOString();
     const end = new Date().toISOString();
     const rolled = await rpc(database, 'cfm_records_range_aggregated', {
@@ -323,9 +324,7 @@ test('Host aggregate clips the raw/rollup seam and partial query edges without g
         ($1, $2::timestamptz, 10, 1000, 2000, 100, 30, 40, 5, 2, 120),
         ($1, $3::timestamptz, 30, 1200, 2200, 120, 50, 60, 9, 4, 140)
     `, [CLIENT, oldTime, recentTime]);
-    await rpc(database, 'cfm_build_rollup', {
-      input_family: 'host', input_now: new Date().toISOString(), input_max_buckets: 96,
-    });
+    await database.query("select cfm_internal.rollup_range('host',now()-interval '72 hours',now())");
 
     const actual = await rpc(database, 'cfm_records_range_aggregated', {
       input_client: CLIENT, input_start: start, input_end: end,
@@ -419,7 +418,7 @@ test('Ping stats splice rollup and raw at now - R_raw', async () => {
         ('${CLIENT}', now() - interval '60 hours', '{"1":10}'),
         ('${CLIENT}', now() - interval '1 hour', '{"1":20}');
     `);
-    await rpc(database, 'cfm_build_rollup', { input_family: 'ping', input_now: new Date().toISOString(), input_max_buckets: 96 });
+    await database.query("select cfm_internal.rollup_range('ping',now()-interval '72 hours',now())");
     const start = new Date(Date.now() - 72 * 3_600_000).toISOString();
     const end = new Date().toISOString();
     const stats = await rpc(database, 'cfm_ping_stats_for_tasks_range', {
@@ -430,4 +429,3 @@ test('Ping stats splice rollup and raw at now - R_raw', async () => {
     await database.close();
   }
 });
-

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRuntimeFixture, eventually } from '../test-support/runtime-fixture.mjs';
+import { hashAgentToken } from '../src/utils/client.ts';
 
 function receipt(ws, envelope) {
   return new Promise((resolve, reject) => {
@@ -24,7 +25,7 @@ test('basic-information HTTP sync is asynchronous while WebSocket delivery retai
   } });
   t.after(() => f.close());
   const token = 'synthetic-basic-info-token-'.padEnd(64, '0');
-  await f.database.query("insert into clients(uuid,name,token,os) values ('basic-info-node','Synthetic basic info',$1,'before')", [token]);
+  await f.database.query("insert into clients(uuid,name,token,token_hash,os) values ('basic-info-node','Synthetic basic info',null,$1,'before')", [await hashAgentToken(token)]);
   const storedOs = async () => (await f.database.query("select os from clients where uuid='basic-info-node'")).rows[0].os;
   const post = (path, body) => f.fetch(path, { method: 'POST', headers: {
     'Content-Type': 'application/json', Authorization: `Bearer ${token}`,

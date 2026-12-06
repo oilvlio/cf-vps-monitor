@@ -37,6 +37,7 @@
 | `SUPABASE_URL` | Variable | Supabase Project URL，例如 `https://xxxx.supabase.co` |
 | `SUPABASE_SECRET_KEY` | Secret | Supabase Secret key（`sb_secret_...`）；不要填 Publishable key、anon key |
 | `JWT_SECRET` | Secret | 后台会话签名密钥，至少 32 字节（英文/数字不少于 32 个字符） |
+| `SETTINGS_ENCRYPTION_KEY` | Secret | 通知及 Turnstile 凭据加密密钥，独立生成至少 32 字节随机值并长期保留；不要随 JWT 密钥轮换 |
 | `GH_TOKEN`（可选） | Secret（构建变量） | 避免发布前 CI 检查被 GitHub 限流，见部署流程第 9 步 |
 
 ## 面板部署

@@ -15,6 +15,7 @@ for (const source of [migration, generated]) {
   // （例外：返回类型变化、新增参数签名，或函数已在终态目录中退役时必须先
   // drop，避免旧重载造成调用歧义、或让升级安装残留已删入口。）
   const retired = [
+    'cfm_partition_maintain', 'cfm_partition_tree_total_bytes',
     'cfm_mark_client_token_used', 'cfm_audit_logs_paged', 'cfm_estimate_history_relation',
     'cfm_build_history_rollup', 'cfm_build_ping_rollup',
     'cfm_delete_old_records', 'cfm_delete_old_ping_records', 'cfm_delete_old_ping_rollup',

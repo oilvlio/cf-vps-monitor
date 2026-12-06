@@ -43,13 +43,13 @@ test('every newly sensitive write requires MFA, including notification DELETE', 
   assert.equal(protectedWrite('POST', '/api/admin/account/mfa/step-up'), false);
 });
 
-test('login and MFA buckets bind username and canonical IPv6 /64 independently of client address', () => {
+test('login buckets share IPv6 /64 but cannot lock usernames from another source', () => {
   const { loginRateLimitBuckets: buckets, mfaRateLimitBuckets } = createWorkerLoader({ expose: { 'worker/src/routes/public.ts': ['loginRateLimitBuckets'] } }).load('worker/src/routes/public.ts');
   const first = [...buckets('2001:4860:1:2::1', 'Admin')];
   const rotated = [...buckets('2001:4860:0001:0002:ffff::1', 'admin')];
   assert.deepEqual(first, rotated);
-  assert.ok(first.includes('login:user:admin'));
-  assert.ok([...buckets('8.8.8.8', 'admin')].includes('login:user:admin'));
+  assert.ok(first.every(bucket => !bucket.startsWith('login:user:')));
+  assert.ok([...buckets('8.8.8.8', 'admin')].every(bucket => !first.includes(bucket)));
   assert.deepEqual([...mfaRateLimitBuckets('2001:4860:1:2::1', 'id')], [...mfaRateLimitBuckets('2001:4860:1:2::abc', 'id')]);
 });
 

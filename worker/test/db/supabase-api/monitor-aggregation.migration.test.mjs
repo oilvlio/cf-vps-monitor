@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createTestDatabase, ensureHistoryFixturePartitions, rpc } from '../../../../scripts/test-support/postgres.mjs';
+import { createTestDatabase, rpc } from '../../../../scripts/test-support/postgres.mjs';
 
 // monitor 主题契约的两支读 RPC：封闭桶聚合（metrics）与 day_*/total_* 流量。
 const METRICS_START = '2026-10-01T00:00:00Z';
@@ -10,7 +10,7 @@ const bucketTs = iso => Math.floor(Date.parse(iso) / 1000 / BUCKET_SEC) * BUCKET
 
 async function createHistoryDatabase() {
   const database = await createTestDatabase();
-  await ensureHistoryFixturePartitions(database, [METRICS_START]);
+
   return database;
 }
 

@@ -4,6 +4,7 @@ import type { NotificationDeliveryClaim, NotificationDeliveryCleanupOptions, Not
 import type { ClientPingAssignmentResult } from '../types.ts';
 import { redactDatabaseSecrets } from '../../utils/setup-diagnostics.ts';
 import { generateAgentToken, hashAgentToken } from '../../utils/client.ts';
+import { encryptSetting, readSecretSettings } from '../../settings/secrets.ts';
 import { ScheduledBudgetExceeded, scheduledFetch } from '../../utils/scheduled-budget.ts';
 import {
   DEFAULT_SUPABASE_RPC_TIMEOUT_MS,
@@ -16,6 +17,7 @@ import {
 } from './rpc-policy.ts';
 
 export type SupabaseApiEnv = {
+  SETTINGS_ENCRYPTION_KEY?: string;
   SUPABASE_URL?: string;
   SUPABASE_SECRET_KEY?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
@@ -271,17 +273,31 @@ function normalizePingTaskList<T extends { clients?: unknown; all_clients?: unkn
   return tasks.map(normalizePingTask);
 }
 
-export function getSupabasePublicSettings(env: SupabaseApiEnv): Promise<Record<string, string>> {
+function decryptSettings(env: SupabaseApiEnv, stored: Record<string, string>): Promise<Record<string, string>> {
+  return readSecretSettings(stored, env, async (name, previous, encrypted) => {
+    await callSupabaseRpc(env, 'cfm_encrypt_legacy_setting', {
+      input_key: name, input_previous: previous, input_encrypted: encrypted,
+    });
+  });
+}
+
+export async function getSupabasePublicSettings(env: SupabaseApiEnv): Promise<Record<string, string>> {
   return callSupabaseRpc<Record<string, string>>(env, 'cfm_public_settings');
 }
 
-export function getSupabaseSettingsByKeys(env: SupabaseApiEnv, keys: string[]): Promise<Record<string, string>> {
-  if (keys.length === 0) return Promise.resolve({});
-  return callSupabaseRpc<Record<string, string>>(env, 'cfm_settings_by_keys', { input_keys: [...new Set(keys)] });
+export async function getSupabaseSettingsByKeys(env: SupabaseApiEnv, keys: string[]): Promise<Record<string, string>> {
+  if (keys.length === 0) return {};
+  return decryptSettings(env, await callSupabaseRpc<Record<string, string>>(env, 'cfm_settings_by_keys', { input_keys: [...new Set(keys)] }));
 }
 
-export function setSupabaseSettings(env: SupabaseApiEnv, settings: Record<string, string>): Promise<void> {
-  return callSupabaseRpc<void>(env, 'cfm_set_settings', { input_settings: settings });
+export async function getSupabaseAllSettings(env: SupabaseApiEnv): Promise<Record<string, string>> {
+  return decryptSettings(env, await callSupabaseRpc<Record<string, string>>(env, 'cfm_settings_by_keys', { input_keys: null }));
+}
+
+export async function setSupabaseSettings(env: SupabaseApiEnv, settings: Record<string, string>): Promise<void> {
+  const encrypted = Object.fromEntries(await Promise.all(Object.entries(settings).map(async ([name, value]) =>
+    [name, await encryptSetting(name, value, env)])));
+  return callSupabaseRpc<void>(env, 'cfm_set_settings', { input_settings: encrypted });
 }
 
 export function getSupabasePublicClients(env: SupabaseApiEnv): Promise<PublicClientRow[]> {
@@ -322,7 +338,6 @@ export async function getSupabaseClientByToken(env: SupabaseApiEnv, token: strin
   const tokenHash = await hashAgentToken(token);
   return callSupabaseRpc<Client | null>(env, 'cfm_agent_client_by_token', {
     input_token_hash: tokenHash,
-    input_token: token,
   }).then(normalizeClientBooleans);
 }
 
@@ -330,7 +345,6 @@ export async function getSupabaseClientIdentityByToken(env: SupabaseApiEnv, toke
   const tokenHash = await hashAgentToken(token);
   return callSupabaseRpc<ClientIdentity | null>(env, 'cfm_agent_client_identity_by_token', {
     input_token_hash: tokenHash,
-    input_token: token,
   }).then(normalizeClientBooleans);
 }
 
@@ -338,7 +352,6 @@ export async function supabaseClientTokenExists(env: SupabaseApiEnv, token: stri
   const tokenHash = await hashAgentToken(token);
   return callSupabaseRpc<boolean>(env, 'cfm_client_token_exists', {
     input_token_hash: tokenHash,
-    input_token: token,
   });
 }
 
@@ -347,7 +360,6 @@ export async function getSupabaseClientCreateConflict(env: SupabaseApiEnv, uuid:
   return callSupabaseRpc<'uuid' | 'token' | null>(env, 'cfm_client_create_conflict', {
     input_uuid: uuid,
     input_token_hash: tokenHash,
-    input_token: token,
   });
 }
 
@@ -357,7 +369,6 @@ export async function createSupabaseClient(env: SupabaseApiEnv, client: Partial<
     input_client: {
       uuid: client.uuid || crypto.randomUUID(),
       name: client.name || '',
-      token,
       token_hash: client.token_hash || await hashAgentToken(token),
       sort_order: client.sort_order,
     },
@@ -379,7 +390,7 @@ export function markSupabaseClientTokenUsed(env: SupabaseApiEnv, uuid: string, i
 export async function rotateSupabaseClientToken(env: SupabaseApiEnv, uuid: string, token: string): Promise<Client | null> {
   return callSupabaseRpc<Client | null>(env, 'cfm_rotate_client_token', {
     input_uuid: uuid,
-    input_token: token,
+    input_token: '',
     input_token_hash: await hashAgentToken(token),
   }).then(normalizeClientBooleans);
 }
@@ -456,7 +467,7 @@ export function deleteSupabasePingTask(env: SupabaseApiEnv, id: number): Promise
 export function maintainSupabaseHistory(env: SupabaseApiEnv, now: string): Promise<HistoryMaintenanceResult> {
   return callSupabaseRpc<HistoryMaintenanceResult>(
     env,
-    'cfm_partition_maintain',
+    'cfm_history_prune',
     { input_now: now },
     fetch,
     { timeoutMs: LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS },

@@ -17,16 +17,15 @@ const agentRoutesSql = await readFile(new URL('../../../src/routes/client.ts', i
 const allMigrationSql = await Promise.all(migrationFiles.map((name) => readFile(new URL(name, migrationsUrl), 'utf8'))).then((sources) => sources.join('\n'));
 
 assert.doesNotMatch(allMigrationSql, /create or replace function public\.cfm_delete_old_ping_records\(/i,
-  'the row-level Ping cleanup RPC is retired; partitions expire through cfm_partition_maintain');
-const maintenanceDefinitions = [...allMigrationSql.matchAll(/create or replace function public\.cfm_partition_maintain\([\s\S]*?\$[a-z_]*\$;/gi)];
-assert.equal(maintenanceDefinitions.length, 1, 'cfm_partition_maintain is the single lifecycle entry point');
-assert.match(maintenanceDefinitions[0][0], /drop table public\.%I/i,
-  'expiry drops whole partitions instead of deleting rows');
-assert.match(maintenanceDefinitions[0][0], /cfm_internal\.partition_children/i);
+  'the standalone Ping cleanup RPC is retired; rows expire through cfm_history_prune');
+const maintenanceDefinitions = [...allMigrationSql.matchAll(/create or replace function public\.cfm_history_prune\([\s\S]*?\$[a-z_]*\$;/gi)];
+assert.equal(maintenanceDefinitions.length, 1, 'cfm_history_prune is the single lifecycle entry point');
+assert.match(maintenanceDefinitions[0][0], /delete from public\.%I/i);
+assert.doesNotMatch(maintenanceDefinitions[0][0], /has_more|clock_timestamp|partition_children/i);
 const pingReadDefinitions = [...allMigrationSql.matchAll(/create or replace function public\.cfm_ping_records\([\s\S]*?\$[a-z_]*\$;/gi)];
 assert.ok(pingReadDefinitions.length > 0, 'legacy-named Ping read RPC should remain defined');
 assert.match(pingReadDefinitions.at(-1)[0], /from ping_snapshots/i,
-  'the legacy-named read RPC serves partitioned snapshots, not the obsolete ping_records heap');
+  'the legacy-named read RPC serves snapshots, not the obsolete ping_records table');
 assert.doesNotMatch(allMigrationSql, /insert\s+into\s+(public\.)?ping_records/i,
   'no application migration writes new data to the obsolete ping_records heap');
 
@@ -45,7 +44,7 @@ assert.equal(usageDefinitions.length, 1, 'capacity measurement is the single cfm
 assert.doesNotMatch(usageDefinitions[0][0], /pg_advisory_xact_lock/i,
   'capacity measurement must never serialize every caller behind one slow scan');
 assert.match(usageDefinitions[0][0], /allocated_bytes/i,
-  'v2 capacity is allocated partition-tree bytes, not a live-row estimate');
+  'diagnostic bytes measure allocated relations, not a live-row estimate');
 assert.doesNotMatch(allMigrationSql, /create or replace function public\.cfm_history_storage_usage\(/i,
   'the live-row usage estimate RPC is retired');
 assert.doesNotMatch(allMigrationSql, /create or replace function public\.cfm_bounded_storage_row_counts\(/i,
@@ -71,7 +70,7 @@ for (const source of [migrationSql, generatedSql]) {
 }
 
 assert.doesNotMatch(allMigrationSql, /^\+/m);
-assert.doesNotMatch(allMigrationSql, /set token\s*=\s*null/i);
+assert.doesNotMatch(allMigrationSql, /set token\s*=\s*input_token/i);
 assert.doesNotMatch(allMigrationSql, /create or replace function public\.cfm_set_client_install_token/i);
 assert.doesNotMatch(allMigrationSql, /grant execute on function public\.cfm_set_client_install_token/i);
 assert.doesNotMatch(agentRoutesSql, /rotateClientToken\(/);
@@ -84,16 +83,13 @@ for (const [name, definition] of [
 ]) {
   const match = allMigrationSql.match(definition);
   assert.ok(match, `${name} remains defined in the terminal migration`);
-  assert.match(match[0], /security definer/i, `${name} must own the internal partition-boundary guard check`);
+  assert.match(match[0], /security definer/i, `${name} must own the internal retention guard check`);
   assert.match(match[0], /set search_path to 'pg_catalog', 'public', 'pg_temp'/i,
     `${name} must pin a safe search_path when running as SECURITY DEFINER`);
 }
-// 建节点必须同时落库明文 token 与 token_hash——漏掉哪一个都会让新节点的
-// 安装 Token 读不回来（2026-07-12 的既有故障）。
-// 这里只锁「token/token_hash 进了 insert 列并被赋值」，不锁整张列清单：
-// 列清单会随功能增长（如 traffic_reset_day），锁死会让每次加字段都误报。
-assert.match(migrationSql, /insert into clients \([\s\S]*?\btoken\b[\s\S]*?\btoken_hash\b[\s\S]*?\)[\s\S]*?input_client->>'token',[\s\S]*?input_client->>'token_hash'/i);
-assert.match(migrationSql, /create or replace function public\.cfm_rotate_client_token\(input_uuid text, input_token text, input_token_hash text\)[\s\S]*?set token = input_token,[\s\S]*?token_hash = input_token_hash/i);
+// Agent credentials are issued once and only the SHA-256 hash is persisted.
+assert.doesNotMatch(migrationSql, /input_client->>'token'/i);
+assert.match(migrationSql, /create or replace function public\.cfm_rotate_client_token\(input_uuid text, input_token text, input_token_hash text\)[\s\S]*?set token = null,[\s\S]*?token_hash = input_token_hash/i);
 assert.doesNotMatch(featureSchemaSql, /create or replace function public\.cfm_(?:create_client|rotate_client_token)\(/i);
 assert.doesNotMatch(runtimeDefaultsSql, /create or replace function public\.cfm_(?:create_client|rotate_client_token)\(/i);
 

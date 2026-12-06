@@ -3,7 +3,6 @@ import test from 'node:test';
 import {
   applyMigration,
   createRealPostgresDatabase,
-  ensureHistoryFixturePartitions,
   hasRealPostgres,
   rpc,
 } from '../../../scripts/test-support/real-postgres.mjs';
@@ -13,7 +12,7 @@ import {
  *
  * 本地没有 DATABASE_URL 时整组 skip；CI 用 postgres:16 服务运行。
  * Phase 0 覆盖“测试夹具 + 现有锁行为”，Phase 1 再补 v2 的
- * cfm_partition_maintain / cfm_build_rollup 并发与时序用例。
+ * cfm_history_prune / cfm_build_rollup 并发与时序用例。
  */
 
 const skip = hasRealPostgres() ? false : 'DATABASE_URL is not set';
@@ -54,7 +53,9 @@ test('concurrent node assignments preserve both memberships and timeout override
 async function createHistoryPostgresDatabase(options) {
   const database = await createRealPostgresDatabase(options);
   if (options?.migrate !== false) {
-    await ensureHistoryFixturePartitions(database, ['2026-09-01T00:00:00Z']);
+    // These legacy-builder scenarios deliberately exercise short retention.
+    await database.query("update settings set value = '168' where key = 'record_preserve_time'");
+
   }
   return database;
 }
@@ -87,25 +88,25 @@ test('real Postgres migrations create the history layout', { skip }, async () =>
   }
 });
 
-test('concurrent partition maintenance is serialized by the advisory lock', { skip }, async () => {
+test('concurrent history pruning is serialized by the advisory lock', { skip }, async () => {
   const database = await createHistoryPostgresDatabase();
   const holder = await database.connect();
   try {
     // v2 maintenance uses one advisory lock key. While another session holds it,
-    // cfm_partition_maintain reports itself as locked instead of waiting or
-    // building duplicate partitions.
+    // cfm_history_prune returns without deleting instead of waiting or
+    // running overlapping cleanup batches.
     await holder.query('begin');
-    await holder.query("select pg_advisory_xact_lock(hashtext('cfm_partition_maintain'))");
+    await holder.query("select pg_advisory_xact_lock(hashtext('cfm_history_prune'))");
 
-    const blocked = await rpc(database.client, 'cfm_partition_maintain', { input_now: new Date().toISOString() });
-    assert.equal(blocked.locked, true, 'a held advisory lock short-circuits maintenance');
-    assert.equal(blocked.created, 0);
+    const blocked = await rpc(database.client, 'cfm_history_prune', { input_now: new Date().toISOString() });
+    assert.equal(blocked.deleted_rows, 0);
+    assert.deepEqual(blocked.deleted, {});
+
 
     await holder.query('rollback');
 
-    const unblocked = await rpc(database.client, 'cfm_partition_maintain', { input_now: new Date().toISOString() });
-    assert.equal(unblocked.locked, false, 'lock release lets the next maintenance run');
-    assert.equal(typeof unblocked.created, 'number');
+    const unblocked = await rpc(database.client, 'cfm_history_prune', { input_now: new Date().toISOString() });
+    assert.equal(typeof unblocked.deleted_rows, 'number');
   } finally {
     await holder.query('rollback').catch(() => {});
     await holder.end().catch(() => {});
@@ -113,39 +114,6 @@ test('concurrent partition maintenance is serialized by the advisory lock', { sk
   }
 });
 
-test('pruning a locked partition reports pending instead of throwing', { skip }, async () => {
-  const database = await createHistoryPostgresDatabase();
-  const locker = await database.connect();
-  try {
-    const partition = await database.query(`
-      select pc.relname
-      from cfm_internal.partition_children('public.ping_snapshots'::regclass) pc
-      where pc.range_start is not null and pc.range_end is not null
-      order by pc.range_end
-      limit 1
-    `);
-    assert.ok(partition.rows.length > 0, 'a dated Ping partition must exist after migrations');
-
-    // Whole-partition drops are gated by the rollup watermark, so push it past
-    // the future cutoff before taking the table lock.
-    const cutoff = new Date(Date.now() + 400 * 24 * 60 * 60 * 1000).toISOString();
-    await database.query(`
-      insert into cfm_internal.rollup_state(family, watermark) values ('ping', $1)
-      on conflict (family) do update set watermark = excluded.watermark
-    `, [cutoff]);
-
-    await locker.query('begin');
-    await locker.query(`lock table public.${partition.rows[0].relname} in access exclusive mode`);
-
-    const result = await rpc(database.client, 'cfm_partition_maintain', { input_now: cutoff });
-    assert.ok(result.pending > 0, 'the locked partition stays pending');
-    assert.equal(result.locked, false, 'the maintenance lock itself was free');
-  } finally {
-    await locker.query('rollback').catch(() => {});
-    await locker.end().catch(() => {});
-    await database.close();
-  }
-});
 
 test('task delete and rollup build settle without a foreign-key race', { skip }, async () => {
   const database = await createHistoryPostgresDatabase();
@@ -250,96 +218,6 @@ test('client delete waits for an in-flight rollup and leaves no orphan rows', { 
   }
 });
 
-async function hostPartitions(database, endBefore) {
-  const result = await database.query(`
-    select c.relname, pc.range_end
-    from cfm_internal.partition_children('public.records'::regclass) pc
-    join pg_class c on c.relname = pc.relname
-    where pc.range_end is not null and pc.range_end <= $1::timestamptz
-    order by pc.range_end
-  `, [endBefore]);
-  return result.rows;
-}
-
-test('v2 partition maintenance backs off when another session holds the lock', { skip }, async () => {
-  const database = await createHistoryPostgresDatabase();
-  const holder = await database.connect();
-  try {
-    await holder.query('begin');
-    await holder.query("select pg_advisory_xact_lock(hashtext('cfm_partition_maintain'))");
-
-    const blocked = await rpc(database.client, 'cfm_partition_maintain', {
-      input_now: '2026-09-01T01:00:00Z',
-    });
-    assert.equal(blocked.locked, true, 'the second caller must not wait for the lock');
-    assert.equal(blocked.created, 0);
-    assert.equal(blocked.dropped, 0);
-    await holder.query('rollback');
-
-    const unblocked = await rpc(database.client, 'cfm_partition_maintain', {
-      input_now: '2026-09-01T01:00:00Z',
-    });
-    assert.equal(unblocked.locked, false);
-    const status = await rpc(database.client, 'cfm_history_maintenance_status');
-    assert.equal(status.partition_maintenance.pending_partitions, 0);
-    assert.ok(status.partition_maintenance.updated_at);
-  } finally {
-    await holder.query('rollback').catch(() => {});
-    await holder.end().catch(() => {});
-    await database.close();
-  }
-});
-
-test('an expired partition locked by a reader stays pending until the lock clears', { skip }, async () => {
-  const database = await createHistoryPostgresDatabase();
-  const locker = await database.connect();
-  const inputNow = '2026-12-01T00:00:00Z';
-  const horizon = '2026-11-24T00:00:00Z';
-  try {
-    const expired = await hostPartitions(database, horizon);
-    assert.ok(expired.length > 0, 'an expired raw partition must exist at this clock');
-
-    // Let the watermark gate pass, so only the table lock can hold the drop.
-    await database.query(`
-      insert into cfm_internal.rollup_state(family, watermark)
-      values ('host', '2026-11-30T00:00:00Z')
-      on conflict (family) do update set watermark = excluded.watermark
-    `);
-
-    await locker.query('begin');
-    await locker.query(`lock table public.${expired[0].relname} in access exclusive mode`);
-
-    const pending = await rpc(database.client, 'cfm_partition_maintain', { input_now: inputNow });
-    assert.equal(pending.locked, false);
-    assert.ok(pending.pending >= 1, 'a locked expired partition must be reported, not thrown');
-    const status = await rpc(database.client, 'cfm_history_maintenance_status');
-    assert.ok(status.partition_maintenance.pending_partitions >= 1);
-    assert.ok(status.partition_maintenance.lock_timeouts >= 1);
-    assert.ok(status.partitions['public.records']);
-    assert.ok(status.partitions['public.records'].gate_clearance_seconds !== null);
-
-    const stillThere = await database.query(
-      `select to_regclass($1) is not null as present`,
-      [`public.${expired[0].relname}`],
-    );
-    assert.equal(stillThere.rows[0].present, true);
-
-    await locker.query('rollback');
-
-    const recovered = await rpc(database.client, 'cfm_partition_maintain', { input_now: inputNow });
-    assert.ok(recovered.dropped >= 1, 'the next run drops the partition after the lock clears');
-
-    const gone = await database.query(
-      `select to_regclass($1) is null as dropped`,
-      [`public.${expired[0].relname}`],
-    );
-    assert.equal(gone.rows[0].dropped, true);
-  } finally {
-    await locker.query('rollback').catch(() => {});
-    await locker.end().catch(() => {});
-    await database.close();
-  }
-});
 
 test('a late raw sample re-rolls its bucket end-to-end on Postgres', { skip }, async () => {
   const database = await createHistoryPostgresDatabase();
@@ -462,10 +340,10 @@ test('v2 settings replay keeps operator values and migrates only the old default
       [
         { key: 'history_storage_v2_migrated', value: 'true' },
         { key: 'ping_record_preserve_time', value: '48' },
-        { key: 'record_preserve_time', value: '168' },
+        { key: 'record_preserve_time', value: '720' },
         { key: 'rollup_preserve_time', value: '4320' },
       ],
-      'the old Ping value is copied, the 720 default is rewritten, and raw floors at 48h',
+      'the old Ping value is copied, host 720 is preserved, and raw floors at 48h',
     );
 
     // A later replay must not touch an operator-chosen raw retention.

@@ -15,7 +15,7 @@ import {
   type MonitorPingRow,
   type MonitorPingWindowStats,
 } from '../contract';
-import { resolveHistoryWindow } from '../../utils/history-bucket';
+import { resolveHistoryPlan, resolveHistoryWindow } from '../../utils/history-bucket';
 import { loadAggregatedHostHistory, loadPingHistory, loadPingWindowStats } from '../../services/read/history';
 import { RAW_RETENTION_MIN_HOURS, RECORD_RETENTION_DEFAULT_HOURS, RECORD_RETENTION_MAX_HOURS } from '../../settings/schema';
 import { TtlCache } from '../cache/ttl-cache';
@@ -59,11 +59,11 @@ const DEFAULT_RECORD_SAMPLE_SEC = 120;
 const MIN_RECORD_SAMPLE_SEC = 3;
 const MAX_RECORD_SAMPLE_SEC = 3600;
 
-type HistorySettings = { sampleSec: number; hostHours: number; pingHours: number };
+type HistorySettings = { sampleSec: number; hostHours: number; pingHours: number; pingLegacyUntil: number };
 
 async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistorySettings> {
   try {
-    const settings = await db.getSettingsByKeys(database, [RECORD_SAMPLE_SETTING_KEY, 'record_preserve_time', 'ping_record_preserve_time']);
+    const settings = await db.getSettingsByKeys(database, [RECORD_SAMPLE_SETTING_KEY, 'record_preserve_time', 'ping_record_preserve_time', 'ping_rollup_legacy_until']);
     const value = Number(settings[RECORD_SAMPLE_SETTING_KEY]);
     const hours = (key: string) => {
       const value = Number(settings[key]);
@@ -74,6 +74,7 @@ async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistoryS
     return {
       sampleSec: Number.isFinite(value) ? Math.min(MAX_RECORD_SAMPLE_SEC, Math.max(MIN_RECORD_SAMPLE_SEC, Math.floor(value))) : DEFAULT_RECORD_SAMPLE_SEC,
       hostHours: hours('record_preserve_time'), pingHours: hours('ping_record_preserve_time'),
+      pingLegacyUntil: Date.parse(settings.ping_rollup_legacy_until || '') || 0,
     };
   } catch {
     throw new ReadUnavailableError();
@@ -164,25 +165,34 @@ export async function loadMonitorMetrics(
   const sampleSec = sampleResult.value.sampleSec;
   const rangeMs = args.rangeMs ?? Date.parse(end) - Date.parse(start);
   const endMs = Date.parse(end);
-  const pingPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.pingHours, endMs).plan;
-  const hostPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.hostHours, endMs).plan;
-  const step = Math.max(args.step,
+  const legacyPing = Date.parse(start) < sampleResult.value.pingLegacyUntil;
+  const pingPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.pingHours, endMs, Date.now(), legacyPing ? 1800 : 360).plan;
+  const hostPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.hostHours, endMs, Date.now(), 1800).plan;
+  let step = Math.max(args.step,
     series === 'metrics' ? hostPlan.stepSec : series === 'ping' ? pingPlan.stepSec
       : Math.max(hostPlan.stepSec, pingPlan.stepSec));
-  // Mixed windows must query both series on the step advertised in the response.
-  // Different raw-retention cutoffs can resolve to different plans; leaving Ping
-  // on its finer plan would create duplicate timestamps after projection snaps it
-  // to the host grid.
-  const pingQueryPlan = { ...pingPlan, stepSec: step };
   const endSec = Math.floor(Date.parse(end) / 1000);
-  const queryStart = step === args.step
+  let queryStart = step === args.step
+    ? start
+    : new Date(Math.floor((endSec - rangeMs / 1000) / step) * step * 1000).toISOString();
+  // Mixed windows share one grid. Re-select Ping's source after that grid is
+  // known, so a coarser Host grid can use rollups rather than scanning raw.
+  const pingQueryPlan = series === 'metrics' ? pingPlan : resolveHistoryPlan(rangeMs, {
+    requestedStepSec: step,
+    rangeStartMs: Date.parse(queryStart),
+    rawRetentionHours: sampleResult.value.pingHours,
+    rollupBucketSec: legacyPing ? 1800 : 360,
+    nowMs: Date.now(),
+  });
+  step = Math.max(step, pingQueryPlan.stepSec);
+  queryStart = step === args.step
     ? start
     : new Date(Math.floor((endSec - rangeMs / 1000) / step) * step * 1000).toISOString();
 
   const queryAt = performance.now();
   const windowStatsPromise = series === 'metrics' || taskIds.length === 0
     ? Promise.resolve(null)
-    : loadPingWindowStats(database, { uuid, taskIds, start: queryStart, end, source: pingPlan.source })
+    : loadPingWindowStats(database, { uuid, taskIds, start: queryStart, end, source: pingQueryPlan.source })
       .catch(() => { throw new ReadUnavailableError(); }) as Promise<MonitorPingWindowStatsMap | null>;
   const [records, byTask, windowStats] = await Promise.all([
     series === 'ping'

@@ -12,8 +12,8 @@ import {
  * v2 收敛闸门：终态目录必须与已审核的黄金快照一致。
  *
  * 全新安装：只跑新的 1_schema.sql + 2_functions.sql。
- * 比较的是系统目录，不是文本：函数定义/ACL、父表列与约束、索引、RLS policy、
- * 触发器。子分区是运行期产物（名字带日期），只比较父表的 partition key。
+ * 比较的是系统目录，不是文本：函数定义/ACL、表列与约束、索引、RLS policy、
+ * 触发器。保留 partition_key 字段，确保普通历史表不会意外退回分区结构。
  */
 
 async function applyNew(client) {

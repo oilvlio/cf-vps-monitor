@@ -90,7 +90,7 @@ const RECORD_PERSISTENCE_SETTING_KEYS = new Set([
   'record_enabled',
   'record_persist_interval_sec',
   'ping_record_persist_interval_sec',
-  'record_high_watermark_bytes',
+  'record_high_watermark_rows',
 ]);
 const HISTORY_RETENTION_SETTING_KEYS = new Set(['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time']);
 const SETTINGS_SCOPE_KEYS = {
@@ -103,6 +103,7 @@ const SETTINGS_SCOPE_KEYS = {
     'site_logo_url',
   ],
   general: [
+    'turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key',
     'record_enabled',
     'record_preserve_time',
     'ping_record_preserve_time',
@@ -112,7 +113,7 @@ const SETTINGS_SCOPE_KEYS = {
     'live_poll_active_max_duration_sec',
     'record_persist_interval_sec',
     'ping_record_persist_interval_sec',
-    'record_high_watermark_bytes',
+    'record_high_watermark_rows',
     'offline_confirm_rounds',
   ],
   notification: [
@@ -135,6 +136,7 @@ const SETTINGS_SCOPE_KEYS = {
 } as const satisfies Record<string, readonly (keyof typeof SETTING_SCHEMA)[]>;
 const MAINTENANCE_CLEANUP_SETTING_KEYS = [
   'audit_log_preserve_time',
+  'record_preserve_time',
 ];
 const AGENT_TOKEN_ROTATION_WARNING_MS = 180 * 24 * 60 * 60 * 1000;
 const AGENT_TOKEN_UNUSED_WARNING_MS = 7 * 24 * 60 * 60 * 1000;
@@ -517,7 +519,8 @@ export async function generateUniqueClientToken(
 async function getInstallToken(database: db.QueryDatabase, uuid: string): Promise<{ token: string } | null> {
   const client = await db.getClientTokenMeta(database, uuid);
   if (!client) return null;
-  return { token: client.token || '' };
+  // Agent secrets are issued once, never retrieved from stored legacy values.
+  return { token: '' };
 }
 
 async function refreshLivePingTasks(c: AdminContext): Promise<void> {
@@ -852,12 +855,13 @@ async function runMaintenanceCleanup(database: db.QueryDatabase, username: strin
   };
   const rolledUp: Record<string, unknown> = {};
   for (const family of ['host', 'ping'] as const) {
+
     rolledUp[family] = await db.buildRollup(database, family, new Date(now.getTime() - 2 * 60 * 1000).toISOString(), 96);
   }
   const cleanupOptions = { maxBatches: 200 };
   const maintenance = await db.maintainHistory(database, now.toISOString());
   const { has_more: auditMore, ...auditDeleted } = await db.deleteOldAuditLogs(database, before.audit_logs, cleanupOptions);
-  const hasMore = maintenance.pending > 0 || maintenance.locked || auditMore;
+  const hasMore = auditMore;
   const deleted = auditDeleted;
   const orphanCleanup = await db.cleanupOrphanClientData(database);
   const result = {
@@ -868,7 +872,7 @@ async function runMaintenanceCleanup(database: db.QueryDatabase, username: strin
     cleanup_options: cleanupOptions,
     deleted,
     orphan_cleanup: orphanCleanup,
-    partitions: maintenance,
+    history_maintenance: maintenance,
   };
   await db.insertAuditLog(database, username, 'maintenance_cleanup', `手动维护清理${hasMore ? '已处理一批，仍有过期记录' : '完成'}: ${JSON.stringify(result)}`);
   return result;
@@ -1108,7 +1112,7 @@ adminRoutes.post('/clients/:uuid/remove', async (c) => {
   }
 });
 
-// 获取客户端 Token。管理列表不常驻下发，按需返回当前可用安装凭据。
+// Stored Agent credentials are hash-only; never reveal legacy plaintext.
 adminRoutes.post('/clients/:uuid/token/install', async (c) => {
   const uuid = c.req.param('uuid');
   const database = getDatabase(c.env);
@@ -1584,7 +1588,7 @@ adminRoutes.get('/settings', async (c) => {
           rollup_preserve_time: Number(settings.rollup_preserve_time),
         },
         clients.length,
-        Number(settings.record_high_watermark_bytes),
+        Number(settings.record_high_watermark_rows),
       )) : '';
     }
     const response = redactAdminSettings(scoped);
@@ -1654,6 +1658,15 @@ adminRoutes.post('/settings', async (c) => {
       return c.json({ error: '设置校验失败', details: normalized.errors }, 400);
     }
 
+    if (Object.keys(normalized.settings).some(key => key.startsWith('turnstile_'))) {
+      if (normalized.settings.turnstile_secret_key === '') delete normalized.settings.turnstile_secret_key;
+      const stored = await db.getSettingsByKeys(database, ['turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key'], true);
+      const target = { ...stored, ...normalized.settings };
+      if (target.turnstile_enabled === 'true' && (!target.turnstile_site_key?.trim() || !target.turnstile_secret_key?.trim())) {
+        return c.json({ error: '启用 Turnstile 前必须配置 Site Key 和 Secret Key' }, 400);
+      }
+    }
+
     if (['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time']
       .some(key => key in normalized.settings)) {
       const currentHistoryRetention = await db.getSettingsByKeys(database, [
@@ -1664,7 +1677,7 @@ adminRoutes.post('/settings', async (c) => {
 
       try {
         const [stored, storage, clients] = await Promise.all([
-          db.getSettingsByKeys(database, ['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time', 'record_high_watermark_bytes'], true),
+          db.getSettingsByKeys(database, ['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time', 'record_high_watermark_rows'], true),
           db.getHistoryStorageBytes(database),
           db.listClientIds(database),
         ]);
@@ -1682,9 +1695,9 @@ adminRoutes.post('/settings', async (c) => {
             rollup_preserve_time: Number(target.rollup_preserve_time),
           },
           clients.length,
-          Number(target.record_high_watermark_bytes),
+          Number(target.record_high_watermark_rows),
         );
-        if (estimate.capacity_risk && estimate.projected_bytes > Number(target.record_high_watermark_bytes)) {
+        if (estimate.capacity_risk && estimate.projected_rows > Number(target.record_high_watermark_rows)) {
           return c.json({
             error: '保留期调整后的历史容量估算超过写入预算，请先提高预算或缩短保留期',
             retention_estimate: estimate,

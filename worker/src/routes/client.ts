@@ -486,7 +486,7 @@ function ipChangeParts(oldIpv4: string, oldIpv6: string, newIpv4: string, newIpv
     parts.push(`IPv4: ${oldIpv4} → ${newIpv4}`);
   }
   if (oldIpv6 && newIpv6 && oldIpv6 !== newIpv6) {
-    parts.push(`IPv6: ${oldIpv6.slice(0, 10)}… → ${newIpv6.slice(0, 10)}…`);
+    parts.push(`IPv6: ${oldIpv6} → ${newIpv6}`);
   }
   return parts;
 }

@@ -20,11 +20,12 @@ async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 }
   let clock = base;
   let requests = 0;
   const attempted = new Set();
+  const rollupFamilies = [];
   class ClockDate extends Date {
     constructor(value) { super(value === undefined ? clock : value); }
     static now() { return clock; }
   }
-  const env = { SUPABASE_URL: 'https://synthetic.supabase.test', SUPABASE_SECRET_KEY: 'sb_secret_synthetic',
+  const env = { SETTINGS_ENCRYPTION_KEY: 'synthetic-scheduled-settings-encryption-123456789', SUPABASE_URL: 'https://synthetic.supabase.test', SUPABASE_SECRET_KEY: 'sb_secret_synthetic',
     LIVE_DATA: { idFromName: value => value, get: () => ({ fetch: async (_url, init) => {
       const items = JSON.parse(init.body).clients;
       return Response.json({ ok: true, clients: Object.fromEntries(items.map(item => [item.uuid, { lastSeen: base - 86_400_000, offline: true, streak: 3 }])) });
@@ -45,6 +46,7 @@ async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 }
     if (url.hostname === 'synthetic.supabase.test') {
       const name = url.pathname.split('/').at(-1);
       const body = JSON.parse(init.body);
+      if (name === 'cfm_build_rollup') rollupFamilies.push(body.input_family);
       if (name === 'cfm_claim_notification_delivery') attempted.add(body.input_key);
       const value = name === 'cfm_settings_by_keys'
         ? (await database.query('select cfm_settings_by_keys($1::text[]) as value', [body.input_keys])).rows[0].value
@@ -54,10 +56,7 @@ async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 }
     if (url.hostname === 'notify.example.com') return new Response(null, { status: webhookFails ? 503 : 200 });
     throw new Error(`Unexpected external request in synthetic test: ${url.hostname}`);
   };
-  await rpc(database, 'cfm_set_settings', { input_settings: {
-    maintenance_last_cleanup_at: new Date(base).toISOString(), notification_method: offlineCount ? 'webhook' : 'none',
-    webhook_url: 'https://notify.example.com/hook', webhook_retry_count: '3', offline_confirm_rounds: '1',
-  } });
+  await database.query("insert into settings(key,value) values ('maintenance_last_cleanup_at',$1),('notification_method',$2),('webhook_url','https://notify.example.com/hook'),('webhook_retry_count','3'),('offline_confirm_rounds','1') on conflict(key) do update set value=excluded.value", [new Date(base).toISOString(), offlineCount ? 'webhook' : 'none']);
   if (offlineCount) {
     await database.exec(`insert into clients(uuid,name,created_at) select 'node-'||n,'Node '||n,'2026-01-01' from generate_series(1,${offlineCount}) n;
       insert into offline_notifications(client,enable,grace_period) select uuid,1,30 from clients;`);
@@ -77,7 +76,7 @@ async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 }
     RECORD_CLEANUP_LAST_RUN_KEY: 'maintenance_last_cleanup_at', RECORD_CLEANUP_INTERVAL_MS: 86_400_000,
   });
   return {
-    database, attempted,
+    database, attempted, rollupFamilies,
     run: async () => {
       requests = 0;
       const started = clock;
@@ -112,6 +111,18 @@ async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 }
     close: async () => { globalThis.fetch = originalFetch; await database.close(); },
   };
 }
+
+test('Cron builds both families at every retention setting', async () => {
+  const h = await harness();
+  try {
+    await h.run();
+    assert.deepEqual(h.rollupFamilies, ['host', 'ping']);
+    h.rollupFamilies.length = 0;
+    await h.database.exec("update settings set value='168' where key='record_preserve_time'");
+    await h.run();
+    assert.deepEqual(h.rollupFamilies, ['host', 'ping']);
+  } finally { await h.close(); }
+});
 
 test('AUD-14 many offline notifications and webhook retries share the same budget and fair cursor', async () => {
   const h = await harness({ offlineCount: 60, webhookFails: true });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createTestDatabase, ensureHistoryFixturePartitions, rpc, applyMigration } from '../../../scripts/test-support/postgres.mjs';
+import { createTestDatabase, rpc, applyMigration } from '../../../scripts/test-support/postgres.mjs';
 import { createRealPostgresDatabase, hasRealPostgres } from '../../../scripts/test-support/real-postgres.mjs';
 
 for (const engine of ['PGlite', 'Postgres']) {
@@ -11,7 +11,7 @@ test(`${engine}: rollup failures retain retry state; retention changes preserve 
   const now = Date.now();
   const old = Math.floor((now - 60 * 3600_000) / 1800_000) * 1800_000;
   const recent = now - 600_000;
-  await ensureHistoryFixturePartitions(db, [old, recent].map(x => new Date(x).toISOString()));
+
   await db.exec("insert into clients(uuid) values ('audit'); insert into ping_tasks(id,name,target) values (1,'audit','example.com');");
   for (const [i, value] of [1, 2, 100].entries()) {
     await rpc(db, 'cfm_insert_ping_snapshot', { input_client: 'audit', input_time: new Date(recent + i * 60_000).toISOString(), input_results: [{ taskId: '1', value }] });
@@ -47,7 +47,9 @@ test(`${engine}: rollup failures retain retry state; retention changes preserve 
   await db.query("insert into records(client,time,cpu) values ('audit',$1,10),('audit',$2,30)", [new Date(old + 60_000).toISOString(), new Date(old + 1860_000).toISOString()]);
   await db.query("select cfm_internal.rollup_range('host',$1::timestamptz,$2::timestamptz)", [new Date(old).toISOString(), new Date(old + 3600_000).toISOString()]);
   await db.query("delete from records where time < $1", [new Date(old + 1800_000).toISOString()]);
-  await db.exec("update settings set value='168' where key='record_preserve_time'");
+  // The host raw-window fast path intentionally trusts raw inside retention.
+  // Exercise retained rollup fallback outside that window (the fixture is 60h old).
+  await db.exec("update settings set value='48' where key='record_preserve_time'");
   const hostRange = { input_client: 'audit', input_start: mixedRange.input_start, input_end: mixedRange.input_end, input_bucket_sec: 1800 };
   const host = await rpc(db, 'cfm_records_range_aggregated', hostRange);
   assert.equal(host.reduce((n, row) => n + row.samples, 0), 2);
@@ -66,7 +68,7 @@ test(`${engine}: rollup failures retain retry state; retention changes preserve 
   await applyMigration(db, '2_functions');
   const recovered = await rpc(db, 'cfm_build_rollup', { input_family: 'ping', input_now: new Date(now).toISOString(), input_max_buckets: 1 });
   assert.equal(recovered.failed_buckets, 0);
-  assert.equal(new Date(recovered.watermark).getTime(), old + 1800_000);
+  assert.equal(new Date(recovered.watermark).getTime(), old + 360_000);
   assert.equal((await db.query("select count(*)::int n from cfm_internal.rollup_dirty where family='ping'")).rows[0].n, 0);
 });
 }

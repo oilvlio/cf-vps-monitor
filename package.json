@@ -16,7 +16,7 @@
     "build:migrations": "node scripts/generate-migrations.mjs",
     "build": "npm --prefix frontend run build && npm --prefix worker run build",
     "test:js": "node --test",
-    "test:postgres": "node --test --test-concurrency=1 worker/test/db/history-postgres.test.mjs worker/test/db/history-catalog.test.mjs worker/test/db/history-rpc-smoke.test.mjs worker/test/db/history-review-regressions.test.mjs worker/test/db/history-audit-fixes.test.mjs",
+    "test:postgres": "node --test --test-concurrency=1 worker/test/db/history-postgres.test.mjs worker/test/db/history-catalog.test.mjs worker/test/db/history-rpc-smoke.test.mjs worker/test/db/history-review-regressions.test.mjs worker/test/db/history-audit-fixes.test.mjs worker/test/db/host-raw-window.test.mjs",
     "test:go": "cd agent && go test ./...",
     "test": "npm run test:js && npm run test:go",
     "security:check": "node scripts/security-check.mjs",
@@ -36,6 +36,9 @@
       },
       "JWT_SECRET": {
         "description": "后台登录会话签名密钥。建议使用至少 32 个字符的随机字符串。"
+      },
+      "SETTINGS_ENCRYPTION_KEY": {
+        "description": "设置凭据加密密钥。独立生成至少 32 个字符的随机字符串，长期保留，不要随 JWT_SECRET 轮换。"
       }
     }
   },

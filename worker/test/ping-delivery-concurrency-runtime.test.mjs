@@ -44,7 +44,9 @@ test('V-W01 all Ping entry points share the same per-client persistence reservat
       gate.release.resolve();
       const responses = await Promise.all([first, second]);
       gate = null;
-      for (const response of responses) assert.equal(response.status, 200, await response.clone().text());
+      // Only status is part of this assertion. Cloning the Miniflare response
+      // can race with its body lifecycle, even when the request succeeded.
+      for (const response of responses) assert.equal(response.status, 200);
       await eventually(async () => await rows('serial-node') === 1);
     });
   }

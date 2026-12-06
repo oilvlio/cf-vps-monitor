@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createTestDatabase, ensureHistoryFixturePartitions, rpc } from '../../../scripts/test-support/postgres.mjs';
+import { createTestDatabase, rpc } from '../../../scripts/test-support/postgres.mjs';
 
 /**
  * Phase 1 lifecycle gate.
  *
  * Everything here uses an explicit `input_now`; no assertion depends on the
- * wall clock. The harness pins the session timezone to UTC so partition names
+ * wall clock. The harness pins the session timezone to UTC so bucket boundaries
  * and returned timestamps are stable across machines.
  */
 
@@ -18,58 +18,18 @@ async function seedClient(database) {
 }
 
 async function insertRecord(database, time, cpu) {
-  await ensureHistoryFixturePartitions(database, [time]);
+
   await database.exec(
     `insert into records (client, time, cpu, ram, disk, swap, net_in, net_out, connections, connections_udp, process_count)
      values ('${CLIENT}', '${time}', ${cpu}, 1000, 2000, 10, 100, 200, 5, 2, 50)`,
   );
 }
 
-async function hostPartitions(database) {
-  const result = await database.query(`
-    select c.relname
-    from pg_inherits i join pg_class c on c.oid = i.inhrelid
-    where i.inhparent = 'public.host_rollup'::regclass
-    order by c.relname
-  `);
-  return result.rows.map(row => row.relname);
-}
-
-test('maintenance builds the runway from a fixed clock and is idempotent', async () => {
-  const database = await createTestDatabase();
-  try {
-    // Start from an empty rollup parent so the fixed clock, not install time,
-    // decides the runway.
-    for (const name of await hostPartitions(database)) {
-      await database.exec(`drop table public."${name}"`);
-    }
-
-    const first = await rpc(database, 'cfm_partition_maintain', { input_now: '2026-09-01T01:00:00Z' });
-    assert.equal(first.locked, false);
-    assert.ok(first.created > 0, 'host rollup runway must be created');
-
-    const names = await hostPartitions(database);
-    assert.ok(names.includes('host_rollup_20260824'), `week of Aug 24 expected, got ${names.join(',')}`);
-    assert.ok(names.includes('host_rollup_20260914'), 'two-week runway after the clock');
-
-    const bounds = await database.query(
-      `select min_start, max_end from cfm_internal.partition_bounds where parent = 'public.host_rollup'::regclass`,
-    );
-    assert.equal(bounds.rows.length, 1);
-    assert.ok(new Date(bounds.rows[0].max_end) > new Date('2026-09-01T01:00:00Z'));
-
-    const second = await rpc(database, 'cfm_partition_maintain', { input_now: '2026-09-01T01:00:00Z' });
-    assert.equal(second.created, 0, 'a second run inside the same window creates nothing');
-  } finally {
-    await database.close();
-  }
-});
-
 test('host rollup stores mergeable 30-minute sufficient statistics', async () => {
   const database = await createTestDatabase();
   try {
     await seedClient(database);
-    await ensureHistoryFixturePartitions(database, [T0]);
+
     await insertRecord(database, '2026-09-01T00:00:00Z', 10);
     await insertRecord(database, '2026-09-01T00:10:00Z', 20);
     await insertRecord(database, '2026-09-01T00:31:00Z', 30);
@@ -152,43 +112,6 @@ test('the watermark heals a six-hour cron gap without a permanent hole', async (
     assert.equal(caught.rows.length, 1);
     assert.equal(caught.rows[0].sample_count, 1);
     assert.equal(caught.rows[0].max_cpu, 30);
-  } finally {
-    await database.close();
-  }
-});
-
-test('raw partitions drop only after the rollup watermark gate', async () => {
-  const database = await createTestDatabase();
-  try {
-    await seedClient(database);
-    await insertRecord(database, T0, 10);
-
-    await rpc(database, 'cfm_build_rollup', {
-      input_family: 'host', input_now: '2026-09-01T01:00:00Z', input_max_buckets: 48,
-    });
-    const rollupRows = await database.query(`select count(*)::integer as n from host_rollup where client = $1`, [CLIENT]);
-    assert.equal(rollupRows.rows[0].n, 1);
-
-    const oldPartition = 'records_20260901';
-
-    // Retention is 168h, so input_now - 168h is past the legacy upper bound.
-    // The host watermark is still Sep 1, which must block the drop.
-    await rpc(database, 'cfm_partition_maintain', { input_now: '2026-12-01T00:00:00Z' });
-    const stillThere = await database.query(`select to_regclass($1) is not null as present`, [`public.${oldPartition}`]);
-    assert.equal(stillThere.rows[0].present, true, 'expired raw partition waits for the watermark');
-
-    await database.exec(`
-      insert into cfm_internal.rollup_state(family, watermark) values ('host', '2026-11-25T00:00:00Z')
-      on conflict (family) do update set watermark = excluded.watermark
-    `);
-    const pruned = await rpc(database, 'cfm_partition_maintain', { input_now: '2026-12-01T00:00:00Z' });
-    assert.ok(pruned.dropped > 0, 'watermark gate lets the expired partition go');
-
-    const gone = await database.query(`select to_regclass($1) is null as dropped`, [`public.${oldPartition}`]);
-    assert.equal(gone.rows[0].dropped, true);
-
-    const survived = await database.query(`select count(*)::integer as n from host_rollup where client = $1`, [CLIENT]);
-    assert.equal(survived.rows[0].n, 1, 'rollup survives the raw partition drop');
   } finally {
     await database.close();
   }

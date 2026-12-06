@@ -4,10 +4,10 @@ import { validateWebhookUrl } from '../utils/webhook.ts';
  * 历史保留时间（小时）。
  * 默认值必须与 supabase/migrations/1_schema.sql 的 seed 一致（seed 写的是真实行，
  * 只对新装生效；存量部署保留各自已存的值，需要在后台「保留时间」里手动调整）。
- * v2 起原始层默认 7 天、汇总层默认 90 天；原始层上限仍是 30 天。
+ * host 原始层默认 30 天，Ping 原始层默认 7 天，汇总层默认 90 天。
  * monitor 兼容层的 history_days / hours 上限（MONITOR_HISTORY_DAYS）也跟随这个上限。
  */
-export const RECORD_RETENTION_DEFAULT_HOURS = 168;
+export const RECORD_RETENTION_DEFAULT_HOURS = 720;
 export const RECORD_RETENTION_MAX_HOURS = 720;
 export const RAW_RETENTION_MIN_HOURS = 48;
 export const PING_RAW_RETENTION_DEFAULT_HOURS = 168;
@@ -44,7 +44,7 @@ export const REMOVED_SETTING_KEYS = new Set([
   'custom_footer_html',
   'agent_auto_discovery_key',
   'update_mode',
-  'record_high_watermark_rows',
+  'record_high_watermark_bytes',
   'capacity_daily_view_minutes',
   // SMTP 邮件通知已整体移除；旧页面或旧客户端回传这些键时按「已移除」忽略，而不是报错。
   'email_smtp_host',
@@ -59,6 +59,9 @@ export const REMOVED_SETTING_KEYS = new Set([
 ]);
 
 export const SETTING_SCHEMA = {
+  turnstile_enabled: { type: 'boolean', defaultValue: 'false', public: true },
+  turnstile_site_key: { type: 'string', defaultValue: '', public: true, maxLength: 128 },
+  turnstile_secret_key: { type: 'string', defaultValue: '', public: false, sensitive: true, maxLength: 256 },
   site_title: {
     type: 'string',
     defaultValue: 'CF VPS Monitor',
@@ -154,15 +157,14 @@ export const SETTING_SCHEMA = {
     min: 60,
     max: 3600,
   },
-  // 历史表真实磁盘占用（含索引）的熔断线，字节。Supabase 免费库卡的是磁盘字节，
-  // 行数只是它的粗糙代理：同样行数可能对应 72MB 也可能 189MB。
-  // 默认 400 MiB，给非历史表与索引膨胀留出余量。
-  record_high_watermark_bytes: {
+  // 四张普通历史表的实际总行数。DELETE 后文件不缩小，不能用分配字节熔断。
+  // 默认 700,000 行；字节仍由诊断 RPC 展示，容量恢复依赖实际行数下降。
+  record_high_watermark_rows: {
     type: 'integer',
-    defaultValue: '419430400',
+    defaultValue: '700000',
     public: false,
-    min: 16777216,
-    max: 549755813888,
+    min: 10000,
+    max: 100000000,
   },
   audit_log_preserve_time: {
     type: 'integer',
@@ -533,7 +535,7 @@ export function buildAdminSettings(stored: Record<string, string>): Record<strin
   return settings;
 }
 
-/** Rollups must outlive every raw family plus the partition gate/late-write margin. */
+/** Rollups must outlive every raw family plus the cleanup/late-write margin. */
 export function validateHistoryRetentionInvariant(settings: Record<string, string>): string | null {
   const normalized = buildAdminSettings(settings);
   const maxRawHours = Math.max(

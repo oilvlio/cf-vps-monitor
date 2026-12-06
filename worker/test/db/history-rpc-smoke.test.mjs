@@ -97,8 +97,7 @@ const RPC_ARGS = {
 
   cfm_history_storage_bytes: {},
   cfm_history_maintenance_status: {},
-  cfm_partition_tree_total_bytes: { input_table: 'public.records' },
-  cfm_partition_maintain: { input_now: new Date().toISOString() },
+  cfm_history_prune: { input_now: new Date().toISOString() },
 
   // Destructive tail. Use non-existent ids where possible so the smoke pass
   // does not depend on earlier calls having left rows behind.

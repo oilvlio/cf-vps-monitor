@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createTestDatabase, ensureHistoryFixturePartitions, rpc } from '../../../../scripts/test-support/postgres.mjs';
+import { createTestDatabase, rpc } from '../../../../scripts/test-support/postgres.mjs';
 
 async function seed(database) {
   await database.exec(`
@@ -54,7 +54,7 @@ test('cfm_home_ping_rows returns only the assigned task, oldest first', async ()
   try {
     await seed(database);
     await rpc(database, 'cfm_set_home_ping_task', { input_client: 'c1', input_task_id: 1 });
-    await ensureHistoryFixturePartitions(database, ['2026-10-14T00:00:00Z']);
+
     await database.exec(`
       insert into ping_snapshots (client, time, values_json) values
         ('c1', '2026-10-14T11:00:00Z', '{"1": 50, "2": 10}'::jsonb),

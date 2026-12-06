@@ -60,7 +60,6 @@ const CONTRACT = {
   cfm_delete_clients: ['input_uuids jsonb', 'jsonb'],
   cfm_delete_ping_task: ['input_id integer', 'jsonb'],
   cfm_cleanup_orphan_client_data: ['', 'jsonb'],
-  cfm_partition_tree_total_bytes: ['input_table regclass', 'bigint'],
 };
 
 const RECORD_KEYS = [
@@ -239,10 +238,8 @@ test('history read RPCs keep their JSON shapes', async () => {
     assert.ok(bytes.total >= 0);
 
     const maintenance = await rpc(database, 'cfm_history_maintenance_status');
-    assertHasKeys(maintenance, ['checked_at', 'rollups', 'partitions', 'partition_maintenance'], 'cfm_history_maintenance_status');
+    assertHasKeys(maintenance, ['checked_at', 'rollups', 'retention', 'last_prune'], 'cfm_history_maintenance_status');
     assert.deepEqual(Object.keys(maintenance.rollups).sort(), ['host', 'ping']);
-    assert.ok(Object.hasOwn(maintenance.partitions, 'public.records'));
-    assertHasKeys(maintenance.partition_maintenance, ['updated_at', 'pending_partitions', 'lock_timeouts'], 'partition maintenance state');
   } finally {
     await database.close();
   }

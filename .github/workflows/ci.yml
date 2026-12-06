@@ -167,7 +167,7 @@ jobs:
         run: node browser/${{ matrix.script }}.mjs
 
   postgres:
-    name: Real Postgres concurrency
+    name: Real Postgres history and concurrency
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -199,6 +199,6 @@ jobs:
         run: npm ci
 
       # PGlite keeps the fast unit tests; this job is the only place where
-      # multiple real connections exercise partition locks and delete/build races.
+      # multiple real connections exercise prune locks and delete/build races.
       - name: Real Postgres tests
         run: npm run test:postgres

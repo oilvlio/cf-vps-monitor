@@ -7,6 +7,7 @@ import { createTestDatabase } from '../../scripts/test-support/postgres.mjs';
 const root = new URL('../../', import.meta.url);
 export const runtimeSecrets = {
   JWT_SECRET: 'synthetic-runtime-jwt-secret-at-least-32-bytes',
+  SETTINGS_ENCRYPTION_KEY: 'synthetic-runtime-settings-encryption-at-least-32-bytes',
   SUPABASE_SECRET_KEY: 'sb_secret_synthetic_runtime_only',
   SUPABASE_URL: 'https://synthetic-supabase.invalid',
 };

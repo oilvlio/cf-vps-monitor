@@ -39,7 +39,8 @@ const AGENT_TOKEN_USAGE_CACHE_MS = 15 * 60_000;
 const AGENT_REPORT_MAX_BODY_BYTES = 512 * 1024;
 const AGENT_REPORT_MAX_BATCH = 300;
 const AGENT_RATE_LIMIT_WINDOW_MS = 60_000;
-const AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX = 240;
+// Coarse pre-auth flood guard; valid HTTP Agents behind one NAT share this allowance.
+const AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX = 3000;
 const AGENT_AUTH_FAILURE_RATE_LIMIT_MAX = 6;
 const AGENT_REPORT_RATE_LIMIT_MAX = 120;
 const IP_CHANGE_NOTIFICATION_SETTING_KEYS = [
@@ -866,27 +867,9 @@ async function agentPresentedTokenKey(c: ClientContext, token: string): Promise<
   return `${ip}:${tokenPart}`;
 }
 
-async function enforceAgentAuthAttemptLimit(c: ClientContext, token: string): Promise<Response | null> {
+async function enforceAgentAuthAttemptLimit(c: ClientContext): Promise<Response | null> {
   const ipKey = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
-  const presentedKey = await agentPresentedTokenKey(c, token);
-  for (const [bucket, key] of [
-    ['agent-auth-attempt-ip', ipKey],
-    ['agent-auth-attempt-token', presentedKey],
-  ] as const) {
-    const check = await checkNativeRateLimit(c.env, bucket, key, AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX);
-    if (check.outcome === 'allowed') continue;
-    if (check.outcome === 'limited') {
-      return rateLimitResponse(c, Math.ceil(AGENT_RATE_LIMIT_WINDOW_MS / 1000), AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX, 0);
-    }
-    const local = localAgentRateLimit(
-      c,
-      `${bucket}:${key}`,
-      AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX,
-      AGENT_RATE_LIMIT_WINDOW_MS,
-    );
-    if (local) return local;
-  }
-  return null;
+  return enforceAgentBucketRateLimit(c, 'agent-auth-attempt-ip', ipKey, AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX);
 }
 
 async function enforceAgentAuthFailureLimit(c: ClientContext, token: string): Promise<Response | null> {
@@ -972,7 +955,7 @@ function requireJsonObjectBody(c: ClientContext, body: unknown): { body: Record<
 async function clientAuth(c: ClientContext, next: Next) {
   const token = bearerToken(c).trim();
 
-  const attemptLimited = await enforceAgentAuthAttemptLimit(c, token);
+  const attemptLimited = await enforceAgentAuthAttemptLimit(c);
   if (attemptLimited) return attemptLimited;
 
   if (!token) {
@@ -1014,7 +997,7 @@ async function clientAuth(c: ClientContext, next: Next) {
 async function clientIdentityAuth(c: ClientContext, next: Next) {
   const token = bearerToken(c).trim();
 
-  const attemptLimited = await enforceAgentAuthAttemptLimit(c, token);
+  const attemptLimited = await enforceAgentAuthAttemptLimit(c);
   if (attemptLimited) return attemptLimited;
 
   if (!token) {

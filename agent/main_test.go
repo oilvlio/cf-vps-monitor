@@ -151,7 +151,7 @@ func TestReadWebSocketMessagesQueuesPoliciesOnly(t *testing.T) {
 
 	done := make(chan error, 1)
 	policies := make(chan serverMessage, 2)
-	go readWebSocketMessages(conn, done, policies)
+	go readWebSocketMessages(conn, done, policies, nil)
 
 	select {
 	case policy := <-policies:

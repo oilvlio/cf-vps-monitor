@@ -71,11 +71,28 @@ test('without the native binding the local fallback still counts a rotating IPv6
 
 test('viewer token requests are limited per /64 and the token keeps the raw address', async () => {
   const binding = recordingBinding(true);
-  const f = fixture({ RATE_LIMIT_20: binding });
+  const f = fixture({ RATE_LIMIT_30: binding });
   const response = await f.wsRoutes.request('https://example.com/ws/live-token', { headers: { 'CF-Connecting-IP': '2001:db8:1:2:aaaa::1' } }, f.env);
   assert.equal(response.status, 200);
   assert.deepEqual(binding.keys, ['viewer-token:2001:db8:1:2::/64']);
-  const limited = fixture({ RATE_LIMIT_20: recordingBinding(false) });
+  const limited = fixture({ RATE_LIMIT_30: recordingBinding(false) });
   const blocked = await limited.wsRoutes.request('https://example.com/ws/live-token', { headers: { 'CF-Connecting-IP': '2001:db8:1:2:bbbb::1' } }, limited.env);
   assert.equal(blocked.status, 429);
+});
+
+test('native viewer reconnects share the Monitor connection budget before reaching the DO', async () => {
+  const binding = recordingBinding(true);
+  const f = fixture({ RATE_LIMIT_30: binding });
+  const ip = '8.8.4.4';
+  const response = await f.wsRoutes.request('https://example.com/ws/live-token', {
+    headers: { 'CF-Connecting-IP': ip },
+  }, f.env);
+  const { token } = await response.json();
+  const headers = { ...upgrade(ip).headers, 'Sec-WebSocket-Protocol': `cf-monitor-viewer, ${token}` };
+  assert.equal((await f.wsRoutes.request('https://example.com/ws/live', { headers }, f.env)).status, 200);
+  assert.equal(binding.keys.at(-1), 'monitor-ws:8.8.4.4');
+  const before = f.forwarded.length;
+  f.env.RATE_LIMIT_30 = recordingBinding(false);
+  assert.equal((await f.wsRoutes.request('https://example.com/ws/live', { headers }, f.env)).status, 429);
+  assert.equal(f.forwarded.length, before);
 });

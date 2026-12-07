@@ -75,9 +75,7 @@ export function clearMonitorHistoryCache(): void {
   monitorHistoryCache.clear();
 }
 
-// 历史限流额度按最近一次公开快照的节点数放大（见 monitorMetricsRateLimit）：
-// 主题会按节点扇出请求，节点越多需要的额度越高。冷启动时先按 0 走下限，
-// 第一次快照返回后就会校准。/nodes 与 /metrics 两条路由都会更新它。
+// 只维护历史查询并发预算和相同请求合并，不再由快照维护动态限流状态。
 export const monitorMetricsQuota = new MonitorMetricsQuota();
 
 /** /api/nodes 请求的 origin（buildMonitorMe 的 site 字段口径；解析失败给空串）。 */
@@ -181,7 +179,6 @@ monitorCompatRoutes.get('/nodes', async (c) => {
     adminSession: () => hasAdminSession(c),
   });
   const { admin, nodes } = loaded;
-  monitorMetricsQuota.update(loaded.clients.filter(client => !client.hidden).length);
 
   // 分段耗时放在响应头里，线上直接对 Network 面板就能定位慢在哪一段；
   // `traffic-totals` 的 desc 还顺手标出这次是否命中 10s 缓存。
@@ -249,7 +246,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
   }
 
   const startedAt = performance.now();
-  const limited = await guardMonitorMetrics(c, 'monitor-metrics', monitorMetricsQuota.limit());
+  const limited = await guardMonitorMetrics(c, 'monitor-metrics');
   const rateLimitMs = performance.now() - startedAt;
   if (limited) return limited;
 
@@ -258,7 +255,6 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
   // 非匿名即管理员会话：允许查看隐藏节点的历史，否则管理员点进隐藏节点只会得到空图表。
   const snapshot = await getPublicClientsSnapshot(c, database, false, !anonymous);
   const snapshotMs = performance.now() - snapshotAt;
-  monitorMetricsQuota.update(snapshot.clients.filter(client => !client.hidden).length);
   // 契约里的 id 是整数，DB 主键是 UUID：按同一套哈希映射回来，避免把哈希值当
   // UUID 查库。
   const client = findMonitorClient(snapshot.clients, id);

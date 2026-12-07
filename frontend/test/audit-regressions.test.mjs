@@ -860,6 +860,29 @@ test('AUD-45 directed load rules reject an empty target list before posting', as
   assert.equal(errors.length, 1, 'the user must receive a target-selection error');
 });
 
+test('load rule saves enforce metric-specific thresholds before posting', async () => {
+  for (const metric of ['cpu', 'ram', 'disk', 'load', 'temp']) {
+    const max = ['cpu', 'ram', 'disk'].includes(metric) ? 100 : 100000;
+    for (const threshold of [0, max, -1, max + 0.01, NaN, Infinity]) {
+      const requests = [];
+      const errors = [];
+      const save = productionDeclaration(notifications, 'saveLoadNotification', {
+        runAction: passthroughAction, editingLoad: null,
+        loadForm: { name: 'Synthetic rule', metric, threshold, ratio: 0.8, interval_min: 15, all_clients: true, clients: [] },
+        apiFetch: async (path, options) => { requests.push({ path, body: JSON.parse(options.body) }); return { success: true }; },
+        toast: { success() {}, error(message) { errors.push(message); } },
+        setLoadDialogOpen() {}, loadLoadTab() {},
+      });
+      await save();
+      const valid = Number.isFinite(threshold) && threshold >= 0 && threshold <= max;
+      assert.equal(requests.length, valid ? 1 : 0, `${metric}:${threshold}`);
+      assert.equal(errors.length, valid ? 0 : 1, `${metric}:${threshold}`);
+      if (valid) assert.equal(requests[0].body.threshold, threshold);
+      else assert.match(errors[0], new RegExp(`0 到 ${max}`));
+    }
+  }
+});
+
 test('AUD-50 controlled load threshold and ratio render legitimate zero values', () => {
   assert.match(notificationSource, /value=\{String\(loadForm\.threshold \?\? 80\)\}/,
     'a threshold of zero must be passed through instead of replaced by the default');

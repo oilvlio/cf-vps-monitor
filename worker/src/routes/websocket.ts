@@ -24,7 +24,7 @@ const wsRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 wsRoutes.onError(readFailureResponse);
 type WsContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 const VIEWER_TOKEN_RATE_LIMIT_WINDOW_MS = 60_000;
-const VIEWER_TOKEN_RATE_LIMIT_MAX = 20;
+const VIEWER_TOKEN_RATE_LIMIT_MAX = 30;
 const LIVE_CLIENTS_CACHE_SECONDS = 2;
 const MONITOR_WS_RATE_LIMIT_WINDOW_MS = 60_000;
 const MONITOR_WS_RATE_LIMIT_MAX = 30;
@@ -228,6 +228,8 @@ wsRoutes.get('/ws/live', async (c) => {
   }
 
   const viewerIp = requestIp(c);
+  const limited = await enforceMonitorWsRateLimit(c, rateLimitIp(c));
+  if (limited) return limited;
   const viewerToken = viewerTokenFromProtocol(c);
   const secret = jwtSecret(c);
   if (!viewerToken) {

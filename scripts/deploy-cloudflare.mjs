@@ -151,6 +151,13 @@ function writeDeployConfig() {
     ? generated.replace(/CF_MONITOR_AGENT_REPOSITORY\s*=\s*"[^"]*"/, `CF_MONITOR_AGENT_REPOSITORY = "${agentRepository}"`)
     : generated.replace(/(\[vars\]\s*)/, `$1\nCF_MONITOR_AGENT_REPOSITORY = "${agentRepository}"\n`);
   generated = generated
+    // Same-account deployments must not share counters just because their
+    // checked-in templates use the same namespace IDs. Stable per Worker/tier.
+    .replace(/name = "RATE_LIMIT_(\d+)"\nnamespace_id = "\d+"/g, (_, tier) => {
+      let hash = 2166136261;
+      for (const char of workerName) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619) >>> 0;
+      return `name = "RATE_LIMIT_${tier}"\nnamespace_id = "${hash * 10000 + Number(tier)}"`;
+    })
     .replace('main = "worker/src/index.ts"', 'main = "../src/index.ts"')
     .replace('directory = "frontend/dist"', 'directory = "../../frontend/dist"');
   mkdirSync(dirname(deployConfig), { recursive: true });

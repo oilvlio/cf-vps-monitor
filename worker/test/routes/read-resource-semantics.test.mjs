@@ -44,7 +44,7 @@ function fixture({ fail = '', native, admin = false, beforeRead } = {}) {
     if (failure === 'status') return Response.json(emptyLive, { status: 503 });
     return Response.json(emptyLive);
   } }) } };
-  if (native) env.RATE_LIMIT_180 = { limit: native };
+  if (native) env.RATE_LIMIT_120 = { limit: native };
   const app = new Hono();
   app.route('/api', loader.load('worker/src/routes/public.ts').publicRoutes);
   app.route('/api', loader.load('worker/src/routes/websocket.ts').wsRoutes);
@@ -63,7 +63,7 @@ function fixture({ fail = '', native, admin = false, beforeRead } = {}) {
 test('all realtime GET aliases share the same local quota and reject before reading DO', async () => {
   const f = fixture();
   // /ws/live and /live/clients cannot bypass the /live budget by rotating aliases.
-  for (let i = 0; i < 180; i++) assert.equal((await f.request(paths[i % paths.length])).status, 200);
+  for (let i = 0; i < 120; i++) assert.equal((await f.request(paths[i % paths.length])).status, 200);
   const calls = f.calls.filter(call => call === 'live').length;
   for (const path of paths) {
     const response = await f.request(path);
@@ -87,10 +87,10 @@ test('native realtime denial short-circuits every GET alias, including admin req
 
 test('failed native realtime binding falls back to the shared local quota', async () => {
   const f = fixture({ native: async () => { throw new Error('limiter unavailable'); } });
-  const responses = await Promise.all(Array.from({ length: 181 }, () => f.request('/api/ws/live')));
-  assert.equal(responses.filter(response => response.status === 200).length, 180);
+  const responses = await Promise.all(Array.from({ length: 121 }, () => f.request('/api/ws/live')));
+  assert.equal(responses.filter(response => response.status === 200).length, 120);
   assert.equal(responses.filter(response => response.status === 429).length, 1);
-  assert.equal(f.calls.filter(call => call === 'live').length, 180);
+  assert.equal(f.calls.filter(call => call === 'live').length, 120);
 });
 
 for (const fail of ['live', 'malformed', 'status']) {
@@ -140,21 +140,21 @@ test('Monitor traffic totals failures cannot publish and cache zero traffic', as
   assert.equal((await f.request('/api/nodes')).status, 200);
 });
 
-test('Monitor dynamic quota applies even when the native ceiling binding allows concurrent requests', async () => {
-  for (const binding of ['allowed', 'unavailable', 'missing']) {
+test('Monitor uses one fixed native check, falling back locally only when unavailable', async () => {
+  for (const binding of ['allowed', 'limited', 'unavailable', 'missing']) {
     const f = fixture();
     if (binding !== 'missing') f.env.RATE_LIMIT_3000 = { limit: async () => {
       if (binding === 'unavailable') throw new Error('limiter unavailable');
-      return { success: true };
+      return { success: binding !== 'limited' };
     } };
     const { guardMonitorMetrics } = f.loader.load('worker/src/routes/public.ts');
-    const contexts = Array.from({ length: 121 }, () => ({
+    const contexts = Array.from({ length: 3001 }, () => ({
       env: f.env, req: { raw: new Request('https://example.test'), header: () => '1.1.1.1' },
       header() {}, json: (value, status) => Response.json(value, { status }),
     }));
-    const results = await Promise.all(contexts.map(c => guardMonitorMetrics(c, 'monitor-metrics', 120)));
-    assert.equal(results.filter(Boolean).length, 1, binding);
-    assert.equal(results.at(-1).status, 429);
+    const results = await Promise.all(contexts.map(c => guardMonitorMetrics(c, 'monitor-metrics')));
+    assert.equal(results.filter(Boolean).length, binding === 'allowed' ? 0 : binding === 'limited' ? 3001 : 1, binding);
+    if (binding !== 'allowed') assert.equal(results.at(-1).status, 429);
   }
 });
 

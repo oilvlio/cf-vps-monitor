@@ -458,7 +458,7 @@ export async function sendWebhookMessage(
         host: request.host,
         error: `HTTP ${response.status}${body ? `: ${body}` : ''}`,
       };
-      if (businessProvider && response.status < 500 && response.status !== 429 && response.status !== 408) return lastResult;
+      if (response.status < 500 && response.status !== 429 && response.status !== 408) return lastResult;
     } catch (error) {
       if (error instanceof ScheduledBudgetExceeded || currentScheduledBudget()?.remainingMs() === 0) throw new ScheduledBudgetExceeded();
       lastResult = {

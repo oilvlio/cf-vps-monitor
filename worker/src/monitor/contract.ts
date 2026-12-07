@@ -121,26 +121,6 @@ export function monitorStep(hoursInput: number, pointsInput?: unknown): number {
   return requestedStepSec;
 }
 
-/**
- * monitor 历史接口的每分钟请求额度。
- *
- * hex 的节点总览会为每张卡片的延迟徽标拉一次 `series=ping` 历史，5s 一轮；实测
- * 30 个节点约 380 次/分钟，个别卡片会因为卡片级刷新叠加到 22 次/分钟。沿用公开
- * 历史的 60 次/分钟会立刻把这种正常浏览打成 429，所以按 30 次/分钟/节点给额度
- * （30 节点 ≈ 900 次/分钟，约为实测峰值的 1.4 倍），并给出下限（小站不因节点少
- * 被卡）和上限（别把额度开到可以被当成压测工具）。进程内历史缓存还会把每个
- * 具体查询的数据库压力压到 10s 一次，HTTP 额度 ≠ 数据库额度。
- */
-/** monitor 整页历史请求的上限；原生绑定只能固定额度，本地降级仍按节点数精确计算。 */
-export const MONITOR_METRICS_RATE_LIMIT_CEILING = 3000;
-
-export function monitorMetricsRateLimit(nodeCount: number): number {
-  const perNode = 30;
-  const floor = 120;
-  const nodes = Number.isFinite(nodeCount) && nodeCount > 0 ? Math.floor(nodeCount) : 0;
-  return Math.min(MONITOR_METRICS_RATE_LIMIT_CEILING, Math.max(floor, nodes * perNode));
-}
-
 /** 把时间戳吸附到 step 网格（hub 的 ts 都落在网格上）。 */
 export function monitorGridTs(timeMsOrSec: number, step: number): number {
   const sec = unixSeconds(timeMsOrSec);

@@ -1,4 +1,5 @@
 import { validateWebhookUrl } from '../utils/webhook.ts';
+import { isValidTelegramBotToken } from '../utils/telegram.ts';
 
 /**
  * 历史保留时间（小时）。
@@ -467,6 +468,13 @@ export function normalizeSettingValue(
         const result = normalizeWebhookUrlForWrite(value, selfHost);
         if (!result.ok) return result;
         normalized = result.value;
+      }
+      else if (key === 'telegram_bot_token') {
+        const text = typeof value === 'string' ? value.trim() : null;
+        if (text === null || (text !== '' && !isValidTelegramBotToken(text))) {
+          return { ok: false, error: 'Telegram Bot Token 格式无效，请填写 BotFather 提供的完整 Token' };
+        }
+        normalized = text;
       }
       else if (key === 'webhook_content_type') normalized = normalizeWebhookContentType(value);
       else if (key === 'webhook_headers_json') normalized = normalizeWebhookHeadersJson(value);

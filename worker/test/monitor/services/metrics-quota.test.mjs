@@ -19,14 +19,3 @@ test('Monitor concurrent query quota coalesces identical work and releases slots
   await assert.rejects(failed, /backend failure/);
   assert.equal(await quota.run('b', async () => 2), 2);
 });
-
-test('Monitor minute quota scales with public node count and validates updates', () => {
-  const quota = new MonitorMetricsQuota();
-  assert.equal(quota.limit(), 120);
-  quota.update(30);
-  assert.equal(quota.limit(), 900);
-  quota.update(NaN);
-  assert.equal(quota.limit(), 900);
-  quota.update(10000);
-  assert.equal(quota.limit(), 3000);
-});

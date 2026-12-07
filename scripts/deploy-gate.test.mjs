@@ -13,6 +13,7 @@ function runDeployment({ verificationStatus = 0, ciGateStatus = 0, buildStatus =
   const source = deploymentSource.replace(/^import .+;\r?$/gm, '').replaceAll('import.meta.url', JSON.stringify(deploymentUrl.href));
   const calls = [];
   const writes = [];
+  const configs = [];
   class Exit extends Error { constructor(status) { super('fixture process exit'); this.status = status; } }
   const fakeProcess = { platform: process.platform, execPath: process.execPath, argv: ['node', fileURLToPath(deploymentUrl), ...args],
     env: { SUPABASE_URL: 'https://synthetic.supabase.co', JWT_SECRET: 'synthetic-jwt-secret', SETTINGS_ENCRYPTION_KEY: 'synthetic-encryption-key-at-least-32-bytes', SUPABASE_SECRET_KEY: 'sb_secret_synthetic', ...env },
@@ -30,15 +31,23 @@ function runDeployment({ verificationStatus = 0, ciGateStatus = 0, buildStatus =
   try {
     new Function('mkdirSync', 'readFileSync', 'rmSync', 'writeFileSync', 'dirname', 'join', 'fileURLToPath', 'spawnSync', 'process', 'console', 'prepareCloudflareVerificationEnv', 'resolveAgentRepository', source)(
       path => writes.push(path),
-      () => 'name = "synthetic-worker"\nmain = "worker/src/index.ts"\n[vars]\nSUPABASE_URL = "https://PROJECT_REF.supabase.co"\n',
-      path => writes.push(path), path => writes.push(path), dirname, join, fileURLToPath, spawn, fakeProcess,
+      () => 'name = "synthetic-worker"\nmain = "worker/src/index.ts"\n[[ratelimits]]\nname = "RATE_LIMIT_30"\nnamespace_id = "4039130"\n[vars]\nSUPABASE_URL = "https://PROJECT_REF.supabase.co"\n',
+      path => writes.push(path), (path, value) => { writes.push(path); if (path.endsWith('.toml')) configs.push(value); }, dirname, join, fileURLToPath, spawn, fakeProcess,
       { log() {}, error() {} },
       () => { if (preparationFails) throw new Error('Synthetic tool preparation failure'); return fakeProcess.env; },
       () => 'synthetic/repo',
     );
   } catch (error) { if (!(error instanceof Exit)) throw error; status = error.status; }
-  return { status, calls, writes };
+  return { status, calls, writes, configs };
 }
+
+test('native rate limit namespaces are stable per Worker and isolated across deployment names', () => {
+  const namespace = options => runDeployment({ args: ['--dry-run'], ...options }).configs[0].match(/namespace_id = "(\d+)"/)[1];
+  const first = namespace({ args: ['--dry-run', '--name', 'instance-a'] });
+  assert.equal(first, namespace({ env: { CF_WORKER_NAME: 'instance-a' } }));
+  assert.notEqual(first, namespace({ args: ['--dry-run', '--name', 'instance-b'] }));
+  assert.ok(Number.isSafeInteger(Number(first)) && Number(first) > 0);
+});
 
 test('AUD-19 behavior-test failure stops deployment before configuration or Wrangler side effects', () => {
   const result = runDeployment({ verificationStatus: 1 });

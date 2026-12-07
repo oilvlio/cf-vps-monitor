@@ -29,22 +29,6 @@ crons = ["*/2 * * * *"]
 # 敏感低频入口（管理员恢复 POST、Agent 鉴权失败、setup 初始化）仍走 RATE_LIMIT DO。
 # 与根目录 wrangler.toml 保持一致，scripts/wrangler-config.test.mjs 会校验。
 [[ratelimits]]
-name = "RATE_LIMIT_5"
-namespace_id = "4039125"
-
-  [ratelimits.simple]
-  limit = 5
-  period = 60
-
-[[ratelimits]]
-name = "RATE_LIMIT_20"
-namespace_id = "4039120"
-
-  [ratelimits.simple]
-  limit = 20
-  period = 60
-
-[[ratelimits]]
 name = "RATE_LIMIT_30"
 namespace_id = "4039130"
 
@@ -53,35 +37,11 @@ namespace_id = "4039130"
   period = 60
 
 [[ratelimits]]
-name = "RATE_LIMIT_60"
-namespace_id = "4039160"
-
-  [ratelimits.simple]
-  limit = 60
-  period = 60
-
-[[ratelimits]]
 name = "RATE_LIMIT_120"
 namespace_id = "4039121"
 
   [ratelimits.simple]
   limit = 120
-  period = 60
-
-[[ratelimits]]
-name = "RATE_LIMIT_180"
-namespace_id = "4039180"
-
-  [ratelimits.simple]
-  limit = 180
-  period = 60
-
-[[ratelimits]]
-name = "RATE_LIMIT_240"
-namespace_id = "4039240"
-
-  [ratelimits.simple]
-  limit = 240
   period = 60
 
 [[ratelimits]]

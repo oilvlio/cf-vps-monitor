@@ -135,7 +135,7 @@ test('a failed shared load is retryable and returns independently readable respo
   assert.equal(archiveFetches, 2);
 });
 
-test('expired archive indexes reload once and share the next concurrent batch', async () => {
+test('expired latest metadata and archive indexes reload once and share the next concurrent batch', async () => {
   let now = Date.now(), archiveFetches = 0, inflations = 0;
   class Clock extends Date { static now() { return now; } }
   class MeasuredGunzip extends Gunzip {
@@ -154,10 +154,10 @@ test('expired archive indexes reload once and share the next concurrent batch', 
       },
     },
   }).load('worker/src/utils/third-party-theme.ts');
-  const theme = api.parseThemeUrl('https://github.com/o/r/releases/tag/v1');
+  const theme = api.parseThemeUrl('https://github.com/o/r');
   assert.equal(await (await api.fetchPublishedThemeFile(theme, 'index.html', 'text/html', 60)).text(), '1');
-  // Release 元数据与归档索引都按 TTL 过期后重新解析，digest 随新归档一起更新。
-  now += 5 * 60_000 + 1;
+  // latest 的 Release 元数据和归档索引都按 60 秒 TTL 过期，digest 随新归档一起更新。
+  now += 60_000 + 1;
   const responses = await Promise.all(['index.html', 'a.js'].map(path => api.fetchPublishedThemeFile(theme, path, 'text/plain', 60)));
   assert.deepEqual(await Promise.all(responses.map(response => response.text())), ['2', 'asset']);
   assert.equal(archiveFetches, 2);
@@ -208,6 +208,82 @@ test('tag URLs fetch and cache the requested release independently from latest',
   assert.equal(theme.repository, true);
   assert.equal(await (await fetchPublishedThemeFile(theme, 'index.html', 'text/html', 60)).text(), 'pinned');
   assert.deepEqual(urls.filter(url => !url.startsWith('https://api.github.com/')), ['https://github.com/o/r/releases/download/v1.2.3/theme.tar.gz']);
+});
+
+test('pinned tag metadata and archive do not refresh inside the old five-minute window', async () => {
+  let now = Date.now(), apiFetches = 0, archiveFetches = 0;
+  class Clock extends Date { static now() { return now; } }
+  const bytes = archive({ 'index.html': 'pinned', 'a.js': 'asset' });
+  const sha256 = await sha256Hex(bytes);
+  const api = createWorkerLoader({ globals: {
+    Date: Clock,
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.startsWith('https://api.github.com/')) { apiFetches++; return releaseJson(sha256); }
+      archiveFetches++;
+      return new Response(bytes);
+    },
+  } }).load('worker/src/utils/third-party-theme.ts');
+  const theme = api.parseThemeUrl('https://github.com/o/r/releases/tag/v1');
+  assert.equal(await (await api.fetchPublishedThemeFile(theme, 'index.html', 'text/html', 60)).text(), 'pinned');
+  now += 6 * 60_000;
+  assert.equal(await (await api.fetchPublishedThemeFile(theme, 'a.js', 'text/plain', 60)).text(), 'asset');
+  assert.equal(apiFetches, 1, 'a pinned tag must not re-resolve GitHub metadata every five minutes');
+  assert.equal(archiveFetches, 1, 'a pinned tag archive must stay cached across the old five-minute window');
+});
+
+test('expired tag metadata falls back to the last successful release when GitHub is rate limited', async () => {
+  let now = Date.now(), apiFetches = 0, archiveFetches = 0, rateLimited = false;
+  class Clock extends Date { static now() { return now; } }
+  const bytes = archive({ 'index.html': 'pinned', 'a.js': 'asset' });
+  const sha256 = await sha256Hex(bytes);
+  const cache = new Map();
+  const globals = {
+    Date: Clock,
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.startsWith('https://api.github.com/')) {
+        apiFetches++;
+        return rateLimited ? new Response('rate limited', { status: 429 }) : releaseJson(sha256);
+      }
+      archiveFetches++;
+      return new Response(bytes);
+    },
+    caches: { default: {
+      match: async key => cache.get(key.url)?.clone(),
+      put: async (key, response) => { cache.set(key.url, response.clone()); },
+      delete: async key => cache.delete(key.url),
+    } },
+  };
+  const first = createWorkerLoader({ globals }).load('worker/src/utils/third-party-theme.ts');
+  const theme = first.parseThemeUrl('https://github.com/o/r/releases/tag/v1');
+  assert.equal(await (await first.fetchPublishedThemeFile(theme, 'index.html', 'text/html', 60)).text(), 'pinned');
+
+  // 新 isolate：内存缓存为空，只能读 Cache API 里的过期元数据；此时 GitHub 429。
+  now += 24 * 60 * 60_000 + 1;
+  rateLimited = true;
+  const second = createWorkerLoader({ globals }).load('worker/src/utils/third-party-theme.ts');
+  const response = await second.fetchPublishedThemeFile(second.parseThemeUrl('https://github.com/o/r/releases/tag/v1'), 'a.js', 'text/plain', 60);
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'asset');
+  assert.equal(apiFetches, 2, 'the expired metadata is refreshed once, then reused after 429');
+  assert.equal(archiveFetches, 1, 'the cached pinned archive must serve the request without GitHub download');
+
+  // 限流后的下一个请求直接复用旧元数据，避免越限流越频繁打 GitHub。
+  const again = await second.fetchPublishedThemeFile(second.parseThemeUrl('https://github.com/o/r/releases/tag/v1'), 'index.html', 'text/html', 60);
+  assert.equal(await again.text(), 'pinned');
+  assert.equal(apiFetches, 2, 'a rate-limited isolate must back off before retrying GitHub');
+});
+
+test('pinned tags keep published caches unless the target changes', () => {
+  const { parseThemeUrl, shouldClearPublishedThemeCache } =
+    createWorkerLoader().load('worker/src/utils/third-party-theme.ts');
+  const pinned = parseThemeUrl('https://github.com/o/r/releases/tag/v1');
+  const latest = parseThemeUrl('https://github.com/o/r');
+  assert.equal(shouldClearPublishedThemeCache(pinned, false), false, 'saving an unchanged tag must not drop its 429 fallback');
+  assert.equal(shouldClearPublishedThemeCache(pinned, true), true, 'changing the tag target should replace the cache');
+  assert.equal(shouldClearPublishedThemeCache(latest, false), true, 'latest should re-resolve on save/refresh');
+  assert.equal(shouldClearPublishedThemeCache(null, true), false);
 });
 
 test('checksum identity prevents a previously cached unchecked file from bypassing verification', async () => {

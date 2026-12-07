@@ -639,8 +639,8 @@ function TaskRow({
       </td>
       <td><SaBadge variant="secondary">{task.type.toUpperCase()}</SaBadge></td>
       <td><span className="sa-mono sa-ellipsis admin-ping-target" title={task.target}>{task.target}</span></td>
-      {/* 任务自身存的 interval_sec 只是占位值，Agent 实际按全局「Ping 探测与落库间隔」调度，所以这里显示生效值。 */}
-      <td className="sa-col-md"><span className="sa-muted" title="所有 Ping 任务共用「通用设置」里的 Ping 探测与落库间隔">{probeIntervalSec ? `${probeIntervalSec} 秒` : '—'}</span></td>
+      {/* 任务自身存的 interval_sec 只是占位值，Agent 实际按全局「Ping 探测间隔」调度，所以这里显示生效值。 */}
+      <td className="sa-col-md"><span className="sa-muted" title="所有 Ping 任务共用「通用设置」里的 Ping 探测间隔">{probeIntervalSec ? `${probeIntervalSec} 秒` : '—'}</span></td>
       <td className="sa-col-md"><span className="sa-muted">{task.timeout_ms ? `${task.timeout_ms} ms` : '-'}</span></td>
       <td>
         <span className="sa-scope-cell" title={scopeTitle}>

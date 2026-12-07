@@ -89,7 +89,7 @@ test('probe persistence stays asynchronous and repeated observations remain idem
     assert.equal(await rowCount(), 1);
   });
 
-  await t.test('a rejected background write does not consume the interval for a later observation', async () => {
+  await t.test('a rejected background write is dropped and later observations still persist', async () => {
     let stub = await getStub('probe-http-retry');
     mode = 'reject';
     const rejected = await postReport(stub);

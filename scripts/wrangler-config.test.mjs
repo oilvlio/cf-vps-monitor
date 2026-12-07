@@ -68,7 +68,7 @@ function rateLimitBindings(toml) {
 }
 
 test('all wrangler configs declare the same native rate limit bindings', () => {
-  const expected = new Map([5, 20, 30, 60, 120, 180, 240, 3000].map(limit => [
+  const expected = new Map([30, 120, 3000].map(limit => [
     `RATE_LIMIT_${limit}`,
     { limit, period: 60 },
   ]));

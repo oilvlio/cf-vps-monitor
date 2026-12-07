@@ -89,7 +89,7 @@ func TestReportBatchUsesEncodedBytes(t *testing.T) {
 		reports[i].BasicInfo = &BasicInfo{OS: strings.Repeat("中", 20000)}
 	}
 	for len(reports) > 0 {
-		batch, count, err := reportBatch(nil, reports)
+		batch, count, err := reportBatch(reports)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,16 +101,5 @@ func TestReportBatchUsesEncodedBytes(t *testing.T) {
 			t.Fatal("large reports were not split")
 		}
 		reports = reports[count:]
-	}
-}
-
-func TestPendingReportsBoundPreservesLatestAndReleasesResults(t *testing.T) {
-	s := &pingReportState{pendingPing: map[int][]*queuedPingResult{1: {{sequence: 1, leased: true}}}}
-	reports := make([]Report, maxPendingReports+1)
-	reports[0] = Report{PingResults: []PingResult{{TaskID: 1}}, pingResultSeqs: []uint64{1}}
-	reports[len(reports)-1].CPU = 42
-	bounded := s.boundPendingReports(reports)
-	if len(bounded) != maxPendingReports || bounded[len(bounded)-1].CPU != 42 || s.pendingPing[1][0].leased {
-		t.Fatal("pending queue bound lost latest sample or probe lease")
 	}
 }

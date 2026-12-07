@@ -28,23 +28,7 @@ crons = ["*/2 * * * *"]
 # 高频入口（公开读、Agent 正常上报、WebSocket 建连）只用原生
 # Rate Limiting 绑定：按机房近似计数，没有 DO 往返，也不占用 DO 的请求 / 写入额度。
 # 敏感低频入口（管理员恢复 POST、Agent 鉴权失败、setup 初始化）仍走 RATE_LIMIT DO。
-# 绑定按每分钟上限声明，代码按上限值选择对应绑定。
-[[ratelimits]]
-name = "RATE_LIMIT_5"
-namespace_id = "4039125"
-
-  [ratelimits.simple]
-  limit = 5
-  period = 60
-
-[[ratelimits]]
-name = "RATE_LIMIT_20"
-namespace_id = "4039120"
-
-  [ratelimits.simple]
-  limit = 20
-  period = 60
-
+# 三档固定额度：30（建连）、120（读取/上报）、3000（主题扇出/入口粗限流）。
 [[ratelimits]]
 name = "RATE_LIMIT_30"
 namespace_id = "4039130"
@@ -54,35 +38,11 @@ namespace_id = "4039130"
   period = 60
 
 [[ratelimits]]
-name = "RATE_LIMIT_60"
-namespace_id = "4039160"
-
-  [ratelimits.simple]
-  limit = 60
-  period = 60
-
-[[ratelimits]]
 name = "RATE_LIMIT_120"
 namespace_id = "4039121"
 
   [ratelimits.simple]
   limit = 120
-  period = 60
-
-[[ratelimits]]
-name = "RATE_LIMIT_180"
-namespace_id = "4039180"
-
-  [ratelimits.simple]
-  limit = 180
-  period = 60
-
-[[ratelimits]]
-name = "RATE_LIMIT_240"
-namespace_id = "4039240"
-
-  [ratelimits.simple]
-  limit = 240
   period = 60
 
 [[ratelimits]]

@@ -167,8 +167,9 @@ export function validateLoadNotificationInput(
   }
 
   const threshold = numberField(input.threshold ?? 80);
-  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100000) {
-    errors.push('threshold 必须是 0 到 100000 之间的数字');
+  const maxThreshold = ['cpu', 'ram', 'disk'].includes(metric) ? 100 : 100000;
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > maxThreshold) {
+    errors.push(`threshold 必须是 0 到 ${maxThreshold} 之间的数字`);
   }
 
   const ratio = numberField(input.ratio ?? 0.8);

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -133,37 +132,23 @@ func decodeWireReports(raw []byte) ([]Report, error) {
 	return []Report{report}, nil
 }
 
-func TestAUD30HTTPRetriesOriginalResultsAndTimestampUntilAccepted(t *testing.T) {
+func TestHTTPFailedPingBatchIsNotReplayed(t *testing.T) {
 	for _, failure := range []string{"status", "negative", "invalid"} {
 		t.Run(failure, func(t *testing.T) {
 			state, calls := quietProbeFixture(t, 51)
 			reports := completedProbeReports(t, state, 51)
-			var mutex sync.Mutex
-			var received []map[int]int64
+			var received [][]Report
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 				raw, _ := io.ReadAll(request.Body)
 				batch, err := decodeWireReports(raw)
 				if err != nil {
 					t.Error(err)
 				}
-				seen := make(map[int]int64)
-				for _, report := range batch {
-					if len(report.PingResults) > 50 {
-						t.Errorf("oversize report: %d", len(report.PingResults))
-					}
-					for _, result := range report.PingResults {
-						seen[result.TaskID] = report.Timestamp
-					}
-				}
-				mutex.Lock()
-				received = append(received, seen)
-				attempt := len(received)
-				mutex.Unlock()
-				if attempt == 1 {
+				received = append(received, batch)
+				if len(received) == 1 {
 					switch failure {
 					case "status":
 						w.WriteHeader(503)
-						_, _ = io.WriteString(w, `{"error":"retry"}`)
 					case "negative":
 						_, _ = io.WriteString(w, `{"success":false}`)
 					case "invalid":
@@ -171,189 +156,41 @@ func TestAUD30HTTPRetriesOriginalResultsAndTimestampUntilAccepted(t *testing.T) 
 					}
 					return
 				}
-				_, _ = io.WriteString(w, `{"success":true,"persisted":false,"queued":true}`)
+				_, _ = io.WriteString(w, `{"success":true}`)
 			}))
 			defer server.Close()
 			oldURL, oldToken := serverURL, token
 			serverURL, token = server.URL, "fixture-token"
 			defer func() { serverURL, token = oldURL, oldToken }()
-			if err := deliverHTTPReports(state, reports); err == nil {
-				t.Fatal("unsuccessful response released results")
+			if err := deliverHTTPReports(reports); err == nil {
+				t.Fatal("expected HTTP failure")
 			}
 			state.mu.Lock()
 			retained := len(state.pendingPing)
 			state.mu.Unlock()
-			if retained != 51 {
-				t.Fatalf("only %d results retained", retained)
+			if retained != 0 {
+				t.Fatalf("failed samples retained: %d", retained)
 			}
-			retry := state.takeRetryReports()
-			if err := deliverHTTPReports(state, retry); err != nil {
+			preparer := &reportPreparer{lastBasicInfoAt: time.Now(), collect: func(interval int) Report {
+				return Report{Timestamp: time.Now().UnixMilli(), ReportInterval: interval}
+			}}
+			fresh := prepareReportsWithPing(preparer, state, 3*time.Second)
+			if err := deliverHTTPReports(fresh); err != nil {
 				t.Fatal(err)
 			}
-			state.mu.Lock()
-			remaining := len(state.pendingPing)
-			state.mu.Unlock()
-			if remaining != 0 {
-				t.Fatalf("ACK did not release %d results", remaining)
+			if len(received) != 2 {
+				t.Fatalf("unexpected attempts: %d", len(received))
 			}
-			mutex.Lock()
-			snapshots := append([]map[int]int64(nil), received...)
-			mutex.Unlock()
-			if len(snapshots) != 2 || len(snapshots[0]) != 51 || !reflect.DeepEqual(snapshots[0], snapshots[1]) {
-				t.Fatalf("retry changed results or observation times: %#v", snapshots)
+			for _, report := range received[1] {
+				if len(report.PingResults) != 0 {
+					t.Fatal("failed Ping results replayed on next HTTP upload")
+				}
 			}
 			if calls.Load() != 51 {
-				t.Fatalf("retry re-executed probes: %d calls", calls.Load())
+				t.Fatalf("unexpected probe count: %d", calls.Load())
 			}
 		})
 	}
-}
-
-func TestAUD30OldAcknowledgementCannotReleaseNewPolicyResults(t *testing.T) {
-	state, _ := quietProbeFixture(t, 1)
-	old := completedProbeReports(t, state, 1)
-	state.applyPolicy(agentPolicy{PingTasks: []PingTask{{ID: 1, Type: "tcp", Target: "changed.invalid:443", IntervalSec: 120}}})
-	newer := completedProbeReports(t, state, 1)
-	state.acknowledgeReports(old)
-	state.mu.Lock()
-	pending := len(state.pendingPing)
-	state.mu.Unlock()
-	if pending != 1 {
-		t.Fatal("old acknowledgement released a different probe generation")
-	}
-	state.acknowledgeReports(newer)
-}
-
-func TestAUD30WebSocketWaitsForAckAndRetriesAfterDisconnect(t *testing.T) {
-	state, calls := quietProbeFixture(t, 1)
-	events := make(chan Report, 4)
-	decisions := make(chan bool, 4)
-	stop := make(chan struct{})
-	var stopOnce sync.Once
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		peer, err := (&websocket.Upgrader{}).Upgrade(w, request, nil)
-		if err != nil {
-			return
-		}
-		defer peer.Close()
-		for {
-			_, raw, err := peer.ReadMessage()
-			if err != nil {
-				return
-			}
-			reports, err := decodeWireReports(raw)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			var measured *Report
-			for index := range reports {
-				if len(reports[index].PingResults) > 0 {
-					measured = &reports[index]
-					break
-				}
-			}
-			if measured != nil {
-				select {
-				case events <- *measured:
-				case <-stop:
-					return
-				}
-				select {
-				case acknowledge := <-decisions:
-					if !acknowledge {
-						return
-					}
-				case <-stop:
-					return
-				}
-			}
-			if err := peer.WriteJSON(serverMessage{Type: "ack", Timestamp: time.Now().UnixMilli()}); err != nil {
-				return
-			}
-		}
-	}))
-	var connections []*safeWebSocketConn
-	var sessions []chan error
-	t.Cleanup(func() {
-		stopOnce.Do(func() { close(stop) })
-		for _, conn := range connections {
-			conn.Close()
-		}
-		for _, done := range sessions {
-			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
-				t.Error("session did not stop")
-			}
-		}
-		server.Close()
-	})
-	start := func() (*safeWebSocketConn, chan error) {
-		endpoint, err := webSocketEndpoint(server.URL, "fixture")
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn, err := connectWebSocket(endpoint, "fixture")
-		if err != nil {
-			t.Fatal(err)
-		}
-		connections = append(connections, conn)
-		done := make(chan error, 1)
-		sessions = append(sessions, done)
-		preparer := &reportPreparer{lastBasicInfoAt: time.Now(), collect: func(interval int) Report {
-			return Report{Timestamp: time.Now().UnixMilli(), ReportInterval: interval, Version: "fixture"}
-		}}
-		go func() {
-			done <- runWebSocketSession(context.Background(), conn, preparer, state, 3*time.Second, time.Second)
-			close(done)
-		}()
-		return conn, done
-	}
-	_, firstDone := start()
-	var first Report
-	select {
-	case first = <-events:
-	case <-time.After(6 * time.Second):
-		t.Fatal("first probe report missing")
-	}
-	state.mu.Lock()
-	pending := len(state.pendingPing)
-	state.mu.Unlock()
-	if pending != 1 {
-		t.Fatal("successful socket write released result before ACK")
-	}
-	decisions <- false
-	select {
-	case <-firstDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("closed session did not return")
-	}
-	_, _ = start()
-	var retried Report
-	select {
-	case retried = <-events:
-	case <-time.After(6 * time.Second):
-		t.Fatal("reconnected session lost result")
-	}
-	if !reflect.DeepEqual(first.PingResults, retried.PingResults) || first.Timestamp != retried.Timestamp {
-		t.Fatalf("retry changed original probe sample: %#v => %#v", first, retried)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("retry re-executed probe %d times", calls.Load())
-	}
-	decisions <- true
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		state.mu.Lock()
-		pending = len(state.pendingPing)
-		state.mu.Unlock()
-		if pending == 0 {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("received ACK did not release result")
 }
 
 func TestAUD23SlowProbesDoNotBlockReportsAndUseBoundedConcurrency(t *testing.T) {
@@ -494,7 +331,9 @@ func TestAUD23BasicReportsContinueWhileTwentyProbesTimeOut(t *testing.T) {
 	t.Cleanup(state.close)
 	tasks := make([]PingTask, 20)
 	for index := range tasks {
-		tasks[index] = PingTask{ID: index + 1, Type: "tcp", Target: "fixture.invalid:443", IntervalSec: 120}
+		// Keep launching new waves after each 3s resolution timeout so the
+		// next basic report is guaranteed to overlap running probes.
+		tasks[index] = PingTask{ID: index + 1, Type: "tcp", Target: "fixture.invalid:443", IntervalSec: 1}
 	}
 	state.applyPolicy(agentPolicy{PingTasks: tasks})
 	reportsSeen := make(chan int64, 8)
@@ -532,7 +371,7 @@ func TestAUD23BasicReportsContinueWhileTwentyProbesTimeOut(t *testing.T) {
 		return Report{CPU: 42, Timestamp: time.Now().UnixMilli(), ReportInterval: interval, Version: "fixture"}
 	}}
 	go func() {
-		done <- runWebSocketSession(context.Background(), conn, preparer, state, 3*time.Second, time.Second)
+		done <- runWebSocketSession(context.Background(), conn, preparer, state, 2*time.Second, time.Second)
 	}()
 	defer func() {
 		conn.Close()
@@ -598,7 +437,7 @@ func TestBasicInfoHTTPFailureRetainsUntilAccepted(t *testing.T) {
 				t.Run(fmt.Sprintf("%s_refresh_%t_probes_%t", failure, refresh, withProbes), func(t *testing.T) {
 					preparer, state := basicInfoDeliveryFixture(t)
 					if refresh {
-						state.acknowledgeReports(prepareReportsWithPing(preparer, state, 3*time.Second))
+						acknowledgeBasicInfo(prepareReportsWithPing(preparer, state, 3*time.Second))
 						preparer.lastBasicInfoAt = time.Now().Add(-basicInfoRefreshInterval)
 						clientName = "synthetic-refreshed-info"
 					}
@@ -635,11 +474,11 @@ func TestBasicInfoHTTPFailureRetainsUntilAccepted(t *testing.T) {
 					if first[0].BasicInfo == nil {
 						t.Fatal("fixture did not collect initial basic info")
 					}
-					if err := deliverHTTPReports(state, first); err == nil {
+					if err := deliverHTTPReports(first); err == nil {
 						t.Fatal("injected rejection was accepted")
 					}
 					second := prepareReportsWithPing(preparer, state, 3*time.Second)
-					if err := deliverHTTPReports(state, second); err != nil {
+					if err := deliverHTTPReports(second); err != nil {
 						t.Fatal(err)
 					}
 					mutex.Lock()
@@ -667,7 +506,7 @@ func TestBasicInfoWebSocketDisconnectDoesNotAcknowledge(t *testing.T) {
 			t.Run(fmt.Sprintf("refresh_%t_probes_%t", refresh, withProbes), func(t *testing.T) {
 				preparer, state := basicInfoDeliveryFixture(t)
 				if refresh {
-					state.acknowledgeReports(prepareReportsWithPing(preparer, state, 3*time.Second))
+					acknowledgeBasicInfo(prepareReportsWithPing(preparer, state, 3*time.Second))
 					preparer.lastBasicInfoAt = time.Now().Add(-basicInfoRefreshInterval)
 					clientName = "synthetic-refreshed-info"
 				}
@@ -742,53 +581,17 @@ func TestBasicInfoOldAckCannotReleaseLatestRefresh(t *testing.T) {
 	preparer.lastBasicInfoAt = time.Now().Add(-basicInfoRefreshInterval)
 	clientName = "synthetic-latest-info"
 	latest := prepareReportsWithPing(preparer, state, 3*time.Second)
-	state.acknowledgeReports(old)
+	acknowledgeBasicInfo(old)
 	stillPending := prepareReportsWithPing(preparer, state, 3*time.Second)
 	if stillPending[0].BasicInfo == nil || stillPending[0].BasicInfo.Name != "synthetic-latest-info" {
 		t.Fatal("an old acknowledgement released the newest pending metadata")
 	}
-	if stale := state.currentReportResults(old); stale[0].BasicInfo != nil {
+	if stale := currentReportBasicInfo(old[0]); stale.BasicInfo != nil {
 		t.Fatal("obsolete retry metadata could overwrite the current revision")
 	}
-	state.acknowledgeReports(latest)
+	acknowledgeBasicInfo(latest)
 	if next := prepareReportsWithPing(preparer, state, 3*time.Second); next[0].BasicInfo != nil {
 		t.Fatal("latest accepted metadata remains pending")
-	}
-}
-
-func TestPingSlotStartFollowsPerAgentGrid(t *testing.T) {
-	previous := token
-	t.Cleanup(func() { token = previous })
-	for _, agentToken := range []string{"", "agent-a", "agent-b"} {
-		token = agentToken
-		for _, interval := range []time.Duration{3 * time.Second, 60 * time.Second, 120 * time.Second, 300 * time.Second} {
-			offset := pingGridOffsetMs(interval.Milliseconds())
-			at := time.Date(2026, 10, 27, 10, 17, 43, 321_000_000, time.UTC)
-			slot := pingSlotStart(at, interval)
-			if slot.After(at) || at.Sub(slot) >= interval {
-				t.Fatalf("token %q interval %s: slot %s does not contain %s", agentToken, interval, slot, at)
-			}
-			if slot.UnixMilli()%interval.Milliseconds() != offset {
-				t.Fatalf("token %q interval %s: slot %d is off the grid (offset %d)", agentToken, interval, slot.UnixMilli(), offset)
-			}
-			if again := pingSlotStart(at.Add(-time.Millisecond), interval); again.After(slot) {
-				t.Fatalf("slot moved backwards: %s -> %s", slot, again)
-			}
-			if next := pingSlotStart(slot.Add(interval), interval); !next.Equal(slot.Add(interval)) {
-				t.Fatalf("a slot boundary must belong to the new slot: %s", next)
-			}
-		}
-		// 成整数倍的间隔共用同一张网格：120s 的格点一定也是 60s 的格点。
-		slot120 := pingSlotStart(time.Date(2026, 10, 27, 10, 17, 43, 0, time.UTC), 120*time.Second)
-		if slot120.UnixMilli()%60000 != pingGridOffsetMs(60000) {
-			t.Fatalf("token %q: 120s grid is not a subset of the 60s grid", agentToken)
-		}
-	}
-	token = "agent-a"
-	a := pingGridOffsetMs(60000)
-	token = "agent-b"
-	if b := pingGridOffsetMs(60000); a == b {
-		t.Fatal("different agents should not share the same grid offset")
 	}
 }
 
@@ -811,7 +614,7 @@ func waitForPendingResult(t *testing.T, state *pingReportState, taskID int) Ping
 		queue := state.pendingPing[taskID]
 		var result PingResult
 		if len(queue) > 0 {
-			result = queue[0].result
+			result = queue[0]
 		}
 		state.mu.Unlock()
 		if len(queue) > 0 {
@@ -823,9 +626,8 @@ func waitForPendingResult(t *testing.T, state *pingReportState, taskID int) Ping
 	return PingResult{}
 }
 
-// 先分配 a，稍后再下发 b：两者实际探测时刻不同，但结果必须落在同一个采样格上，
-// 图表合并后才不会出现两个相邻的采样行。
-func TestPingResultsOfLateAddedTaskShareTheSameSlot(t *testing.T) {
+// Probe timestamps are actual start times, without a token-derived grid.
+func TestPingResultsKeepActualProbeTimes(t *testing.T) {
 	state := newAlignmentState(t)
 	const intervalSec = 3600 // 整点网格：两次下发之间几乎不可能跨格，测试不会因时刻而抖动
 	task := func(id int) PingTask {
@@ -837,14 +639,11 @@ func TestPingResultsOfLateAddedTaskShareTheSameSlot(t *testing.T) {
 	state.applyPolicy(agentPolicy{PingTasks: []PingTask{task(1), task(2)}})
 	second := waitForPendingResult(t, state, 2)
 
-	if first.Timestamp != second.Timestamp {
-		t.Fatalf("late-added task sampled at %d, existing task at %d: different rows on the chart", second.Timestamp, first.Timestamp)
-	}
-	if first.Timestamp%(intervalSec*1000) != pingGridOffsetMs(intervalSec*1000) {
-		t.Fatalf("timestamp %d is not on the agent grid", first.Timestamp)
+	if second.Timestamp-first.Timestamp < 200 {
+		t.Fatalf("probe times were snapped to a shared grid: %d, %d", first.Timestamp, second.Timestamp)
 	}
 
-	// 下一次到期时刻就是下一个格点，不随实际启动时刻漂移。
+	// Each task schedules its next probe from its own actual start time.
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if last := state.scheduler.lastRunByTaskID[2]; last.UnixMilli() != second.Timestamp {

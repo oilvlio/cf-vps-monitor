@@ -30,7 +30,7 @@ test('V-W01 all Ping entry points share the same per-client persistence reservat
   const rows = async client => (await f.database.query('select count(*)::int as n from ping_snapshots where client=$1', [client])).rows[0].n;
 
   for (const firstFormat of ['report']) for (const secondFormat of ['report']) {
-    await t.test(`${firstFormat} followed by ${secondFormat} preserves one interval while SQL is waiting`, async () => {
+    await t.test(`${firstFormat} followed by ${secondFormat} preserves both samples while SQL is waiting`, async () => {
       await f.database.exec('delete from ping_snapshots');
       const stub = await stubFor(`ping-serial-${firstFormat}-${secondFormat}`);
       gate = { entered: false, started: deferred(), release: deferred() };
@@ -47,7 +47,7 @@ test('V-W01 all Ping entry points share the same per-client persistence reservat
       // Only status is part of this assertion. Cloning the Miniflare response
       // can race with its body lifecycle, even when the request succeeded.
       for (const response of responses) assert.equal(response.status, 200);
-      await eventually(async () => await rows('serial-node') === 1);
+      await eventually(async () => await rows('serial-node') === 2);
     });
   }
 

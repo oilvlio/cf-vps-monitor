@@ -1,6 +1,6 @@
 import type * as db from '../db/queries';
 import type { NotificationMessage } from './notification-templates.ts';
-import { formatTelegramHtmlText, sendTelegramMessage } from './telegram.ts';
+import { formatTelegramHtmlText, isValidTelegramBotToken, sendTelegramMessage } from './telegram.ts';
 import { sendWebhookMessage, type WebhookFormat, type WebhookSendResult } from './webhook.ts';
 import { isMaskedSecretPreview } from './secret-preview.ts';
 import type { StoredHealthComponent } from './observability.ts';
@@ -61,7 +61,7 @@ export const NOTIFICATION_DISPATCH_SETTING_KEYS = [
  * 各类密码）在表单里是脱敏展示的，未改动时前端拿到的就是空串；若把空串当成
  * 显式覆盖，一次测试就会把本来能用的配置判成未配置。测试场景不需要「显式清空」语义。
  *
- * 掩码预览串（如 `abcd********wxyz`）同样按「未提供」处理——它只是给人看的，
+ * 完整掩码预览串同样按「未提供」处理——它只是给人看的，
  * 拿它去连 Telegram 必然失败，回落到已保存值才是用户要的行为。
  */
 export function pickNotificationSettingOverrides(value: unknown): Record<string, string> {
@@ -166,6 +166,10 @@ async function dispatchTelegram(
   const chatId = settings.telegram_chat_id || '';
   if (!botToken || !chatId) {
     await record(deps, database, 'telegram', 'disabled', 'telegram credentials are not configured');
+    return false;
+  }
+  if (!isValidTelegramBotToken(botToken)) {
+    await record(deps, database, 'telegram', 'error', 'Telegram Bot Token 格式无效');
     return false;
   }
   try {

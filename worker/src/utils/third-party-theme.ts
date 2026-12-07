@@ -95,6 +95,11 @@ export type ParsedTheme = {
   sha256?: string;
 };
 
+/** 明确 tag/commit 的 Release 内容不可变，归档可以长期缓存；latest 仍需短缓存。 */
+function themeArchiveCacheSeconds(theme: ParsedTheme): number {
+  return theme.ref === 'latest' ? THIRD_PARTY_THEME_HTML_CACHE_SECONDS : THIRD_PARTY_THEME_COMMIT_ASSET_CACHE_SECONDS;
+}
+
 /** 第三方 Monitor 主题只支持 GitHub Release（仓库地址默认 latest，或指定 tag）。 */
 export function isSupportedTheme(theme: ParsedTheme): boolean {
   return theme.repository;
@@ -444,6 +449,18 @@ function rememberMissingThemeFile(cacheKey: string): void {
   missingThemeFiles.set(cacheKey, Date.now() + MISSING_THEME_FILE_TTL_MS);
 }
 
+/**
+ * 保存/刷新主题时是否需要丢弃已解析的 Release 缓存。
+ *
+ * tag 一旦发布，归档字节不再变化；配置没变就不该清缓存，否则一次 GitHub 限流
+ * 会把正在服务的版本连同 30 天兜底一起清掉，首页随即回落成内置主题。
+ * `latest` 每次都按保存/刷新重新解析。
+ */
+export function shouldClearPublishedThemeCache(theme: ParsedTheme | null, targetChanged: boolean): boolean {
+  if (!theme?.repository) return false;
+  return theme.ref === 'latest' || targetChanged;
+}
+
 export async function clearPublishedThemeCache(theme: ParsedTheme): Promise<void> {
   const cache = typeof caches !== 'undefined' ? caches.default : null;
   const known = resolvedThemeReleases.get(themeResolveKey(theme))
@@ -629,7 +646,11 @@ function extractThemeArchive(compressed: Uint8Array): ThemeArchiveEntry {
 const archiveIndexes = new Map<string, { expiresAt: number; index: Extract<ThemeArchiveEntry, { status: 'indexed' }> }>();
 const archiveLoads = new Map<string, Promise<ThemeArchiveEntry | Response>>();
 
-function rememberThemeArchive(key: string, index: Extract<ThemeArchiveEntry, { status: 'indexed' }>): void {
+function rememberThemeArchive(
+  key: string,
+  index: Extract<ThemeArchiveEntry, { status: 'indexed' }>,
+  cacheSeconds: number,
+): void {
   const now = Date.now();
   for (const [cachedKey, value] of archiveIndexes) {
     if (value.expiresAt <= now) archiveIndexes.delete(cachedKey);
@@ -642,7 +663,7 @@ function rememberThemeArchive(key: string, index: Extract<ThemeArchiveEntry, { s
     bytes -= archiveIndexes.get(oldest)!.index.bytes;
     archiveIndexes.delete(oldest);
   }
-  archiveIndexes.set(key, { expiresAt: now + THIRD_PARTY_THEME_HTML_CACHE_SECONDS * 1000, index });
+  archiveIndexes.set(key, { expiresAt: now + cacheSeconds * 1000, index });
 }
 
 async function loadThemeArchive(theme: ParsedTheme, release: GitHubReleaseAsset, cache: Cache | null): Promise<ThemeArchiveEntry | Response> {
@@ -656,7 +677,7 @@ async function loadThemeArchive(theme: ParsedTheme, release: GitHubReleaseAsset,
   const load = readThemeArchive(theme, release, cache).then(async result => {
     // 显式刷新会移除 pending；旧请求完成后不能重新填入已失效的内存索引。
     if (archiveLoads.get(identity) === load && !(result instanceof Response) && result.status === 'indexed') {
-      rememberThemeArchive(identity, result);
+      rememberThemeArchive(identity, result, themeArchiveCacheSeconds(theme));
       await writeThemeArchiveManifest(theme, release, cache, [...result.files.keys()]);
     }
     return result;
@@ -690,7 +711,7 @@ async function readThemeArchive(theme: ParsedTheme, release: GitHubReleaseAsset,
   const index = extractThemeArchive(compressed);
   if (index.status === 'indexed') {
     await cache?.put(archiveKey, new Response(compressed, {
-      headers: { 'Cache-Control': `public, max-age=${THIRD_PARTY_THEME_HTML_CACHE_SECONDS}` },
+      headers: { 'Cache-Control': `public, max-age=${themeArchiveCacheSeconds(theme)}` },
     })).catch(() => undefined);
   }
   return index;

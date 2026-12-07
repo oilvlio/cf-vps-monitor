@@ -55,6 +55,7 @@ import {
   parseThemeUrl,
   probeTheme,
   serializeThirdPartyThemeSettings,
+  shouldClearPublishedThemeCache,
 } from '../utils/third-party-theme';
 import { invalidateThirdPartyThemeCache } from './third-party-theme';
 import { clearMetricsMetaCache } from '../monitor/services/metrics';
@@ -2406,7 +2407,9 @@ adminRoutes.post('/test/sendMessage', async (c) => {
     // 覆盖项与已保存值一起过 buildAdminSettings，走同一套归一化，且本请求不写库。
     const storedSettings = await db.getSettingsByKeys(database, [...NOTIFICATION_DISPATCH_SETTING_KEYS]);
     const overrides = pickNotificationSettingOverrides(body.settings);
-    const adminSettings = buildAdminSettings(notificationTestSettings(storedSettings, overrides));
+    const validatedOverrides = sanitizeSettingsForStorage(overrides, { selfHost: new URL(c.req.url).hostname });
+    if (!validatedOverrides.ok) return c.json({ error: validatedOverrides.errors.join('; ') }, 400);
+    const adminSettings = buildAdminSettings(notificationTestSettings(storedSettings, validatedOverrides.settings));
     selectedChannel = requestedChannel || adminSettings.notification_method;
     if (!['telegram', 'webhook', 'none'].includes(selectedChannel)) {
       return c.json({ error: '未知通知方式' }, 400);
@@ -2486,6 +2489,7 @@ adminRoutes.post('/third-party-theme', async (c) => {
   }
 
   const database = getDatabase(c.env);
+  const previous = await getThirdPartyThemeSettings(database);
   const settings = { enabled, theme_url: themeUrl, sha256 };
   await db.setSetting(database, THIRD_PARTY_THEME_SETTING_KEY, serializeThirdPartyThemeSettings(settings));
   invalidateThirdPartyThemeCache();
@@ -2497,7 +2501,10 @@ adminRoutes.post('/third-party-theme', async (c) => {
   );
 
   const theme = themeUrl ? parseThemeUrl(themeUrl, sha256) : null;
-  if (theme?.repository) await clearPublishedThemeCache(theme);
+  const targetChanged = previous.theme_url !== themeUrl || (previous.sha256 || '') !== sha256;
+  // 固定 tag 的归档字节不可变：配置没变时保留现有元数据与归档，否则一次保存
+  // 撞上 GitHub 限流就会把正在服务的版本清成内置主题。latest 仍需按保存刷新。
+  if (theme && shouldClearPublishedThemeCache(theme, targetChanged)) await clearPublishedThemeCache(theme);
   // 保存后立刻探活：地址写错（例如把分支名当成目录）时能马上提示，而不是等访客发现首页没变。
   const probe = enabled && themeUrl ? await probeTheme(themeUrl, sha256) : null;
   return c.json({
@@ -2515,8 +2522,10 @@ adminRoutes.post('/third-party-theme/refresh', async (c) => {
   invalidateThirdPartyThemeCache();
 
   const theme = settings.theme_url ? parseThemeUrl(settings.theme_url, settings.sha256) : null;
-  if (theme) {
-    if (theme.repository) await clearPublishedThemeCache(theme);
+  // tag 发布后内容不再变化，刷新只需重新探活；清掉元数据反而会在 GitHub 限流时
+  // 失去 30 天的上次成功兜底，把首页回落成内置主题。latest 仍按刷新重新解析。
+  if (theme && shouldClearPublishedThemeCache(theme, false)) {
+    await clearPublishedThemeCache(theme);
     try {
       await caches.default.delete(new Request(`${theme.cacheBase}/index.html`));
     } catch {

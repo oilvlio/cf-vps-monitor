@@ -55,12 +55,11 @@ function rejectingDurableObject() {
   ]);
 }
 
-// --- history / live：按各自额度选择原生绑定 ---
+// --- history / live share a fixed tier, but never share a business bucket ---
 {
   const seen = [];
   const c = fakeContext({
-    RATE_LIMIT_60: { limit: async ({ key }) => { seen.push(`60:${key}`); return { success: true }; } },
-    RATE_LIMIT_180: { limit: async ({ key }) => { seen.push(`180:${key}`); return { success: false }; } },
+    RATE_LIMIT_120: { limit: async ({ key }) => { seen.push(key); return { success: key.startsWith('history:') }; } },
     RATE_LIMIT: rejectingDurableObject(),
   });
 
@@ -68,8 +67,8 @@ function rejectingDurableObject() {
   const liveLimited = await liveGuard(c);
   assert.equal(liveLimited.status, 429);
   assert.deepEqual(seen, [
-    '60:history:node-1:203.0.113.9',
-    '180:live:203.0.113.9',
+    'history:node-1:203.0.113.9',
+    'live:203.0.113.9',
   ]);
 }
 

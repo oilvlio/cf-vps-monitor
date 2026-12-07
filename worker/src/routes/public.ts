@@ -42,7 +42,7 @@ import { checkNativeRateLimit } from '../utils/native-rate-limit';
 import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
 import { base64ToBytes } from '../utils/theme-package';
 import { historyBucketSec, resolveHistoryWindow } from '../utils/history-bucket';
-import { buildMonitorMe, monitorHours, monitorStep, MONITOR_METRICS_RATE_LIMIT_CEILING } from '../monitor/contract';
+import { buildMonitorMe, monitorHours, monitorStep } from '../monitor/contract';
 import { loadLiveSnapshot } from '../services/read/live';
 import { publicNodeList, type PublicNode } from '../services/read/nodes';
 import { loadHostHistory, loadPingHistory, loadPingWindowStats, pingHistoryPlan } from '../services/read/history';
@@ -65,8 +65,8 @@ const MAX_PUBLIC_PING_RANGE_MS = 30 * 24 * 60 * 60 * 1000;
 const PUBLIC_RECORD_RANGE_SLOP_MS = 60 * 1000;
 const PUBLIC_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const PUBLIC_METADATA_RATE_LIMIT_MAX = 120;
-const PUBLIC_HISTORY_RATE_LIMIT_MAX = 60;
-const PUBLIC_LIVE_RATE_LIMIT_MAX = 180;
+const PUBLIC_HISTORY_RATE_LIMIT_MAX = 120;
+const PUBLIC_LIVE_RATE_LIMIT_MAX = 120;
 
 const PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX = 5;
 const PUBLIC_METADATA_CACHE_SECONDS = 30;
@@ -827,27 +827,12 @@ export function guardPublicHistory(c: PublicContext, bucket: string): Promise<Re
   return publicNativeRateLimit(c, `history:${bucket}`, PUBLIC_HISTORY_RATE_LIMIT_MAX);
 }
 
-/**
- * monitor 主题专用的历史限流桶。额度由调用方按节点数算（hex 的节点总览会按节点
- * 扇出 `series=ping` 请求，5s 一轮，沿用 60 次/分钟会误伤正常浏览），换算见
- * `monitorMetricsRateLimit()`。原生绑定只能声明固定额度，这里取该函数的全局上限
- * 作为绑定额度；绑定允许或不可用时，仍按节点数执行 isolate 本地计数。
- */
+/** Themes fan out per-node requests; caching and a 16-query concurrency cap protect the database. */
 export async function guardMonitorMetrics(
   c: PublicContext,
   bucket: string,
-  maxRequests: number,
 ): Promise<Response | null> {
-  const clientIp = getRateLimitIp(c);
-  const nativeBucket = `history:${bucket}`;
-  const check = await checkNativeRateLimit(c.env, nativeBucket, clientIp, MONITOR_METRICS_RATE_LIMIT_CEILING);
-  if (check.outcome === 'limited') {
-    const retryAfter = Math.ceil(PUBLIC_RATE_LIMIT_WINDOW_MS / 1000);
-    c.header('Retry-After', String(retryAfter));
-    c.header('Cache-Control', 'no-store');
-    return c.json({ error: `公开 API 请求过于频繁，请 ${retryAfter} 秒后再试` }, 429);
-  }
-  return localPublicApiRateLimit(c, nativeBucket, maxRequests);
+  return publicNativeRateLimit(c, `history:${bucket}`, 3000);
 }
 
 export function guardPublicLive(c: PublicContext): Promise<Response | null> {
@@ -855,7 +840,7 @@ export function guardPublicLive(c: PublicContext): Promise<Response | null> {
 }
 
 export function guardAdminRecoveryStatus(c: PublicContext): Promise<Response | null> {
-  return publicNativeRateLimit(c, 'admin-recovery-status', PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX);
+  return publicNativeRateLimit(c, 'admin-recovery-status', 30);
 }
 
 async function preparePublicHistoryRequest(

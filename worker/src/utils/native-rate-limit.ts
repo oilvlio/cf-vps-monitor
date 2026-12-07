@@ -13,32 +13,17 @@ export type NativeRateLimiter = {
 };
 
 /**
- * 绑定在 wrangler 配置里按窗口上限声明（period 固定 60s）；调用方只传业务上限，
- * 这里映射到对应绑定。未配置（本地 dev / 单测）时返回 null，调用方退回 isolate
+ * 三个固定档位（30 / 120 / 3000，period 60s），按名称直接选择绑定。
+ * 未配置（本地 dev / 单测）时返回 null，调用方退回 isolate
  * 本地计数，接口不会因此 500。
  */
-const BINDING_BY_LIMIT: Readonly<Record<number, string>> = {
-  5: 'RATE_LIMIT_5',
-  20: 'RATE_LIMIT_20',
-  30: 'RATE_LIMIT_30',
-  60: 'RATE_LIMIT_60',
-  120: 'RATE_LIMIT_120',
-  180: 'RATE_LIMIT_180',
-  240: 'RATE_LIMIT_240',
-  3000: 'RATE_LIMIT_3000',
-};
-
-/** 高频路径依赖的绑定清单；部署与 setup 诊断共用。 */
-export const NATIVE_RATE_LIMIT_BINDINGS = Object.values(BINDING_BY_LIMIT);
-
 export type NativeRateLimitCheck =
   | { outcome: 'allowed' }
   | { outcome: 'limited' }
   | { outcome: 'unavailable' };
 
 export function nativeRateLimiter(env: Bindings, maxRequests: number): NativeRateLimiter | null {
-  const name = BINDING_BY_LIMIT[maxRequests];
-  if (!name) return null;
+  const name = `RATE_LIMIT_${maxRequests}`;
   const candidate = (env as unknown as Record<string, unknown>)[name];
   return candidate && typeof (candidate as NativeRateLimiter).limit === 'function'
     ? candidate as NativeRateLimiter

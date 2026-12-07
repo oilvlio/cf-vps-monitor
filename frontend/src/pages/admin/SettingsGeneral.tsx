@@ -327,13 +327,13 @@ export default function SettingsGeneral() {
             hint="两次存档之间至少间隔这么久。实际间隔取这一项与上面「上报间隔」中较大的那个，所以设得比上报间隔更小没有效果。"
           />
           <Field
-            label="Ping 探测与落库间隔（秒）"
+            label="Ping 探测间隔（秒）"
             type="number"
             suffix="秒"
             placeholder={String(DEFAULT_PING_RECORD_PERSIST_SEC)}
             value={field('ping_record_persist_interval_sec', DEFAULT_PING_RECORD_PERSIST_SEC)}
             onChange={(value) => updateSetting('ping_record_persist_interval_sec', value)}
-            hint="每隔多久测一次网络延迟，最少 60 秒。Agent 严格按此间隔探测，结果先在本地积压，随下一次上报一起发出并按各自探测时间入库，因此上报间隔再长也不会少存。与监控数据的存档间隔互不影响。"
+            hint="每隔多久测一次网络延迟，最少 60 秒。结果暂存在内存，随下一次 Agent 上报发送一次，按探测时间入库。发送或落库失败会丢失，不确认、不补发；与主机历史存档间隔独立。"
           />
         </Rows>
       </Card>

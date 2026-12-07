@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -202,121 +201,67 @@ func startLivenessSession(t *testing.T, conn *safeWebSocketConn, state *pingRepo
 	return done
 }
 
-func TestAUD24MissingResponsesEndSessionAndRetainResults(t *testing.T) {
-	for _, mode := range []string{"silent", "pongs"} {
-		t.Run(mode, func(t *testing.T) {
-			state, _ := quietProbeFixture(t, 1)
-			deadline := time.Now().Add(time.Second)
-			for {
-				state.mu.Lock()
-				ready := len(state.pendingPing) == 1
-				state.mu.Unlock()
-				if ready {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("probe fixture did not complete")
-				}
-				time.Sleep(time.Millisecond)
-			}
-			conn, seen, _, _ := livenessConnection(t, mode)
-			done := startLivenessSession(t, conn, state, false)
-			var first []Report
-			select {
-			case first = <-seen:
-			case <-time.After(time.Second):
-				t.Fatal("peer did not receive initial report")
-			}
-			select {
-			case err := <-done:
-				if err == nil {
-					t.Fatal("missing ACK should fail the session")
-				}
-			case <-time.After(500 * time.Millisecond):
-				t.Fatal("unresponsive session did not end within its heartbeat budget")
-			}
-			retry := state.takeRetryReports()
-			if len(retry) != 1 || len(retry[0].PingResults) != 1 || retry[0].Timestamp != first[0].Timestamp {
-				t.Fatalf("unacknowledged sample was lost: %+v", retry)
-			}
-		})
+func TestSilentWebSocketEndsWithoutRetainingPingSamples(t *testing.T) {
+	state := backlogState(t)
+	queueResults(state, 1, time.Now().UnixMilli())
+	conn, seen, _, _ := livenessConnection(t, "silent")
+	done := startLivenessSession(t, conn, state, false)
+	select {
+	case <-seen:
+	case <-time.After(time.Second):
+		t.Fatal("no first report")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("silent peer should time out")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("socket liveness timeout missing")
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if len(state.pendingPing) != 0 {
+		t.Fatal("disconnected session retained attempted Ping samples")
 	}
 }
 
-func TestReportRejectedEndsSessionWithoutWaitingForAckTimeout(t *testing.T) {
-	for _, withPing := range []bool{false, true} {
-		t.Run(fmt.Sprint("ping=", withPing), func(t *testing.T) {
-			state := newPingReportState()
-			t.Cleanup(state.close)
-			if withPing {
-				state.mu.Lock()
-				state.queuePingResultsLocked([]PingResult{{TaskID: 1, Value: 23}})
-				state.mu.Unlock()
-			}
-			conn, seen, _, _ := livenessConnection(t, "rejected")
+func TestPongsAndReportRejectionsDoNotReplayPingOrGateUploads(t *testing.T) {
+	for _, mode := range []string{"pongs", "rejected", "retryable"} {
+		t.Run(mode, func(t *testing.T) {
+			state := backlogState(t)
+			queueResults(state, 1, time.Now().UnixMilli())
+			conn, seen, _, _ := livenessConnection(t, mode)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			preparer := &reportPreparer{lastBasicInfoAt: time.Now(), collect: func(interval int) Report {
 				return Report{Timestamp: time.Now().UnixMilli(), ReportInterval: interval, CPU: 17}
 			}}
 			done := make(chan error, 1)
 			go func() {
-				// Production heartbeat gives a 90s ACK timeout. The explicit
-				// rejection must stop the session well before that deadline.
-				done <- runWebSocketSession(context.Background(), conn, preparer, state, 3*time.Second, 30*time.Second)
+				done <- runWebSocketSession(ctx, conn, preparer, state, 50*time.Millisecond, 50*time.Millisecond)
 			}()
-			var first []Report
+			defer func() { cancel(); conn.Close(); <-done }()
 			select {
-			case first = <-seen:
-			case <-time.After(time.Second):
-				t.Fatal("peer did not receive initial report")
-			}
-			select {
-			case err := <-done:
-				if err == nil || !strings.Contains(err.Error(), "REPORT_REJECTED") {
-					t.Fatalf("expected explicit report rejection, got %v", err)
+			case first := <-seen:
+				if len(first[0].PingResults) != 1 {
+					t.Fatal("missing buffered Ping")
 				}
 			case <-time.After(time.Second):
-				conn.Close()
-				<-done
-				t.Fatal("rejected report stalled the session until the ACK timeout")
+				t.Fatal("no first report")
 			}
-			if withPing {
-				retry := state.takeRetryReports()
-				if len(retry) != 1 || len(retry[0].PingResults) != 1 || retry[0].Timestamp != first[0].Timestamp {
-					t.Fatalf("rejection lost the unacknowledged probe report: %+v", retry)
+			select {
+			case next := <-seen:
+				for _, report := range next {
+					if len(report.PingResults) != 0 {
+						t.Fatal("Ping replayed")
+					}
 				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("next upload stalled waiting for ACK")
 			}
 		})
 	}
-}
-
-func TestTemporaryReportFailureRetriesSameBatchOnSameConnection(t *testing.T) {
-	state := newPingReportState()
-	t.Cleanup(state.close)
-	conn, seen, _, _ := livenessConnection(t, "retryable")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	preparer := &reportPreparer{lastBasicInfoAt: time.Now(), collect: func(interval int) Report {
-		return Report{Timestamp: time.Now().UnixMilli(), ReportInterval: interval, CPU: 17}
-	}}
-	done := make(chan error, 1)
-	go func() { done <- runWebSocketSession(ctx, conn, preparer, state, 10*time.Second, 30*time.Second) }()
-	first := <-seen
-	started := time.Now()
-	select {
-	case retry := <-seen:
-		if time.Since(started) < 800*time.Millisecond {
-			t.Fatal("retry did not back off")
-		}
-		if len(retry) != len(first) || retry[0].Timestamp != first[0].Timestamp {
-			t.Fatal("retry changed batch identity")
-		}
-	case err := <-done:
-		t.Fatalf("retryable error ended connection: %v", err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("batch was not retried")
-	}
-	cancel()
-	<-done
 }
 
 func TestAUD24BackpressuredSessionWriteHasDeadline(t *testing.T) {

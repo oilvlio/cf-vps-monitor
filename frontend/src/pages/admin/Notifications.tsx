@@ -641,6 +641,12 @@ export default function AdminNotifications() {
   };
 
   const saveLoadNotification = () => runAction('load:save', async () => {
+    const maxThreshold = ['cpu', 'ram', 'disk'].includes(loadForm.metric || 'cpu') ? 100 : 100000;
+    const threshold = loadForm.threshold ?? 80;
+    if (!Number.isFinite(threshold) || threshold < 0 || threshold > maxThreshold) {
+      toast.error(`阈值必须是 0 到 ${maxThreshold} 之间的数字`);
+      return;
+    }
     if (!loadForm.all_clients && !loadForm.clients?.length) {
       toast.error('请至少选择一台服务器');
       return;
@@ -1548,6 +1554,7 @@ export default function AdminNotifications() {
             label={`阈值${loadMetricUnit(loadForm.metric) ? `（${loadMetricUnit(loadForm.metric)}）` : ''}`}
             type="number"
             min={0}
+            max={loadMetricUnit(loadForm.metric) === '%' ? 100 : 100000}
             step="any"
             value={String(loadForm.threshold ?? 80)}
             onChange={(value) => setLoadForm({ ...loadForm, threshold: value === '' ? 0 : Number(value) })}

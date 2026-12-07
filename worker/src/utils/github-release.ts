@@ -25,7 +25,15 @@ type CachedRelease = { expiresAt: number; asset: GitHubReleaseAsset };
 const GITHUB_API = 'https://api.github.com';
 const METADATA_TIMEOUT_MS = 10_000;
 const LATEST_CACHE_MS = 60_000;
-const TAG_CACHE_MS = 5 * 60_000;
+// Release tag 一旦发布就不再变化；把元数据缓存一天，避免大量 Worker isolate
+// 反复消耗 GitHub 未认证 API 的 60 次/小时额度。只有改地址或 latest 刷新才清掉它。
+const TAG_CACHE_MS = 24 * 60 * 60_000;
+// Cache API 里的条目要保留得比新鲜期更久：GitHub 返回 403/429/5xx 时还能用
+// 上一次成功解析的 tag + SHA-256 继续服务，而不是把首页回落成内置主题。
+const RELEASE_CACHE_RETENTION_SECONDS = 30 * 24 * 60 * 60;
+// 限流/故障期间用旧元数据继续服务，但每个 isolate 最多每 5 分钟再试一次 GitHub，
+// 避免请求越限流越多、把共享的未认证额度彻底打满。
+const STALE_RETRY_MS = 5 * 60_000;
 const THEME_ASSET_NAME = 'theme.tar.gz';
 const releaseMemoryCache = new Map<string, CachedRelease>();
 
@@ -59,6 +67,34 @@ export async function clearGitHubReleaseCache(owner: string, repo: string, ref: 
   await cache?.delete(new Request(releaseCacheUrl(owner, repo, ref))).catch(() => false);
 }
 
+function validCachedRelease(value: unknown): CachedRelease | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.expiresAt !== 'number' || !Number.isFinite(record.expiresAt)) return null;
+  const asset = record.asset;
+  if (!asset || typeof asset !== 'object' || Array.isArray(asset)) return null;
+  const assetRecord = asset as Record<string, unknown>;
+  const tag = typeof assetRecord.tag === 'string' ? assetRecord.tag.trim() : '';
+  const sha256 = typeof assetRecord.sha256 === 'string' ? assetRecord.sha256.trim().toLowerCase() : '';
+  const downloadUrl = validDownloadUrl(assetRecord.downloadUrl);
+  if (!tag || !/^[a-f0-9]{64}$/.test(sha256) || !downloadUrl) return null;
+  return { expiresAt: record.expiresAt, asset: { tag, sha256, downloadUrl } };
+}
+
+function cachedReleaseResult(memoryKey: string, cached: CachedRelease): GitHubReleaseResult {
+  releaseMemoryCache.set(memoryKey, cached);
+  return { ok: true, asset: cached.asset };
+}
+
+function staleReleaseResult(memoryKey: string, cached: CachedRelease, reason: string): GitHubReleaseResult {
+  console.warn(
+    `[third-party-theme] GitHub Release metadata refresh failed (${reason}); using cached ${cached.asset.tag}`,
+  );
+  // 只把内存里的重试时间往后推，不改写 Cache API 的 30 天保留期。
+  releaseMemoryCache.set(memoryKey, { ...cached, expiresAt: Date.now() + STALE_RETRY_MS });
+  return { ok: true, asset: cached.asset };
+}
+
 export async function resolveGitHubReleaseAsset(
   owner: string,
   repo: string,
@@ -70,13 +106,16 @@ export async function resolveGitHubReleaseAsset(
   const memory = releaseMemoryCache.get(memoryKey);
   if (memory && memory.expiresAt > now) return { ok: true, asset: memory.asset };
 
+  // 保留过期缓存作为“最后一次成功解析”的兜底；tag 不可变，latest 也总比
+  // 把整个首页换成内置主题更接近用户预期。
+  let stale: CachedRelease | null = memory ?? null;
   const cacheKey = new Request(releaseCacheUrl(owner, repo, ref));
   const cached = await cache?.match(cacheKey).catch(() => undefined);
   if (cached) {
-    const parsed = await cached.json().catch(() => null) as CachedRelease | null;
-    if (parsed && parsed.expiresAt > now && parsed.asset) {
-      releaseMemoryCache.set(memoryKey, parsed);
-      return { ok: true, asset: parsed.asset };
+    const parsed = validCachedRelease(await cached.json().catch(() => null));
+    if (parsed) {
+      if (parsed.expiresAt > now) return cachedReleaseResult(memoryKey, parsed);
+      stale = parsed;
     }
   }
 
@@ -95,6 +134,7 @@ export async function resolveGitHubReleaseAsset(
       signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
     });
   } catch {
+    if (stale) return staleReleaseResult(memoryKey, stale, 'network error');
     return { ok: false, status: 502, error: '无法访问 GitHub Release（超时或网络错误）' };
   }
 
@@ -102,7 +142,8 @@ export async function resolveGitHubReleaseAsset(
     if (response.status === 404) {
       return { ok: false, status: 404, error: 'GitHub Release 不存在或未提供 theme.tar.gz' };
     }
-    if (response.status === 403 || response.status === 429) {
+    if (response.status === 403 || response.status === 429 || response.status >= 500) {
+      if (stale) return staleReleaseResult(memoryKey, stale, `HTTP ${response.status}`);
       return { ok: false, status: 502, error: 'GitHub API 暂时限流，无法校验主题归档；可填写 SHA-256 固定已审核版本' };
     }
     return { ok: false, status: 502, error: `GitHub 返回 HTTP ${response.status}` };
@@ -112,14 +153,19 @@ export async function resolveGitHubReleaseAsset(
   try {
     payload = await response.json();
   } catch {
+    if (stale) return staleReleaseResult(memoryKey, stale, 'invalid JSON');
     return { ok: false, status: 502, error: 'GitHub Release 响应格式无效' };
   }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    if (stale) return staleReleaseResult(memoryKey, stale, 'invalid payload');
     return { ok: false, status: 502, error: 'GitHub Release 响应格式无效' };
   }
   const record = payload as Record<string, unknown>;
   const tag = typeof record.tag_name === 'string' ? record.tag_name.trim() : '';
-  if (!tag) return { ok: false, status: 502, error: 'GitHub Release 缺少 tag 名称' };
+  if (!tag) {
+    if (stale) return staleReleaseResult(memoryKey, stale, 'missing tag');
+    return { ok: false, status: 502, error: 'GitHub Release 缺少 tag 名称' };
+  }
 
   const assets = Array.isArray(record.assets) ? record.assets : [];
   const asset = assets.find((item): item is Record<string, unknown> =>
@@ -130,14 +176,18 @@ export async function resolveGitHubReleaseAsset(
   const digest = typeof asset.digest === 'string' ? asset.digest.trim().toLowerCase() : '';
   const digestMatch = digest.match(/^sha256:([a-f0-9]{64})$/);
   if (!digestMatch) {
+    if (stale) return staleReleaseResult(memoryKey, stale, 'missing digest');
     return { ok: false, status: 502, error: 'GitHub 未提供 theme.tar.gz 的 SHA-256 摘要；请填写 SHA-256 后重试' };
   }
 
   const downloadUrl = validDownloadUrl(asset.browser_download_url);
-  if (!downloadUrl) return { ok: false, status: 502, error: 'GitHub Release 归档地址无效' };
+  if (!downloadUrl) {
+    if (stale) return staleReleaseResult(memoryKey, stale, 'invalid download URL');
+    return { ok: false, status: 502, error: 'GitHub Release 归档地址无效' };
+  }
 
   const result: CachedRelease = {
-    expiresAt: now + cacheTtlMs(ref),
+    expiresAt: Date.now() + cacheTtlMs(ref),
     asset: { tag, sha256: digestMatch[1]!, downloadUrl },
   };
   releaseMemoryCache.set(memoryKey, result);
@@ -145,7 +195,8 @@ export async function resolveGitHubReleaseAsset(
     await cache.put(cacheKey, new Response(JSON.stringify(result), {
       headers: {
         'Content-Type': 'application/json;charset=UTF-8',
-        'Cache-Control': `public, max-age=${Math.ceil(cacheTtlMs(ref) / 1000)}`,
+        // 新鲜度由 expiresAt 判断；缓存本身保留更久，供限流/故障时回退。
+        'Cache-Control': `public, max-age=${RELEASE_CACHE_RETENTION_SECONDS}`,
       },
     })).catch(() => undefined);
   }

@@ -27,7 +27,7 @@ test('notification tests never reuse saved credentials at overridden transport d
   const { notificationTestSettings: merge, pickNotificationSettingOverrides: pick } = createWorkerLoader().load('worker/src/utils/notification-dispatch.ts');
   const stored = { webhook_url: 'https://saved.example/hook', webhook_password: 'hook-password', webhook_secret: 'hook-secret', webhook_username: 'user', webhook_headers_json: '{"Authorization":"private"}', webhook_body_template: 'private-body' };
   assert.equal(merge(stored, {}).webhook_secret, 'hook-secret');
-  const changed = merge(stored, pick({ webhook_url: 'https://attacker.example', webhook_password: 'abcd********wxyz' }));
+  const changed = merge(stored, pick({ webhook_url: 'https://attacker.example', webhook_password: '********' }));
   for (const key of ['webhook_password', 'webhook_secret', 'webhook_username', 'webhook_headers_json', 'webhook_body_template']) assert.equal(changed[key], '', key);
   assert.equal(merge(stored, { webhook_url: 'https://new.example/hook', webhook_secret: 'new-secret' }).webhook_secret, 'new-secret');
   assert.equal(merge(stored, { webhook_url: 'https://new.example/hook' }).webhook_username, '');
@@ -127,7 +127,7 @@ test('Agent WebSocket rejects malformed tokens before lookup and rate limits val
     getClientIdentityByToken: async () => { lookups++; return { uuid: 'node', name: 'Node' }; },
     markClientTokenUsed: async () => ({}),
   } }).load('worker/src/routes/client.ts');
-  const env = { RATE_LIMIT_240: { limit: async () => ({ success: true }) }, RATE_LIMIT_30: { limit: async () => ({ success: false }) } };
+  const env = { RATE_LIMIT_3000: { limit: async () => ({ success: true }) }, RATE_LIMIT_30: { limit: async () => ({ success: false }) } };
   const get = token => clientRoutes.request('/report', { headers: { Authorization: `Bearer ${token}`, Upgrade: 'websocket' } }, env);
   assert.equal((await get('invalid')).status, 401);
   assert.equal(lookups, 0);
@@ -155,6 +155,7 @@ test('theme enable accepts latest/tag but rejects raw commit directories before 
   let writes = 0;
   const saved = [];
   const { adminRoutes } = createWorkerLoader({ db: {
+    getSetting: async () => null,
     setSetting: async (_database, _key, value) => { writes++; saved.push(JSON.parse(value)); },
     insertAuditLog: async () => {},
   } }).load('worker/src/routes/admin.ts');

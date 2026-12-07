@@ -26,7 +26,7 @@ import {
   collectTrafficSamples, estimateTrafficDelta, localDateKey, nextTrafficBase, normalizeResetDay, parseTrafficImport,
   parseTrafficSample, selectDueSamples, TRAFFIC_APPLY_MIN_GAP_MS, trafficPeriodStart, type TrafficSample,
 } from '../utils/traffic-samples';
-import { isRecordPersistDue, recordPersistThresholdMs } from '../utils/record-persist';
+import { isRecordPersistDue } from '../utils/record-persist';
 import { toPublicReport } from '../utils/public-report';
 import { projectAgentClientMetadata, projectClientMetadata } from '../utils/client-metadata';
 import { notifyReportedIpChange } from '../utils/ip-change';
@@ -56,13 +56,10 @@ interface ReportLifecycle {
 }
 
 const RECORD_PERSIST_INTERVAL_MS = 120_000;
-const PING_RECORD_PERSIST_INTERVAL_MS = 120_000;
 const MIN_RECORD_PERSIST_INTERVAL_MS = 3_000;
 const MAX_RECORD_PERSIST_INTERVAL_MS = 3_600_000;
-const MIN_PING_RECORD_PERSIST_INTERVAL_MS = 60_000;
 // 按用户配置的原始 Ping 保留期留一整天安全余量，避免迟到样本命中已删除分区。
 const DEFAULT_PING_OBSERVED_MAX_AGE_MS = (PING_RAW_RETENTION_DEFAULT_HOURS - 24) * 60 * 60 * 1000;
-const MAX_PING_RECORD_PERSIST_INTERVAL_MS = 3_600_000;
 const RECORD_SETTING_CACHE_MS = 30_000;
 const LIVE_VIEWER_WS_PROTOCOL = 'cf-monitor-viewer';
 // 字节熔断线直接按分区树实际分配空间判断。
@@ -151,17 +148,6 @@ export function normalizeViewerIp(value?: string): string | undefined {
 const VIEWER_MAX_TOTAL_SESSIONS = 128;
 const VIEWER_ADMIN_RESERVED_SESSIONS = 8;
 const VIEWER_MAX_SESSIONS_PER_IP = 8;
-const PING_RESULT_STORAGE_PREFIX = 'ping-result:';
-// ACK 在落库之前发出后，数据库故障期间 Agent 不会重发。失败批次暂存在 DO
-// storage 里，由 alarm 按指数退避重放；上限同时约束次数和样本量。
-const PING_RETRY_PREFIX = 'ping-retry:';
-const PING_RETRY_MAX_ATTEMPTS = 5;
-const PING_RETRY_BASE_DELAY_MS = 15_000;
-const PING_RETRY_MAX_DELAY_MS = 5 * 60_000;
-const PING_RETRY_MAX_RESULTS = 500;
-// Ping 快照不做「值没变就不落库」的压缩：保留期内按落库间隔全量保存，
-// 详情页与 Monitor 按 hours/points 和保留期选择 raw/rollup 网格（见 history-bucket.ts），
-// 首页探测点的最新 24 格（utils/home-ping.ts）按落库间隔读取。
 const ADMIN_CLIENTS_SNAPSHOT_KEY = 'admin-clients:snapshot';
 // monitor 主题契约的 /api/ws：按 active 上报间隔合并各节点的最新值。
 // 使用 DO 自己的推帧时钟，不要求不同网络上的 Agent 同时到达。
@@ -371,22 +357,6 @@ interface PingPersistenceResult {
   observedAtMs?: number;
 }
 
-interface PingResultState {
-  lastAcceptedMs: number;
-}
-
-interface PingRetryRound {
-  reportTime: number;
-  results: unknown[];
-}
-
-interface PingRetrySnapshot {
-  attempts: number;
-  nextAttemptAt: number;
-  receivedAt: number;
-  rounds: PingRetryRound[];
-}
-
 interface RecordCapacitySnapshot {
   measurement: 'live-rows';
   rows: number;
@@ -505,7 +475,6 @@ export class LiveDataDO {
   private httpClientsReady: Promise<void>;
   private recordPersistenceEnabled: boolean = true;
   private recordPersistIntervalMs: number = RECORD_PERSIST_INTERVAL_MS;
-  private pingRecordPersistIntervalMs: number = PING_RECORD_PERSIST_INTERVAL_MS;
   private pingObservedMaxAgeMs: number = DEFAULT_PING_OBSERVED_MAX_AGE_MS;
   private recordPersistenceCheckedAt: number = 0;
   private recordHighWatermarkRows: number = RECORD_HIGH_WATERMARK_DEFAULT_ROWS;
@@ -521,7 +490,6 @@ export class LiveDataDO {
   private recordPersistFailures: Map<string, number> = new Map();
   private clientSnapshotLastWriteAt: Map<string, number> = new Map();
   private clientSnapshotSignatures: Map<string, string> = new Map();
-  private pingResultStateCache: Map<string, PingResultState> = new Map();
   private policySettings: AgentPolicySettings = {
     activeIntervalSec: 3,
     idleIntervalSec: 120,
@@ -570,7 +538,6 @@ export class LiveDataDO {
   private networkMetadataLifecycles = new Map<string, object>();
   private metadataSyncQueues = new Map<string, Promise<void>>();
   private pingWriteQueues = new Map<string, Promise<unknown>>();
-  private pingRetryDueAt = new Map<string, number>();
   private geoRegionCache = new Map<string, { region: string; expiresAt: number }>();
 
   constructor(state: DurableObjectState, env: LiveDataEnv) {
@@ -641,13 +608,7 @@ export class LiveDataDO {
     for (let offset = 0; offset < obsolete.length; offset += 128) {
       await this.state.storage.delete(obsolete.slice(offset, offset + 128));
     }
-    const retries = await this.state.storage.list<PingRetrySnapshot>({ prefix: PING_RETRY_PREFIX });
-    for (const [key, retry] of retries) {
-      const dueAt = Number(retry?.nextAttemptAt);
-      const clientId = key.slice(PING_RETRY_PREFIX.length);
-      if (clientId && Number.isFinite(dueAt)) this.pingRetryDueAt.set(clientId, dueAt);
-    }
-    if (stored.size || this.pingRetryDueAt.size || this.lastViewerLeftAt || this.viewerExpiresAt.size) {
+    if (stored.size || this.lastViewerLeftAt || this.viewerExpiresAt.size) {
       await this.scheduleExpiryAlarm(now);
     }
   }
@@ -1864,7 +1825,6 @@ export class LiveDataDO {
         this.monitorFramePendingAt = 0;
       }
       for (const expiresAt of this.viewerExpiresAt.values()) expiries.push(expiresAt);
-      for (const dueAt of this.pingRetryDueAt.values()) expiries.push(dueAt);
       const holdUntil = this.viewerHoldDeadline();
       if (this.activeViewerCount(now) === 0 && holdUntil > now) expiries.push(holdUntil);
       const nextExpiry = expiries.sort((a, b) => a - b)[0];
@@ -2263,19 +2223,15 @@ export class LiveDataDO {
       this.trafficTotals.delete(meta.uuid);
       this.trafficResetDays.delete(meta.uuid);
       this.trafficErrorAt.delete(meta.uuid);
-      this.pingRetryDueAt.delete(meta.uuid);
       delete this.monitorTrafficTotals[meta.uuid];
       this.recordLastPersistAt.delete(meta.uuid);
       this.recordPersistBackoffUntil.delete(meta.uuid);
       this.recordPersistFailures.delete(meta.uuid);
       this.clientSnapshotLastWriteAt.delete(meta.uuid);
       this.clientSnapshotSignatures.delete(meta.uuid);
-      const pingPrefix = `${PING_RESULT_STORAGE_PREFIX}${meta.uuid}:`;
-      for (const key of this.pingResultStateCache.keys()) {
-        if (key.startsWith(pingPrefix)) this.pingResultStateCache.delete(key);
-      }
-      const pingState = await this.state.storage.list({ prefix: pingPrefix });
-      const keys = [`record:persist:${meta.uuid}`, `offline:streak:${meta.uuid}`, `${PING_RETRY_PREFIX}${meta.uuid}`, ...pingState.keys()];
+      // Delete pre-upgrade Ping state when the node is removed; never read it on reports or alarms.
+      const legacyPingState = await this.state.storage.list({ prefix: `ping-result:${meta.uuid}:` });
+      const keys = [`record:persist:${meta.uuid}`, `offline:streak:${meta.uuid}`, `ping-retry:${meta.uuid}`, ...legacyPingState.keys()];
       for (let offset = 0; offset < keys.length; offset += 128) {
         await this.state.storage.delete(keys.slice(offset, offset + 128));
       }
@@ -2608,152 +2564,7 @@ export class LiveDataDO {
     lifecycle?: ReportLifecycle,
   ): Promise<void> {
     if (!reports.some(({ report }) => this.pingResultsFromReport(report).length > 0)) return;
-    await this.runPingWrite(clientId, async () => {
-      try {
-        await this.persistQueuedPingRounds(clientId, reports, nowMs, lifecycle);
-      } catch (error) {
-        // The Agent already received its ACK and will not resend this batch.
-        // Keep it in storage so a transient database failure does not punch a
-        // hole in Ping history. New batches still persist immediately; replay
-        // writes directly by (client, time), so it stays idempotent even after
-        // newer observations advance the interval state.
-        if (!lifecycle || this.isReportCurrent(lifecycle)) {
-          await this.enqueuePingRetry(clientId, reports, nowMs);
-        }
-        throw error;
-      }
-    });
-  }
-
-  private pingRetryDelayMs(attempts: number): number {
-    return Math.min(PING_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, attempts), PING_RETRY_MAX_DELAY_MS);
-  }
-
-  /** Merge a failed batch into the bounded, storage-backed retry queue. */
-  private async enqueuePingRetry(
-    clientId: string,
-    reports: Array<{ report: JsonObject; reportTime: number }>,
-    nowMs: number,
-  ): Promise<void> {
-    const key = `${PING_RETRY_PREFIX}${clientId}`;
-    const previous = await this.state.storage.get<PingRetrySnapshot>(key);
-    const attempts = Number(previous?.attempts) || 0;
-    if (attempts >= PING_RETRY_MAX_ATTEMPTS) {
-      await this.state.storage.delete(key);
-      this.pingRetryDueAt.delete(clientId);
-      return;
-    }
-    const rounds: PingRetryRound[] = Array.isArray(previous?.rounds) ? [...previous.rounds] : [];
-    for (const { report, reportTime } of reports) {
-      const results = this.pingResultsFromReport(report)
-        .filter(isObjectPayload)
-        .map(result => ({
-          task_id: result.task_id,
-          value: result.value,
-          ...(result.timestamp === undefined ? {} : { timestamp: result.timestamp }),
-        }));
-      if (results.length) rounds.push({ reportTime, results });
-    }
-    if (rounds.length === 0) return;
-    let totalResults = rounds.reduce((total, round) => total + round.results.length, 0);
-    while (rounds.length > 1 && totalResults > PING_RETRY_MAX_RESULTS) {
-      totalResults -= rounds[0].results.length;
-      rounds.shift();
-    }
-    const nextAttemptAt = Date.now() + this.pingRetryDelayMs(attempts);
-    await this.state.storage.put(key, {
-      attempts,
-      nextAttemptAt,
-      receivedAt: Math.max(Number(previous?.receivedAt) || 0, nowMs),
-      rounds,
-    } satisfies PingRetrySnapshot);
-    this.pingRetryDueAt.set(clientId, nextAttemptAt);
-    await this.scheduleExpiryAlarm(nowMs);
-  }
-
-  private async retryPingPersistence(nowMs: number): Promise<void> {
-    if (this.pingRetryDueAt.size === 0) return;
-    for (const [clientId, dueAt] of [...this.pingRetryDueAt]) {
-      if (dueAt > nowMs) continue;
-      try {
-        await this.retryPingPersistenceForClient(clientId, nowMs);
-      } catch (error) {
-        console.warn('[live-data] Ping retry drain failed:', clientId, errorDetail(error));
-      }
-    }
-  }
-
-  private async retryPingPersistenceForClient(clientId: string, nowMs: number): Promise<void> {
-    await this.runPingWrite(clientId, async () => {
-      const key = `${PING_RETRY_PREFIX}${clientId}`;
-      const snapshot = await this.state.storage.get<PingRetrySnapshot>(key);
-      if (!snapshot || !Array.isArray(snapshot.rounds) || snapshot.rounds.length === 0) {
-        await this.state.storage.delete(key);
-        this.pingRetryDueAt.delete(clientId);
-        return;
-      }
-      try {
-        // Reuse the original receive time so legacy results without an Agent
-        // timestamp keep the same interval baseline as the first attempt.
-        await this.replayQueuedPingRounds(clientId, snapshot.rounds, Number(snapshot.receivedAt) || nowMs, nowMs);
-        await this.state.storage.delete(key);
-        this.pingRetryDueAt.delete(clientId);
-      } catch (error) {
-        const attempts = (Number(snapshot.attempts) || 0) + 1;
-        if (attempts >= PING_RETRY_MAX_ATTEMPTS) {
-          console.error('[live-data] Ping persistence retries exhausted:', clientId, errorDetail(error));
-          await this.state.storage.delete(key);
-          this.pingRetryDueAt.delete(clientId);
-          return;
-        }
-        const nextAttemptAt = Date.now() + this.pingRetryDelayMs(attempts);
-        await this.state.storage.put(key, { ...snapshot, attempts, nextAttemptAt } satisfies PingRetrySnapshot);
-        this.pingRetryDueAt.set(clientId, nextAttemptAt);
-        await this.scheduleExpiryAlarm(nowMs);
-      }
-    });
-  }
-
-  /**
-   * Replay a failed batch by writing the collected rounds directly. Newer live
-   * writes may already have advanced the interval state, so the normal filter
-   * would drop these older samples; the (client, time) snapshot upsert keeps a
-   * replay idempotent even if some rounds were already committed.
-   */
-  private async replayQueuedPingRounds(
-    clientId: string,
-    rounds: PingRetryRound[],
-    receivedAt: number,
-    nowMs: number,
-  ): Promise<void> {
-    const database = this.getQueryDatabase();
-    if (!database) throw new Error('database unavailable');
-    if (!(await this.isRecordPersistenceEnabled(nowMs))) return;
-    if (!(await this.canPersistWithinCapacity(nowMs))) return;
-
-    const tasks = await this.getPingTasks(nowMs);
-    const grouped = new Map<number, Map<number, PingPersistenceResult>>();
-    const acceptedForState: PingPersistenceResult[] = [];
-    for (const round of rounds) {
-      const validated = validatePingResults({ results: round.results }, tasks, clientId);
-      if (!validated.ok) continue;
-      const normalized = this.normalizePingObservedAt(validated.results, round.reportTime);
-      for (const result of normalized) {
-        const roundTime = result.observedAtMs ?? round.reportTime;
-        let byTask = grouped.get(roundTime);
-        if (!byTask) {
-          byTask = new Map();
-          grouped.set(roundTime, byTask);
-        }
-        byTask.set(result.taskId, result);
-        acceptedForState.push(result);
-      }
-    }
-    if (acceptedForState.length === 0) return;
-    for (const [roundTime, byTask] of grouped) {
-      await db.insertPingSnapshot(database, clientId, new Date(roundTime).toISOString(), [...byTask.values()]);
-    }
-    await this.markPingResultsPersisted(clientId, acceptedForState, receivedAt);
+    await this.runPingWrite(clientId, () => this.persistQueuedPingRounds(clientId, reports, nowMs, lifecycle));
   }
 
   // HTTP 请求处理（用于 Agent 上报数据）
@@ -3120,7 +2931,6 @@ export class LiveDataDO {
     await this.httpClientsReady;
     if (this.hasOpenMonitorSubscriber()) await this.getAgentPolicySettings(Date.now());
     const now = Date.now();
-    await this.retryPingPersistence(now);
     await this.removeExpiredClients(now);
     this.removeExpiredViewers(now);
     if (this.hasOpenMonitorSubscriber()) {
@@ -3254,14 +3064,6 @@ export class LiveDataDO {
       this.recordPersistIntervalMs = Math.min(
         Math.max(boundedIntervalSec * 1000, MIN_RECORD_PERSIST_INTERVAL_MS),
         MAX_RECORD_PERSIST_INTERVAL_MS,
-      );
-      const pingIntervalSec = Number(settings.ping_record_persist_interval_sec);
-      const boundedPingIntervalSec = Number.isFinite(pingIntervalSec)
-        ? Math.min(Math.max(Math.floor(pingIntervalSec), 60), 3600)
-        : PING_RECORD_PERSIST_INTERVAL_MS / 1000;
-      this.pingRecordPersistIntervalMs = Math.min(
-        Math.max(boundedPingIntervalSec * 1000, MIN_PING_RECORD_PERSIST_INTERVAL_MS),
-        MAX_PING_RECORD_PERSIST_INTERVAL_MS,
       );
       const pingRetentionHours = Number(settings.ping_record_preserve_time);
       const boundedPingRetentionHours = Number.isFinite(pingRetentionHours)
@@ -3442,50 +3244,6 @@ export class LiveDataDO {
     });
   }
 
-  private pingResultStateKey(clientId: string, taskId: number): string {
-    return `${PING_RESULT_STORAGE_PREFIX}${clientId}:${taskId}`;
-  }
-
-  private normalizePingResultState(raw: unknown): PingResultState {
-    if (typeof raw === 'number' && Number.isFinite(raw)) {
-      return { lastAcceptedMs: raw };
-    }
-    if (!raw || typeof raw !== 'object') {
-      return { lastAcceptedMs: 0 };
-    }
-    const value = raw as Partial<PingResultState>;
-    const lastAcceptedMs = Number(value.lastAcceptedMs || 0);
-    return { lastAcceptedMs: Number.isFinite(lastAcceptedMs) ? lastAcceptedMs : 0 };
-  }
-
-  private async readPingResultState(key: string): Promise<PingResultState> {
-    const cached = this.pingResultStateCache.get(key);
-    if (cached) return cached;
-
-    const state = this.normalizePingResultState(await this.state.storage.get(key));
-    this.pingResultStateCache.set(key, state);
-    return state;
-  }
-
-  private async markPingResultsPersisted(clientId: string, results: PingPersistenceResult[], nowMs: number): Promise<void> {
-    const updates: Record<string, PingResultState> = {};
-    for (const result of results) {
-      const key = this.pingResultStateKey(clientId, result.taskId);
-      const acceptedAtMs = result.observedAtMs ?? nowMs;
-      const previous = this.pingResultStateCache.get(key) || { lastAcceptedMs: acceptedAtMs };
-      updates[key] = {
-        ...previous,
-        lastAcceptedMs: Math.max(previous.lastAcceptedMs, acceptedAtMs),
-      };
-    }
-    // At most 50 results. Commit their interval state together so a failed
-    // local write cannot turn a retried SQL batch into a different subset.
-    await this.state.storage.put(updates);
-    for (const [key, state] of Object.entries(updates)) {
-      this.pingResultStateCache.set(key, state);
-    }
-  }
-
   private async persistReport(clientId: string, report: JsonObject, nowMs: number, force = false): Promise<boolean> {
     if (!force && nowMs < (this.recordPersistBackoffUntil.get(clientId) || 0)) return false;
     if (this.recordWritesInFlight.has(clientId)) return false;
@@ -3570,7 +3328,7 @@ export class LiveDataDO {
    * Persist all Ping results collected from one report batch. A SQL snapshot is
    * keyed by (client, time), so reports at the same timestamp must be merged
    * before calling the upsert RPC or later reports overwrite earlier task keys.
-   * Interval state stays pending in memory until every SQL upsert succeeds.
+   * Each batch is attempted once; failures are logged without durable replay.
    */
   private async persistQueuedPingRounds(
     clientId: string,
@@ -3587,17 +3345,14 @@ export class LiveDataDO {
       if (lifecycle) this.assertReportCurrent(lifecycle);
 
       const tasks = await this.getPingTasks(nowMs);
-      const pending = new Map<string, number>();
       const rounds = new Map<number, Map<number, PingPersistenceResult>>();
-      const acceptedForState: PingPersistenceResult[] = [];
 
       for (const { report, reportTime } of reports) {
         const rawResults = this.pingResultsFromReport(report);
         if (rawResults.length === 0) continue;
         const validated = validatePingResults({ results: rawResults }, tasks, clientId);
         if (!validated.ok) continue;
-        const normalized = this.normalizePingObservedAt(validated.results, reportTime);
-        const accepted = await this.filterPingResultsByInterval(clientId, normalized, tasks, reportTime, pending);
+        const accepted = this.normalizePingObservedAt(validated.results, reportTime);
         if (accepted.length === 0) continue;
 
         for (const result of accepted) {
@@ -3610,17 +3365,15 @@ export class LiveDataDO {
             rounds.set(roundTime, byTask);
           }
           byTask.set(result.taskId, result);
-          acceptedForState.push(result);
         }
       }
 
-      if (acceptedForState.length === 0) return;
+      if (rounds.size === 0) return;
       for (const [roundTime, byTask] of rounds) {
         if (lifecycle) this.assertReportCurrent(lifecycle);
         await db.insertPingSnapshot(database, clientId, new Date(roundTime).toISOString(), [...byTask.values()]);
       }
       if (lifecycle) this.assertReportCurrent(lifecycle);
-      await this.markPingResultsPersisted(clientId, acceptedForState, nowMs);
       await this.recordHotPathHealthOk(
         'ping_persistence',
         `ping batch persisted for ${clientId}`,
@@ -3637,32 +3390,6 @@ export class LiveDataDO {
       );
       throw error;
     }
-  }
-
-  private pingResultIntervalMs(intervalSec?: number): number {
-    const seconds = Number(intervalSec);
-    if (Number.isFinite(seconds) && seconds > 0) {
-      return Math.min(Math.max(Math.floor(seconds), 3), 3600) * 1000;
-    }
-    return this.pingRecordPersistIntervalMs;
-  }
-
-  private async filterPingResultsByInterval(
-    clientId: string,
-    results: PingPersistenceResult[],
-    tasks: db.PingTask[],
-    nowMs: number,
-    pending?: Map<string, number>,
-  ): Promise<PingPersistenceResult[]> {
-    const taskMap = new Map<number, db.PingTask>();
-    for (const task of tasks) {
-      if (typeof task.id === 'number') taskMap.set(task.id, task);
-    }
-
-    return this.filterTrustedPingResultsByInterval(clientId, results.map(result => ({
-      ...result,
-      intervalSec: result.intervalSec ?? taskMap.get(result.taskId)?.interval_sec,
-    })), nowMs, pending);
   }
 
   /**
@@ -3682,30 +3409,5 @@ export class LiveDataDO {
       normalized.push({ ...result, observedAtMs: Math.min(result.observedAtMs, nowMs) });
     }
     return normalized;
-  }
-
-  private async filterTrustedPingResultsByInterval(
-    clientId: string,
-    results: PingPersistenceResult[],
-    nowMs: number,
-    pending?: Map<string, number>,
-  ): Promise<PingPersistenceResult[]> {
-    const accepted: PingPersistenceResult[] = [];
-    for (const result of results) {
-      const minIntervalMs = this.pingResultIntervalMs(result.intervalSec);
-      const key = this.pingResultStateKey(clientId, result.taskId);
-      const state = await this.readPingResultState(key);
-      const lastAcceptedMs = Math.max(state.lastAcceptedMs, pending?.get(key) || 0);
-      // 按探测时间比较时，相邻两次的间隔等于 Agent 的探测间隔，抖动几毫秒就会被零容差误判为过密，
-      // 所以与监控落库一样留一点提前量。
-      const atMs = result.observedAtMs ?? nowMs;
-      const thresholdMs = result.observedAtMs === undefined ? minIntervalMs : recordPersistThresholdMs(minIntervalMs);
-      if (lastAcceptedMs && atMs - lastAcceptedMs < thresholdMs) {
-        continue;
-      }
-      accepted.push(result);
-      pending?.set(key, Math.max(lastAcceptedMs, atMs));
-    }
-    return accepted;
   }
 }

@@ -132,14 +132,15 @@ console.log('notification-dispatch tests passed');
 // 掩码预览串不得被当成真实值参与测试：它只是给人看的，
 // 拿去连 Telegram 必然失败，应回落到已保存值。
 {
-  assert.deepEqual(pickNotificationSettingOverrides({ telegram_bot_token: '1234********wxyz' }), {});
+  assert.deepEqual(pickNotificationSettingOverrides({ telegram_bot_token: '********' }), {});
   assert.deepEqual(pickNotificationSettingOverrides({ webhook_password: '********' }), {});
   assert.deepEqual(
-    pickNotificationSettingOverrides({ telegram_bot_token: '1234********wxyz', telegram_chat_id: '-100' }),
+    pickNotificationSettingOverrides({ telegram_bot_token: '********', telegram_chat_id: '-100' }),
     { telegram_chat_id: '-100' },
   );
   // 真实值里恰好含单个星号不应被误判
   assert.deepEqual(pickNotificationSettingOverrides({ webhook_secret: 'a*b' }), { webhook_secret: 'a*b' });
+  assert.deepEqual(pickNotificationSettingOverrides({ webhook_password: 'abcd********wxyz' }), { webhook_password: 'abcd********wxyz' });
 }
 
 console.log('notification-dispatch mask tests passed');

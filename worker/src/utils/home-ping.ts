@@ -1,12 +1,12 @@
 // 首页节点卡片的延迟色块。
 //
 // 和详情页 4h / 12h 档一致：不做分桶聚合，直接取该节点「首页探测点」最新的 N 次采样，
-// 每次采样一个色块（最右边是最新）。ping_snapshots 按落库间隔全量保存采样
+// 每次采样一个色块（最右边是最新）。ping_snapshots 按探测时间全量保存采样
 // （live-data.ts 里没有值没变不落库的压缩），所以最新 N 行就是最新 N 次采样。
 // 丢包 / 超时的采样落库值为 -1，这里统一输出 latency_ms = null。
 
 export const HOME_PING_SAMPLE_COUNT = 24;
-// 落库间隔最长 3600 秒，24 个采样最多跨 24 小时；超过这个时间没有新采样的节点视为没有数据。
+// 探测间隔最长 3600 秒，24 个采样最多跨 24 小时；超过这个时间没有新采样的节点视为没有数据。
 export const HOME_PING_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 
 export interface HomePingRow {

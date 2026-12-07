@@ -220,7 +220,7 @@ func TestWebSocketAckRetiresTheLegacyState(t *testing.T) {
 	conn := &safeWebSocketConn{conn: rawConn}
 	defer conn.Close()
 	acks := make(chan struct{}, 2)
-	go readWebSocketMessages(conn, make(chan error, 1), make(chan serverMessage, 1), acks)
+	go readWebSocketMessages(conn, make(chan error, 1), make(chan serverMessage, 1), func() { acks <- struct{}{} })
 	<-acks
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal("an ack without traffic_imported must leave the legacy file alone")

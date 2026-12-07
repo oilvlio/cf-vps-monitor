@@ -11,7 +11,6 @@ const {
   MONITOR_HISTORY_DAYS,
   monitorHours,
   monitorStep,
-  monitorMetricsRateLimit,
   monitorGridTs,
   monitorBillingCycle,
   monitorExpiresIn,
@@ -603,24 +602,6 @@ eq(monitorTasksForClient([
   { id: 2, name: '移动', clients: [], all_clients: false, sort_order: 0 },
   { id: 3, name: '联通', clients: ['node'], all_clients: false, sort_order: 1 },
 ], 'node').map(task => task.id), [3, 1], 'filter unassigned tasks and honor backend order');
-
-// --- 历史限流额度：随节点数放大，但有上下限 ---
-{
-  // 主题按节点扇出（5s 一轮 ≈ 12 次/分钟/节点，卡片级刷新叠加后实测最高 22）。
-  assert.ok(monitorMetricsRateLimit(30) >= 30 * 22);
-  assert.ok(monitorMetricsRateLimit(30) > 380, '30 节点整页实测约 380 次/分钟');
-  assert.ok(monitorMetricsRateLimit(100) >= 100 * 12);
-  // 单调不减、且不越界。
-  assert.ok(monitorMetricsRateLimit(30) < monitorMetricsRateLimit(100));
-  assert.ok(monitorMetricsRateLimit(0) >= 60);
-  assert.ok(monitorMetricsRateLimit(0) <= monitorMetricsRateLimit(1));
-  assert.ok(monitorMetricsRateLimit(1_000_000) <= 3000);
-  // 非数字/负数走下限，不产生 NaN 或负额度。
-  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -5]) {
-    const value = monitorMetricsRateLimit(bad);
-    assert.ok(Number.isFinite(value) && value >= 60, `额度不应为 ${value}`);
-  }
-}
 
 // --- 数字 id：稳定、安全整数、互不碰撞 ---
 {

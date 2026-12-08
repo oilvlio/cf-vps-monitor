@@ -2,41 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDurableState, createSocket, createWorkerLoader } from '../../test-support/worker-module.mjs';
 
-for (const count of [128, 129, 257]) {
-  test(`AUD-32 ${count} expired HTTP reports remain available while invalid snapshots respect the 128-key deletion limit`, async () => {
-    const now = Date.now();
-    const entries = Array.from({ length: count }, (_, index) => {
-      const uuid = `expired-${index}`;
-      return [`http-live:${uuid}`, { uuid, name: uuid, hidden: false, lastReportTime: now - 10000,
-        expiresAt: now - 1, lastReport: { cpu: 1 } }];
-    });
-    entries.push(...Array.from({ length: count }, (_, index) => {
-      const uuid = `invalid-${index}`;
-      return [`http-live:${uuid}`, { uuid, name: uuid, hidden: false, lastReportTime: 'invalid',
-        expiresAt: now - 1, lastReport: { cpu: 1 } }];
-    }));
-    entries.push(['http-live:valid-node', { uuid: 'valid-node', name: 'Valid node', hidden: false,
-      lastReportTime: now, expiresAt: now + 600000, lastReport: { cpu: 9 } }]);
-    const state = createDurableState(entries);
-    const remove = state.state.storage.delete;
-    state.state.storage.delete = async keys => {
-      if (Array.isArray(keys) && keys.length > 128) throw new RangeError('Storage delete accepts at most 128 keys');
-      return remove(keys);
-    };
-    const { LiveDataDO } = createWorkerLoader().load('worker/src/do/live-data.ts');
-    const object = new LiveDataDO(state.state, {});
-    const response = await object.fetch(new Request('https://do/live'));
-    assert.equal(response.status, 200);
-    const live = await response.json();
-    assert.deepEqual(live.online, ['valid-node']);
-    assert.equal(live.data['valid-node'].cpu, 9);
-    assert.ok(state.values.has('http-live:valid-node'));
-    assert.equal(Object.keys(live.last_known).length, count);
-    assert.equal(live.last_known['expired-0'].cpu, 1);
-    assert.ok(![...state.values.keys()].some(key => key.startsWith('http-live:invalid-')));
-  });
-}
-
 function fixture({ recordEnabled = false } = {}) {
   let now = Date.now();
   class Clock extends Date {
@@ -47,7 +12,6 @@ function fixture({ recordEnabled = false } = {}) {
   const records = [];
   const db = {
     getSettingsByKeys: async () => ({ record_enabled: String(recordEnabled), record_persist_interval_sec: '120' }),
-    getHistoryStorageBytes: async () => ({ live_rows: 420, allocated_bytes: 420, total: 420 }),
     insertRecord: async (_db, record) => records.push(record), insertGPURecords: async () => {},
     updateClient: async () => {}, listPingTasks: async () => [],
     getSetting: async () => null, setSetting: async () => {}, tryClaimAuditThrottle: async () => true, insertAuditLog: async () => {},
@@ -74,17 +38,20 @@ async function httpReport(f, extra = {}) {
   await f.state.drain();
 }
 
-test('AUD-32: HTTP live state survives hibernation with history disabled and expires at its original TTL', async () => {
+test('AUD-32: HTTP live state expires in memory and the next report restores it after a cold start', async () => {
   const f = fixture();
   await httpReport(f);
   assert.equal((await snapshot(f.object)).count, 1);
   f.advance(11000);
   const restored = await snapshot(f.cold());
-  assert.equal(restored.count, 1);
-  assert.equal(restored.data.node.cpu, 17);
-  assert.equal(f.records.length, 0, 'live survival must not require history persistence');
+  assert.equal(restored.count, 0);
+  assert.deepEqual(restored.last_known, {});
+  assert.equal(f.records.length, 0);
   f.advance(180000);
-  assert.equal((await snapshot(f.cold())).count, 0);
+  assert.equal((await snapshot(f.object)).count, 0);
+  f.object = f.cold();
+  await httpReport(f);
+  assert.equal((await snapshot(f.object)).data.node.cpu, 17);
 });
 
 test('AUD-32: hidden metadata and explicit removal cannot resurrect old HTTP state', async () => {
@@ -94,7 +61,8 @@ test('AUD-32: hidden metadata and explicit removal cannot resurrect old HTTP sta
     method: 'POST', body: JSON.stringify({ uuid: 'node', name: 'hidden fixture', hidden: true, client: { uuid: 'node', name: 'hidden fixture', hidden: true } }),
   }));
   assert.equal((await snapshot(f.cold())).count, 0);
-  assert.equal((await snapshot(f.cold(), true)).data.node?.name, 'hidden fixture');
+  assert.equal((await snapshot(f.object, true)).data.node?.name, 'hidden fixture');
+  assert.deepEqual((await snapshot(f.cold(), true)).data, {});
   await f.object.fetch(new Request('https://do/client-remove', { method: 'POST', body: JSON.stringify({ uuid: 'node' }) }));
   assert.equal((await snapshot(f.cold(), true)).count, 0);
 });

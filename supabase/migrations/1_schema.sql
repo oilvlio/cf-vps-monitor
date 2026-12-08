@@ -151,6 +151,17 @@ create table if not exists clients (
 
 create index if not exists idx_clients_sort_order on clients(sort_order, name);
 
+alter table clients add column if not exists pending_token_hash text;
+create unique index if not exists idx_clients_pending_token_hash on clients(pending_token_hash);
+create table if not exists enrollment_tokens (
+  token_hash text primary key,
+  client text not null references clients(uuid) on delete cascade,
+  expires_at timestamptz not null,
+  used_at timestamptz
+);
+alter table enrollment_tokens enable row level security;
+alter table enrollment_tokens force row level security;
+
 create table if not exists records (
   client text not null,
   time timestamptz not null,
@@ -337,8 +348,10 @@ from settings
 where key = 'ping_rollup_preserve_time'
 on conflict (key) do nothing;
 
--- Retired capacity estimator input; capacity protection uses exact row counts.
+-- Retired capacity estimator input.
 delete from settings where key = 'capacity_daily_view_minutes';
+-- History growth is controlled by retention cleanup, not a per-report fuse.
+delete from settings where key in ('record_high_watermark_rows', 'record_high_watermark_bytes');
 
 -- Retired SMTP email notifications. An install that still had email selected is
 -- switched to 'none' (no silent fallback to another channel), and the stored
@@ -359,7 +372,6 @@ insert into settings (key, value) values
   ('rollup_preserve_time', '2160'),
   ('record_persist_interval_sec', '120'),
   ('ping_record_persist_interval_sec', '120'),
-  ('record_high_watermark_rows', '700000'),
   ('audit_log_preserve_time', '2160'),
   ('live_poll_active_interval_sec', '3'),
   ('live_poll_idle_interval_sec', '120'),
@@ -645,31 +657,9 @@ alter table clients add column if not exists traffic_reset_day smallint not null
 -- no CASCADE, so unrelated dependent objects cannot be removed implicitly.
 alter table clients drop column if exists hide_price;
 
--- Delivery state contains identities/timestamps only, never notification bodies
--- or channel credentials. One row per event source/target bounds active state.
 create schema if not exists cfm_internal;
 
-create table if not exists cfm_internal.notification_delivery_state (
-  key text primary key check (char_length(key) between 1 and 512),
-  event_id text not null check (char_length(event_id) between 1 and 512),
-  status text not null check (status in ('pending', 'failed', 'sent')),
-  attempts integer not null default 0,
-  next_attempt_at timestamptz not null,
-  claim_token text,
-  delivered_at timestamptz,
-  updated_at timestamptz not null
-);
-
-alter table cfm_internal.notification_delivery_state add column if not exists retired_at timestamptz;
-
-alter table cfm_internal.notification_delivery_state enable row level security;
-
-alter table cfm_internal.notification_delivery_state force row level security;
-
 grant usage on schema cfm_internal to service_role;
-
-create index if not exists idx_notification_delivery_retired
-  on cfm_internal.notification_delivery_state(next_attempt_at, key) where retired_at is not null;
 
 insert into settings (key, value) values
   ('webhook_url', ''),
@@ -794,17 +784,6 @@ create table if not exists cfm_internal.rollup_state (
   updated_at timestamptz not null default now()
 );
 
--- A late raw sample landing inside an already-rolled-up bucket queues that
--- bucket for a full re-aggregation. task_id is 0 for the host family.
-create table if not exists cfm_internal.rollup_dirty (
-  family text not null check (family in ('host', 'ping')),
-  client text not null,
-  task_id integer not null default 0,
-  bucket_start timestamptz not null,
-  queued_at timestamptz not null default now(),
-  primary key (family, client, task_id, bucket_start)
-);
-
 -- 首页节点卡片的「首页探测点」：每个节点最多选一个 ping 任务，
 -- 卡片上的延迟 / 丢包色块只读这个任务的数据。
 -- 单独建表而不是给 clients 加列：clients 的读写 RPC 都是显式列清单，
@@ -908,15 +887,14 @@ declare
 begin
   foreach table_name in array array[
     'host_rollup', 'ping_rollup', 'client_home_ping',
-    'ip_change_notifications', 'traffic_daily', 'traffic_counter_state'
+    'ip_change_notifications', 'traffic_daily', 'traffic_counter_state', 'enrollment_tokens'
   ] loop
     execute format('revoke all on public.%I from public, anon, authenticated', table_name);
     execute format('grant select, insert, update, delete on table public.%I to cf_monitor_app, service_role', table_name);
   end loop;
 
   foreach table_name in array array[
-    'notification_delivery_state',
-    'rollup_state', 'rollup_dirty'
+    'rollup_state'
   ] loop
     execute format('revoke all on table cfm_internal.%I from public, anon, authenticated', table_name);
     execute format('grant select, insert, update, delete on cfm_internal.%I to service_role', table_name);

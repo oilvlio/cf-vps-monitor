@@ -76,7 +76,7 @@ const { LiveDataDO } = createWorkerLoader({ db: {
   getSettingsByKeys: async () => ({}), listPingTasks: async () => [],
 } }).load('worker/src/do/live-data.ts');
 const object = new LiveDataDO(state.state, {});
-await object.httpClientsReady;
+await object.stateReady;
 for (const [clientId, expected] of [['billing-15', 15], ['billing-27', 27], ['missing', undefined]]) {
   const policy = await object.buildAgentPolicy(Date.now(), false, false, clientId);
   assert.equal(policy.traffic_reset_day, expected, `policy 必须按 ${clientId} 取该节点自己的重置日`);

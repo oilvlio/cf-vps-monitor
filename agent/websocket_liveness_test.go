@@ -110,8 +110,8 @@ func livenessConnection(t *testing.T, mode string) (*safeWebSocketConn, <-chan [
 				}
 				continue
 			}
-			if mode == "retryable" && reportCount == 1 {
-				if err := peer.WriteJSON(serverMessage{Type: "error", Code: "REPORT_TEMPORARY_FAILURE", Retryable: true, RetryAfterMs: 100}); err != nil {
+			if mode == "temporary" && reportCount == 1 {
+				if err := peer.WriteJSON(serverMessage{Type: "error", Code: "REPORT_TEMPORARY_FAILURE"}); err != nil {
 					return
 				}
 				continue
@@ -226,8 +226,8 @@ func TestSilentWebSocketEndsWithoutRetainingPingSamples(t *testing.T) {
 	}
 }
 
-func TestPongsAndReportRejectionsDoNotReplayPingOrGateUploads(t *testing.T) {
-	for _, mode := range []string{"pongs", "rejected", "retryable"} {
+func TestReportErrorsDoNotReplayPingOrGateUploads(t *testing.T) {
+	for _, mode := range []string{"pongs", "rejected", "temporary"} {
 		t.Run(mode, func(t *testing.T) {
 			state := backlogState(t)
 			queueResults(state, 1, time.Now().UnixMilli())

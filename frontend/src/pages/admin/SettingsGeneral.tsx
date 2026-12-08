@@ -31,7 +31,6 @@ const MIN_IDLE_UPLOAD_SEC = 60;
 const DEFAULT_VIEWER_TTL_SEC = 120;
 const DEFAULT_RECORD_PERSIST_SEC = 120;
 const DEFAULT_PING_RECORD_PERSIST_SEC = 120;
-const DEFAULT_RECORD_HIGH_WATERMARK_ROWS = 700_000;
 const DEFAULT_OFFLINE_CONFIRM_ROUNDS = 3;
 
 function clampInteger(value: unknown, fallback: number, min: number, max: number): number {
@@ -42,10 +41,6 @@ function clampInteger(value: unknown, fallback: number, min: number, max: number
 
 function formatInteger(value: number | undefined): string {
   return Math.ceil(Number(value || 0)).toLocaleString();
-}
-
-function formatRowCount(rows: number): string {
-  return `${Math.round(rows).toLocaleString()} 行`;
 }
 
 function getSettingValue(settings: SettingsMap, key: string, fallback: string): string {
@@ -191,41 +186,6 @@ export default function SettingsGeneral() {
   );
   if (!settingsReady) return <div className="sa-scope sa-page">{loadFailure}</div>;
 
-  const budgetBytes = Number(field('record_high_watermark_rows', DEFAULT_RECORD_HIGH_WATERMARK_ROWS));
-  const budgetReadable = Number.isFinite(budgetBytes) && budgetBytes > 0 ? `≈ ${formatRowCount(budgetBytes)}` : '';
-  let capacityEstimate: Record<string, unknown> | null = null;
-  try {
-    const parsed = JSON.parse(settings.history_retention_capacity || '{}');
-    if (parsed && typeof parsed === 'object') capacityEstimate = parsed;
-  } catch {
-    capacityEstimate = null;
-  }
-  const currentRetention = capacityEstimate?.current_retention as Record<string, unknown> | undefined;
-  const editedRetention = {
-    record_preserve_time: Number(field('record_preserve_time', DEFAULT_RETENTION_HOURS)),
-    ping_record_preserve_time: Number(field('ping_record_preserve_time', DEFAULT_PING_RAW_RETENTION_HOURS)),
-    rollup_preserve_time: Number(field('rollup_preserve_time', DEFAULT_PING_ROLLUP_RETENTION_HOURS)),
-  };
-  const estimateScale = (bytes: number, current: number | undefined, target: number): number =>
-    current && current > 0 ? bytes * target / current : 0;
-  const projectedBytes = currentRetention && capacityEstimate
-    ? Math.round(
-      estimateScale(Number((capacityEstimate.components as Record<string, unknown>)?.host_raw_rows || 0), Number(currentRetention.record_preserve_time), editedRetention.record_preserve_time)
-      + estimateScale(Number((capacityEstimate.components as Record<string, unknown>)?.ping_raw_rows || 0), Number(currentRetention.ping_record_preserve_time), editedRetention.ping_record_preserve_time)
-      + estimateScale(Number((capacityEstimate.components as Record<string, unknown>)?.rollup_rows || 0), Number(currentRetention.rollup_preserve_time), editedRetention.rollup_preserve_time),
-    ) : Number(capacityEstimate?.projected_rows || 0);
-  const projectedPerClient = Number(capacityEstimate?.client_count) > 0
-    ? (projectedBytes - Number(capacityEstimate?.current_rows || 0)) / Number(capacityEstimate?.client_count)
-    : null;
-  const projectedPerClientReadable = projectedPerClient === null
-    ? '未知'
-    : `${projectedPerClient > 0 ? '+' : projectedPerClient < 0 ? '−' : ''}${formatRowCount(Math.abs(projectedPerClient))}`;
-  const targetBudgetBytes = Number(field('record_high_watermark_rows', DEFAULT_RECORD_HIGH_WATERMARK_ROWS));
-  const rollupInvariantInvalid = editedRetention.rollup_preserve_time <= Math.max(
-    editedRetention.record_preserve_time, editedRetention.ping_record_preserve_time,
-  ) + 2;
-  const capacityRisk = Boolean(capacityEstimate && projectedBytes >= targetBudgetBytes * 0.8);
-
   return (
     <div className="sa-scope sa-page">
       {loadFailure}
@@ -258,7 +218,7 @@ export default function SettingsGeneral() {
             placeholder={String(DEFAULT_RETENTION_HOURS)}
             value={field('record_preserve_time', DEFAULT_RETENTION_HOURS)}
             onChange={(value) => updateSetting('record_preserve_time', value)}
-            hint={`超过这个时长的监控历史自动删除，最少 48、最多 720 小时。${capacityEstimate ? ` 按当前有效行数线性估算，每节点变化约 ${projectedPerClientReadable}；目标总行数约 ${formatRowCount(projectedBytes)}。实际值取决于采集密度。` : ''}${capacityRisk ? ' 预计接近或超过写入预算，请谨慎调高。' : ''}`}
+            hint="超过这个时长的监控历史自动删除，最少 48、最多 720 小时。"
           />
           <Field
             label="Ping 原始数据保留时长（小时）"
@@ -267,7 +227,7 @@ export default function SettingsGeneral() {
             placeholder={String(DEFAULT_PING_RAW_RETENTION_HOURS)}
             value={field('ping_record_preserve_time', DEFAULT_PING_RAW_RETENTION_HOURS)}
             onChange={(value) => updateSetting('ping_record_preserve_time', value)}
-             hint={`原始 Ping 快照默认保留 168 小时；按请求精度优先读取 6 分钟汇总，细节和缺口使用原始记录。最少 48、最多 720 小时。${capacityEstimate ? ` 按当前有效行数线性估算，目标总行数约 ${formatRowCount(projectedBytes)}。` : ''}`}
+             hint="原始 Ping 快照默认保留 168 小时，最少 48、最多 720 小时。"
           />
           <Field
             label="汇总数据保留时长（小时）"
@@ -276,7 +236,7 @@ export default function SettingsGeneral() {
             placeholder={String(DEFAULT_PING_ROLLUP_RETENTION_HOURS)}
             value={field('rollup_preserve_time', DEFAULT_PING_ROLLUP_RETENTION_HOURS)}
             onChange={(value) => updateSetting('rollup_preserve_time', value)}
-             hint={`主机使用 30 分钟汇总，Ping 使用 6 分钟汇总，共用此保留期。默认 2160 小时，范围 168–8760 小时；须大于原始保留期最大值加 2 小时。${rollupInvariantInvalid ? ' 当前设置不满足保留期安全余量。' : ''}${capacityEstimate ? ` 按当前有效行数线性估算，目标总行数约 ${formatRowCount(projectedBytes)}。` : ''}`}
+             hint="汇总数据默认保留 2160 小时，范围 168–8760 小时。"
           />
         </Rows>
       </Card>
@@ -339,18 +299,8 @@ export default function SettingsGeneral() {
       </Card>
 
       <Card>
-        <CardHeader title="写入保护与告警" description="历史增长到上限时暂停写入；机器离线多久才告警" />
+        <CardHeader title="离线告警" description="机器离线多久才告警" />
         <Rows>
-          <Field
-            label="历史有效数据预算（行）"
-            type="number"
-            suffix="行"
-            aside={budgetReadable}
-            placeholder={String(DEFAULT_RECORD_HIGH_WATERMARK_ROWS)}
-            value={field('record_high_watermark_rows', DEFAULT_RECORD_HIGH_WATERMARK_ROWS)}
-            onChange={(value) => updateSetting('record_high_watermark_rows', value)}
-            hint="四张历史表的实际总行数达到上限时暂停历史写入，实时展示不受影响。默认 700,000 行；过期数据删除后可自动恢复。"
-          />
           <Field
             label="离线确认轮数（轮）"
             type="number"

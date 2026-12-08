@@ -2,69 +2,6 @@ import assert from 'node:assert/strict';
 import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 import { readFileSync } from 'node:fs';
 
-// --- capacity-fuse-bytes ---
-{
-  const { SETTING_SCHEMA } = await import('../../src/settings/schema.ts');
-  const { evaluateHistoryCapacity } = await import('../../src/utils/history-capacity.ts');
-
-  // ── 容量熔断按分区树字节计量 ──
-  // v2 只保留原始表 + 30 分钟汇总表，历史只能靠整分区 DROP 收缩，因此熔断直接比较
-  // 所有历史父表的 pg_total_relation_size 分区树之和（含索引与 TOAST）。不再估算
-  // 「有效行字节」，也不再用行数做第二道闸门。
-  const entry = SETTING_SCHEMA.record_high_watermark_rows;
-  assert.ok(entry, '必须存在 record_high_watermark_rows 设置项');
-  assert.equal(entry.type, 'integer');
-  assert.equal(entry.defaultValue, '700000', '默认 400 MiB');
-  assert.equal(entry.public, false, '容量熔断线不对游客公开');
-  assert.ok(entry.min >= 10_000, '下界不能低到让熔断永远处于触发态');
-
-  // 行数设置已不再属于容量模型；保留历史设置读取的兼容性由 schema 的
-  // removed-key 处理负责，不应继续出现在运行期配置或熔断逻辑中。
-  assert.equal(SETTING_SCHEMA.record_high_watermark_bytes, undefined, '行数熔断设置已移除');
-
-  const live = readFileSync(new URL('../../src/do/live-data.ts', import.meta.url), 'utf8');
-  const rpc = readFileSync(new URL('../../../supabase/migrations/2_functions.sql', import.meta.url), 'utf8');
-  const schemaSql = readFileSync(new URL('../../../supabase/migrations/1_schema.sql', import.meta.url), 'utf8');
-  const admin = readFileSync(new URL('../../src/routes/admin.ts', import.meta.url), 'utf8');
-
-  // 1) 诊断字节来自实际关系分配（含索引与 TOAST），不包含已删除的旧表。
-  assert.match(rpc, /create or replace function public\.cfm_history_storage_bytes\(\)/i,
-    '必须有按字节度量的 RPC');
-  assert.match(rpc, /pg_total_relation_size\('public\.records'::regclass\)/i,
-    '必须包含索引与 TOAST：pg_relation_size 只计主表');
-  assert.match(rpc, /'total',/,
-    'total 必须是各历史表关系分配之和');
-  assert.doesNotMatch(rpc, /pg_total_relation_size\('public\.gpu_records'\)/i,
-    '已删除的 gpu_records 不得再计入容量');
-  assert.match(rpc, /where n\.nspname = 'public' and p\.prokind = 'f'[\s\S]*?revoke all on function %s from public, anon, authenticated[\s\S]*?grant execute on function %s to service_role/i,
-    '新 RPC 由统一循环收回 public 权限且只授权 service_role');
-  assert.doesNotMatch(rpc, /grant execute on function public\.[^;]* to (?:anon|authenticated)/i,
-    '不得把任何 public RPC 暴露给匿名或登录角色');
-
-  // 2) The diagnostic bytes RPC also returns the live-row count used by the
-  // runtime fuse. The estimate-shaped RPC is gone.
-  assert.match(rpc, /'live_rows'/);
-  assert.doesNotMatch(rpc, /create or replace function public\.cfm_history_storage_usage\(/i);
-
-  // 3) 种子与熔断判定
-  assert.match(schemaSql, /\('record_high_watermark_rows', '700000'\)/, '设置种子必须写入默认值');
-  const limits = { rowLimit: 700000 };
-  const usage = { live_rows: 420 };
-  assert.equal(evaluateHistoryCapacity(usage, limits).blocked, false, '远低于字节线不熔断');
-  assert.equal(evaluateHistoryCapacity({ live_rows: limits.rowLimit }, limits).blocked, true, '分配字节到线熔断');
-  assert.equal(evaluateHistoryCapacity(usage, { ...limits, wasBlocked: true }).blocked, false, '低于低水位恢复');
-
-  // 4) 快照复用：熔断线改了必须立刻重算，否则改了设置也要等缓存过期才生效
-  assert.match(live, /snapshot\.highWatermarkRows === this\.recordHighWatermarkRows/,
-    '字节熔断线变化必须让旧快照失效');
-
-  // 5) 设置变更要能传导到 DO
-  assert.match(admin, /'record_high_watermark_rows',/, '后台必须允许编辑该设置');
-  assert.match(live, /'record_high_watermark_rows',/, 'DO 必须订阅该设置键');
-
-  console.log('ok - 历史关系字节诊断与行数熔断');
-}
-
 // --- retention-defaults ---
 {
   const {
@@ -142,13 +79,10 @@ for (const file of ['../../src/routes/admin.ts', '../../src/index.ts']) {
   assert.doesNotMatch(source, /ping_rollup_preserve_time/, `${file} should use the shared rollup retention key`);
 }
 
-// v2 容量熔断只看历史分区树实际分配字节；行数设置已退役。
-const bytes = SETTING_SCHEMA.record_high_watermark_rows;
-assert.equal(bytes.defaultValue, '700000');
-assert.ok(Number(bytes.defaultValue) <= bytes.max);
-assert.equal(SETTING_SCHEMA.record_high_watermark_bytes, undefined, '行数熔断设置已移除');
+for (const key of ['record_high_watermark_bytes', 'record_high_watermark_rows']) {
+  assert.equal(SETTING_SCHEMA[key], undefined, `${key} 已移除`);
+}
 const live = readFileSync(new URL('../../src/do/live-data.ts', import.meta.url), 'utf8');
-assert.match(live, /RECORD_HIGH_WATERMARK_DEFAULT_ROWS = 700_000;/, 'DO 的回退默认值要与 schema 一致');
 assert.match(live, /'ping_record_preserve_time'/, 'DO must load the configured raw Ping retention');
 assert.match(live, /this\.pingObservedMaxAgeMs = \(boundedPingRetentionHours - 24\) \* 60 \* 60 \* 1000;/, 'Ping backlog age follows configured retention');
 

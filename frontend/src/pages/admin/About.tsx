@@ -16,9 +16,6 @@ interface HistoryMaintenanceStatus {
   rollups: Record<string, {
     watermark: string | null;
     lag_seconds: number | null;
-    dirty_buckets: number;
-    oldest_dirty_at: string | null;
-    oldest_dirty_age_seconds: number | null;
   }>;
   retention: Record<string, string>;
   last_prune: { checked_at: string; deleted_rows: number; deleted: Record<string, number> } | null;
@@ -180,12 +177,11 @@ export default function AdminAbout() {
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ fontWeight: 600 }}>{FAMILY_LABELS[family] || family} rollup</div>
                     <div className="sa-muted" style={{ fontSize: 12.5 }}>
-                      水位线 {formatInstant(state.watermark)} · 延迟 {formatAge(state.lag_seconds)} · 脏桶 {state.dirty_buckets}
-                      {state.oldest_dirty_at ? ` · 最老积压 ${formatAge(state.oldest_dirty_age_seconds)}` : ''}
+                      水位线 {formatInstant(state.watermark)} · 延迟 {formatAge(state.lag_seconds)}
                     </div>
                   </div>
-                  <Badge variant={state.dirty_buckets > 0 || (state.lag_seconds ?? 0) > 7200 ? 'warning' : 'success'}>
-                    {state.dirty_buckets > 0 ? '有积压' : '正常'}
+                  <Badge variant={(state.lag_seconds ?? 0) > 7200 ? 'warning' : 'success'}>
+                    {(state.lag_seconds ?? 0) > 7200 ? '有延迟' : '正常'}
                   </Badge>
                 </div>
               ))}

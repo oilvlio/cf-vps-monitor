@@ -4,8 +4,8 @@
 
 JWT_SECRET 同时用于派生 MFA/TOTP 密钥与恢复码 HMAC。轮换 JWT_SECRET 会使已启用的 TOTP 密钥无法解密、恢复码全部失效，现有管理员会话也会失效；轮换前应先为管理员重新绑定 MFA（或先禁用 MFA），否则只能使用恢复入口重新初始化管理员。
 
-历史分区与父表使用相同业务角色：cf_monitor_app 和 service_role。新分区在创建事务内开启并强制 RLS，回收 PUBLIC、anon 和 authenticated 的全部表权限。重放 1_schema.sql 会回填存量分区的保护，不修改共享 schema 中其他应用的默认权限。
+历史数据存储在 records、ping_snapshots、host_rollup、ping_rollup 四张普通表中，不再创建分区。1_schema.sql 对这些表开启并强制 RLS，回收 PUBLIC、anon 和 authenticated 的全部表权限，并向 cf_monitor_app 和 service_role 授予业务读写权限；不会修改共享 schema 中其他应用的默认权限。
 
-Agent 上报协议通过 X-CF-Monitor-Report-Retry: 1 声明原连接重试能力。载荷无效返回 REPORT_REJECTED（retryable=false）；服务端暂时故障返回 REPORT_TEMPORARY_FAILURE（retryable=true）。新 Agent 保留未确认批次，按指数退避重发；旧 Agent 由 1013 关闭码触发已有重连流程。
+Agent 上报为尽力而为：载荷无效返回 REPORT_REJECTED；服务端暂时故障返回 REPORT_TEMPORARY_FAILURE 并以 1013 关闭连接，由 Agent 既有重连退避恢复，失败批次不重放。机器基本信息每 30 分钟随上报附带一次，不等待确认。流量由服务端根据网卡累计读数统计，不读取或导入旧版 Agent 的本地流量文件。
 
 托管主题归档当前接受 USTAR 路径，PAX 的 x/g 和 GNU 的 L/K 扩展头明确返回 422，避免静默截断长路径后返回文件不存在。Webhook 与 Agent 使用 agent/blocked-target-cidrs.json 同一份保留网段表；域名解析及传输层限制仍由各自运行环境执行。

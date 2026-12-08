@@ -23,7 +23,7 @@ import { bestEffortRecordHealthEvent, errorDetail, type StoredHealthComponent } 
 import { isPublicIpAddress } from '../utils/request-ip';
 import { unwrapMonitorReportEnvelope } from '../utils/report-envelope';
 import {
-  collectTrafficSamples, estimateTrafficDelta, localDateKey, nextTrafficBase, normalizeResetDay, parseTrafficImport,
+  collectTrafficSamples, estimateTrafficDelta, localDateKey, nextTrafficBase, normalizeResetDay,
   parseTrafficSample, selectDueSamples, TRAFFIC_APPLY_MIN_GAP_MS, trafficPeriodStart, type TrafficSample,
 } from '../utils/traffic-samples';
 import { isRecordPersistDue } from '../utils/record-persist';
@@ -31,7 +31,6 @@ import { toPublicReport } from '../utils/public-report';
 import { projectAgentClientMetadata, projectClientMetadata } from '../utils/client-metadata';
 import { notifyReportedIpChange } from '../utils/ip-change';
 import { compactLiveReport, serializedBytes } from '../utils/live-report-state';
-import { evaluateHistoryCapacity } from '../utils/history-capacity';
 import { buildMonitorNodeFromStatic, buildMonitorStaticNodesFromClients, monitorTrafficWithTotals, type MonitorNodeStatic } from '../monitor/contract';
 import { gzipSync, strToU8 } from 'fflate';
 import { agentPingTasksForClient, pingPolicyVersion } from '../utils/agent-ping-policy';
@@ -46,7 +45,6 @@ interface ClientState {
   lastReportTime: number; // 服务端接收时间，用于判活；不采用 Agent 时钟。
   lastReport: MonitorReportPayload; // timestamp 保留采样时间，历史记录使用它。
   expiresAt?: number;
-  transport?: 'http' | 'ws'; // Absent on legacy HTTP snapshots.
 }
 
 interface ReportLifecycle {
@@ -62,18 +60,9 @@ const MAX_RECORD_PERSIST_INTERVAL_MS = 3_600_000;
 const DEFAULT_PING_OBSERVED_MAX_AGE_MS = (PING_RAW_RETENTION_DEFAULT_HOURS - 24) * 60 * 60 * 1000;
 const RECORD_SETTING_CACHE_MS = 30_000;
 const LIVE_VIEWER_WS_PROTOCOL = 'cf-monitor-viewer';
-// 字节熔断线直接按分区树实际分配空间判断。
-const RECORD_HIGH_WATERMARK_DEFAULT_ROWS = 700_000;
-const RECORD_HIGH_WATERMARK_MIN_ROWS = 10_000;
-const RECORD_HIGH_WATERMARK_MAX_ROWS = 100_000_000;
-const RECORD_CAPACITY_CACHE_FAR_MS = 6 * 60 * 60_000;
-const RECORD_CAPACITY_CACHE_NEAR_MS = 10 * 60_000;
-const RECORD_CAPACITY_CACHE_CRITICAL_MS = 60_000;
-const RECORD_CAPACITY_AUDIT_THROTTLE_MS = 10 * 60 * 1000;
 const HOT_PATH_HEALTH_OK_THROTTLE_MS = 60 * 60 * 1000;
 const POLICY_SETTING_CACHE_MS = 30_000;
 const PING_TASK_CACHE_MS = 120_000;
-const RECORD_CAPACITY_SNAPSHOT_KEY = 'record:capacity:snapshot';
 const AGENT_POLICY_SETTING_KEYS = [
   'live_poll_active_interval_sec',
   'live_poll_idle_interval_sec',
@@ -85,29 +74,18 @@ const RECORD_PERSISTENCE_SETTING_KEYS = [
   'record_persist_interval_sec',
   'ping_record_persist_interval_sec',
   'ping_record_preserve_time',
-  'record_high_watermark_rows',
 ];
 const HTTP_CLIENT_MIN_TTL_MS = 30_000;
-const HTTP_LIVE_STATE_PREFIX = 'http-live:';
 const HTTP_CLIENT_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const HTTP_CLIENT_REPORT_MAX_BODY_BYTES = 512 * 1024;
 const HTTP_CLIENT_META_MAX_BODY_BYTES = 16 * 1024;
-// 同一节点在 5 秒窗口内重复上报完全相同的快照时不重复写盘。
-// 内容一旦变化（CPU、流量、网络元数据、控制字段）仍立即落盘，
-// 避免节流牺牲故障恢复能力。
-// 只有易变指标（CPU、内存、流量计数等）变化时，快照最多按这个间隔补写；
-// 名称、隐藏状态、IP/地区/系统信息等结构字段变化仍会立即写入。
-// HTTP 节点的在线判断依赖落盘的 expiresAt，所以窗口保持较短；
-// WebSocket 节点的在线状态来自连接本身，落盘内容只是重启后的「最后状态」，窗口可以更长。
-const CLIENT_SNAPSHOT_MIN_WRITE_MS = 5_000;
-const CLIENT_SNAPSHOT_WS_MIN_WRITE_MS = 30_000;
-const CLIENT_SNAPSHOT_VOLATILE_KEYS = [
-  'timestamp', 'cpu', 'gpu', 'gpus', 'ram', 'swap', 'load', 'load5', 'load15', 'temp',
-  'disk', 'net_in', 'net_out', 'net_total_up', 'net_total_down',
-  'process_count', 'connections', 'connections_udp', 'uptime',
-] as const;
 // 连续离线次数只用于告警去重，超过上限后继续累加没有意义。
 const MAX_OFFLINE_STREAK = 100;
+// 每个节点最近一次上报的服务端时间，合并成一个键批量落盘，只用于 DO 被回收后的离线判活。
+// 它不保存任何指标内容；写入最多每 CLIENT_LAST_SEEN_FLUSH_MS 一次，与节点数量无关。
+const CLIENT_LAST_SEEN_KEY = 'client-last-seen';
+const CLIENT_LAST_SEEN_FLUSH_MS = 60_000;
+const CLIENT_LAST_SEEN_RETAIN_MS = 7 * 24 * 60 * 60 * 1000;
 // 单节点写库失败后的指数退避，避免数据库故障时每个上报都重试。
 const RECORD_PERSIST_BACKOFF_BASE_MS = 5_000;
 const RECORD_PERSIST_BACKOFF_MAX_MS = 5 * 60_000;
@@ -158,9 +136,6 @@ const VIEWER_LAST_LEFT_AT_KEY = 'viewer:last_left_at';
 // monitor 静态投影与当日/累计流量的自刷新间隔。DO 不再依赖 Worker 推送，
 // 有订阅者时按这个节奏自行从元数据/数据库派生。
 const MONITOR_DATA_REFRESH_MS = 60_000;
-const AGENT_AUTH_SNAPSHOT_PREFIX = 'agent-auth:';
-const AGENT_AUTH_UUID_PREFIX = 'agent-auth-uuid:';
-const AGENT_AUTH_EPOCH_KEY = 'agent-auth-epoch';
 const GEO_REGION_CACHE_MS = 48 * 60 * 60 * 1000;
 type SessionRole = 'agent' | 'viewer' | 'monitor';
 type AgentPolicyMode = 'active' | 'idle';
@@ -258,16 +233,6 @@ function regionFromGeoJsBody(body: unknown): string {
   return uniqueGeoParts([city, regionName, country]).join(', ');
 }
 
-function nullableStringField(source: JsonObject, key: string): string | null {
-  const value = source[key];
-  return typeof value === 'string' && value.trim() !== '' ? value : null;
-}
-
-function numberField(source: JsonObject, key: string): number {
-  const value = source[key];
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
-}
-
 function booleanField(source: JsonObject, key: string): boolean {
   const value = source[key];
   if (typeof value === 'boolean') return value;
@@ -277,55 +242,6 @@ function booleanField(source: JsonObject, key: string): boolean {
     return normalized === 'true' || normalized === '1';
   }
   return false;
-}
-
-function normalizeAgentAuthSnapshot(value: unknown): AgentAuthSnapshot | null {
-  if (!isObjectPayload(value)) return null;
-  const uuid = stringField(value, 'uuid').trim();
-  const tokenHash = stringField(value, 'token_hash').trim();
-  if (!uuid || !tokenHash) return null;
-  const snapshot: AgentAuthSnapshot = {
-    uuid,
-    token: '',
-    token_hash: tokenHash,
-    token_last_used_at: nullableStringField(value, 'token_last_used_at'),
-    token_last_used_ip: stringField(value, 'token_last_used_ip'),
-    token_rotated_at: nullableStringField(value, 'token_rotated_at'),
-    name: stringField(value, 'name') || uuid,
-    cpu_name: stringField(value, 'cpu_name'),
-    virtualization: stringField(value, 'virtualization'),
-    arch: stringField(value, 'arch'),
-    cpu_cores: numberField(value, 'cpu_cores'),
-    os: stringField(value, 'os'),
-    kernel_version: stringField(value, 'kernel_version'),
-    gpu_name: stringField(value, 'gpu_name'),
-    ipv4: stringField(value, 'ipv4'),
-    ipv6: stringField(value, 'ipv6'),
-    region: stringField(value, 'region'),
-    remark: stringField(value, 'remark'),
-    public_remark: stringField(value, 'public_remark'),
-    mem_total: numberField(value, 'mem_total'),
-    swap_total: numberField(value, 'swap_total'),
-    disk_total: numberField(value, 'disk_total'),
-    version: stringField(value, 'version'),
-    price: numberField(value, 'price'),
-    billing_cycle: numberField(value, 'billing_cycle'),
-    auto_renewal: booleanField(value, 'auto_renewal'),
-    currency: stringField(value, 'currency'),
-    expired_at: nullableStringField(value, 'expired_at'),
-    group: stringField(value, 'group'),
-    tags: stringField(value, 'tags'),
-    hidden: booleanField(value, 'hidden'),
-    traffic_limit: numberField(value, 'traffic_limit'),
-    traffic_limit_type: stringField(value, 'traffic_limit_type') || 'sum',
-    traffic_reset_day: numberField(value, 'traffic_reset_day') || 1,
-    created_at: stringField(value, 'created_at'),
-    updated_at: stringField(value, 'updated_at'),
-  };
-  if (typeof value.sort_order === 'number' && Number.isFinite(value.sort_order)) {
-    snapshot.sort_order = value.sort_order;
-  }
-  return snapshot;
 }
 
 async function parseJsonRequestWithLimit(request: Request, maxBytes: number): Promise<{ body: JsonObject } | { response: Response }> {
@@ -357,60 +273,11 @@ interface PingPersistenceResult {
   observedAtMs?: number;
 }
 
-interface RecordCapacitySnapshot {
-  measurement: 'live-rows';
-  rows: number;
-  blocked: boolean;
-  checkedAt: number;
-  nextCheckAt: number;
-  highWatermarkRows: number;
-}
-
 interface AdminClientsSnapshot {
   complete?: boolean;
   clients: JsonObject[];
   updatedAt: number;
   removed?: string[];
-}
-
-interface AgentAuthSnapshot extends JsonObject {
-  uuid: string;
-  token: string;
-  token_hash: string;
-  token_last_used_at: string | null;
-  token_last_used_ip: string;
-  token_rotated_at: string | null;
-  name: string;
-  cpu_name: string;
-  virtualization: string;
-  arch: string;
-  cpu_cores: number;
-  os: string;
-  kernel_version: string;
-  gpu_name: string;
-  ipv4: string;
-  ipv6: string;
-  region: string;
-  remark: string;
-  public_remark: string;
-  mem_total: number;
-  swap_total: number;
-  disk_total: number;
-  version: string;
-  price: number;
-  billing_cycle: number;
-  auto_renewal: boolean;
-  currency: string;
-  expired_at: string | null;
-  group: string;
-  tags: string;
-  hidden: boolean;
-  traffic_limit: number;
-  traffic_limit_type: string;
-  traffic_reset_day: number;
-  sort_order?: number;
-  created_at: string;
-  updated_at: string;
 }
 
 interface ReportNetworkMetadata {
@@ -433,7 +300,6 @@ interface SessionAttachment {
   viewerLastRenewAt?: number;
   /** 防止同一连接的 close/error 回调重复开启宽限期，也用于休眠恢复。 */
   viewerDisconnected?: boolean;
-  reportRetry?: boolean;
   sourceIp?: string;
   region?: string;
   lastReport?: MonitorReportPayload;
@@ -469,27 +335,23 @@ export class LiveDataDO {
   private lastViewerLeftAt = 0;
   private clients: Map<string, ClientState>; // 在线客户端状态
   private lastKnownClients = new Map<string, ClientState>();
+  private lastSeenAt = new Map<string, number>();
+  private lastSeenDirty = false;
+  private lastSeenFlushedAt = 0;
   private clientReportWrites = new Map<string, Promise<unknown>>();
   private clientRemovalVersions = new Map<string, number>();
   private clientReportBackgroundCounts = new Map<string, number>();
-  private httpClientsReady: Promise<void>;
+  private stateReady: Promise<void>;
   private recordPersistenceEnabled: boolean = true;
   private recordPersistIntervalMs: number = RECORD_PERSIST_INTERVAL_MS;
   private pingObservedMaxAgeMs: number = DEFAULT_PING_OBSERVED_MAX_AGE_MS;
   private recordPersistenceCheckedAt: number = 0;
-  private recordHighWatermarkRows: number = RECORD_HIGH_WATERMARK_DEFAULT_ROWS;
-  private recordCapacityRows: number = 0;
-  private recordCapacityNextCheckAt: number = 0;
-  private recordCapacityBlocked: boolean = false;
-  private recordCapacityLastAuditAt: number = 0;
   private healthOkLastWriteAt: Map<string, number> = new Map();
   private recordLastPersistAt: Map<string, number> = new Map();
   private privateViewerValidatedAt: Map<string, number> = new Map();
   private recordWritesInFlight = new Set<string>();
   private recordPersistBackoffUntil: Map<string, number> = new Map();
   private recordPersistFailures: Map<string, number> = new Map();
-  private clientSnapshotLastWriteAt: Map<string, number> = new Map();
-  private clientSnapshotSignatures: Map<string, string> = new Map();
   private policySettings: AgentPolicySettings = {
     activeIntervalSec: 3,
     idleIntervalSec: 120,
@@ -548,110 +410,56 @@ export class LiveDataDO {
     this.viewerExpiresAt = new Map();
     this.clients = new Map();
     this.hydrateSessionsFromAcceptedWebSockets();
-    this.httpClientsReady = this.hydrateHttpClients();
+    this.stateReady = this.hydrateStoredState();
   }
 
-  private async hydrateHttpClients(): Promise<void> {
+  private async hydrateStoredState(): Promise<void> {
     const lastLeftAt = await this.state.storage.get<number>(VIEWER_LAST_LEFT_AT_KEY);
     if (typeof lastLeftAt === 'number' && Number.isFinite(lastLeftAt) && lastLeftAt > 0) {
       this.lastViewerLeftAt = lastLeftAt;
     }
     await this.readAdminClientsSnapshot();
-    const now = Date.now();
-    const stored = await this.state.storage.list<ClientState>({ prefix: HTTP_LIVE_STATE_PREFIX });
-    const obsolete: string[] = [];
-    for (const [key, client] of stored) {
-      if (
-        !client || typeof client.uuid !== 'string' || key !== `${HTTP_LIVE_STATE_PREFIX}${client.uuid}` ||
-        !Number.isFinite(client.lastReportTime) || !isObjectPayload(client.lastReport) ||
-        (client.transport !== 'ws' && !Number.isFinite(client.expiresAt))
-      ) {
-        obsolete.push(key);
-        continue;
-      }
-      const restored = this.controlledClientState({
-        ...client,
-        name: typeof client.name === 'string' ? client.name : client.uuid,
-        hidden: Boolean(client.hidden),
-        lastReport: compactLiveReport(client.lastReport),
-      });
-      if (!restored) {
-        obsolete.push(key);
-        continue;
-      }
-      this.lastKnownClients.set(client.uuid, restored);
-      // A stored WebSocket report is historical state. Only an accepted socket
-      // attachment can restore its online presence.
-      if (client.transport !== 'ws' && client.expiresAt! > now && !this.clients.has(client.uuid)) {
-        this.clients.set(client.uuid, restored);
-      }
-    }
-    for (const [uuid, client] of this.clients) {
-      let current = this.controlledClientState(client);
-      if (!current) {
-        this.clients.delete(uuid);
-        continue;
-      }
-      const retained = this.lastKnownClients.get(uuid);
-      if (retained && retained.lastReportTime > current.lastReportTime) {
-        // A socket can remain attached while a newer HTTP fallback succeeds.
-        // Its attachment proves the connection, not that its metrics are newest.
-        current = { ...current, lastReport: retained.lastReport, lastReportTime: retained.lastReportTime };
-      }
-      this.clients.set(uuid, current);
-      if (!retained || retained.lastReportTime < current.lastReportTime) {
-        // Upgrade a pre-existing socket attachment to the same durable format.
-        await this.persistClientSnapshot(current);
-        this.lastKnownClients.set(uuid, current);
-      }
-    }
-    for (let offset = 0; offset < obsolete.length; offset += 128) {
-      await this.state.storage.delete(obsolete.slice(offset, offset + 128));
-    }
-    if (stored.size || this.lastViewerLeftAt || this.viewerExpiresAt.size) {
-      await this.scheduleExpiryAlarm(now);
+    await this.loadLastSeen();
+    if (this.lastViewerLeftAt || this.viewerExpiresAt.size) {
+      await this.scheduleExpiryAlarm(Date.now());
     }
   }
 
-  private clientSnapshotSignature(client: ClientState): string {
-    const report = { ...(client.lastReport || {}) } as JsonObject;
-    // 易变指标每次上报都会变，只为它们重写整份快照没有意义；
-    // 其余字段（名称、隐藏状态、IP/地区/系统元数据等）参与比较，真有变化才立即补写。
-    // 新增的指标字段默认算结构字段，只会多写、不会漏写。
-    for (const key of CLIENT_SNAPSHOT_VOLATILE_KEYS) delete report[key];
-    return JSON.stringify({
-      name: client.name,
-      hidden: client.hidden,
-      transport: client.transport,
-      lastReport: report,
-    });
+  private async loadLastSeen(): Promise<void> {
+    const stored = await this.state.storage.get<Record<string, unknown>>(CLIENT_LAST_SEEN_KEY);
+    if (!stored || typeof stored !== 'object') return;
+    for (const [uuid, value] of Object.entries(stored)) {
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) this.lastSeenAt.set(uuid, value);
+    }
   }
 
-  private async persistClientSnapshot(
-    client: ClientState,
-    options: { force?: boolean } = {},
-  ): Promise<boolean> {
+  /**
+   * 记录节点最近一次上报时间。内存里每条上报都更新；落盘按时间窗批量合并，
+   * 这样 DO 被回收后，HTTP 节点不会因为只剩「落库记录时间」（最多落后一个落库间隔）而被误判离线。
+   * 落盘失败只影响重启后的判活精度，不影响上报本身。
+   */
+  private async noteClientSeen(uuid: string, at: number): Promise<void> {
+    if (!(this.lastSeenAt.get(uuid)! >= at)) this.lastSeenAt.set(uuid, at);
+    this.lastSeenDirty = true;
+    await this.flushLastSeen(false);
+  }
+
+  private async flushLastSeen(force: boolean): Promise<void> {
     const now = Date.now();
-    const signature = this.clientSnapshotSignature(client);
-    const lastWrite = this.clientSnapshotLastWriteAt.get(client.uuid);
-    const minWriteMs = client.transport === 'ws' ? CLIENT_SNAPSHOT_WS_MIN_WRITE_MS : CLIENT_SNAPSHOT_MIN_WRITE_MS;
-    // 内存里的 lastKnownClients 每次上报都会更新；落盘只用于 DO 被回收后的恢复。
-    // DO 重新唤醒后 lastWrite 为空，所以第一份上报一定会写入。
-    if (
-      !options.force &&
-      lastWrite !== undefined &&
-      now - lastWrite < minWriteMs &&
-      this.clientSnapshotSignatures.get(client.uuid) === signature
-    ) {
-      return false;
+    if (!this.lastSeenDirty || (!force && now - this.lastSeenFlushedAt < CLIENT_LAST_SEEN_FLUSH_MS)) return;
+    this.lastSeenFlushedAt = now;
+    this.lastSeenDirty = false;
+    const snapshot: Record<string, number> = {};
+    for (const [uuid, at] of this.lastSeenAt) {
+      if (now - at > CLIENT_LAST_SEEN_RETAIN_MS) this.lastSeenAt.delete(uuid);
+      else snapshot[uuid] = at;
     }
-    await this.state.storage.put(`${HTTP_LIVE_STATE_PREFIX}${client.uuid}`, {
-      ...client,
-      lastReport: compactLiveReport(client.lastReport),
-    });
-    this.clientSnapshotLastWriteAt.set(client.uuid, now);
-    this.clientSnapshotSignatures.set(client.uuid, signature);
-    return true;
+    try {
+      await this.state.storage.put(CLIENT_LAST_SEEN_KEY, snapshot);
+    } catch (error) {
+      this.lastSeenDirty = true;
+      console.warn('[do] last-seen persistence failed:', errorDetail(error));
+    }
   }
 
   private getQueryDatabase(): db.QueryDatabase | null {
@@ -708,7 +516,6 @@ export class LiveDataDO {
         ? value.viewerLastRenewAt
         : undefined,
       viewerDisconnected: value.viewerDisconnected === true,
-      reportRetry: value.reportRetry === true,
       sourceIp: typeof value.sourceIp === 'string' && value.sourceIp.trim() !== ''
         ? value.sourceIp.trim()
         : undefined,
@@ -783,7 +590,6 @@ export class LiveDataDO {
           lastReportTime: attachment.lastReportTime,
           lastReport: attachment.lastReport,
           expiresAt: attachment.expiresAt,
-          transport: 'ws',
         });
       }
     }
@@ -1262,35 +1068,12 @@ export class LiveDataDO {
     if (typeof trustedTrafficPeriodStart === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(trustedTrafficPeriodStart)) {
       report.traffic_period_start = trustedTrafficPeriodStart;
     }
-    let wroteSnapshot = false;
-    let next: ClientState;
-    try {
-      const control = await this.resolveReportClientControl(clientId, clientName, hidden);
-      this.assertReportCurrent(lifecycle);
-      next = { uuid: clientId, ...control, lastReportTime: now, lastReport: report, expiresAt, transport: ws ? 'ws' : 'http' };
-      let attempt = 0;
-      while (true) {
-        if (await this.persistClientSnapshot(next, { force: attempt > 0 })) wroteSnapshot = true;
-        this.assertReportCurrent(lifecycle);
-        const current = await this.resolveReportClientControl(clientId, next.name, next.hidden);
-        this.assertReportCurrent(lifecycle);
-        if (current.name === next.name && current.hidden === next.hidden) break;
-        next = { ...next, ...current };
-        attempt += 1;
-      }
-    } catch (error) {
-      // A delete/restore may have completed while an old write was pending.
-      // Retire that write before a newer report in this node's queue proceeds.
-      if (wroteSnapshot) {
-        const previous = this.lastKnownClients.get(clientId);
-        const retained = this.isReportCurrent(lifecycle) && previous ? this.controlledClientState(previous) : null;
-        if (retained) await this.persistClientSnapshot(retained, { force: true });
-        else await this.state.storage.delete(`${HTTP_LIVE_STATE_PREFIX}${clientId}`);
-      }
-      throw error;
-    }
+    const control = await this.resolveReportClientControl(clientId, clientName, hidden);
+    this.assertReportCurrent(lifecycle);
+    const next: ClientState = { uuid: clientId, ...control, lastReportTime: now, lastReport: report, expiresAt };
 
     this.lastKnownClients.set(clientId, { ...next, lastReport: compactLiveReport(next.lastReport) });
+    await this.noteClientSeen(clientId, now);
     const online = !ws || (this.sessions.get(clientId) === ws && ws.readyState === WebSocket.READY_STATE_OPEN);
     if (online) {
       this.clients.set(clientId, next);
@@ -1343,7 +1126,6 @@ export class LiveDataDO {
       if (!isCurrent()) return;
       const client = await this.upsertAdminClientSnapshot({ uuid: clientId, ...patch }, true);
       if (!isCurrent()) return;
-      await this.patchAgentAuthMetadata(clientId, patch);
       if (!isCurrent()) return;
       this.networkMetadataSignatures.set(clientId, { signature, syncedAt: now });
       if (client) this.broadcastMetadataChanged({ clients: { upsert: [client] } });
@@ -1440,7 +1222,6 @@ export class LiveDataDO {
       clientId,
       clientName: clientName.slice(0, 256),
       hidden,
-      ...(previous?.reportRetry ? { reportRetry: true } : {}),
       ...(previous?.sourceIp ? { sourceIp: previous.sourceIp } : {}),
       ...(previous?.region ? { region: previous.region } : {}),
       lastReport: compactLiveReport(report),
@@ -1581,34 +1362,21 @@ export class LiveDataDO {
   //     所以月度总量随每份 report 刷新；写库节奏不变；
   //   * 落库失败只丢这一次样本（读数是累计的，下一次差值会把空档补上），report 本身照常接收；
   //   * 不带 traffic_sample 的 report（旧版 Agent）原样放行，其 net_total_* 本来就是 Agent 自己算的。
-  // 同时处理旧版 Agent 的一次性本地历史导入（traffic_import），成功后返回 imported=true，随 ack 回给 Agent。
   private async applyTraffic(
     clientId: string,
     reports: JsonObject[],
     nowMs: number,
-  ): Promise<{ reports: JsonObject[]; imported: boolean; periodStart: string | null }> {
-    if (!reports.some(report => 'traffic_sample' in report || 'traffic_import' in report)) {
+  ): Promise<{ reports: JsonObject[]; periodStart: string | null }> {
+    if (!reports.some(report => 'traffic_sample' in report)) {
       // Legacy values are not synthesized from our cached totals. Do not attach
       // their period, or accept an Agent-supplied label for these values.
       const safeReports = reports.map((report) => {
         const { traffic_period_start: _untrustedPeriodStart, ...rest } = report;
         return rest;
       });
-      return { reports: safeReports, imported: false, periodStart: null };
+      return { reports: safeReports, periodStart: null };
     }
     const database = this.getQueryDatabase();
-    let imported = false;
-    const legacy = parseTrafficImport(reports);
-    if (database && legacy) {
-      try {
-        await db.importTrafficHistory(database, clientId, legacy.days, legacy.baseline);
-        imported = true;
-        // 导入改变了历史：丢掉旧合计，让紧接着的第一个样本立刻重新取一次。
-        this.trafficTotals.delete(clientId);
-      } catch (error) {
-        this.noteTrafficError(database, clientId, 'import', error);
-      }
-    }
 
     const samples = database ? collectTrafficSamples(reports, report => this.reportTimestamp(report, nowMs)) : [];
     let state = this.trafficTotals.get(clientId);
@@ -1637,7 +1405,7 @@ export class LiveDataDO {
               current.base = nextTrafficBase(current.base, due[due.length - 1]);
             }
           })
-          .catch(error => this.noteTrafficError(database, clientId, 'apply', error))
+          .catch(error => this.noteTrafficError(database, clientId, error))
           .finally(() => { current.inFlight = false; });
         // 还没有可用合计（首次 / 周期变了）时等结果，让这份 report 就带上正确的数字；否则放到后台，不拖慢上报。
         if (periodChanged) await task;
@@ -1649,7 +1417,6 @@ export class LiveDataDO {
     const prepared = reports.map(report => {
       const {
         traffic_sample: sample,
-        traffic_import: _legacy,
         traffic_period_start: _untrustedPeriodStart,
         ...rest
       } = report;
@@ -1668,7 +1435,7 @@ export class LiveDataDO {
     });
     // Only the report whose totals we synthesized may carry their period label.
     const finalPeriod = prepared[prepared.length - 1]?.traffic_period_start;
-    return { reports: prepared, imported, periodStart: typeof finalPeriod === 'string' ? finalPeriod : null };
+    return { reports: prepared, periodStart: typeof finalPeriod === 'string' ? finalPeriod : null };
   }
 
   private pendingTraffic(
@@ -1685,8 +1452,8 @@ export class LiveDataDO {
     return sample ? estimateTrafficDelta(base, sample) : { up: 0, down: 0 };
   }
 
-  private noteTrafficError(database: db.QueryDatabase, clientId: string, phase: 'import' | 'apply', error: unknown): void {
-    const key = `${clientId}:${phase}`;
+  private noteTrafficError(database: db.QueryDatabase, clientId: string, error: unknown): void {
+    const key = clientId;
     const now = Date.now();
     if (now - (this.trafficErrorAt.get(key) ?? 0) < 10 * 60_000) return;
     this.trafficErrorAt.set(key, now);
@@ -1694,7 +1461,7 @@ export class LiveDataDO {
       database,
       'do_record_persistence',
       'error',
-      `traffic ${phase} failed for ${clientId}: ${errorDetail(error)}`,
+      `traffic apply failed for ${clientId}: ${errorDetail(error)}`,
       { auditAction: 'traffic_error' },
     ));
   }
@@ -2025,82 +1792,6 @@ export class LiveDataDO {
     return true;
   }
 
-  private async upsertAgentAuthSnapshot(request: Request): Promise<Response> {
-    const parsed = await parseJsonRequestWithLimit(request, HTTP_CLIENT_META_MAX_BODY_BYTES);
-    if ('response' in parsed) return parsed.response;
-    const client = normalizeAgentAuthSnapshot(parsed.body.client || parsed.body);
-    if (!client) {
-      return Response.json({ error: 'Invalid agent auth snapshot' }, { status: 400 });
-    }
-    const previousHash = await this.state.storage.get<string>(`${AGENT_AUTH_UUID_PREFIX}${client.uuid}`);
-    if (previousHash && previousHash !== client.token_hash) {
-      await this.state.storage.delete(`${AGENT_AUTH_SNAPSHOT_PREFIX}${previousHash}`);
-    }
-    await this.state.storage.put({
-      [`${AGENT_AUTH_SNAPSHOT_PREFIX}${client.token_hash}`]: client,
-      [`${AGENT_AUTH_UUID_PREFIX}${client.uuid}`]: client.token_hash,
-    });
-    await this.bumpAgentAuthEpoch();
-    return Response.json({ success: true });
-  }
-
-  private async lookupAgentAuthSnapshot(request: Request): Promise<Response> {
-    const parsed = await parseJsonRequestWithLimit(request, HTTP_CLIENT_META_MAX_BODY_BYTES);
-    if ('response' in parsed) return parsed.response;
-    const tokenHash = stringField(parsed.body, 'token_hash').trim();
-    if (!tokenHash) return Response.json({ error: 'Invalid token hash' }, { status: 400 });
-    const client = await this.state.storage.get<AgentAuthSnapshot>(`${AGENT_AUTH_SNAPSHOT_PREFIX}${tokenHash}`);
-    const currentHash = client
-      ? await this.state.storage.get<string>(`${AGENT_AUTH_UUID_PREFIX}${client.uuid}`)
-      : undefined;
-    if (client && currentHash !== tokenHash) {
-      await this.state.storage.delete(`${AGENT_AUTH_SNAPSHOT_PREFIX}${tokenHash}`);
-    }
-    return client && currentHash === tokenHash
-      ? Response.json({ client })
-      : Response.json({ error: 'Snapshot missing' }, { status: 404 });
-  }
-
-  private async removeAgentAuthByUuid(uuid: string): Promise<void> {
-    const tokenHash = await this.state.storage.get<string>(`${AGENT_AUTH_UUID_PREFIX}${uuid}`);
-    if (tokenHash) await this.state.storage.delete(`${AGENT_AUTH_SNAPSHOT_PREFIX}${tokenHash}`);
-    await this.state.storage.delete(`${AGENT_AUTH_UUID_PREFIX}${uuid}`);
-    // 即使 DO 里没有快照（旧部署或同步失败），其他 isolate 的本地缓存也可能缓存过
-    // 这条 DB 记录；删除节点时同样要推进 epoch 才能让它们丢弃。
-    await this.bumpAgentAuthEpoch();
-  }
-
-  // Worker isolate 的本地鉴权缓存靠这个版本号感知其他 isolate 的轮换/删除。
-  private async readAgentAuthEpoch(): Promise<number> {
-    return (await this.state.storage.get<number>(AGENT_AUTH_EPOCH_KEY)) || 0;
-  }
-
-  private async bumpAgentAuthEpoch(): Promise<void> {
-    await this.state.storage.put(AGENT_AUTH_EPOCH_KEY, await this.readAgentAuthEpoch() + 1);
-  }
-
-  private async patchAgentAuthMetadata(uuid: string, patch: JsonObject): Promise<void> {
-    const hash = await this.state.storage.get<string>(`${AGENT_AUTH_UUID_PREFIX}${uuid}`);
-    if (!hash) return;
-    const key = `${AGENT_AUTH_SNAPSHOT_PREFIX}${hash}`;
-    const client = await this.state.storage.get<AgentAuthSnapshot>(key);
-    if (client) await this.state.storage.put(key, { ...client, ...projectAgentClientMetadata(patch) });
-  }
-
-  private async removeAgentAuthSnapshot(request: Request): Promise<Response> {
-    const parsed = await parseJsonRequestWithLimit(request, HTTP_CLIENT_META_MAX_BODY_BYTES);
-    if ('response' in parsed) return parsed.response;
-    const uuid = stringField(parsed.body, 'uuid').trim();
-    const tokenHash = stringField(parsed.body, 'token_hash').trim();
-    if (tokenHash) await this.state.storage.delete(`${AGENT_AUTH_SNAPSHOT_PREFIX}${tokenHash}`);
-    if (uuid) {
-      await this.removeAgentAuthByUuid(uuid);
-    } else if (tokenHash) {
-      await this.bumpAgentAuthEpoch();
-    }
-    return Response.json({ success: true });
-  }
-
   private async updateClientMeta(request: Request): Promise<Response> {
     const parsed = await parseJsonRequestWithLimit(request, HTTP_CLIENT_META_MAX_BODY_BYTES);
     if ('response' in parsed) return parsed.response;
@@ -2116,7 +1807,6 @@ export class LiveDataDO {
     if (meta.source === 'agent') {
       const patch = projectAgentClientMetadata(isObjectPayload(meta.client) ? meta.client : meta);
       const client = await this.upsertAdminClientSnapshot({ uuid, ...patch }, true);
-      await this.patchAgentAuthMetadata(uuid, patch);
       if (client) this.broadcastMetadataChanged({ clients: { upsert: [client] } });
       return Response.json({ success: true });
     }
@@ -2215,9 +1905,11 @@ export class LiveDataDO {
     this.clients.delete(meta.uuid);
     this.lastKnownClients.delete(meta.uuid);
     this.networkMetadataLifecycles.delete(meta.uuid);
-    await this.state.storage.delete(`${HTTP_LIVE_STATE_PREFIX}${meta.uuid}`);
-    await this.removeAgentAuthByUuid(String(meta.uuid));
     if (!keepMetadata) {
+      if (this.lastSeenAt.delete(meta.uuid)) {
+        this.lastSeenDirty = true;
+        await this.flushLastSeen(true);
+      }
       this.basicInfoSignatures.delete(meta.uuid);
       this.networkMetadataSignatures.delete(meta.uuid);
       this.trafficTotals.delete(meta.uuid);
@@ -2227,8 +1919,6 @@ export class LiveDataDO {
       this.recordLastPersistAt.delete(meta.uuid);
       this.recordPersistBackoffUntil.delete(meta.uuid);
       this.recordPersistFailures.delete(meta.uuid);
-      this.clientSnapshotLastWriteAt.delete(meta.uuid);
-      this.clientSnapshotSignatures.delete(meta.uuid);
       // Delete pre-upgrade Ping state when the node is removed; never read it on reports or alarms.
       const legacyPingState = await this.state.storage.list({ prefix: `ping-result:${meta.uuid}:` });
       const keys = [`record:persist:${meta.uuid}`, `offline:streak:${meta.uuid}`, `ping-retry:${meta.uuid}`, ...legacyPingState.keys()];
@@ -2452,7 +2142,6 @@ export class LiveDataDO {
         success: true,
         persisted: false,
         queued: true,
-        ...(traffic.imported ? { traffic_imported: true } : {}),
       });
     }).catch((error) => {
       console.error('[live-data] HTTP report failed:', clientId, errorDetail(error));
@@ -2539,7 +2228,6 @@ export class LiveDataDO {
         if (Object.keys(changes).length) await db.updateClient(database, clientId, changes as Partial<db.Client>);
         if (lifecycle) this.assertReportCurrent(lifecycle);
         const clientPatch = await this.upsertAdminClientSnapshot({ uuid: clientId, ...patch }, true);
-        await this.patchAgentAuthMetadata(clientId, patch);
         this.basicInfoSignatures.set(clientId, signature);
         if (clientPatch) this.broadcastMetadataChanged({ clients: { upsert: [clientPatch] } });
         await notifyReportedIpChange(database, clientId, _clientName, previousClient, basicInfo).catch(error =>
@@ -2547,7 +2235,7 @@ export class LiveDataDO {
       });
     } catch (error) {
       console.error('[live-data] basic info sync failed:', clientId, errorDetail(error));
-      // No successful signature was committed: the unacknowledged report retries.
+      // No successful signature was committed: the next periodic refresh retries.
       const database = this.getQueryDatabase();
       if (database) {
         await bestEffortRecordHealthEvent(database, 'do_basic_info_sync', 'error',
@@ -2569,7 +2257,7 @@ export class LiveDataDO {
 
   // HTTP 请求处理（用于 Agent 上报数据）
   async fetch(request: Request): Promise<Response> {
-    await this.httpClientsReady;
+    await this.stateReady;
     const url = new URL(request.url);
 
     if (request.method === 'POST' && url.pathname === '/client-meta') {
@@ -2578,22 +2266,6 @@ export class LiveDataDO {
 
     if (request.method === 'POST' && url.pathname === '/client-remove') {
       return this.removeClient(request);
-    }
-
-    if (request.method === 'POST' && url.pathname === '/agent-auth') {
-      return this.upsertAgentAuthSnapshot(request);
-    }
-
-    if (request.method === 'POST' && url.pathname === '/agent-auth/lookup') {
-      return this.lookupAgentAuthSnapshot(request);
-    }
-
-    if (request.method === 'GET' && url.pathname === '/agent-auth/epoch') {
-      return Response.json({ epoch: await this.readAgentAuthEpoch() });
-    }
-
-    if (request.method === 'POST' && url.pathname === '/agent-auth/remove') {
-      return this.removeAgentAuthSnapshot(request);
     }
 
     if (request.method === 'POST' && url.pathname === '/offline-evaluate') {
@@ -2625,7 +2297,6 @@ export class LiveDataDO {
 
     if (request.method === 'POST' && url.pathname === '/record-settings-refresh') {
       await this.isRecordPersistenceEnabled(Date.now(), true);
-      this.invalidateRecordCapacityMemorySnapshot();
       return Response.json({ success: true });
     }
 
@@ -2713,7 +2384,6 @@ export class LiveDataDO {
         clientId,
         clientName,
         hidden,
-        ...(role === 'agent' && request.headers.get('X-CF-Monitor-Report-Retry') === '1' ? { reportRetry: true } : {}),
         ...((role === 'viewer' || role === 'monitor') && viewerIp ? { viewerIp } : {}),
         ...(role === 'viewer' && (url.searchParams.get('include_hidden') === '1' || url.searchParams.get('include_hidden') === 'true') ? { includeHidden: true } : {}),
         ...(role === 'agent' && sourceIp && isPublicIpAddress(sourceIp) ? { sourceIp } : {}),
@@ -2815,7 +2485,6 @@ export class LiveDataDO {
           ws.send(JSON.stringify({
             type: 'ack',
             timestamp: now,
-            ...(traffic.imported ? { traffic_imported: true } : {}),
           }));
         } catch (error) {
           console.warn('[live-data] report ACK send failed:', clientId, errorDetail(error));
@@ -2828,7 +2497,7 @@ export class LiveDataDO {
   }
 
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
-    await this.httpClientsReady;
+    await this.stateReady;
     const attachment = this.getSessionAttachment(ws);
     if (!attachment) return;
     if (attachment.role !== 'agent') {
@@ -2889,7 +2558,7 @@ export class LiveDataDO {
         && data.reports.length <= AGENT_REPORT_MAX_BATCH && data.reports.every(isObjectPayload))
     );
     if (!valid) {
-      try { ws.send(JSON.stringify({ type: 'error', code: 'REPORT_REJECTED', retryable: false, error: 'Invalid or unsupported Agent report' })); } catch { /* Best effort. */ }
+      try { ws.send(JSON.stringify({ type: 'error', code: 'REPORT_REJECTED', error: 'Invalid or unsupported Agent report' })); } catch { /* Best effort. */ }
       return;
     }
     try {
@@ -2898,18 +2567,18 @@ export class LiveDataDO {
       console.error('[live-data] WebSocket report failed:', attachment.clientId, errorDetail(error));
       if (ws.readyState === WebSocket.READY_STATE_OPEN) {
         try {
-          ws.send(JSON.stringify({ type: 'error', code: 'REPORT_TEMPORARY_FAILURE', retryable: true, retry_after_ms: 1000,
-            error: 'Report temporarily unavailable; retry the unacknowledged batch' }));
-          // Older Agents ignore unknown error codes; 1013 uses their existing
-          // reconnect backoff and retained unacknowledged batch instead of stalling.
-          if (!attachment.reportRetry) ws.close(1013, 'Report temporarily unavailable');
+          ws.send(JSON.stringify({ type: 'error', code: 'REPORT_TEMPORARY_FAILURE',
+            error: 'Report temporarily unavailable' }));
+          // The failed batch is dropped. Reconnect uses the Agent's existing
+          // backoff instead of leaving the report silently unprocessed.
+          ws.close(1013, 'Report temporarily unavailable');
         } catch { /* Best effort. */ }
       }
     }
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
-    await this.httpClientsReady;
+    await this.stateReady;
     const attachment = this.getSessionAttachment(ws);
     if (attachment) {
       if (!await this.cleanupSession(ws, attachment)) return;
@@ -2928,7 +2597,7 @@ export class LiveDataDO {
   }
 
   async alarm(): Promise<void> {
-    await this.httpClientsReady;
+    await this.stateReady;
     if (this.hasOpenMonitorSubscriber()) await this.getAgentPolicySettings(Date.now());
     const now = Date.now();
     await this.removeExpiredClients(now);
@@ -2990,6 +2659,7 @@ export class LiveDataDO {
       const lastSeen = Math.max(
         live && Number.isFinite(live.lastReportTime) ? live.lastReportTime : 0,
         retained && Number.isFinite(retained.lastReportTime) ? retained.lastReportTime : 0,
+        this.lastSeenAt.get(uuid) ?? 0,
       );
       // 调用方可传入数据库侧的最后记录时间，两者取较新——DO 刚重启且 attachment
       // 尚未恢复时，数据库的值可以兜底，避免把在线节点判成离线。
@@ -3070,13 +2740,6 @@ export class LiveDataDO {
         ? Math.min(Math.max(Math.floor(pingRetentionHours), RAW_RETENTION_MIN_HOURS), PING_RAW_RETENTION_MAX_HOURS)
         : PING_RAW_RETENTION_DEFAULT_HOURS;
       this.pingObservedMaxAgeMs = (boundedPingRetentionHours - 24) * 60 * 60 * 1000;
-      const highWatermarkRows = Number(settings.record_high_watermark_rows);
-      this.recordHighWatermarkRows = Number.isFinite(highWatermarkRows)
-        ? Math.min(
-          Math.max(Math.floor(highWatermarkRows), RECORD_HIGH_WATERMARK_MIN_ROWS),
-          RECORD_HIGH_WATERMARK_MAX_ROWS,
-        )
-        : RECORD_HIGH_WATERMARK_DEFAULT_ROWS;
       this.recordPersistenceCheckedAt = now;
     } catch (error) {
       console.error('[live-data] record settings lookup failed:', errorDetail(error));
@@ -3091,146 +2754,6 @@ export class LiveDataDO {
     }
 
     return this.recordPersistenceEnabled;
-  }
-
-  private capacityCheckDelayMs(): number {
-    if (this.recordCapacityBlocked) return RECORD_CAPACITY_CACHE_CRITICAL_MS;
-    if (this.recordHighWatermarkRows <= 0) return RECORD_CAPACITY_CACHE_NEAR_MS;
-    const ratio = this.recordCapacityRows / this.recordHighWatermarkRows;
-    if (ratio >= 0.95) return RECORD_CAPACITY_CACHE_CRITICAL_MS;
-    if (ratio >= 0.8) return RECORD_CAPACITY_CACHE_NEAR_MS;
-    return RECORD_CAPACITY_CACHE_FAR_MS;
-  }
-
-  private applyRecordCapacitySnapshot(snapshot: RecordCapacitySnapshot): void {
-    this.recordCapacityRows = snapshot.rows;
-    this.recordCapacityBlocked = snapshot.blocked;
-    this.recordCapacityNextCheckAt = snapshot.nextCheckAt;
-  }
-
-  private normalizeRecordCapacitySnapshot(raw: unknown): RecordCapacitySnapshot | null {
-    if (!raw || typeof raw !== 'object') return null;
-    const value = raw as Partial<RecordCapacitySnapshot>;
-    const rows = Number(value.rows);
-    const checkedAt = Number(value.checkedAt);
-    const nextCheckAt = Number(value.nextCheckAt);
-    const highWatermarkRows = Number(value.highWatermarkRows);
-    if (
-      value.measurement !== 'live-rows' ||
-      !Number.isFinite(rows) ||
-      rows < 0 ||
-      !Number.isFinite(highWatermarkRows) ||
-      highWatermarkRows < RECORD_HIGH_WATERMARK_MIN_ROWS ||
-      highWatermarkRows > RECORD_HIGH_WATERMARK_MAX_ROWS ||
-      !Number.isFinite(checkedAt) ||
-      checkedAt <= 0 ||
-      !Number.isFinite(nextCheckAt) ||
-      nextCheckAt <= checkedAt
-    ) {
-      return null;
-    }
-    return {
-      measurement: 'live-rows',
-      rows,
-      blocked: Boolean(value.blocked),
-      checkedAt,
-      nextCheckAt,
-      highWatermarkRows,
-    };
-  }
-
-  private isReusableRecordCapacitySnapshot(snapshot: RecordCapacitySnapshot, now: number): boolean {
-    return snapshot.highWatermarkRows === this.recordHighWatermarkRows
-      && snapshot.nextCheckAt > now;
-  }
-
-  private async readReusableRecordCapacitySnapshot(now: number): Promise<RecordCapacitySnapshot | null> {
-    try {
-      const snapshot = this.normalizeRecordCapacitySnapshot(
-        await this.state.storage.get(RECORD_CAPACITY_SNAPSHOT_KEY),
-      );
-      if (snapshot && snapshot.highWatermarkRows === this.recordHighWatermarkRows) {
-        // Preserve hysteresis across cold starts even when a new measurement is due.
-        this.recordCapacityBlocked = snapshot.blocked;
-      }
-      if (!snapshot || !this.isReusableRecordCapacitySnapshot(snapshot, now)) return null;
-      return snapshot;
-    } catch {
-      return null;
-    }
-  }
-
-  private async writeRecordCapacitySnapshot(snapshot: RecordCapacitySnapshot): Promise<void> {
-    try {
-      await this.state.storage.put(RECORD_CAPACITY_SNAPSHOT_KEY, snapshot);
-    } catch {
-      // The in-memory snapshot still protects the current DO instance; the next cold start can safely recount.
-    }
-  }
-
-  private invalidateRecordCapacityMemorySnapshot(): void {
-    this.recordCapacityNextCheckAt = 0;
-    this.recordCapacityRows = 0;
-    this.recordCapacityBlocked = false;
-  }
-
-  private async canPersistWithinCapacity(now: number): Promise<boolean> {
-    const database = this.getQueryDatabase();
-    if (!database) return false;
-    if (now < this.recordCapacityNextCheckAt) {
-      return !this.recordCapacityBlocked;
-    }
-
-    const storedSnapshot = await this.readReusableRecordCapacitySnapshot(now);
-    if (storedSnapshot) {
-      this.applyRecordCapacitySnapshot(storedSnapshot);
-      return !this.recordCapacityBlocked;
-    }
-
-    try {
-      const usage = await db.getHistoryStorageBytes(database);
-      this.recordCapacityRows = usage.live_rows;
-      const decision = evaluateHistoryCapacity(usage, {
-        rowLimit: this.recordHighWatermarkRows,
-        wasBlocked: this.recordCapacityBlocked,
-      });
-      this.recordCapacityBlocked = decision.blocked;
-      this.recordCapacityNextCheckAt = now + this.capacityCheckDelayMs();
-      await this.writeRecordCapacitySnapshot({
-        measurement: 'live-rows',
-        rows: this.recordCapacityRows,
-        blocked: this.recordCapacityBlocked,
-        checkedAt: now,
-        nextCheckAt: this.recordCapacityNextCheckAt,
-        highWatermarkRows: this.recordHighWatermarkRows,
-      });
-      if (this.recordCapacityBlocked && now - this.recordCapacityLastAuditAt >= RECORD_CAPACITY_AUDIT_THROTTLE_MS) {
-        this.recordCapacityLastAuditAt = now;
-        // 写清楚是哪条线跳的：只报一个总数会让人对着错的旋钮调半天。
-        await bestEffortRecordHealthEvent(
-          database,
-          'do_record_persistence',
-          'error',
-          `record persistence paused by history live rows: `
-          + `${this.recordCapacityRows}/${this.recordHighWatermarkRows} rows; `
-          + 'live data continues without history writes',
-          { auditAction: 'do_record_capacity_high_watermark' },
-        );
-      }
-    } catch (error) {
-      this.recordCapacityNextCheckAt = now + RECORD_CAPACITY_CACHE_NEAR_MS;
-      console.error('[live-data] record capacity check failed:', errorDetail(error));
-      await bestEffortRecordHealthEvent(
-        database,
-        'do_record_persistence',
-        'error',
-        `record capacity check failed: ${errorDetail(error)}`,
-        { auditAction: 'do_record_capacity_error' },
-      );
-      return !this.recordCapacityBlocked;
-    }
-
-    return !this.recordCapacityBlocked;
   }
 
   private async recordHotPathHealthOk(component: StoredHealthComponent, detail: string, now: number): Promise<void> {
@@ -3266,10 +2789,6 @@ export class LiveDataDO {
     }
 
     if (!force && !(await this.isPersistDue(clientId, nowMs))) {
-      return false;
-    }
-
-    if (!(await this.canPersistWithinCapacity(nowMs))) {
       return false;
     }
 
@@ -3341,7 +2860,6 @@ export class LiveDataDO {
 
     try {
       if (!(await this.isRecordPersistenceEnabled(nowMs))) return;
-      if (!(await this.canPersistWithinCapacity(nowMs))) return;
       if (lifecycle) this.assertReportCurrent(lifecycle);
 
       const tasks = await this.getPingTasks(nowMs);

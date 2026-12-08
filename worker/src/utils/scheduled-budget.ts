@@ -1,5 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
-
 export class ScheduledBudgetExceeded extends Error {
   constructor() {
     super('Scheduled work deferred until the next invocation');
@@ -64,19 +62,14 @@ export class ScheduledBudget {
   close(): void { for (const cleanup of this.cleanups) cleanup(); }
 }
 
-const activeBudget = new AsyncLocalStorage<ScheduledBudget>();
-export function currentScheduledBudget(): ScheduledBudget | undefined { return activeBudget.getStore(); }
-
 export async function withScheduledBudget<T>(budget: ScheduledBudget, work: () => Promise<T>): Promise<T> {
-  try { return await activeBudget.run(budget, work); } finally { budget.close(); }
+  try { return await work(); } finally { budget.close(); }
 }
-
-export function consumeScheduledSubrequests(count = 1): void { currentScheduledBudget()?.consume(count); }
 
 export async function scheduledFetch(
   input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1] = {}, fetcher: typeof fetch = fetch,
+  budget?: ScheduledBudget,
 ): Promise<Response> {
-  const budget = currentScheduledBudget();
   if (!budget) return fetcher(input, init);
   budget.consume();
   const signal = budget.requestSignal(init?.signal);
@@ -89,11 +82,8 @@ export async function scheduledFetch(
   }
 }
 
-export interface ScheduledCursorContext {
+export interface ScheduledBudgetContext {
   budget?: ScheduledBudget;
-  orderScheduledItems?<T>(key: string, items: readonly T[], identify: (item: T) => string): Promise<T[]>;
-  advanceScheduledCursor?(key: string, nextIdentity: string): void;
-  flushScheduledCursors?(): Promise<void>;
 }
 
 export function rotateScheduledItems<T>(items: readonly T[], seed: number): T[] {
@@ -103,16 +93,10 @@ export function rotateScheduledItems<T>(items: readonly T[], seed: number): T[] 
 }
 
 export async function* scheduledItems<T>(
-  context: ScheduledCursorContext, key: string, items: readonly T[], identify: (item: T) => string, requiredRequests = 14,
-  completed?: () => void,
+  context: ScheduledBudgetContext, items: readonly T[], requiredRequests = 14,
 ): AsyncGenerator<T> {
-  const ordered = context.orderScheduledItems ? await context.orderScheduledItems(key, items, identify) : [...items];
-  for (let index = 0; index < ordered.length; index += 1) {
+  for (let index = 0; index < items.length; index += 1) {
     context.budget?.ensureCanStart(requiredRequests);
-    yield ordered[index];
-    // next() is reached only after the consumer completed the item. Exceptions
-    // (including budget cancellation) leave this identity pending for retry.
-    context.advanceScheduledCursor?.(key, identify(ordered[(index + 1) % ordered.length]));
-    completed?.();
+    yield items[index];
   }
 }

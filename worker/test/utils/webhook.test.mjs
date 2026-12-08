@@ -1,15 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 
 const {
   buildWebhookRequest,
   sendWebhookMessage,
   validateWebhookUrl,
 } = await import('../../src/utils/webhook.ts');
-
-const source = readFileSync(new URL('../../src/utils/webhook.ts', import.meta.url), 'utf8');
-assert.doesNotMatch(source, /response\.text\(\)/);
 
 for (const url of [
   'http://example.com/hook',

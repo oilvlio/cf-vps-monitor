@@ -68,10 +68,7 @@ function rateLimitBindings(toml) {
 }
 
 test('all wrangler configs declare the same native rate limit bindings', () => {
-  const expected = new Map([30, 120, 3000].map(limit => [
-    `RATE_LIMIT_${limit}`,
-    { limit, period: 60 },
-  ]));
+  const expected = new Map([['RATE_LIMIT_120', { limit: 120, period: 60 }]]);
   const deployBindings = rateLimitBindings(deployToml);
   assert.deepEqual(deployBindings, expected, '根配置必须声明高频入口使用的全部原生限流绑定');
   assert.deepEqual(rateLimitBindings(workerToml), expected, 'worker/ 配置必须与根配置一致');

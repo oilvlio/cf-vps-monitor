@@ -143,7 +143,7 @@ function fixture({ storageEntries = [], listClients, overrides, dbOverrides = {}
 
 /** 等 DO 的冷启动元数据与 monitor 静态投影就绪（替代旧的 /monitor-meta 推送）。 */
 async function ready(object) {
-  await object.httpClientsReady;
+  await object.stateReady;
   await object.readyMonitorData();
 }
 
@@ -793,7 +793,7 @@ test('Monitor cold-start read failure rejects the upgrade without accepting a so
     if (failed) throw new Error('backend unavailable');
     return CLIENTS;
   } } });
-  await f.object.httpClientsReady;
+  await f.object.stateReady;
   const response = await upgrade(f.object, 'monitor', 'failed-start');
   assert.equal(response.status, 503);
   assert.equal(response.headers.get('Cache-Control'), 'no-store');
@@ -1616,7 +1616,7 @@ test('Agent active 策略支持 2 秒采样和上报', async () => {
 
 test('首个 Monitor 建连时向 Agent 推送 active，最后断开后的宽限期结束再推送 idle', async () => {
   const f = fixture({ storageEntries: [['admin-clients:snapshot', ADMIN_SNAPSHOT]] });
-  await f.object.httpClientsReady;
+  await f.object.stateReady;
   const agent = monitoredSocket({ id: 'agent-policy', role: 'agent' });
   f.object.registerSession(agent.ws, agent.ws.deserializeAttachment());
 
@@ -1651,7 +1651,7 @@ test('首个 Monitor 建连时向 Agent 推送 active，最后断开后的宽限
 test('没有 monitor 订阅者时不产生帧，也不查库刷新 totals', async () => {
   let totalsCalls = 0;
   const f = fixture({ storageEntries: [['admin-clients:snapshot', ADMIN_SNAPSHOT]] });
-  await f.object.httpClientsReady;
+  await f.object.stateReady;
   const original = f.object.refreshMonitorData.bind(f.object);
   f.object.refreshMonitorData = async (now) => { totalsCalls += 1; return original(now); };
 

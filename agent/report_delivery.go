@@ -15,10 +15,6 @@ const maxReportEnvelopeBytes = 480 * 1024
 
 func reportBatch(reports []Report) ([]Report, int, error) {
 	prepared := append([]Report(nil), reports[:min(len(reports), maxReportsPerEnvelope)]...)
-	for index := range prepared {
-		prepared[index] = currentReportBasicInfo(prepared[index])
-	}
-	prepared = attachTrafficImport(prepared)
 	// Count UTF-8 JSON bytes once per sample, including envelope and commas.
 	bytes := len(`{"type":"reports","reports":[]}`)
 	count := 0
@@ -40,6 +36,19 @@ func reportBatch(reports []Report) ([]Report, int, error) {
 		bytes, count = nextBytes, count+1
 	}
 	return prepared[:count], count, nil
+}
+
+// appendBounded keeps only the newest max items. Both transports deliberately
+// use the same lossy policy: a stalled upload must not grow Agent memory.
+func appendBounded[T any](buffer, incoming []T, max int) []T {
+	if max <= 0 {
+		return nil
+	}
+	buffer = append(buffer, incoming...)
+	if len(buffer) <= max {
+		return buffer
+	}
+	return append([]T(nil), buffer[len(buffer)-max:]...)
 }
 
 func samePingProbe(a, b PingTask) bool {
@@ -65,11 +74,7 @@ func (s *pingReportState) invalidateResultsForPolicyLocked(pings []PingTask) {
 // Buffer only until the next report. Overflow drops the oldest probe result.
 func (s *pingReportState) queuePingResultsLocked(results []PingResult) {
 	for _, result := range results {
-		queue := append(s.pendingPing[result.TaskID], result)
-		if len(queue) > maxBufferedPingResultsPerTask {
-			queue = append([]PingResult(nil), queue[len(queue)-maxBufferedPingResultsPerTask:]...)
-		}
-		s.pendingPing[result.TaskID] = queue
+		s.pendingPing[result.TaskID] = appendBounded(s.pendingPing[result.TaskID], []PingResult{result}, maxBufferedPingResultsPerTask)
 	}
 }
 
@@ -104,7 +109,6 @@ func (s *pingReportState) appendPendingReports(first Report) []Report {
 		next := first
 		next.PingResults = nil
 		next.BasicInfo = nil
-		next.basicInfoOwner, next.basicInfoRevision = nil, 0
 		s.appendPendingResultsLocked(&next)
 		if len(next.PingResults) > 0 {
 			reports = append(reports, next)
@@ -114,36 +118,9 @@ func (s *pingReportState) appendPendingReports(first Report) []Report {
 	return reports
 }
 
-func acknowledgeBasicInfo(reports []Report) {
-	for _, report := range reports {
-		if owner := report.basicInfoOwner; owner != nil && report.BasicInfo != nil {
-			owner.basicInfoMu.Lock()
-			if owner.basicInfoRevision == report.basicInfoRevision {
-				owner.pendingBasicInfo = nil
-			}
-			owner.basicInfoMu.Unlock()
-		}
-	}
-}
-
-func currentReportBasicInfo(report Report) Report {
-	if owner := report.basicInfoOwner; owner != nil {
-		owner.basicInfoMu.Lock()
-		if owner.pendingBasicInfo == nil || owner.basicInfoRevision != report.basicInfoRevision {
-			report.BasicInfo = nil
-			report.basicInfoOwner, report.basicInfoRevision = nil, 0
-		}
-		owner.basicInfoMu.Unlock()
-	}
-	return report
-}
-
 // A stalled upload schedule may drop old reports; there is no delivery backlog.
 func boundReportBuffer(reports []Report) []Report {
-	if len(reports) > maxReportsPerEnvelope {
-		return append([]Report(nil), reports[len(reports)-maxReportsPerEnvelope:]...)
-	}
-	return reports
+	return appendBounded([]Report(nil), reports, maxReportsPerEnvelope)
 }
 
 func deliverHTTPReports(reports []Report) error {
@@ -162,7 +139,6 @@ func deliverHTTPReportsContext(ctx context.Context, reports []Report) error {
 			logFailure("http-report-delivery", "[transport] HTTP report delivery", err)
 			return err
 		}
-		acknowledgeBasicInfo(batch)
 		delivered = true
 		reports = reports[count:]
 	}

@@ -27,27 +27,11 @@ crons = ["*/2 * * * *"]
 # 高频入口只用原生 Rate Limiting 绑定（按机房近似计数，不占 DO 请求 / 写入额度）；
 # 敏感低频入口（管理员恢复 POST、Agent 鉴权失败、setup 初始化）仍走 RATE_LIMIT DO。
 [[ratelimits]]
-name = "RATE_LIMIT_30"
-namespace_id = "4039130"
-
-  [ratelimits.simple]
-  limit = 30
-  period = 60
-
-[[ratelimits]]
 name = "RATE_LIMIT_120"
 namespace_id = "4039121"
 
   [ratelimits.simple]
   limit = 120
-  period = 60
-
-[[ratelimits]]
-name = "RATE_LIMIT_3000"
-namespace_id = "4039200"
-
-  [ratelimits.simple]
-  limit = 3000
   period = 60
 
 [[durable_objects.bindings]]

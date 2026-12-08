@@ -54,8 +54,7 @@ const CONTRACT = {
   cfm_ping_stats_from_rollup: ['input_client text, input_task_ids jsonb, input_start text, input_end text', 'jsonb'],
   cfm_home_ping_rows: ['input_start text, input_end text, input_row_limit integer', 'jsonb'],
 
-  // 容量 / 清理 / 分区
-  cfm_history_storage_bytes: ['', 'jsonb'],
+  // 清理 / 分区
   cfm_history_maintenance_status: ['', 'jsonb'],
   cfm_delete_clients: ['input_uuids jsonb', 'jsonb'],
   cfm_delete_ping_task: ['input_id integer', 'jsonb'],
@@ -231,11 +230,6 @@ test('history read RPCs keep their JSON shapes', async () => {
     if (Object.hasOwn(pingStatsFromRollup, String(TASK))) {
       assertHasKeys(pingStatsFromRollup[String(TASK)], PING_STATS_KEYS, 'rollup ping stats');
     }
-
-    const bytes = await rpc(database, 'cfm_history_storage_bytes');
-    assertHasKeys(bytes, ['total'], 'cfm_history_storage_bytes');
-    assert.equal(typeof bytes.total, 'number');
-    assert.ok(bytes.total >= 0);
 
     const maintenance = await rpc(database, 'cfm_history_maintenance_status');
     assertHasKeys(maintenance, ['checked_at', 'rollups', 'retention', 'last_prune'], 'cfm_history_maintenance_status');

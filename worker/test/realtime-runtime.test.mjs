@@ -147,7 +147,7 @@ test('AUD-30/32/35/37: actual Durable Objects preserve bounded reports, all Ping
     socket.close();
   });
 
-  await t.test('HTTP state survives a native Worker restart when history is disabled', async () => {
+  await t.test('a new HTTP report restores presence after a native Worker restart with history disabled', async () => {
     const namespace = await f.mf.getDurableObjectNamespace('LIVE_DATA');
     await f.database.query("update settings set value='false' where key='record_enabled'");
     const http = namespace.get(namespace.idFromName('runtime-http'));
@@ -160,7 +160,12 @@ test('AUD-30/32/35/37: actual Durable Objects preserve bounded reports, all Ping
     const restartedNamespace = await f.mf.getDurableObjectNamespace('LIVE_DATA');
     const restarted = restartedNamespace.get(restartedNamespace.idFromName('runtime-http'));
     const live = await (await restarted.fetch('https://do/live')).json();
-    assert.equal(live.data['http-node'].cpu, 29);
+    assert.deepEqual(live.online, []);
+    assert.equal(live.last_known['http-node'], undefined);
+    assert.equal((await restarted.fetch('https://do/client-report', { method: 'POST', body: JSON.stringify({
+      uuid: 'http-node', report: { cpu: 30, timestamp: Date.now() },
+    }) })).status, 200);
+    assert.equal((await (await restarted.fetch('https://do/live')).json()).data['http-node'].cpu, 30);
     assert.equal((await f.database.query("select count(*)::int as count from records where client='http-node'")).rows[0].count, 0);
   });
 });

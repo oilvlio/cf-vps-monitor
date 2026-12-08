@@ -15,15 +15,27 @@ import { bestEffortRecordHealthEvent, errorDetail } from '../utils/observability
 import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification } from '../utils/notification-dispatch';
 import { getCloudflareClientIp, isPublicIpAddress, normalizeRateLimitIp } from '../utils/request-ip';
 import { hashAgentToken, isAgentTokenShape } from '../utils/client';
-import { readClientReportResult, readRateLimitResult, type ClientReportResult } from '../utils/do-response';
+import { readClientReportResult, type ClientReportResult } from '../utils/do-response';
 import { liveDataStub } from '../utils/live-data-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
-import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
 import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-request';
 import { invalidatePublicMetadataCache } from './public';
 import { agentPingTasksForClient, pingPolicyVersion } from '../utils/agent-ping-policy';
 
 const clientRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
+
+clientRoutes.post('/enroll', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (!body || !isAgentTokenShape(body.enrollment) ||
+      typeof body.token_hash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(body.token_hash)) {
+    return c.json({ error: 'Invalid enrollment payload' }, 400);
+  }
+  if (!await db.enrollClient(getDatabase(c.env), body.enrollment, body.token_hash)) {
+    return c.json({ error: 'Enrollment expired or already used' }, 401);
+  }
+  invalidateAgentClientAuthCache();
+  return c.json({ success: true });
+});
 type ClientContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 type CloudflareRequestMetadata = {
   city?: unknown;
@@ -32,7 +44,7 @@ type CloudflareRequestMetadata = {
 };
 const HTTP_LIVE_TTL_FALLBACK_MS = 180_000;
 const HTTP_LIVE_TTL_MAX_MS = 24 * 60 * 60 * 1000;
-export const AGENT_AUTH_CACHE_MS = 120_000;
+export const AGENT_AUTH_CACHE_MS = 60_000;
 const AGENT_AUTH_NEGATIVE_CACHE_MS = 10_000;
 const AGENT_AUTH_CACHE_MAX_ENTRIES = 512;
 const AGENT_TOKEN_USAGE_CACHE_MS = 15 * 60_000;
@@ -56,17 +68,12 @@ const AGENT_POLICY_SETTING_KEYS = [
 
 type AgentAuthCacheEntry<T> = { value: T | null; expiresAt: number };
 type JsonBodyResult = { body: unknown } | { response: Response };
-type AgentAuthLookupSource = 'memory' | 'do' | 'db' | 'miss';
+type AgentAuthLookupSource = 'memory' | 'db' | 'miss';
 
 let agentAuthCache = new Map<string, AgentAuthCacheEntry<db.Client>>();
 let agentIdentityAuthCache = new Map<string, AgentAuthCacheEntry<db.ClientIdentity>>();
 let agentTokenUsageCache = new Map<string, { ip: string; expiresAt: number }>();
 const localAgentRateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
-
-// 各 isolate 的本地鉴权缓存通过 DO 的 epoch 感知轮换/删除；最多滞后 5 秒。
-const AGENT_AUTH_EPOCH_SYNC_MS = 5_000;
-let agentAuthEpoch = -1;
-let agentAuthEpochCheckedAt = 0;
 
 function runClientBackground(c: ClientContext, promise: Promise<unknown>): void {
   const task = promise.catch((error) => {
@@ -144,21 +151,6 @@ function stripCachedAgentToken<T extends { token?: string }>(client: T): T {
   return client.token ? { ...client, token: '' } : client;
 }
 
-function clientStringField(source: Record<string, unknown>, key: string): string {
-  const value = source[key];
-  return typeof value === 'string' ? value : '';
-}
-
-function clientNullableStringField(source: Record<string, unknown>, key: string): string | null {
-  const value = source[key];
-  return typeof value === 'string' && value.trim() !== '' ? value : null;
-}
-
-function clientNumberField(source: Record<string, unknown>, key: string): number {
-  const value = source[key];
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
-}
-
 function clientBooleanField(source: Record<string, unknown>, key: string): boolean {
   const value = source[key];
   if (typeof value === 'boolean') return value;
@@ -170,109 +162,18 @@ function clientBooleanField(source: Record<string, unknown>, key: string): boole
   return false;
 }
 
-function normalizeLiveAgentAuthClient(value: unknown): db.Client | null {
-  if (!isJsonObjectPayload(value)) return null;
-  const uuid = clientStringField(value, 'uuid').trim();
-  const tokenHash = clientStringField(value, 'token_hash').trim();
-  if (!uuid || !tokenHash) return null;
-  return {
-    uuid,
-    token: '',
-    token_hash: tokenHash,
-    token_last_used_at: clientNullableStringField(value, 'token_last_used_at'),
-    token_last_used_ip: clientStringField(value, 'token_last_used_ip'),
-    token_rotated_at: clientNullableStringField(value, 'token_rotated_at'),
-    name: clientStringField(value, 'name') || uuid,
-    cpu_name: clientStringField(value, 'cpu_name'),
-    virtualization: clientStringField(value, 'virtualization'),
-    arch: clientStringField(value, 'arch'),
-    cpu_cores: clientNumberField(value, 'cpu_cores'),
-    os: clientStringField(value, 'os'),
-    kernel_version: clientStringField(value, 'kernel_version'),
-    gpu_name: clientStringField(value, 'gpu_name'),
-    ipv4: clientStringField(value, 'ipv4'),
-    ipv6: clientStringField(value, 'ipv6'),
-    region: clientStringField(value, 'region'),
-    remark: clientStringField(value, 'remark'),
-    public_remark: clientStringField(value, 'public_remark'),
-    mem_total: clientNumberField(value, 'mem_total'),
-    swap_total: clientNumberField(value, 'swap_total'),
-    disk_total: clientNumberField(value, 'disk_total'),
-    version: clientStringField(value, 'version'),
-    price: clientNumberField(value, 'price'),
-    billing_cycle: clientNumberField(value, 'billing_cycle'),
-    auto_renewal: clientBooleanField(value, 'auto_renewal'),
-    currency: clientStringField(value, 'currency'),
-    expired_at: typeof value.expired_at === 'string' ? value.expired_at : null,
-    group: clientStringField(value, 'group'),
-    tags: clientStringField(value, 'tags'),
-    hidden: clientBooleanField(value, 'hidden'),
-    traffic_limit: clientNumberField(value, 'traffic_limit'),
-    traffic_limit_type: clientStringField(value, 'traffic_limit_type') || 'sum',
-    traffic_reset_day: clientNumberField(value, 'traffic_reset_day') || 1,
-    sort_order: typeof value.sort_order === 'number' && Number.isFinite(value.sort_order) ? value.sort_order : undefined,
-    created_at: clientStringField(value, 'created_at'),
-    updated_at: clientStringField(value, 'updated_at'),
-  };
-}
-
-function liveDataAuthStub(env: Bindings): DurableObjectStub | null {
-  try {
-    return liveDataStub(env.LIVE_DATA);
-  } catch {
-    return null;
-  }
-}
-
 /**
- * 管理端在任意 isolate 轮换/删除 Token 时都会推进 DO 里的 epoch。
- * 本地缓存命中前先对一下 epoch，版本变化就丢弃整个 isolate 的旧鉴权缓存，
- * 避免其他 isolate 在 120 秒 TTL 内继续接受已撤销的 Token。
+ * 鉴权结果只在当前 isolate 的本地缓存里保留最多 60 秒，不做跨 isolate 失效同步。
+ * 因此 Token 轮换/删除最多晚一个 TTL 生效，换来的是每次缓存命中都不需要额外的 DO 往返。
  */
-async function syncAgentAuthEpoch(env: Bindings, now: number): Promise<void> {
-  if (now - agentAuthEpochCheckedAt < AGENT_AUTH_EPOCH_SYNC_MS) return;
-  agentAuthEpochCheckedAt = now;
-  const stub = liveDataAuthStub(env);
-  if (!stub) return;
-  const response = await stub.fetch(new Request('https://do/agent-auth/epoch')).catch(() => null);
-  if (!response?.ok) return;
-  const payload = await response.json().catch(() => null);
-  const epoch = isJsonObjectPayload(payload) && Number.isSafeInteger(payload.epoch) && Number(payload.epoch) >= 0
-    ? Number(payload.epoch)
-    : null;
-  if (epoch === null) return;
-  if (agentAuthEpoch >= 0 && epoch !== agentAuthEpoch) {
-    agentAuthCache.clear();
-    agentIdentityAuthCache.clear();
-    agentTokenUsageCache.clear();
-  }
-  agentAuthEpoch = epoch;
-}
-
-async function readLiveAgentAuthClient(env: Bindings, tokenHash: string): Promise<db.Client | null> {
-  const stub = liveDataAuthStub(env);
-  if (!stub) return null;
-  const response = await stub.fetch(new Request('https://do/agent-auth/lookup', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token_hash: tokenHash }),
-  })).catch(() => null);
-  if (!response?.ok) return null;
-  const payload = await response.json().catch(() => null);
-  if (!isJsonObjectPayload(payload) || !isJsonObjectPayload(payload.client)) return null;
-  return normalizeLiveAgentAuthClient(payload.client);
-}
-
 export async function getAgentClientByToken(
   database: db.QueryDatabase,
   token: string,
-  env: Bindings = {} as Bindings,
   ip = '',
   deferBackground?: (promise: Promise<unknown>) => void,
   onAuthSource?: (source: AgentAuthLookupSource) => void,
 ): Promise<db.Client | null> {
   const now = Date.now();
-  await syncAgentAuthEpoch(env, now);
   const cacheKey = await agentTokenLookupHash(token);
   const cached = agentAuthCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
@@ -280,29 +181,29 @@ export async function getAgentClientByToken(
     return cached.value;
   }
 
-  const liveAuthClient = await readLiveAgentAuthClient(env, cacheKey);
-  if (liveAuthClient) {
-    const cachedClient = stripCachedAgentToken(liveAuthClient);
-    setAgentAuthCache(agentAuthCache, cacheKey, cachedClient, AGENT_AUTH_CACHE_MS, now);
-    onAuthSource?.('do');
-    const tokenUsageTask = markAgentTokenUsedIfDue(database, liveAuthClient, cacheKey, ip, now);
-    if (deferBackground) deferBackground(tokenUsageTask);
-    else await tokenUsageTask;
-    return cachedClient;
-  }
-
   const client = await db.getClientByToken(database, token, true);
   if (client) {
     const cachedClient = stripCachedAgentToken(client);
     setAgentAuthCache(agentAuthCache, cacheKey, cachedClient, AGENT_AUTH_CACHE_MS, now);
-    // Only control-plane writes may replace durable auth snapshots. A lookup
-    // started before rotation/deletion can return an obsolete database row.
     onAuthSource?.('db');
     const tokenUsageTask = markAgentTokenUsedIfDue(database, client, cacheKey, ip, now);
     if (deferBackground) deferBackground(tokenUsageTask);
     else await tokenUsageTask;
     return cachedClient;
   } else {
+    const pending = await db.getClientIdentityByToken(database, token, true);
+    if (pending && await db.promotePendingClientToken(database, pending.uuid, token)) {
+      invalidateAgentClientAuthCache({ uuid: pending.uuid });
+      const promoted = await db.getClientByToken(database, token, true);
+      if (promoted) {
+        const cachedClient = stripCachedAgentToken(promoted);
+        setAgentAuthCache(agentAuthCache, cacheKey, cachedClient, AGENT_AUTH_CACHE_MS, now);
+        onAuthSource?.('db');
+        const tokenUsageTask = markAgentTokenUsedIfDue(database, promoted, cacheKey, ip, now);
+        if (deferBackground) deferBackground(tokenUsageTask); else await tokenUsageTask;
+        return cachedClient;
+      }
+    }
     setAgentAuthCache(agentAuthCache, cacheKey, null, AGENT_AUTH_NEGATIVE_CACHE_MS, now);
   }
   onAuthSource?.('miss');
@@ -312,29 +213,16 @@ export async function getAgentClientByToken(
 export async function getAgentClientIdentityByToken(
   database: db.QueryDatabase,
   token: string,
-  env: Bindings = {} as Bindings,
   ip = '',
   deferBackground?: (promise: Promise<unknown>) => void,
   onAuthSource?: (source: AgentAuthLookupSource) => void,
 ): Promise<db.ClientIdentity | null> {
   const now = Date.now();
-  await syncAgentAuthEpoch(env, now);
   const cacheKey = await agentTokenLookupHash(token);
   const cached = agentIdentityAuthCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
     onAuthSource?.('memory');
     return cached.value;
-  }
-
-  const liveAuthClient = await readLiveAgentAuthClient(env, cacheKey);
-  if (liveAuthClient) {
-    const cachedClient = stripCachedAgentToken(liveAuthClient);
-    setAgentAuthCache(agentIdentityAuthCache, cacheKey, cachedClient, AGENT_AUTH_CACHE_MS, now);
-    onAuthSource?.('do');
-    const tokenUsageTask = markAgentTokenUsedIfDue(database, liveAuthClient, cacheKey, ip, now);
-    if (deferBackground) deferBackground(tokenUsageTask);
-    else await tokenUsageTask;
-    return cachedClient;
   }
 
   const client = await db.getClientIdentityByToken(database, token, true);
@@ -347,6 +235,19 @@ export async function getAgentClientIdentityByToken(
     else await tokenUsageTask;
     return cachedClient;
   } else {
+    const activeClient = await db.getClientByToken(database, token, true);
+    if (activeClient && await db.promotePendingClientToken(database, activeClient.uuid, token)) {
+      invalidateAgentClientAuthCache({ uuid: activeClient.uuid });
+      const identity = await db.getClientIdentityByToken(database, token, true);
+      if (identity) {
+        const cachedClient = stripCachedAgentToken(identity);
+        setAgentAuthCache(agentIdentityAuthCache, cacheKey, cachedClient, AGENT_AUTH_CACHE_MS, now);
+        onAuthSource?.('db');
+        const task = markAgentTokenUsedIfDue(database, identity, cacheKey, ip, now);
+        if (deferBackground) deferBackground(task); else await task;
+        return cachedClient;
+      }
+    }
     setAgentAuthCache(agentIdentityAuthCache, cacheKey, null, AGENT_AUTH_NEGATIVE_CACHE_MS, now);
   }
   onAuthSource?.('miss');
@@ -602,7 +503,7 @@ async function updateLiveReport(
     report = reportOrReports;
     reportBody = { report };
   }
-  if (!report) return { persisted: false, trafficImported: false };
+  if (!report) return { persisted: false };
   const stub = liveDataStub(c.env.LIVE_DATA);
   const response = await stub.fetch(new Request('https://do/client-report', {
     method: 'POST',
@@ -842,7 +743,7 @@ async function enforceAgentBucketRateLimit(
   max: number,
 ): Promise<Response | null> {
   const localKey = `${bucket}:${key}`;
-  const check = await checkNativeRateLimit(c.env, bucket, key, max);
+  const check = await checkNativeRateLimit(c.env, bucket, key);
   if (check.outcome === 'allowed') return null;
   if (check.outcome === 'limited') {
     return rateLimitResponse(c, Math.ceil(AGENT_RATE_LIMIT_WINDOW_MS / 1000), max, 0);
@@ -869,40 +770,14 @@ async function agentPresentedTokenKey(c: ClientContext, token: string): Promise<
 
 async function enforceAgentAuthAttemptLimit(c: ClientContext): Promise<Response | null> {
   const ipKey = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
-  return enforceAgentBucketRateLimit(c, 'agent-auth-attempt-ip', ipKey, AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX);
+  return localAgentRateLimit(c, `agent-auth-attempt-ip:${ipKey}`, AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX, AGENT_RATE_LIMIT_WINDOW_MS);
 }
 
 async function enforceAgentAuthFailureLimit(c: ClientContext, token: string): Promise<Response | null> {
   const key = await agentPresentedTokenKey(c, token);
-  try {
-    const namespace = c.env.RATE_LIMIT;
-    if (!namespace) {
-      return localAgentRateLimit(c, `agent-auth-failure:${key}`, AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, AGENT_RATE_LIMIT_WINDOW_MS);
-    }
-    const stub = rateLimitStub(namespace, RATE_LIMIT_OBJECT_NAMES.agentIngress);
-    const response = await stub.fetch(new Request('https://do/rate-limit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        bucket: 'agent-auth-failure',
-        ip: key,
-        max: AGENT_AUTH_FAILURE_RATE_LIMIT_MAX,
-        windowMs: AGENT_RATE_LIMIT_WINDOW_MS,
-      }),
-    }));
-    if (!response.ok) throw new Error(`DO rate limit HTTP ${response.status}`);
-    const result = await readRateLimitResult(response, {
-      limit: AGENT_AUTH_FAILURE_RATE_LIMIT_MAX,
-      remaining: 0,
-    });
-    if (!result) throw new Error('DO rate limit returned an invalid response');
-    c.header('X-RateLimit-Limit', String(result.limit));
-    c.header('X-RateLimit-Remaining', String(result.remaining));
-    if (result.allowed) return null;
-    return rateLimitResponse(c, result.retryAfter, result.limit, result.remaining);
-  } catch {
-    return localAgentRateLimit(c, `agent-auth-failure:${key}`, AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, AGENT_RATE_LIMIT_WINDOW_MS);
-  }
+  // Failed-token counting is intentionally isolate-local. It is a cheap abuse
+  // guard, not a correctness/security state that needs a DO round trip.
+  return localAgentRateLimit(c, `agent-auth-failure:${key}`, AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, AGENT_RATE_LIMIT_WINDOW_MS);
 }
 
 async function readJsonBodyWithLimit(c: ClientContext, maxBytes: number): Promise<JsonBodyResult> {
@@ -974,7 +849,6 @@ async function clientAuth(c: ClientContext, next: Next) {
   const client = await getAgentClientByToken(
     database,
     token,
-    c.env,
     requestClientIp(c),
     (task) => runClientBackground(c, task),
     (source) => { authSource = source; },
@@ -1016,7 +890,6 @@ async function clientIdentityAuth(c: ClientContext, next: Next) {
   const client = await getAgentClientIdentityByToken(
     database,
     token,
-    c.env,
     requestClientIp(c),
     (task) => runClientBackground(c, task),
     (source) => { authSource = source; },
@@ -1143,7 +1016,7 @@ clientRoutes.post('/report', clientAuth, async (c) => {
     const authClient = c.get('clientRecord') as db.Client | undefined;
     const database = getDatabase(c.env);
 
-    const { persisted, trafficImported } = await updateLiveReport(c, uuid, liveName, hidden, reports.length > 1 ? reports : report, nowMs);
+    const { persisted } = await updateLiveReport(c, uuid, liveName, hidden, reports.length > 1 ? reports : report, nowMs);
     runClientBackground(c, (async () => {
       await syncClientIpsFromReport(database, c, uuid, liveName, report, authClient || null);
       await syncBasicInfoFromReportBatch(database, c, uuid, liveName, hidden, authClient || null, reports);
@@ -1157,8 +1030,7 @@ clientRoutes.post('/report', clientAuth, async (c) => {
       }
     })());
 
-    // traffic_imported：旧版 Agent 的本地流量历史已入库，Agent 据此改名旧状态文件（没有旧历史的 Agent 不会收到该字段）。
-    return c.json({ success: true, persisted, ...(trafficImported ? { traffic_imported: true } : {}) });
+    return c.json({ success: true, persisted });
   } catch (error) {
     console.error('[agent] HTTP report failed:', c.get('clientUuid'), errorDetail(error));
     return c.json({ error: '上报失败' }, 500);

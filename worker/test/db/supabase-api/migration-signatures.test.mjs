@@ -39,12 +39,10 @@ const rawHostFallbacks = [...allMigrationSql.matchAll(/create or replace functio
 assert.equal(rawHostFallbacks.length, 1, 'the raw-only host aggregate fallback is a single terminal RPC');
 assert.match(rawHostFallbacks[0][0], /from public\.records/i);
 assert.doesNotMatch(rawHostFallbacks[0][0], /host_rollup/i);
-const usageDefinitions = [...allMigrationSql.matchAll(/create or replace function public\.cfm_history_storage_bytes\(\)[\s\S]*?\$[a-z_]*\$;/gi)];
-assert.equal(usageDefinitions.length, 1, 'capacity measurement is the single cfm_history_storage_bytes RPC');
-assert.doesNotMatch(usageDefinitions[0][0], /pg_advisory_xact_lock/i,
-  'capacity measurement must never serialize every caller behind one slow scan');
-assert.match(usageDefinitions[0][0], /allocated_bytes/i,
-  'diagnostic bytes measure allocated relations, not a live-row estimate');
+assert.doesNotMatch(allMigrationSql, /create or replace function public\.cfm_history_storage_bytes\(/i,
+  'the unused storage measurement RPC is retired');
+assert.doesNotMatch(allMigrationSql, /perform public\.cfm_history_prune\(/i,
+  'rollup builds must leave pruning to the cleanup caller');
 assert.doesNotMatch(allMigrationSql, /create or replace function public\.cfm_history_storage_usage\(/i,
   'the live-row usage estimate RPC is retired');
 assert.doesNotMatch(allMigrationSql, /create or replace function public\.cfm_bounded_storage_row_counts\(/i,

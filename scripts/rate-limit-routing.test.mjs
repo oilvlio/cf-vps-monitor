@@ -16,7 +16,6 @@ async function source(path) {
 test('sensitive low-frequency routes are the only ones using the rate limit DO', async () => {
   const expectations = [
     ['public.ts', 'admin-recovery', 1],
-    ['client.ts', 'agent-auth-failure', 1],
     ['setup.ts', 'setup-init', 1],
   ];
 

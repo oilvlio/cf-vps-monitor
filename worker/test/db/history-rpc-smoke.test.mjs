@@ -95,7 +95,6 @@ const RPC_ARGS = {
   },
   cfm_home_ping_rows: { input_start: BASE, input_end: END, input_row_limit: 10 },
 
-  cfm_history_storage_bytes: {},
   cfm_history_maintenance_status: {},
   cfm_history_prune: { input_now: new Date().toISOString() },
 
@@ -109,7 +108,7 @@ const RPC_ARGS = {
 // Names in client.ts that belong to the history/storage/partition family. Any
 // new one must get a row in RPC_ARGS, otherwise this test fails loudly instead
 // of silently skipping it.
-const HISTORY_RPC_NAME = /^cfm_(?:insert_monitor_record|insert_ping_snapshot|recent_records|records_range_[a-z_]+|latest_record_times_for_clients|load_metric_window_stats|ping_records[a-z_]*|ping_rollup_range|ping_stats_[a-z_]+|build_rollup|home_ping_rows|history_storage_bytes|history_maintenance_status|partition_tree_total_bytes|partition_maintain|cleanup_orphan_client_data|delete_clients|delete_ping_task)$/;
+const HISTORY_RPC_NAME = /^cfm_(?:insert_monitor_record|insert_ping_snapshot|recent_records|records_range_[a-z_]+|latest_record_times_for_clients|load_metric_window_stats|ping_records[a-z_]*|ping_rollup_range|ping_stats_[a-z_]+|build_rollup|home_ping_rows|history_maintenance_status|partition_tree_total_bytes|partition_maintain|cleanup_orphan_client_data|delete_clients|delete_ping_task)$/;
 
 async function workerHistoryRpcs() {
   const source = await readFile(

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createTestDatabase, rpc } from '../../../../scripts/test-support/postgres.mjs';
+import { applyMigration, createTestDatabase, rpc } from '../../../../scripts/test-support/postgres.mjs';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -304,69 +304,19 @@ test('days beyond the retention window are pruned on the next apply', async () =
   }
 });
 
-test('legacy import: days are idempotent (never lowered), baseline is adopted once and closes the upgrade gap', async () => {
+test('migration replay retires the legacy traffic import without changing live accounting', async () => {
   const database = await setup();
   try {
-    const d1 = dayKey(BASE - 2 * DAY);
-    const d2 = dayKey(BASE - DAY);
-    const baseline = { scope: 'scope-a', boot: 1_780_000_000, interfaces: { eth0: { up: 1000, down: 2000 } } };
-    const imported = await rpc(database, 'cfm_traffic_import', {
-      input_client: 'c1',
-      input_days: [{ date: d1, up: 700, down: 900 }, { date: d2, up: 100, down: 200 }, { date: 'bad', up: 1, down: 1 }, { date: d2, up: 'x', down: 1 }],
-      input_baseline: baseline,
-    });
-    assert.equal(imported.days, 2, 'malformed entries are skipped');
-    assert.deepEqual(await days(database), [{ day: d1, up: 700, down: 900 }, { day: d2, up: 100, down: 200 }]);
-
-    // 重发、且给了一个更小的旧值：不改小；基线已采纳，不会被覆盖。
-    await rpc(database, 'cfm_traffic_import', {
-      input_client: 'c1',
-      input_days: [{ date: d1, up: 50, down: 50 }],
-      input_baseline: { ...baseline, interfaces: { eth0: { up: 5, down: 5 } } },
-    });
-    assert.equal((await days(database))[0].up, 700);
-
-    // 新版第一次采样：与旧版最后的读数比较，升级期间的 300/400 被记下（不是只起基线）。
-    const totals = await apply(database, [sample(BASE + HOUR, { eth0: [1300, 2400] })], { input_from: d1, input_to: dayKey(BASE) });
-    assert.deepEqual([totals.up, totals.down], [700 + 100 + 300, 900 + 200 + 400]);
-  } finally {
-    await database.close();
-  }
-});
-
-test('legacy import never overrides a baseline that live samples already established', async () => {
-  const database = await setup();
-  try {
-    await apply(database, [sample(BASE + HOUR, { eth0: [50_000, 50_000] })]);
-    await rpc(database, 'cfm_traffic_import', {
-      input_client: 'c1',
-      input_days: [],
-      input_baseline: { scope: 'scope-a', boot: 1_780_000_000, interfaces: { eth0: { up: 1, down: 1 } } },
-    });
-    const totals = await apply(database, [sample(BASE + 2 * HOUR, { eth0: [50_100, 50_100] })]);
-    assert.deepEqual([totals.up, totals.down], [100, 100], 'a stale legacy baseline would have produced ~50000');
-  } finally {
-    await database.close();
-  }
-});
-
-test('legacy import validates its input', async () => {
-  const database = await setup();
-  try {
-    assert.deepEqual(await rpc(database, 'cfm_traffic_import', { input_client: 'c1', input_days: null, input_baseline: null }), { days: 0 });
-    await assert.rejects(
-      () => rpc(database, 'cfm_traffic_import', { input_client: 'c1', input_days: Array.from({ length: 401 }, () => ({ date: dayKey(BASE), up: 1, down: 1 })), input_baseline: null }),
-      /too_many_days/,
-    );
-    await rpc(database, 'cfm_traffic_import', { input_client: 'c1', input_days: [], input_baseline: { scope: '', interfaces: {} } });
-    assert.equal((await database.query(`select count(*)::int as n from traffic_counter_state`)).rows[0].n, 0, 'an empty scope is not a baseline');
-    const ancient = dayKey(BASE - 500 * DAY);
-    const imported = await rpc(database, 'cfm_traffic_import', { input_client: 'c1', input_days: [{ date: ancient, up: 1, down: 1 }], input_baseline: null });
-    assert.equal(imported.days, 1);
-    assert.deepEqual(await days(database), [], 'outside the retention window: handled but not stored');
-  } finally {
-    await database.close();
-  }
+    await apply(database, [sample(BASE, { eth0: [100, 200] }), sample(BASE + HOUR, { eth0: [150, 270] })]);
+    const before = await days(database);
+    await database.exec(`create function public.cfm_traffic_import(text,jsonb,jsonb)
+      returns jsonb language sql as $$ select '{}'::jsonb $$`);
+    await applyMigration(database, '2_functions');
+    assert.equal((await database.query("select to_regprocedure('public.cfm_traffic_import(text,jsonb,jsonb)') as rpc")).rows[0].rpc, null);
+    assert.deepEqual(await days(database), before);
+    const totals = await apply(database, [sample(BASE + 2 * HOUR, { eth0: [180, 310] })]);
+    assert.deepEqual([totals.up, totals.down], [80, 110]);
+  } finally { await database.close(); }
 });
 
 test('traffic tables and functions are not reachable by anon or authenticated roles', async () => {
@@ -377,15 +327,14 @@ test('traffic tables and functions are not reachable by anon or authenticated ro
         has_table_privilege('anon', 'public.traffic_daily', 'select') as anon_daily,
         has_table_privilege('authenticated', 'public.traffic_counter_state', 'select') as auth_state,
         has_function_privilege('anon', 'public.cfm_traffic_apply_samples(text, jsonb, text, text)', 'execute') as anon_apply,
-        has_function_privilege('authenticated', 'public.cfm_traffic_import(text, jsonb, jsonb)', 'execute') as auth_import,
+        has_function_privilege('authenticated', 'public.cfm_traffic_apply_samples(text, jsonb, text, text)', 'execute') as auth_apply,
         has_function_privilege('service_role', 'public.cfm_traffic_apply_samples(text, jsonb, text, text)', 'execute') as service_apply,
-        has_function_privilege('service_role', 'public.cfm_traffic_import(text, jsonb, jsonb)', 'execute') as service_import,
         (select bool_and(relrowsecurity and relforcerowsecurity) from pg_class
            where oid in ('public.traffic_daily'::regclass, 'public.traffic_counter_state'::regclass)) as rls
     `);
     assert.deepEqual(exposure.rows[0], {
-      anon_daily: false, auth_state: false, anon_apply: false, auth_import: false,
-      service_apply: true, service_import: true, rls: true,
+      anon_daily: false, auth_state: false, anon_apply: false, auth_apply: false,
+      service_apply: true, rls: true,
     });
   } finally {
     await database.close();

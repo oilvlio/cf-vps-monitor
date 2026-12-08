@@ -26,32 +26,6 @@ function fixture(overrides = {}) {
     get now() { return now; }, advance: ms => { now += ms; } };
 }
 
-for (const action of ['rotate', 'remove']) {
-  test(`a delayed database auth lookup cannot undo ${action}`, async () => {
-    let enter, release, row;
-    const started = new Promise(resolve => { enter = resolve; });
-    const gate = new Promise(resolve => { release = resolve; });
-    const f = fixture({ getClientByToken: async () => { enter(); await gate; return row; },
-      markClientTokenUsed: async () => ({ updated: false }) });
-    const { hashAgentToken } = f.loader.load('worker/src/utils/client.ts');
-    const oldToken = 'a'.repeat(64), newToken = 'b'.repeat(64);
-    const oldHash = await hashAgentToken(oldToken), newHash = await hashAgentToken(newToken);
-    row = { uuid: 'node', name: 'Node', hidden: false, token: oldToken, token_hash: oldHash };
-    const { getAgentClientByToken } = f.loader.load('worker/src/routes/client.ts');
-    const pending = getAgentClientByToken(f.loader.database, oldToken, f.env, '', p => f.storage.state.waitUntil(p));
-    await started;
-    if (action === 'rotate') await f.post('/agent-auth', { client: { ...row, token: '', token_hash: newHash } });
-    else await f.post('/client-remove', { uuid: 'node' });
-    release();
-    await pending;
-    await f.storage.drain();
-    assert.equal((await f.post('/agent-auth/lookup', { token_hash: oldHash })).status, 404);
-    if (action === 'rotate') assert.equal((await f.post('/agent-auth/lookup', { token_hash: newHash })).status, 200);
-    const fresh = createWorkerLoader({ db: { getClientByToken: async () => null } });
-    assert.equal(await fresh.load('worker/src/routes/client.ts').getAgentClientByToken(fresh.database, oldToken, f.env), null);
-  });
-}
-
 test('disconnected WebSocket reports retain liveness through the grace period and cold restart', async () => {
   const f = fixture();
   const socket = createSocket({ role: 'agent', clientId: 'node', clientName: 'Node', hidden: false });
@@ -70,7 +44,7 @@ test('disconnected WebSocket reports retain liveness through the grace period an
     f.advance(delta);
     assert.deepEqual(await evaluate(f.object), { lastSeen: receivedAt, offline: false, streak: 0 });
   }
-  assert.deepEqual(await evaluate(f.cold()), { lastSeen: receivedAt, offline: false, streak: 0 });
+  assert.deepEqual(await evaluate(f.cold(), receivedAt), { lastSeen: receivedAt, offline: false, streak: 0 });
   f.advance(119000);
   assert.deepEqual(await evaluate(f.object), { lastSeen: receivedAt, offline: true, streak: 1 });
   assert.deepEqual(await evaluate(f.object, f.now), { lastSeen: f.now, offline: false, streak: 0 });
@@ -91,7 +65,7 @@ test('recreated UUID persists identical hardware and network metadata and reload
   };
   await f.post('/client-meta', { uuid: 'node', client });
   await send(1000);
-  assert.equal(f.storage.values.get('http-live:node').lastReport.net_total_up, 10000);
+  assert.equal(f.object.clients.get('node').lastReport.net_total_up, 10000);
   f.storage.values.set('record:persist:node', f.now);
   f.storage.values.set('offline:streak:node', 3);
   for (let i = 0; i < 129; i++) f.storage.values.set(`ping-result:node:${i}`, { lastAcceptedMs: f.now });
@@ -106,7 +80,7 @@ test('recreated UUID persists identical hardware and network metadata and reload
   f.advance(5000);
   await send(50);
   assert.equal(trafficCalls, 2, 'the new lifecycle must immediately reload database totals');
-  assert.equal(f.storage.values.get('http-live:node').lastReport.net_total_up, 0);
+  assert.equal(f.object.clients.get('node').lastReport.net_total_up, 0);
   assert.ok(writes.some(({ patch }) => patch.cpu_cores === 4));
   assert.ok(writes.some(({ patch }) => patch.ipv4 === '8.8.8.8'));
   const snapshot = await (await f.object.fetch(new Request('https://do/admin-clients-snapshot'))).json();
@@ -127,7 +101,7 @@ test('disconnecting for token rotation preserves traffic totals and persistence 
   await send(1050);
   await f.storage.drain();
   assert.equal(calls, 1);
-  assert.equal(f.storage.values.get('http-live:node').lastReport.net_total_up, 10050);
+  assert.equal(f.object.clients.get('node').lastReport.net_total_up, 10050);
 });
 
 test('a delayed network metadata write cannot repopulate a recreated node cache', async () => {
@@ -154,58 +128,17 @@ test('a delayed network metadata write cannot repopulate a recreated node cache'
   assert.equal(snapshot.clients[0].ipv4, '8.8.8.8');
 });
 
-test('WebSocket snapshots are throttled to volatile-only changes, structural changes write immediately', async () => {
-  const f = fixture();
-  const socket = createSocket({ role: 'agent', clientId: 'node', clientName: 'Node', hidden: false });
-  f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
-  let writes = 0;
-  const put = f.storage.state.storage.put.bind(f.storage.state.storage);
-  f.storage.state.storage.put = async (key, ...rest) => {
-    if (key === 'http-live:node') writes++;
-    return put(key, ...rest);
-  };
-  const report = (patch = {}) => f.object.webSocketMessage(socket.ws, JSON.stringify({ type: 'report', data: { timestamp: f.now, cpu: 10, ram: 100, ipv4: '8.8.8.8', ...patch } }));
-
-  await report();
-  assert.equal(writes, 1, 'the first report after a cold start always persists');
-  for (let i = 1; i <= 9; i++) {
-    f.advance(3000);
-    await report({ cpu: 10 + i, ram: 100 + i });
-  }
-  await f.storage.drain();
-  assert.equal(writes, 1, 'nine 3-second reports that only change metrics stay in memory');
-  assert.equal(f.storage.values.get('http-live:node').lastReport.cpu, 10);
-
-  f.advance(3000);
-  await report({ cpu: 50, ipv4: '1.1.1.1' });
-  await f.storage.drain();
-  assert.equal(writes, 2, 'a changed address is a structural change and persists immediately');
-  assert.equal(f.storage.values.get('http-live:node').lastReport.ipv4, '1.1.1.1');
-
-  f.advance(30_000);
-  await report({ cpu: 60 });
-  await f.storage.drain();
-  assert.equal(writes, 3, 'after the window a metrics-only report refreshes the stored snapshot');
-  assert.equal(f.storage.values.get('http-live:node').lastReport.cpu, 60);
-});
-
-test('HTTP snapshots keep the shorter window for metric-only changes', async () => {
+test('HTTP metric changes stay current in memory', async () => {
   const f = fixture();
   await f.post('/client-meta', { uuid: 'node', client: { uuid: 'node', name: 'Node', hidden: false } });
-  let writes = 0;
-  const put = f.storage.state.storage.put.bind(f.storage.state.storage);
-  f.storage.state.storage.put = async (key, ...rest) => {
-    if (key === 'http-live:node') writes++;
-    return put(key, ...rest);
-  };
   const send = cpu => f.post('/client-report', { uuid: 'node', report: { timestamp: f.now, cpu, ipv4: '8.8.8.8' } });
   await send(10);
   f.advance(2000);
   await send(20);
   await f.storage.drain();
-  assert.equal(writes, 1, 'a metrics-only HTTP report inside 5 seconds is not rewritten');
+  assert.equal(f.object.clients.get('node').lastReport.cpu, 20);
   f.advance(3000);
   await send(30);
   await f.storage.drain();
-  assert.equal(writes, 2);
+  assert.equal(f.object.clients.get('node').lastReport.cpu, 30);
 });

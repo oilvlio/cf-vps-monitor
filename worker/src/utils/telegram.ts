@@ -1,4 +1,4 @@
-import { scheduledFetch } from './scheduled-budget.ts';
+import { scheduledFetch, type ScheduledBudget } from './scheduled-budget.ts';
 
 export const TELEGRAM_MESSAGE_MAX_CHARS = 4096;
 export const TELEGRAM_FETCH_TIMEOUT_MS = 5000;
@@ -26,7 +26,7 @@ export function formatTelegramHtmlText(value: unknown): string {
   return escapeTelegramHtml(String(value ?? '').slice(0, TELEGRAM_MESSAGE_MAX_CHARS));
 }
 
-export async function sendTelegramMessage(botToken: string, payload: TelegramSendMessagePayload): Promise<Response> {
+export async function sendTelegramMessage(botToken: string, payload: TelegramSendMessagePayload, budget?: ScheduledBudget): Promise<Response> {
   if (!isValidTelegramBotToken(botToken)) throw new Error('Telegram Bot Token 格式无效');
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), TELEGRAM_FETCH_TIMEOUT_MS);
@@ -36,7 +36,7 @@ export async function sendTelegramMessage(botToken: string, payload: TelegramSen
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       signal: controller.signal,
-    });
+    }, fetch, budget);
   } finally {
     clearTimeout(timeoutId);
   }

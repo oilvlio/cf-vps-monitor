@@ -27,6 +27,7 @@ export type AgentInstallOptions = {
   enableGpu: boolean;
   // Agent 日志等级；常规的上报 / ack 行属于 debug，默认 info 不会写入。
   logLevel: AgentLogLevel;
+  reportMode: 'websocket' | 'http';
 };
 
 export const defaultAgentInstallOptions: AgentInstallOptions = {
@@ -47,6 +48,7 @@ export const defaultAgentInstallOptions: AgentInstallOptions = {
   hostCpuCores: '',
   enableGpu: false,
   logLevel: 'info',
+  reportMode: 'websocket',
 };
 
 export const CF_MONITOR_BRANCH = 'main';
@@ -201,13 +203,15 @@ export function buildAgentInstallCommand({
   platform,
   serverUrl,
   token,
+  enrollment,
   options,
   instanceId,
   nodeName,
 }: {
   platform: AgentInstallPlatform;
   serverUrl: string;
-  token: string;
+  token?: string;
+  enrollment?: string;
   options: AgentInstallOptions;
   instanceId?: string;
   nodeName?: string;
@@ -230,10 +234,11 @@ export function buildAgentInstallCommand({
   const hostCpuCores = allowHostLoad ? normalizeHostCpuCores(options.hostCpuCores || '') : '';
   const enableGpu = Boolean(options.enableGpu);
   const logLevel = normalizeLogLevel(options.logLevel);
+  const reportMode = options.reportMode === 'http' ? 'http' : 'websocket';
 
   switch (platform) {
     case 'unix': {
-      const args = ['-s', serverUrl, '-t', token || '<TOKEN>', '--repository', CF_MONITOR_AGENT_REPOSITORY];
+      const args = ['-s', serverUrl, enrollment !== undefined ? '--enrollment' : '-t', enrollment ?? token ?? '<ENROLLMENT>', '--repository', CF_MONITOR_AGENT_REPOSITORY];
       if (effectiveNodeName) args.push('-n', effectiveNodeName);
       args.push('-i', effectiveInstanceId);
       if (installMode) args.push('--install-mode', installMode);
@@ -251,6 +256,7 @@ export function buildAgentInstallCommand({
       if (!allowHostLoad) args.push('--no-host-load');
       if (hostCpuCores) args.push('--host-cpu-cores', hostCpuCores);
       if (logLevel !== 'info') args.push('--log-level', logLevel);
+      if (reportMode === 'http') args.push('--mode', 'http');
       if (enableGpu) args.push('--enable-gpu');
       return shPipe(
         `wget -qO- ${shellQuote(cfMonitorAgentScriptUrl('install.sh', ghproxy, releaseTag, scriptRef))}`,
@@ -258,7 +264,7 @@ export function buildAgentInstallCommand({
       );
     }
     case 'windows': {
-      const args = ['-s', serverUrl, '-t', token || '<TOKEN>', '-Repository', CF_MONITOR_AGENT_REPOSITORY];
+      const args = ['-s', serverUrl, enrollment !== undefined ? '-Enrollment' : '-t', enrollment ?? token ?? '<ENROLLMENT>', '-Repository', CF_MONITOR_AGENT_REPOSITORY];
       if (effectiveNodeName) args.push('-n', effectiveNodeName);
       args.push('-i', effectiveInstanceId);
       if (binaryUrl) args.push('-BinaryUrl', binaryUrl);
@@ -273,6 +279,7 @@ export function buildAgentInstallCommand({
       if (nicInclude) args.push('-NicInclude', nicInclude);
       if (nicExclude) args.push('-NicExclude', nicExclude);
       if (logLevel !== 'info') args.push('-LogLevel', logLevel);
+      if (reportMode === 'http') args.push('-Mode', 'http');
       // 开关参数必须排在最后：下面按奇偶位置给取值加引号。
       if (enableGpu) args.push('-EnableGpu');
       return powershellCommand(

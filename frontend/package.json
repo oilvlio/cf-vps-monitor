@@ -7,7 +7,7 @@
     "dev": "vite",
     "lint": "tsc -p tsconfig.json --noEmit && eslint src",
     "test": "node --test",
-    "test:browser": "node browser/run-regressions.mjs",
+    "test:browser": "node browser/smoke.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview"
   },

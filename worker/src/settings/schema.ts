@@ -46,6 +46,7 @@ export const REMOVED_SETTING_KEYS = new Set([
   'agent_auto_discovery_key',
   'update_mode',
   'record_high_watermark_bytes',
+  'record_high_watermark_rows',
   'capacity_daily_view_minutes',
   // SMTP 邮件通知已整体移除；旧页面或旧客户端回传这些键时按「已移除」忽略，而不是报错。
   'email_smtp_host',
@@ -157,15 +158,6 @@ export const SETTING_SCHEMA = {
     public: true,
     min: 60,
     max: 3600,
-  },
-  // 四张普通历史表的实际总行数。DELETE 后文件不缩小，不能用分配字节熔断。
-  // 默认 700,000 行；字节仍由诊断 RPC 展示，容量恢复依赖实际行数下降。
-  record_high_watermark_rows: {
-    type: 'integer',
-    defaultValue: '700000',
-    public: false,
-    min: 10000,
-    max: 100000000,
   },
   audit_log_preserve_time: {
     type: 'integer',

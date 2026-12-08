@@ -12,7 +12,6 @@ function fixture({ overrides = {} } = {}) {
   const inserts = [];
   const db = {
     getSettingsByKeys: async () => ({ record_enabled: 'true', ping_record_persist_interval_sec: '120' }),
-    getHistoryStorageBytes: async () => ({ live_rows: 0, allocated_bytes: 0, total: 0 }),
     listPingTasks: async () => [{
       id: 1, name: 'Task 1', type: 'tcp', target: 'example.test:443',
       all_clients: true, clients: [], interval_sec: 120,
@@ -53,7 +52,7 @@ test('a failed Ping batch is not retained or replayed after recovery, alarms or 
       f.inserts.push({ client, time, results });
     },
   } });
-  await f.object.httpClientsReady;
+  await f.object.stateReady;
   const first = f.now;
   await assert.rejects(f.object.persistPingResultsFromReports('node-a', batch(41, first), first));
   assert.equal(attempts, 1);
@@ -64,7 +63,7 @@ test('a failed Ping batch is not retained or replayed after recovery, alarms or 
   await f.state.drain();
   assert.equal(attempts, 1, 'alarm never retries failed Ping SQL');
   const restored = new f.module.LiveDataDO(f.state.state, {});
-  await restored.httpClientsReady;
+  await restored.stateReady;
   await restored.alarm();
   await f.state.drain();
   assert.equal(attempts, 1, 'cold start never replays old Ping batches');
@@ -74,7 +73,7 @@ test('a failed Ping batch is not retained or replayed after recovery, alarms or 
 
 test('every valid observed Ping is saved without interval thinning or per-task DO state', async () => {
   const f = fixture();
-  await f.object.httpClientsReady;
+  await f.object.stateReady;
   const stamp = f.now;
   await f.object.persistPingResultsFromReports('node-a', [
     ...batch(40, stamp), ...batch(41, stamp + 1000), ...batch(42, stamp + 2000),
@@ -83,18 +82,18 @@ test('every valid observed Ping is saved without interval thinning or per-task D
   assert.deepEqual(f.inserts.map(row => Date.parse(row.time)), [stamp, stamp + 1000, stamp + 2000]);
   assert.ok(![...f.state.values.keys()].some(key => key.startsWith('ping-')), 'no interval or retry records');
   const restored = new f.module.LiveDataDO(f.state.state, {});
-  await restored.httpClientsReady;
+  await restored.stateReady;
   await restored.persistPingResultsFromReports('node-a', batch(43, stamp + 3000), stamp + 3000);
   assert.equal(f.inserts.at(-1).results[0].value, 43);
 });
 
 test('old retry records are ignored rather than replayed after upgrading', async () => {
   const f = fixture();
-  await f.object.httpClientsReady;
+  await f.object.stateReady;
   f.state.values.set('ping-retry:node-a', { attempts: 0, nextAttemptAt: f.now, receivedAt: f.now,
     rounds: [{ reportTime: f.now, results: [{ task_id: 1, value: 99 }] }] });
   const restored = new f.module.LiveDataDO(f.state.state, {});
-  await restored.httpClientsReady;
+  await restored.stateReady;
   await restored.alarm();
   await f.state.drain();
   assert.equal(f.inserts.length, 0);
@@ -112,7 +111,7 @@ test('waiting SQL serializes one client without thinning new samples or blocking
       f.inserts.push({ client, time, results });
     },
   } });
-  await f.object.httpClientsReady;
+  await f.object.stateReady;
   const first = f.object.persistPingResultsFromReports('node-a', batch(41, f.now), f.now);
   await entered.promise;
   const second = f.object.persistPingResultsFromReports('node-a', batch(42, f.now + 1), f.now + 1);
@@ -130,7 +129,7 @@ test('format and task ownership checks remain despite removing interval decision
   const f = fixture({ overrides: { listPingTasks: async () => [
     { id: 1, all_clients: false, clients: ['node-a'], interval_sec: 120 },
   ] } });
-  await f.object.httpClientsReady;
+  await f.object.stateReady;
   await f.object.persistPingResultsFromReports('node-b', batch(41, f.now), f.now);
   await f.object.persistPingResultsFromReports('node-a', batch(-2, f.now), f.now);
   assert.equal(f.inserts.length, 0);

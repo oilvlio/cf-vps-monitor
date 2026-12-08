@@ -41,7 +41,7 @@ function fixture({ initial = [], controls = [node], dbOverrides = {} } = {}) {
     get now() { return now; }, advance(ms) { now += ms; },
     cold: () => new LiveDataDO(storage.state, {}),
     agent(uuid = 'node') {
-      const socket = createSocket({ role: 'agent', clientId: uuid, clientName: 'Agent supplied name', hidden: false, reportRetry: true });
+      const socket = createSocket({ role: 'agent', clientId: uuid, clientName: 'Agent supplied name', hidden: false });
       object.registerSession(socket.ws, socket.ws.deserializeAttachment());
       storage.sockets.push(socket.ws);
       return socket;
@@ -90,15 +90,14 @@ for (const transport of ['http', 'websocket']) {
       await f.object.webSocketClose(agent.ws);
     }
     await f.storage.drain();
-    for (const object of [f.object, f.cold()]) {
-      const live = await snapshot(object);
-      assert.deepEqual(live.online, []);
-      assert.equal(live.last_known.node.disk, 8_388_608);
-      assert.equal(live.last_known.node.disk_total, 5_024_000_000);
-      assert.equal(live.last_known.node.disk_source, undefined);
-      assert.equal(live.last_known.node.disk_sampled_at, undefined);
-      assert.equal(live.last_known.node.lastReportTime, receivedAt);
-    }
+    const live = await snapshot(f.object);
+    assert.deepEqual(live.online, []);
+    assert.equal(live.last_known.node.disk, 8_388_608);
+    assert.equal(live.last_known.node.disk_total, 5_024_000_000);
+    assert.equal(live.last_known.node.disk_source, undefined);
+    assert.equal(live.last_known.node.disk_sampled_at, undefined);
+    assert.equal(live.last_known.node.lastReportTime, receivedAt);
+    assert.deepEqual((await snapshot(f.cold())).last_known, {}, 'live state is memory-only');
   });
 }
 
@@ -109,7 +108,7 @@ test('an expired HTTP node keeps its final metrics for new viewers and cold reco
   f.advance(180001);
   await f.object.alarm();
   await f.storage.drain();
-  for (const object of [f.object, f.cold()]) {
+  for (const object of [f.object]) {
     const live = await snapshot(object);
     assert.deepEqual(live.online, []);
     assert.deepEqual(live.clients, []);
@@ -126,37 +125,24 @@ test('an expired HTTP node keeps its final metrics for new viewers and cold reco
   const offline = f.viewers[0].messages.find(message => message.type === 'remove');
   assert.equal(offline?.reason, 'offline');
   assert.equal(offline?.last_known?.cpu, 17);
+  assert.deepEqual((await snapshot(f.cold())).last_known, {}, 'HTTP metrics are memory-only');
 });
 
-test('a disconnected WebSocket node is retained without restoring online from its stored report', async () => {
+test('a disconnected WebSocket node is retained in memory without durable state', async () => {
   const f = fixture();
   const agent = f.agent();
   await wsReport(f, agent);
   assert.ok(agent.messages.some(message => message.type === 'ack'));
   agent.ws.close();
   await f.object.webSocketClose(agent.ws);
-  for (const object of [f.object, f.cold()]) {
-    const live = await snapshot(object);
-    assert.deepEqual(live.online, []);
-    assert.equal(live.last_known?.node?.cpu, 23);
-  }
+  const live = await snapshot(f.object);
+  assert.deepEqual(live.online, []);
+  assert.equal(live.last_known?.node?.cpu, 23);
+  assert.deepEqual((await snapshot(f.cold())).last_known, {});
   assert.equal(f.viewers[0].messages.find(message => message.type === 'remove')?.reason, 'offline');
 });
 
-test('legacy HTTP entries retain their TTL while expired entries remain displayable', async () => {
-  const f = fixture({ controls: [node, { ...node, uuid: 'expired' }], initial: [
-    ['http-live:node', { uuid: 'node', name: node.name, hidden: false, lastReportTime: 1_799_999_999_000,
-      expiresAt: 1_800_000_180_000, lastReport: { cpu: 11 } }],
-    ['http-live:expired', { uuid: 'expired', name: 'Expired', hidden: false, lastReportTime: 1_799_999_800_000,
-      expiresAt: 1_799_999_999_999, lastReport: { cpu: 12 } }],
-  ] });
-  const live = await snapshot(f.object);
-  assert.deepEqual(live.online, ['node']);
-  assert.equal(live.last_known?.expired?.cpu, 12);
-  assert.equal(live.last_known.node, undefined);
-});
-
-test('cold reconstruction keeps a newer HTTP fallback measurement over an older live socket attachment', async () => {
+test('cold reconstruction restores an accepted socket attachment without stored HTTP state', async () => {
   const f = fixture();
   await httpReport(f, { cpu: 31, disk: null, disk_total: 5024_000_000 });
   const socket = createSocket({ role: 'agent', clientId: 'node', clientName: node.name, hidden: false,
@@ -166,12 +152,12 @@ test('cold reconstruction keeps a newer HTTP fallback measurement over an older 
   const restored = f.cold();
   const live = await snapshot(restored);
   assert.deepEqual(live.online, ['node']);
-  assert.equal(live.data.node.cpu, 31);
-  assert.equal(live.data.node.disk, null);
-  assert.equal(live.data.node.disk_total, 5024_000_000);
+  assert.equal(live.data.node.cpu, 12);
+  assert.equal(live.data.node.disk, 100);
+  assert.equal(live.data.node.disk_total, 983_000_000_000);
   socket.ws.close();
   await restored.webSocketClose(socket.ws);
-  assert.equal((await snapshot(restored)).last_known.node.cpu, 31);
+  assert.deepEqual((await snapshot(restored)).last_known, {});
 });
 
 test('offline visibility and names follow current controls, and deletion erases retained storage', async () => {
@@ -183,13 +169,12 @@ test('offline visibility and names follow current controls, and deletion erases 
     client: { ...node, name: 'Hidden current name', hidden: true } });
   const publicLive = await snapshot(f.cold());
   assert.deepEqual(publicLive.last_known, {});
-  const adminLive = await snapshot(f.cold(), true);
+  const adminLive = await snapshot(f.object, true);
   assert.equal(adminLive.last_known?.node?.name, 'Hidden current name');
   const publicRemovals = f.viewers[0].messages.filter(message => message.type === 'remove');
   assert.ok(publicRemovals.some(message => message.client === 'node' && message.reason !== 'offline'), 'hiding must invalidate previously retained public metrics');
   await control(f.object, 'client-remove', { uuid: 'node' });
   assert.deepEqual((await snapshot(f.cold(), true)).last_known, {});
-  assert.equal(f.storage.values.has('http-live:node'), false);
 });
 
 test('partial control snapshots do not drop unrelated retained nodes but full membership removes them', async () => {
@@ -199,7 +184,7 @@ test('partial control snapshots do not drop unrelated retained nodes but full me
   await f.object.alarm();
   await control(f.object, 'client-meta', { uuid: 'other', name: 'Other node', hidden: false,
     client: { uuid: 'other', name: 'Other node', hidden: false } });
-  assert.equal((await snapshot(f.cold())).last_known?.node?.cpu, 17);
+  assert.equal((await snapshot(f.object)).last_known?.node?.cpu, 17);
   const previous = await (await f.object.fetch(new Request('https://do/admin-clients-snapshot'))).json();
   const response = await f.object.fetch(new Request('https://do/admin-clients-snapshot', { method: 'PUT',
     body: JSON.stringify({ clients: previous.clients, expected_version: previous.updatedAt }),
@@ -217,7 +202,7 @@ test('sort order in live and retained data belongs to administrator metadata', a
   assert.equal(f.viewers[0].messages.find(message => message.type === 'update')?.data.sort_order, 7);
   assert.equal(f.viewers[1].messages.find(message => message.type === 'update')?.data.sort_order, 7);
   f.advance(180001);
-  assert.equal((await snapshot(f.cold())).last_known?.node?.sort_order, 7);
+  assert.equal((await snapshot(f.object)).last_known?.node?.sort_order, 7);
 });
 
 test('without administrator ordering, an Agent cannot inject ordering through a viewer update', async () => {
@@ -257,33 +242,6 @@ test('background report enrichment obeys a newer complete visibility snapshot', 
   assert.deepEqual((await snapshot(f.object)).online, []);
 });
 
-test('a failed post-write control read preserves the previous acknowledged report after a cold restart', async () => {
-  const f = fixture();
-  const agent = f.agent();
-  await wsReport(f, agent);
-  const acknowledgements = agent.messages.filter(message => message.type === 'ack').length;
-  const put = f.storage.state.storage.put;
-  const get = f.storage.state.storage.get;
-  let armed = true;
-  let failRead = false;
-  f.storage.state.storage.put = async (key, value) => {
-    await put(key, value);
-    if (key === 'http-live:node' && armed) { armed = false; failRead = true; }
-  };
-  f.storage.state.storage.get = async key => {
-    if (key === 'admin-clients:snapshot' && failRead) {
-      failRead = false;
-      throw new Error('Synthetic temporary storage read failure');
-    }
-    return get(key);
-  };
-  await wsReport(f, agent, { cpu: 99, ipv4: '8.8.4.4' }); // 结构字段变化才会立刻落盘并触发这次读失败
-  assert.equal(agent.messages.filter(message => message.type === 'ack').length, acknowledgements);
-  agent.ws.close();
-  await f.object.webSocketClose(agent.ws);
-  assert.equal((await snapshot(f.cold())).last_known?.node?.cpu, 23);
-});
-
 test('public HTTP and bootstrap readers keep retained reports and public field filtering', async () => {
   const f = fixture();
   await httpReport(f, { arbitrary_extension: 'PRIVATE_REPORT_VALUE', ipv4: '10.23.0.1' });
@@ -312,68 +270,6 @@ function deferred() {
   let resolve;
   const promise = new Promise(done => { resolve = done; });
   return { promise, resolve };
-}
-
-function pauseReportStorage(f) {
-  const entered = deferred();
-  const release = deferred();
-  const put = f.storage.state.storage.put;
-  let pending = true;
-  let reached = false;
-  f.storage.state.storage.put = async (key, value) => {
-    if (key === 'http-live:node' && pending) {
-      pending = false;
-      reached = true;
-      entered.resolve();
-      await release.promise;
-    }
-    return put(key, value);
-  };
-  return { entered, release, get reached() { return reached; } };
-}
-
-test('WebSocket ACK and viewer update wait for the final report to become durable', async () => {
-  const f = fixture();
-  const agent = f.agent();
-  const gate = pauseReportStorage(f);
-  const pending = f.object.webSocketMessage(agent.ws, JSON.stringify({ type: 'report', data: { cpu: 33 } }));
-  try {
-    await Promise.race([gate.entered.promise, pending]);
-    assert.equal(gate.reached, true, 'the accepted WebSocket report skipped durable storage');
-    assert.equal(agent.messages.some(message => message.type === 'ack'), false);
-    assert.equal(f.viewers[0].messages.some(message => message.type === 'update'), false);
-    gate.release.resolve();
-    await pending;
-    assert.ok(agent.messages.some(message => message.type === 'ack'));
-    assert.equal((await snapshot(f.cold())).data.node.cpu, 33);
-  } finally { gate.release.resolve(); await pending; await f.storage.drain(); }
-});
-
-for (const action of ['hide', 'remove']) {
-  test(`an administrator ${action} during report persistence cannot resurrect public data`, async () => {
-    const f = fixture();
-    const agent = f.agent();
-    const gate = pauseReportStorage(f);
-    const pending = f.object.webSocketMessage(agent.ws, JSON.stringify({ type: 'report', data: { cpu: 44 } }));
-    try {
-      await Promise.race([gate.entered.promise, pending]);
-      assert.equal(gate.reached, true, 'the WebSocket report must reach its durability boundary');
-      if (action === 'hide') await control(f.object, 'client-meta', { uuid: 'node', name: node.name, hidden: true, client: { ...node, hidden: true } });
-      else await control(f.object, 'client-remove', { uuid: 'node' });
-      const before = f.viewers[0].messages.length;
-      gate.release.resolve();
-      await pending;
-      await f.storage.drain();
-      assert.deepEqual((await snapshot(f.object)).online, []);
-      assert.deepEqual((await snapshot(f.cold())).last_known, {});
-      assert.ok(!f.viewers[0].messages.slice(before).some(message => message.type === 'update'));
-      if (action !== 'hide') {
-        assert.deepEqual((await snapshot(f.cold(), true)).last_known, {});
-        assert.equal(f.storage.values.has('http-live:node'), false);
-        assert.equal(agent.messages.some(message => message.type === 'ack'), false);
-      }
-    } finally { gate.release.resolve(); await pending; await f.storage.drain(); }
-  });
 }
 
 for (const format of ['report', 'reports']) {
@@ -412,17 +308,10 @@ function queuedBatchFixture({ failProbe = false } = {}) {
       return { record_enabled: String(failProbe) };
     },
     listPingTasks: async () => [{ id: 1, name: 'Fixture probe', all_clients: true, clients: [], interval_sec: 120 }],
-    getHistoryStorageBytes: async () => ({ live_rows: 0, allocated_bytes: 0, total: 0 }),
     insertPingSnapshot: async () => { if (failProbe) throw new Error('Synthetic required Ping snapshot failure'); },
     insertRecord: async () => {}, insertGPURecords: async () => {},
   } });
-  const writes = [];
-  const put = f.storage.state.storage.put;
-  f.storage.state.storage.put = async (key, value) => {
-    if (typeof key === 'string' && key.startsWith('http-live:')) writes.push({ uuid: value.uuid, cpu: value.lastReport.cpu });
-    return put(key, value);
-  };
-  return { ...f, get now() { return f.now; }, started, release, writes };
+  return { ...f, get now() { return f.now; }, started, release };
 }
 
 function submitReports(f, transport, reports, agent, uuid = 'node') {
@@ -445,7 +334,7 @@ async function expireAndRead(f, object = f.object) {
   }
   f.advance(180001);
   await object.alarm();
-  return snapshot(f.cold(), true);
+  return snapshot(object, true);
 }
 
 for (const transport of ['http', 'websocket']) for (const action of ['remove', 'keepMetadata']) {
@@ -464,7 +353,6 @@ for (const transport of ['http', 'websocket']) for (const action of ['remove', '
       await f.storage.drain();
       assert.deepEqual((await snapshot(f.object, true)).online, []);
       assert.deepEqual((await snapshot(f.cold(), true)).last_known, {});
-      assert.equal(f.storage.values.has('http-live:node'), false);
       assert.ok(!f.viewers[0].messages.slice(before).some(message => message.type === 'update' || message.reason === 'offline'));
       if (transport === 'http') assert.equal(result.value.status, 200, 'live receipt precedes background persistence');
       else assert.equal(agent.messages.some(message => message.type === 'ack'), true);
@@ -495,7 +383,6 @@ for (const first of ['http', 'websocket']) {
       assert.equal(live.data.node.cpu, 88);
       assert.equal(live.data.node.lastReportTime, latestAt);
       assert.equal(completedBeforeRelease, true, 'background Ping SQL cannot block the newer same-node receipt');
-      assert.deepEqual(f.writes.filter(write => write.uuid === 'node').map(write => write.cpu), [12, 88], 'one final live write per batch, in receipt order');
       assert.deepEqual(f.viewers[0].messages.filter(message => message.type === 'update').map(message => message.data.cpu), [12, 88]);
       const acknowledgements = agent.messages.filter(message => message.type === 'ack');
       assert.deepEqual(acknowledgements.map(message => message.timestamp), [first === 'websocket' ? firstAt : latestAt]);
@@ -541,7 +428,61 @@ for (const first of ['http', 'websocket']) {
       if (first === 'http') assert.equal(failed.value.status, 200);
       assert.deepEqual(agent.messages.filter(message => message.type === 'ack').map(message => message.timestamp), first === 'http' ? [nextAt] : [nextAt - 1000, nextAt]);
       assert.equal((await snapshot(f.object)).data.node.cpu, 66);
-      assert.deepEqual(f.writes.filter(write => write.uuid === 'node').map(write => write.cpu), [99, 66]);
+       assert.deepEqual(f.viewers[0].messages.filter(message => message.type === 'update').map(message => message.data.cpu), [99, 66]);
     } finally { f.release.resolve(); await settled; if (next) await next; await f.storage.drain(); }
   });
 }
+
+async function evaluateOffline(object, entry) {
+  const response = await object.fetch(new Request('https://do/offline-evaluate', {
+    method: 'POST', body: JSON.stringify({ clients: [entry] }),
+  }));
+  assert.equal(response.status, 200);
+  return (await response.json()).clients[entry.uuid];
+}
+
+test('a recycled DO keeps an HTTP node online when only the database record is older than the grace period', async () => {
+  const f = fixture();
+  await httpReport(f);
+  const reportedAt = f.now;
+  f.advance(250_000);
+  const entry = { uuid: 'node', graceMs: 360_000, fallbackLastSeen: f.now - 360_000 };
+
+  const warm = await evaluateOffline(f.object, entry);
+  assert.deepEqual({ offline: warm.offline, streak: warm.streak, lastSeen: warm.lastSeen }, { offline: false, streak: 0, lastSeen: reportedAt });
+
+  const cold = await evaluateOffline(f.cold(), entry);
+  assert.deepEqual({ offline: cold.offline, streak: cold.streak, lastSeen: cold.lastSeen }, { offline: false, streak: 0, lastSeen: reportedAt });
+});
+
+test('a recycled DO still reports a node offline once its last report is older than the grace period', async () => {
+  const f = fixture();
+  await httpReport(f);
+  f.advance(361_000);
+  const result = await evaluateOffline(f.cold(), { uuid: 'node', graceMs: 360_000, fallbackLastSeen: f.now - 400_000 });
+  assert.equal(result.offline, true);
+  assert.equal(result.streak, 1);
+});
+
+test('last-seen persistence is batched instead of written on every report', async () => {
+  const f = fixture();
+  const puts = [];
+  const put = f.storage.state.storage.put.bind(f.storage.state.storage);
+  f.storage.state.storage.put = (key, ...rest) => { if (String(key).startsWith('client-last-seen')) puts.push(key); return put(key, ...rest); };
+  for (let i = 0; i < 6; i++) { await httpReport(f); f.advance(5_000); }
+  assert.equal(puts.length, 1, 'six reports inside one flush window write once');
+  f.advance(60_000);
+  await httpReport(f);
+  assert.equal(puts.length, 2);
+});
+
+test('removing a node forgets its persisted last-seen time', async () => {
+  const f = fixture();
+  await httpReport(f);
+  await f.storage.drain();
+  assert.equal((await control(f.object, 'client-remove', { uuid: 'node' })).status, 200);
+  await f.storage.drain();
+  const result = await evaluateOffline(f.cold(), { uuid: 'node', graceMs: 360_000 });
+  assert.equal(result.lastSeen, null);
+  assert.equal(result.offline, true);
+});

@@ -154,7 +154,7 @@ export type HistoryDeleteCounts = {
 
 export type DeleteClientsResult = {
   removed: number;
-  deleted_records: Pick<HistoryDeleteCounts, 'host_rollup' | 'ping_rollup'> & { rollup_dirty: number };
+  deleted_records: Pick<HistoryDeleteCounts, 'host_rollup' | 'ping_rollup'>;
 };
 
 export interface GPUInfo {
@@ -318,22 +318,6 @@ export interface PingTaskHistoryRequest {
   intervalSec?: number;
 }
 
-export interface NotificationDeliveryClaim {
-  claimed: boolean;
-  delivered: boolean;
-  token: string | null;
-}
-
-export interface NotificationDeliveryCleanupResult {
-  notification_delivery_state: number;
-  has_more: boolean;
-}
-
-export interface NotificationDeliveryCleanupOptions {
-  batchSize?: number;
-  maxBatches?: number;
-}
-
 export interface OfflineNotificationUpdate {
   client: string;
   enable: boolean;
@@ -356,7 +340,6 @@ export interface OfflineTransition {
   since?: string | null;
   monthKey?: string | null;
   monthOfflineMs?: number | null;
-  token: string;
 }
 
 export interface IpChangeNotification {
@@ -408,24 +391,6 @@ export interface OrphanClientDataCleanupResult extends ClientReferenceCleanupRes
   offline_notifications_deleted: number;
   host_rollup_deleted: number;
   ping_rollup_deleted: number;
-  rollup_dirty_deleted: number;
-}
-
-// Historical storage is measured from actual heap and index allocation.
-export interface HistoryTableByteSizes {
-  records: number;
-  ping_snapshots: number;
-  host_rollup: number;
-  ping_rollup: number;
-  total: number;
-  allocated_bytes: number;
-  live_rows: number;
-  row_counts: Record<string, number>;
-}
-
-export interface HistoryStorageUsage extends HistoryTableByteSizes {
-  allocated_bytes: number;
-  measurement: 'relation-bytes';
 }
 
 export interface HistoryMaintenanceStatus {
@@ -433,9 +398,6 @@ export interface HistoryMaintenanceStatus {
   rollups: Record<string, {
     watermark: string | null;
     lag_seconds: number | null;
-    dirty_buckets: number;
-    oldest_dirty_at: string | null;
-    oldest_dirty_age_seconds: number | null;
   }>;
   retention: Record<string, string>;
   last_prune: (HistoryMaintenanceResult & { checked_at: string }) | null;

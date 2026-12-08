@@ -16,7 +16,6 @@ async function setup(t, intervalSec = 120, insertSnapshotOverride) {
   const tasks = [1, 2].map(id => ({ id, name: `Task ${id}`, type: 'tcp', target: 'example.test:443', all_clients: true, clients: [], interval_sec: intervalSec }));
   const external = {
     getSettingsByKeys: async () => ({ record_enabled: 'true', ping_record_persist_interval_sec: String(intervalSec) }),
-    getHistoryStorageBytes: async () => ({ live_rows: 0, allocated_bytes: 0, total: 0 }),
     listPingTasks: async () => tasks,
     getSetting: async () => null, setSetting: async () => {},
     tryClaimAuditThrottle: async () => true, insertAuditLog: async () => {},

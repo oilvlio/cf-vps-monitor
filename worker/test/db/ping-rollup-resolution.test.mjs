@@ -21,7 +21,7 @@ test('resolution planning uses six-minute summaries without a seven-day cutoff',
   }
 });
 
-test('summary reads fill missing and dirty buckets from raw without double counting', async () => {
+test('summary reads fill missing buckets from raw and keep completed summaries unchanged', async () => {
   const database = await createTestDatabase();
   try {
     await database.exec(`
@@ -33,9 +33,8 @@ test('summary reads fill missing and dirty buckets from raw without double count
       select cfm_internal.rollup_range('ping','2026-09-01T00:00:00Z','2026-09-01T00:18:00Z');
       insert into cfm_internal.rollup_state(family,watermark)values('ping','2026-09-01T03:00:00Z');
       delete from ping_rollup where bucket_start='2026-09-01T00:06:00Z';
-      update ping_rollup set sum_latency=99999 where bucket_start='2026-09-01T00:12:00Z';
-      insert into cfm_internal.rollup_dirty(family,client,task_id,bucket_start)
-      values('ping','gap',1,'2026-09-01T00:12:00Z');
+       insert into ping_snapshots(client,time,values_json)
+       values('gap','2026-09-01T00:12:30Z','{"1":99999}');
     `);
     const args = { input_client: 'gap', input_task_ids: [1], input_start: '2026-09-01T00:00:00Z', input_end: '2026-09-01T00:18:00Z' };
     const chart = await rpc(database, 'cfm_ping_rollup_range', { ...args, input_step_sec: 360 });
@@ -48,7 +47,7 @@ test('summary reads fill missing and dirty buckets from raw without double count
     // Removing all raw still leaves the valid completed summary readable.
     await database.exec('delete from ping_snapshots');
     const retained = await rpc(database, 'cfm_ping_rollup_range', { ...args, input_step_sec: 360 });
-    assert.equal(retained['1'].length, 1);
+    assert.equal(retained['1'].length, 2);
     assert.equal(retained['1'][0].sample_count, 6);
   } finally {
     await database.close();

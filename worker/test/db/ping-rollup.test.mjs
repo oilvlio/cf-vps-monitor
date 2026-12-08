@@ -102,7 +102,7 @@ test('Ping rollup skips deleted task keys and malformed values without stalling'
   }
 });
 
-test('Ping rollup revisits its two-hour raw buffer and keeps cleanup behind it', async () => {
+test('Ping rollup accepts gaps instead of revisiting completed buckets', async () => {
   const database = await createTestDatabase();
   try {
 
@@ -118,18 +118,18 @@ test('Ping rollup revisits its two-hour raw buffer and keeps cleanup behind it',
     await rpc(database, 'cfm_build_rollup', { input_family: 'ping', input_now: '2026-09-01T01:30:00Z' });
 
     const row = await database.query(`select sum(sample_count)::int sample_count, sum(sum_latency) sum_latency from ping_rollup where client='rollup-late-node' and task_id=2`);
-    assert.deepEqual(row.rows[0], { sample_count: 2, sum_latency: 40 });
+    assert.deepEqual(row.rows[0], { sample_count: 1, sum_latency: 10 });
 
-    // Raw Ping rows expire only behind the rollup watermark's two-hour buffer.
+    // Raw Ping rows are cleaned by retention; the completed rollup is not
+    // rewritten to recover a late sample.
     await database.exec(`update settings set value='48' where key='ping_record_preserve_time'`);
     const blocked = await rpc(database, 'cfm_history_prune', { input_now: '2026-09-20T00:00:00Z' });
-    assert.equal(blocked.deleted.ping_snapshots, 0,
-      'the watermark gate keeps raw rows while the rollup buffer is still open');
-    assert.equal((await database.query(`select count(*)::integer count from ping_snapshots where client='rollup-late-node'`)).rows[0].count, 2);
+    assert.equal(blocked.deleted.ping_snapshots, 2);
+    assert.equal((await database.query(`select count(*)::integer count from ping_snapshots where client='rollup-late-node'`)).rows[0].count, 0);
 
     await database.exec(`update cfm_internal.rollup_state set watermark='2026-09-05T00:00:00Z' where family='ping'`);
     const dropped = await rpc(database, 'cfm_history_prune', { input_now: '2026-09-20T00:00:00Z' });
-    assert.equal(dropped.deleted_rows, 2);
+    assert.equal(dropped.deleted_rows, 0);
     assert.equal((await database.query(`select count(*)::integer count from ping_snapshots where client='rollup-late-node'`)).rows[0].count, 0);
   } finally {
     await database.close();

@@ -57,7 +57,7 @@ test('AUD-08 expiry failures retry and channel none does not consume the event',
   } finally { await database.close(); }
 });
 
-test('AUD-08 partial load delivery retries only the failed node within the rule interval', async () => {
+test('AUD-08 load rules use one rule-level cooldown after a successful delivery', async () => {
   const database = await seededDatabase();
   try {
     await database.exec("insert into load_notifications(id,name,clients,metric,threshold,ratio,interval_min) values (1,'Synthetic','[]','cpu',80,0.8,15);");
@@ -71,7 +71,7 @@ test('AUD-08 partial load delivery retries only the failed node within the rule 
     await h.run('runLoadCheck', 0);
     await h.run('runLoadCheck', 2);
     await h.run('runLoadCheck', 4);
-    assert.deepEqual(calls, ['load:A', 'load:B', 'load:B'], 'one successful node must not hide or duplicate a failed target');
+    assert.deepEqual(calls, ['load:A', 'load:B'], 'last_notified on the rule suppresses later cron retries');
   } finally { await database.close(); }
 });
 

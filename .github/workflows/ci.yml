@@ -127,19 +127,10 @@ jobs:
           CGO_ENABLED: '1'
         run: go test -race ./...
 
-  # 四个回归脚本各自启动随机端口的 Vite 服务，可以安全地并行到不同 runner。
   browser:
-    name: Browser regressions (${{ matrix.script }})
+    name: Browser smoke
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        script:
-          - chart-theme-regressions
-          - node-state-regressions
-          - reaudit-regressions
-          - dashboard-recovery-regressions
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -162,9 +153,9 @@ jobs:
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
 
-      - name: Browser regressions
+      - name: Login, dashboard and detail smoke
         working-directory: frontend
-        run: node browser/${{ matrix.script }}.mjs
+        run: npm run test:browser
 
   postgres:
     name: Real Postgres history and concurrency

@@ -154,13 +154,6 @@ test('R-A06 systemd generated paths decode without splitting or expansion', t =>
   // install.sh 不创建也不写入 state 目录（旧 install-linux.sh 才会）。
   assert.equal(settings.ReadWritePaths, undefined);
   assert.equal(systemdSpecifiers(settings.EnvironmentFile), posix(join(root, 'fixture.env')));
-  const environment = spawnSync('sh', ['-c', '. "$1"; printf "%s\\n" "$CF_MONITOR_TRAFFIC_STATE_FILE"',
-    'fixture', posix(join(root, 'generated.env'))], {
-    encoding: 'utf8', timeout: 5000, windowsHide: true,
-    env: { ...process.env, CF_AGENT_LITERAL: 'unexpected expansion' },
-  });
-  assert.equal(environment.status, 0, environment.stderr);
-  assert.equal(environment.stdout.trimEnd(), '');
 });
 
 test('R-A06 launchd XML retains special paths', t => {

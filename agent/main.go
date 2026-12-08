@@ -47,6 +47,9 @@ const minReportInterval = 2 * time.Second
 const maxHTTPErrorBodyBytes = 4096
 const publicIPProbeTimeout = 3 * time.Second
 const publicIPProbeBodyLimit = 4096
+const webSocketFailureThreshold = 5
+const webSocketShortSession = 45 * time.Second
+const webSocketHTTPFallbackDuration = 10 * time.Minute
 
 // Control-plane requests (report upload and policy polling) share one client so
 // they reuse keep-alive connections instead of building a client per call.
@@ -217,9 +220,7 @@ type Report struct {
 	NetTotalUp   int64 `json:"net_total_up"`
 	NetTotalDown int64 `json:"net_total_down"`
 	// TrafficSample 是各网卡的累计读数，服务端据此换算增量并记入每日流量。
-	// TrafficImport 只在存在旧版本地历史时、在服务端确认前随上报发送。
 	TrafficSample  *TrafficSample `json:"traffic_sample,omitempty"`
-	TrafficImport  *TrafficImport `json:"traffic_import,omitempty"`
 	ProcessCount   int            `json:"process_count"`
 	Connections    int            `json:"connections"`
 	ConnectionsUdp int            `json:"connections_udp"`
@@ -241,9 +242,7 @@ type Report struct {
 	// 不能只靠上面的汇总标量做差：一旦参与统计的接口集合发生变化
 	//（隧道/VPN 接口起来、容器网卡出现），汇总值会跳增该接口的历史累计流量，
 	// 被当成一个采样周期内的增量，算出几百 MB/s 的荒谬速率。
-	netPerInterface   map[string]interfaceCounters
-	basicInfoOwner    *reportPreparer
-	basicInfoRevision uint64
+	netPerInterface map[string]interfaceCounters
 }
 
 // interfaceCounters 是单个网卡的累计收发字节数。
@@ -406,8 +405,6 @@ type reportsEnvelope struct {
 type serverMessage struct {
 	Type              string     `json:"type"`
 	Code              string     `json:"code,omitempty"`
-	Retryable         bool       `json:"retryable,omitempty"`
-	RetryAfterMs      int        `json:"retry_after_ms,omitempty"`
 	Timestamp         int64      `json:"timestamp,omitempty"`
 	Mode              string     `json:"mode,omitempty"`
 	SampleIntervalSec int        `json:"sample_interval_sec,omitempty"`
@@ -420,8 +417,6 @@ type serverMessage struct {
 	ViewerTTLSec      int        `json:"viewer_ttl_sec,omitempty"`
 	PolicyTTL         int        `json:"policy_ttl_sec,omitempty"`
 	IdlePolicyTTL     int        `json:"idle_policy_ttl_sec,omitempty"`
-	// TrafficImported 出现在 ack / HTTP 响应里：服务端已入库旧版本地流量历史，可以改名旧状态文件。
-	TrafficImported bool `json:"traffic_imported,omitempty"`
 }
 
 type agentPolicy = serverMessage
@@ -434,9 +429,6 @@ type reportPreparer struct {
 	lastNetPerInterface map[string]interfaceCounters
 	lastTimestampMs     int64
 	lastBasicInfoAt     time.Time
-	basicInfoMu         sync.Mutex
-	pendingBasicInfo    *BasicInfo
-	basicInfoRevision   uint64
 	ready               bool
 }
 
@@ -464,6 +456,9 @@ type safeWebSocketConn struct {
 }
 
 func init() {
+	flag.StringVar(&enrollmentCode, "enrollment", "", "One-time enrollment code")
+	flag.StringVar(&credentialFile, "credential-file", "", "Local runtime credential file")
+	flag.BoolVar(&enrollOnly, "enroll-only", false, "Enroll and print the local credential for the installer")
 	flag.StringVar(&token, "token", "", "Agent token from the admin panel")
 	flag.StringVar(&serverURL, "server", "", "Worker URL, for example https://cf-vps-monitor.example.workers.dev")
 	flag.IntVar(&reportInterval, "interval", 120, "Report interval in seconds")
@@ -508,12 +503,18 @@ func main() {
 		logFatalf("[config] invalid server URL: %v", err)
 	}
 	serverURL = normalizedServer
+	if enrollOnly {
+		if credentialFile == "" { logFatalf("[config] --credential-file is required") }
+		value, err := enrollAgent(serverURL, enrollmentCode, credentialFile, token)
+		if err != nil { logFatalf("[config] %v", err) }
+		fmt.Println(value)
+		return
+	}
 	reportMode = strings.ToLower(strings.TrimSpace(reportMode))
 
 	if token == "" {
 		logFatalf("[config] missing token: pass --token or set CF_MONITOR_TOKEN")
 	}
-	legacyImport = loadLegacyTrafficImport(trafficStatePath(), time.Now())
 
 	logInfof("CF VPS Monitor Agent %s", Version)
 	logInfof("[config] server: %s", serverURL)
@@ -1353,7 +1354,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 				}
 				if policy.ReportNow {
 					nextSampleAt = time.Now()
-					pending = boundReportBuffer(append(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval)...))
+					pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval), maxReportsPerEnvelope)
 					collected = true
 					_ = deliverHTTPReportsContext(ctx, pending)
 					pending = nil
@@ -1382,7 +1383,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 		}
 
 		if !collected {
-			pending = boundReportBuffer(append(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval)...))
+			pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval), maxReportsPerEnvelope)
 		}
 		if len(pending) > 0 && (currentUploadInterval <= currentSampleInterval || !time.Now().Before(nextUploadAt)) {
 			_ = deliverHTTPReportsContext(ctx, pending)
@@ -1405,9 +1406,8 @@ func runWebSocketReporter(ctx context.Context) {
 
 	logInfof("[transport] WebSocket reporter started: %s", endpoint)
 	preparer := &reportPreparer{}
-	pingState := newPingReportState()
-	defer pingState.close()
 	connectAttempt := 0
+	failureStreak := 0
 
 	for {
 		if ctx.Err() != nil {
@@ -1416,6 +1416,14 @@ func runWebSocketReporter(ctx context.Context) {
 		}
 		conn, err := connectWebSocket(endpoint, token)
 		if err != nil {
+			failureStreak++
+			if failureStreak >= webSocketFailureThreshold {
+				if !runHTTPFallback(ctx, preparer, &failureStreak) {
+					return
+				}
+				connectAttempt = 0
+				continue
+			}
 			delay := webSocketReconnectDelayForAttempt(err, connectAttempt)
 			connectAttempt++
 			logFailure("ws-connect", "[transport] WebSocket connect", fmt.Errorf("%w; reconnecting in %s", err, delay))
@@ -1429,6 +1437,7 @@ func runWebSocketReporter(ctx context.Context) {
 		logRecovered("ws-connect", "[transport] WebSocket connect")
 		logInfof("[transport] WebSocket connected")
 		connectedAt := time.Now()
+		pingState := newPingReportState()
 		err = runWebSocketSession(
 			ctx,
 			conn,
@@ -1437,10 +1446,15 @@ func runWebSocketReporter(ctx context.Context) {
 			time.Duration(reportInterval)*time.Second,
 			30*time.Second,
 		)
+		pingState.close()
 		// 稳定连接过一段时间才清零退避；反复握手后立刻断开也应继续退避。
-		if time.Since(connectedAt) >= time.Minute {
+		sessionAge := time.Since(connectedAt)
+		if sessionAge >= webSocketShortSession {
 			connectAttempt = 0
+			failureStreak = 0
 			logRecovered("ws-session", "[transport] WebSocket session")
+		} else {
+			failureStreak++
 		}
 		// 单次断线通常由网络抖动或服务端重启引起，会自动重连，记 DEBUG 即可；
 		// 连续多次短命连接才升级为 WARN，避免把正常重连写成告警。
@@ -1451,6 +1465,13 @@ func runWebSocketReporter(ctx context.Context) {
 			logInfof("[transport] WebSocket reporter stopped")
 			return
 		}
+		if failureStreak >= webSocketFailureThreshold {
+			if !runHTTPFallback(ctx, preparer, &failureStreak) {
+				return
+			}
+			connectAttempt = 0
+			continue
+		}
 		delay := webSocketReconnectDelayForAttempt(err, connectAttempt)
 		connectAttempt++
 		logInfof("[transport] reconnecting in %s", delay)
@@ -1459,6 +1480,23 @@ func runWebSocketReporter(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// After repeated connection failures, keep monitoring over HTTP for a bounded
+// period. The timeout is the probe: once it expires the loop tries WS again.
+func runHTTPFallback(parent context.Context, preparer *reportPreparer, failureStreak *int) bool {
+	logWarnf("[transport] WebSocket unstable (%d failures); falling back to HTTP for %s", *failureStreak, webSocketHTTPFallbackDuration)
+	fallbackCtx, cancel := context.WithTimeout(parent, webSocketHTTPFallbackDuration)
+	defer cancel()
+	runHTTPReporterWithPreparer(fallbackCtx, preparer)
+	if parent.Err() != nil {
+		return false
+	}
+	// A failed recovery probe returns directly to HTTP, rather than spending
+	// another five attempts offline. A stable WS session resets the streak.
+	*failureStreak = webSocketFailureThreshold - 1
+	logInfof("[transport] HTTP fallback probe window ended; probing WebSocket again")
+	return true
 }
 
 func webSocketReconnectDelay(err error) time.Duration {
@@ -1537,20 +1575,12 @@ func runWebSocketSession(
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan error, 2) // Reader and heartbeat each send at most one failure.
 	policies := make(chan serverMessage, 8)
-	var ackCount atomic.Uint64
-	ackNotify := make(chan struct{}, 1)
 	var socketWorkers sync.WaitGroup
 	socketWorkers.Add(2)
 	go func() {
 		defer socketWorkers.Done()
 		defer conn.Close()
-		readWebSocketMessages(conn, done, policies, func() {
-			ackCount.Add(1)
-			select {
-			case ackNotify <- struct{}{}:
-			default:
-			}
-		})
+		readWebSocketMessages(conn, done, policies)
 	}()
 	go func() {
 		defer socketWorkers.Done()
@@ -1569,33 +1599,8 @@ func runWebSocketSession(
 	currentUploadInterval := currentInterval
 	startedAt := time.Now()
 	pending := prepareReportsWithPing(preparer, pingState, currentInterval)
-	// One entry per sent batch, in send order. An ACK releases the oldest
-	// entry, so metadata is only dropped once the server acknowledged the
-	// batch that carried it. Ping samples never wait for any of this.
-	const maxTrackedReportBatches = 600
-	var pendingMetadata []Report
-	var ackedAcks, skippedAcks uint64
-	applyAcks := func() {
-		total := ackCount.Load()
-		for ackedAcks < total {
-			if skippedAcks > 0 {
-				skippedAcks--
-				ackedAcks++
-				continue
-			}
-			if len(pendingMetadata) == 0 {
-				ackedAcks = total
-				break
-			}
-			acknowledgeBasicInfo(pendingMetadata[:1])
-			pendingMetadata = pendingMetadata[1:]
-			ackedAcks++
-		}
-	}
 	uploadReady := true
 	flush := func() error {
-		// ACK and ReportNow can both be ready; apply queued receipts first.
-		applyAcks()
 		if !uploadReady || len(pending) == 0 {
 			return nil
 		}
@@ -1609,21 +1614,6 @@ func runWebSocketSession(
 			}
 			if err := sendWebSocketReports(conn, batch); err != nil {
 				return err
-			}
-			metadata := Report{}
-			for _, report := range batch {
-				if report.BasicInfo != nil {
-					metadata = Report{BasicInfo: report.BasicInfo, basicInfoOwner: report.basicInfoOwner, basicInfoRevision: report.basicInfoRevision}
-				}
-			}
-			pendingMetadata = append(pendingMetadata, metadata)
-			// A dropped entry only means that metadata stays unacknowledged
-			// and is sent again; it is never treated as delivered. Skip the
-			// matching ACK so later entries keep their correlation.
-			if len(pendingMetadata) > maxTrackedReportBatches {
-				drop := len(pendingMetadata) - maxTrackedReportBatches
-				pendingMetadata = pendingMetadata[drop:]
-				skippedAcks += uint64(drop)
 			}
 			reports = reports[count:]
 		}
@@ -1642,7 +1632,7 @@ func runWebSocketSession(
 	for {
 		select {
 		case <-sampleTimer.C:
-			pending = boundReportBuffer(append(pending, prepareReportsWithPing(preparer, pingState, currentInterval)...))
+			pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentInterval), maxReportsPerEnvelope)
 			if currentUploadInterval <= currentInterval {
 				uploadReady = true
 				if err := flush(); err != nil {
@@ -1660,8 +1650,6 @@ func runWebSocketSession(
 			}
 			nextUploadAt = nextReportDeadline(nextUploadAt, currentUploadInterval, time.Now())
 			resetTimer(uploadTimer, time.Until(nextUploadAt))
-		case <-ackNotify:
-			applyAcks()
 		case policy := <-policies:
 			if policy.Type != "policy" {
 				continue
@@ -1680,7 +1668,7 @@ func runWebSocketSession(
 			currentInterval, currentUploadInterval = nextInterval, nextUploadInterval
 			reportInterval = int(currentInterval / time.Second)
 			if policy.ReportNow {
-				pending = boundReportBuffer(append(pending, prepareReportsWithPing(preparer, pingState, currentInterval)...))
+				pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentInterval), maxReportsPerEnvelope)
 				uploadReady = true
 				if err := flush(); err != nil {
 					return err
@@ -3249,17 +3237,12 @@ func (p *reportPreparer) attachBasicInfoIfDue(report *Report, now time.Time) {
 	if p == nil || report == nil {
 		return
 	}
-	p.basicInfoMu.Lock()
-	defer p.basicInfoMu.Unlock()
+	// Basic info is attached once per refresh and never retained for a retry.
+	// A failed delivery is covered by the next periodic refresh.
 	if p.lastBasicInfoAt.IsZero() || now.Sub(p.lastBasicInfoAt) >= basicInfoRefreshInterval {
 		info := getBasicInfo()
-		p.pendingBasicInfo = &info
-		p.basicInfoRevision++
+		report.BasicInfo = &info
 		p.lastBasicInfoAt = now
-	}
-	if p.pendingBasicInfo != nil {
-		report.BasicInfo = p.pendingBasicInfo
-		report.basicInfoOwner, report.basicInfoRevision = p, p.basicInfoRevision
 	}
 }
 
@@ -3286,17 +3269,13 @@ func sendHTTPReports(ctx context.Context, reports []Report) error {
 		return httpStatusError(resp)
 	}
 	var accepted struct {
-		Success         bool
-		TrafficImported bool `json:"traffic_imported"`
+		Success bool
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes)).Decode(&accepted); err != nil {
 		return fmt.Errorf("invalid report acknowledgement: %w", err)
 	}
 	if !accepted.Success {
 		return errors.New("server did not accept the report")
-	}
-	if accepted.TrafficImported {
-		legacyImport.finish()
 	}
 	if len(reports) == 1 {
 		logReport("HTTP report accepted", reports[0])
@@ -3516,7 +3495,6 @@ func connectWebSocket(endpoint string, agentToken string) (*safeWebSocketConn, e
 	}
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+agentToken)
-	headers.Set("X-CF-Monitor-Report-Retry", "1")
 	conn, resp, err := dialer.Dial(endpoint, headers)
 	if err != nil {
 		if resp != nil {
@@ -3567,7 +3545,7 @@ func parseRetryAfterHeader(value string, now time.Time) time.Duration {
 	return delay
 }
 
-func readWebSocketMessages(conn *safeWebSocketConn, done chan<- error, policies chan<- serverMessage, onAck func()) {
+func readWebSocketMessages(conn *safeWebSocketConn, done chan<- error, policies chan<- serverMessage) {
 	for {
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
@@ -3593,12 +3571,6 @@ func readWebSocketMessages(conn *safeWebSocketConn, done chan<- error, policies 
 		}
 		if message.Type == "ack" {
 			logDebugf("[transport] WebSocket ack received: %d", message.Timestamp)
-			if message.TrafficImported {
-				legacyImport.finish()
-			}
-			if onAck != nil {
-				onAck()
-			}
 			continue
 		}
 		if message.Type == "policy" {

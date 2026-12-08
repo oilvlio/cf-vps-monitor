@@ -26,6 +26,44 @@ import (
 	gnet "github.com/shirou/gopsutil/v4/net"
 )
 
+func TestEnrollmentKeepsLocalCredentialAndSendsOnlyHash(t *testing.T) {
+	var submitted map[string]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/clients/enroll" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&submitted); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "runtime-token")
+	value, err := enrollAgent(server.URL, "one-time-code", path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(value) != 64 || submitted["token_hash"] == value || !strings.HasPrefix(submitted["token_hash"], "sha256:") {
+		t.Fatalf("invalid credential or submitted payload")
+	}
+	if submitted["enrollment"] != "one-time-code" || len(submitted) != 2 {
+		t.Fatal("unexpected enrollment payload")
+	}
+	reused, err := enrollAgent(server.URL, "", path, "")
+	if err != nil || reused != value {
+		t.Fatalf("local credential was not reused: %v", err)
+	}
+	failedPath := filepath.Join(t.TempDir(), "runtime-token")
+	failedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+	defer failedServer.Close()
+	if _, err := enrollAgent(failedServer.URL, "used-code", failedPath, ""); err == nil {
+		t.Fatal("accepted rejected enrollment")
+	}
+	if data, err := os.ReadFile(failedPath); err != nil || len(strings.TrimSpace(string(data))) != 64 {
+		t.Fatal("lost credential after failed redemption")
+	}
+}
+
 func TestNormalizeServerURL(t *testing.T) {
 	tests := []struct {
 		name string
@@ -151,7 +189,7 @@ func TestReadWebSocketMessagesQueuesPoliciesOnly(t *testing.T) {
 
 	done := make(chan error, 1)
 	policies := make(chan serverMessage, 2)
-	go readWebSocketMessages(conn, done, policies, nil)
+	go readWebSocketMessages(conn, done, policies)
 
 	select {
 	case policy := <-policies:
@@ -1456,7 +1494,6 @@ func TestExplicitModeRejectsInvalid(t *testing.T) {
 			defer cancel()
 			command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestExplicitModeRejectsInvalid$")
 			command.Env = append(os.Environ(), "REAUDIT_MODE_MAIN=1", "REAUDIT_CLI_MODE="+cli, "CF_MONITOR_MODE=invalid",
-				"CF_MONITOR_TRAFFIC_STATE_FILE="+filepath.Join(t.TempDir(), "traffic-state.json"),
 				"CF_MONITOR_NAME=synthetic", "CF_MONITOR_MOUNT_INCLUDE=", "CF_MONITOR_MOUNT_EXCLUDE=",
 				"CF_MONITOR_NIC_INCLUDE=", "CF_MONITOR_NIC_EXCLUDE=")
 			output, err := command.CombinedOutput()

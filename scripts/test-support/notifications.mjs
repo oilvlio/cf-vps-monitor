@@ -1,4 +1,3 @@
-import * as notificationDispatch from '../../worker/src/utils/notification-dispatch.ts';
 import { beijingMonthKey, beijingMonthStartMs, formatNotificationTime, formatOfflineDuration } from '../../worker/src/utils/notification-templates.ts';
 import * as offline from '../../worker/src/utils/offline-notification.ts';
 import { rotateScheduledItems, scheduledItems } from '../../worker/src/utils/scheduled-budget.ts';
@@ -17,7 +16,6 @@ export async function notificationHarness(database, transport, databaseOverrides
     listExpiryNotifications: () => rpc(database, 'cfm_expiry_notifications'),
     listLoadNotifications: () => rpc(database, 'cfm_load_notifications'),
     getLatestRecordTimesForClients: async () => clients.map(client => ({ client: client.uuid, last_time: '2026-09-05T00:00:00Z' })),
-    markOfflineNotificationSent: (_db, client, time, token) => rpc(database, 'cfm_mark_offline_notification_sent', { input_client: client, input_time: time, input_token: token }),
     recordOfflineTransition: (_db, client, transition) => rpc(database, 'cfm_record_offline_transition', {
       input_client: client,
       input_phase: transition.phase,
@@ -25,21 +23,14 @@ export async function notificationHarness(database, transport, databaseOverrides
       input_since: transition.since ?? null,
       input_month_key: transition.monthKey ?? null,
       input_month_offline_ms: transition.monthOfflineMs ?? null,
-      input_token: transition.token,
     }),
-    markExpiryNotificationSent: (_db, client, time, token) => rpc(database, 'cfm_mark_expiry_notification_sent', { input_client: client, input_time: time, input_token: token }),
-    markLoadNotificationSent: (_db, id, client, time, token) => rpc(database, 'cfm_mark_load_notification_sent', {
-      input_id: id, input_client: client, input_time: time, input_token: token,
+    markExpiryNotificationSent: (_db, client, time) => rpc(database, 'cfm_mark_expiry_notification_sent', { input_client: client, input_time: time }),
+    markLoadNotificationSent: (_db, id, client, time) => rpc(database, 'cfm_mark_load_notification_sent', {
+      input_id: id, input_client: client, input_time: time,
     }),
     updateLoadNotification: (_db, id, patch) => rpc(database, 'cfm_update_load_notification', { input_id: id, input_patch: patch }),
     getLoadMetricWindowStatsForClients: async () => new Map(clients.map(client => [client.uuid, { samples: 2, exceeded: 2, avg_value: 99 }])),
     insertAuditLog: async () => {},
-    claimNotificationDelivery: (_db, key, eventId, now, repeatMs) => rpc(database, 'cfm_claim_notification_delivery', {
-      input_key: key, input_event_id: eventId, input_now: now, input_repeat_ms: repeatMs,
-    }),
-    completeNotificationDelivery: (_db, key, eventId, token, success, now, repeatMs) => rpc(database, 'cfm_complete_notification_delivery', {
-      input_key: key, input_event_id: eventId, input_token: token, input_success: success, input_now: now, input_repeat_ms: repeatMs,
-    }),
   };
   const functions = await loadTypeScriptFunctions(new URL('../../worker/src/index.ts', import.meta.url), [
     'sendNotification', 'runOfflineCheck', 'shouldSendExpiryNotification', 'runExpiryCheck', 'runLoadCheck',
@@ -48,7 +39,6 @@ export async function notificationHarness(database, transport, databaseOverrides
     beijingMonthKey, beijingMonthStartMs, formatNotificationTime, formatOfflineDuration,
     rotateScheduledItems, scheduledItems,
     db: { ...methods, ...databaseOverrides },
-    deliverNotification: notificationDispatch.deliverNotification,
     dispatchNotification: async (_db, settings, value) => settings.notification_method === 'none' ? false : transport(value.subject),
     bestEffortRecordHealthEvent: async () => {},
     fetchOfflineLiveness: async () => Object.fromEntries(clients.map(client => [client.uuid, {

@@ -64,9 +64,6 @@ const MAX_PUBLIC_RECORD_RANGE_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_PUBLIC_PING_RANGE_MS = 30 * 24 * 60 * 60 * 1000;
 const PUBLIC_RECORD_RANGE_SLOP_MS = 60 * 1000;
 const PUBLIC_RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const PUBLIC_METADATA_RATE_LIMIT_MAX = 120;
-const PUBLIC_HISTORY_RATE_LIMIT_MAX = 120;
-const PUBLIC_LIVE_RATE_LIMIT_MAX = 120;
 
 const PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX = 5;
 const PUBLIC_METADATA_CACHE_SECONDS = 30;
@@ -763,18 +760,19 @@ function localPublicApiRateLimit(c: PublicContext, bucket: string, maxRequests: 
 async function publicNativeRateLimit(
   c: PublicContext,
   bucket: string,
-  maxRequests: number,
 ): Promise<Response | null> {
   const clientIp = getRateLimitIp(c);
-  const check = await checkNativeRateLimit(c.env, bucket, clientIp, maxRequests);
+  const check = await checkNativeRateLimit(c.env, bucket, clientIp);
   if (check.outcome === 'allowed') return null;
   if (check.outcome === 'limited') {
     const retryAfter = Math.ceil(PUBLIC_RATE_LIMIT_WINDOW_MS / 1000);
+    c.header('X-RateLimit-Limit', '120');
+    c.header('X-RateLimit-Remaining', '0');
     c.header('Retry-After', String(retryAfter));
     c.header('Cache-Control', 'no-store');
     return c.json({ error: `公开 API 请求过于频繁，请 ${retryAfter} 秒后再试` }, 429);
   }
-  return localPublicApiRateLimit(c, bucket, maxRequests);
+  return localPublicApiRateLimit(c, bucket, 120);
 }
 
 /**
@@ -820,11 +818,11 @@ async function adminRecoverySubmitRateLimit(c: PublicContext): Promise<Response 
 }
 
 export function guardPublicMetadata(c: PublicContext, bucket: string): Promise<Response | null> {
-  return publicNativeRateLimit(c, `metadata:${bucket}`, PUBLIC_METADATA_RATE_LIMIT_MAX);
+  return publicNativeRateLimit(c, `metadata:${bucket}`);
 }
 
 export function guardPublicHistory(c: PublicContext, bucket: string): Promise<Response | null> {
-  return publicNativeRateLimit(c, `history:${bucket}`, PUBLIC_HISTORY_RATE_LIMIT_MAX);
+  return publicNativeRateLimit(c, `history:${bucket}`);
 }
 
 /** Themes fan out per-node requests; caching and a 16-query concurrency cap protect the database. */
@@ -832,15 +830,15 @@ export async function guardMonitorMetrics(
   c: PublicContext,
   bucket: string,
 ): Promise<Response | null> {
-  return publicNativeRateLimit(c, `history:${bucket}`, 3000);
+  return publicNativeRateLimit(c, `history:${bucket}`);
 }
 
 export function guardPublicLive(c: PublicContext): Promise<Response | null> {
-  return publicNativeRateLimit(c, 'live', PUBLIC_LIVE_RATE_LIMIT_MAX);
+  return publicNativeRateLimit(c, 'live');
 }
 
 export function guardAdminRecoveryStatus(c: PublicContext): Promise<Response | null> {
-  return publicNativeRateLimit(c, 'admin-recovery-status', 30);
+  return publicNativeRateLimit(c, 'admin-recovery-status');
 }
 
 async function preparePublicHistoryRequest(

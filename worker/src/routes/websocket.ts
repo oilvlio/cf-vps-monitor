@@ -24,10 +24,8 @@ const wsRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 wsRoutes.onError(readFailureResponse);
 type WsContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 const VIEWER_TOKEN_RATE_LIMIT_WINDOW_MS = 60_000;
-const VIEWER_TOKEN_RATE_LIMIT_MAX = 30;
 const LIVE_CLIENTS_CACHE_SECONDS = 2;
 const MONITOR_WS_RATE_LIMIT_WINDOW_MS = 60_000;
-const MONITOR_WS_RATE_LIMIT_MAX = 30;
 /**
  * 通行证有效期。刻意与 viewer 窗口解耦并保持很短——它只是"取证 → 建连"
  * 这一瞬间的一次性凭据，有效期越短，被截获后的可用窗口越小。
@@ -85,7 +83,6 @@ function localWsRateLimit(
   c: WsContext,
   bucket: string,
   ip: string,
-  max: number,
   windowMs: number,
   error: string,
   noStore = false,
@@ -106,28 +103,27 @@ function localWsRateLimit(
   localWsRateLimitBuckets.set(key, state);
 
   const retryAfter = Math.max(1, Math.ceil((state.resetAt - nowMs) / 1000));
-  const remaining = Math.max(0, max - state.count);
-  c.header('X-RateLimit-Limit', String(max));
+  const remaining = Math.max(0, 120 - state.count);
+  c.header('X-RateLimit-Limit', '120');
   c.header('X-RateLimit-Remaining', String(remaining));
-  if (state.count <= max) return null;
-  return wsRateLimitResponse(error, retryAfter, max, remaining, noStore);
+  if (state.count <= 120) return null;
+  return wsRateLimitResponse(error, retryAfter, 120, remaining, noStore);
 }
 
 async function enforceWsRateLimit(
   c: WsContext,
   bucket: string,
   ip: string,
-  max: number,
   windowMs: number,
   error: string,
   noStore = false,
 ): Promise<Response | null> {
-  const check = await checkNativeRateLimit(c.env, bucket, ip, max);
+  const check = await checkNativeRateLimit(c.env, bucket, ip);
   if (check.outcome === 'allowed') return null;
   if (check.outcome === 'limited') {
-    return wsRateLimitResponse(error, Math.ceil(windowMs / 1000), max, 0, noStore);
+    return wsRateLimitResponse(error, Math.ceil(windowMs / 1000), 120, 0, noStore);
   }
-  return localWsRateLimit(c, bucket, ip, max, windowMs, error, noStore);
+  return localWsRateLimit(c, bucket, ip, windowMs, error, noStore);
 }
 
 async function enforceViewerTokenRateLimit(c: WsContext, ip: string): Promise<Response | null> {
@@ -135,7 +131,6 @@ async function enforceViewerTokenRateLimit(c: WsContext, ip: string): Promise<Re
     c,
     'viewer-token',
     ip,
-    VIEWER_TOKEN_RATE_LIMIT_MAX,
     VIEWER_TOKEN_RATE_LIMIT_WINDOW_MS,
     'Too many live viewer token requests',
     true,
@@ -149,7 +144,6 @@ async function enforceMonitorWsRateLimit(c: WsContext, ip: string): Promise<Resp
     c,
     'monitor-ws',
     ip,
-    MONITOR_WS_RATE_LIMIT_MAX,
     MONITOR_WS_RATE_LIMIT_WINDOW_MS,
     'Too many monitor websocket connections',
   );

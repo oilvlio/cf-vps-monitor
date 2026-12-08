@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRuntimeFixture, eventually } from '../test-support/runtime-fixture.mjs';
 
-test('R-A11 native reports preserve null, zero and measured Celsius in SQL and cold public live state', { timeout: 45000 }, async t => {
+test('R-A11 native HTTP reports preserve nullable Celsius in SQL and restore live values after restart', { timeout: 45000 }, async t => {
   const f = await createRuntimeFixture({ persistDurableObjects: true });
   t.after(() => f.close());
   const temperatures = [null, 0, -5, 42.25];
@@ -27,8 +27,14 @@ test('R-A11 native reports preserve null, zero and measured Celsius in SQL and c
   await f.restart();
   for (const [index, temp] of temperatures.entries()) {
     const uuid = `synthetic-temperature-${index}`;
-    const live = await (await (await getStub(uuid)).fetch('https://do/live')).json();
-    assert.equal(live.data[uuid].temp, temp, 'A cold public snapshot preserves the measured/unavailable distinction');
+    const stub = await getStub(uuid);
+    const cold = await (await stub.fetch('https://do/live')).json();
+    assert.equal(cold.data[uuid], undefined);
+    assert.equal((await stub.fetch('https://do/client-report', { method: 'POST', body: JSON.stringify({
+      uuid, report: { cpu: 37, temp, timestamp: Date.now() },
+    }) })).status, 200);
+    const live = await (await stub.fetch('https://do/live')).json();
+    assert.equal(live.data[uuid].temp, temp);
     assert.equal(live.data[uuid].cpu, 37);
   }
 });

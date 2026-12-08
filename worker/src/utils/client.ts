@@ -186,7 +186,7 @@ export function isAgentTokenHash(token: string): boolean {
 }
 
 export function isAgentTokenShape(token: string): boolean {
-  return !isAgentTokenHash(token)
+  return typeof token === 'string' && !isAgentTokenHash(token)
     && token.length >= MIN_AGENT_TOKEN_LENGTH
     && token.length <= MAX_AGENT_TOKEN_LENGTH
     && AGENT_TOKEN_PATTERN.test(token);

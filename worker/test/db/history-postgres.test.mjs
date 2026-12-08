@@ -219,7 +219,7 @@ test('client delete waits for an in-flight rollup and leaves no orphan rows', { 
 });
 
 
-test('a late raw sample re-rolls its bucket end-to-end on Postgres', { skip }, async () => {
+test('a late raw sample is not recomputed after the watermark advances', { skip }, async () => {
   const database = await createHistoryPostgresDatabase();
   try {
     await database.query(`
@@ -245,23 +245,22 @@ test('a late raw sample re-rolls its bucket end-to-end on Postgres', { skip }, a
     await database.query(`
       insert into records (client, time, cpu, ram, disk, swap, net_in, net_out, connections, connections_udp, process_count)
       values ('pg-host-node', '2026-09-01T00:15:00Z', 30, 3000, 2200, 30, 120, 220, 7, 4, 52);
-      insert into cfm_internal.rollup_dirty(family, client, task_id, bucket_start)
-      values ('host', 'pg-host-node', 0, '2026-09-01T00:00:00Z');
     `);
 
     const second = await rpc(database.client, 'cfm_build_rollup', {
       input_family: 'host', input_now: '2026-09-01T01:30:00Z', input_max_buckets: 48,
     });
-    assert.equal(second.dirty, 1);
+    assert.equal(second.family, 'host');
 
     rows = await database.query(`
       select sample_count, sum_cpu, max_cpu
       from host_rollup where client = 'pg-host-node'
     `);
-    assert.deepEqual(rows.rows, [{ sample_count: 3, sum_cpu: 60, max_cpu: 30 }]);
+    assert.deepEqual(rows.rows, [{ sample_count: 2, sum_cpu: 30, max_cpu: 20 }],
+      'the closed bucket keeps its fixed watermark and is not recomputed');
 
-    const dirty = await database.query(`select count(*)::integer as n from cfm_internal.rollup_dirty`);
-    assert.equal(dirty.rows[0].n, 0, 'the dirty queue drains after the re-roll');
+    const dirty = await database.query(`select to_regclass('cfm_internal.rollup_dirty') as relation`);
+    assert.equal(dirty.rows[0].relation, null);
   } finally {
     await database.close();
   }
@@ -366,9 +365,9 @@ test('v2 settings replay keeps operator values and migrates only the old default
   }
 });
 
-// Shared clock helper: choose a recent 30-minute bucket so Ping's late-arrival
-// window (168h - 24h = 144h) still accepts it. Bucketing by hand keeps the
-// assertions independent of the wall clock minute.
+// Shared clock helper: choose a recent 30-minute bucket so raw retention still
+// accepts the sample. Bucketing by hand keeps the assertions independent of the
+// wall clock minute.
 function recentBucket(hoursAgo) {
   const step = 30 * 60 * 1000;
   const bucketMs = Math.floor((Date.now() - hoursAgo * 60 * 60 * 1000) / step) * step;
@@ -379,18 +378,17 @@ function recentBucket(hoursAgo) {
   };
 }
 
-test('write-time RPCs enqueue a dirty bucket once the watermark has passed it', { skip }, async () => {
+test('write-time RPCs accept late samples without enqueueing work', { skip }, async () => {
   const database = await createHistoryPostgresDatabase();
   try {
     await database.query(`
-      insert into clients (uuid, name) values ('dirty-node', 'Dirty node');
+      insert into clients (uuid, name) values ('late-node', 'Late node');
       insert into ping_tasks (id, name, target, clients)
-        values (1, 'probe', 'example.com', '["dirty-node"]');
+        values (1, 'probe', 'example.com', '["late-node"]');
     `);
 
     const clock = recentBucket(4);
-    // Watermark is one hour after the sample bucket, so the sample is late and
-    // the next build would otherwise never look at it again.
+    // Watermark is one hour after the sample bucket, so the sample is behind it.
     await database.query(`
       insert into cfm_internal.rollup_state(family, watermark) values
         ('host', $1::timestamptz), ('ping', $1::timestamptz)
@@ -398,41 +396,37 @@ test('write-time RPCs enqueue a dirty bucket once the watermark has passed it', 
     `, [clock.at(60)]);
 
     await rpc(database.client, 'cfm_insert_monitor_record', {
-      input_record: { client: 'dirty-node', time: clock.at(5), cpu: 12 },
+      input_record: { client: 'late-node', time: clock.at(5), cpu: 12 },
     });
     await rpc(database.client, 'cfm_insert_ping_snapshot', {
-      input_client: 'dirty-node',
+      input_client: 'late-node',
       input_time: clock.at(5),
       input_results: [{ taskId: 1, value: 30 }],
     });
 
-    const dirty = await database.query(`
-      select family, client, task_id, bucket_start
-      from cfm_internal.rollup_dirty
-      order by family, task_id
+    const dirty = await database.query(`select to_regclass('cfm_internal.rollup_dirty') as relation`);
+    assert.equal(dirty.rows[0].relation, null, 'the dirty queue is not part of the schema');
+    const raw = await database.query(`
+      select
+        (select count(*)::integer from records where client = 'late-node') as host_rows,
+        (select count(*)::integer from ping_snapshots where client = 'late-node') as ping_rows
     `);
-    assert.deepEqual(
-      dirty.rows.map(row => ({ ...row, bucket_start: row.bucket_start.toISOString() })),
-      [
-        { family: 'host', client: 'dirty-node', task_id: 0, bucket_start: clock.bucket },
-        { family: 'ping', client: 'dirty-node', task_id: 1, bucket_start: clock.bucket },
-      ],
-      'each late write queues exactly one bucket for its family',
-    );
+    assert.deepEqual(raw.rows[0], { host_rows: 1, ping_rows: 1 }, 'late raw writes are still accepted');
 
-    // A sample at or after the watermark is covered by the next incremental
-    // build, so it must not enqueue a redundant re-roll.
-    await rpc(database.client, 'cfm_insert_monitor_record', {
-      input_record: { client: 'dirty-node', time: clock.at(125), cpu: 13 },
+    const built = await rpc(database.client, 'cfm_build_rollup', {
+      input_family: 'host', input_now: clock.at(120), input_max_buckets: 48,
     });
-    const count = await database.query(`select count(*)::integer as n from cfm_internal.rollup_dirty`);
-    assert.equal(count.rows[0].n, 2);
+    assert.equal(built.has_more, false);
+    const rolled = await database.query(
+      `select count(*)::integer as n from host_rollup where client = 'late-node'`,
+    );
+    assert.equal(rolled.rows[0].n, 0, 'a bucket behind the watermark is never recomputed');
   } finally {
     await database.close();
   }
 });
 
-test('a late write after a build re-rolls the closed bucket through the RPC path', { skip }, async () => {
+test('a late write after a build leaves the closed bucket unchanged', { skip }, async () => {
   const database = await createHistoryPostgresDatabase();
   try {
     await database.query(`insert into clients (uuid, name) values ('late-node', 'Late node')`);
@@ -454,32 +448,27 @@ test('a late write after a build re-rolls the closed bucket through the RPC path
     );
     assert.deepEqual(before.rows, [{ sample_count: 1, sum_cpu: 10 }]);
 
-    // The delayed sample lands in the already-closed bucket. The write RPC (not
-    // the test) must enqueue it, because the watermark has moved past the end.
+    // The delayed sample lands in the already-closed bucket.
     await rpc(database.client, 'cfm_insert_monitor_record', {
       input_record: { client: 'late-node', time: clock.at(15), cpu: 20 },
     });
-    const queued = await database.query(
-      `select count(*)::integer as n from cfm_internal.rollup_dirty where family = 'host'`,
-    );
-    assert.equal(queued.rows[0].n, 1, 'the late write queues its closed bucket');
 
     const second = await rpc(database.client, 'cfm_build_rollup', {
       input_family: 'host',
       input_now: clock.at(120),
       input_max_buckets: 48,
     });
-    assert.equal(second.dirty, 1, 'the queued bucket is re-rolled');
+    assert.equal(new Date(second.watermark).toISOString(), clock.at(120));
 
     const after = await database.query(
       `select sample_count, sum_cpu from host_rollup where client = 'late-node' and bucket_start = $1::timestamptz`,
       [clock.bucket],
     );
-    assert.deepEqual(after.rows, [{ sample_count: 2, sum_cpu: 30 }],
-      'the whole bucket is replaced with both samples, not appended twice');
+    assert.deepEqual(after.rows, [{ sample_count: 1, sum_cpu: 10 }],
+      'the fixed watermark means the closed bucket is not rebuilt from late raw rows');
 
-    const drained = await database.query(`select count(*)::integer as n from cfm_internal.rollup_dirty`);
-    assert.equal(drained.rows[0].n, 0);
+    const dirty = await database.query(`select to_regclass('cfm_internal.rollup_dirty') as relation`);
+    assert.equal(dirty.rows[0].relation, null);
   } finally {
     await database.close();
   }

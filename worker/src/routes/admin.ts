@@ -60,7 +60,6 @@ import {
 import { invalidateThirdPartyThemeCache } from './third-party-theme';
 import { clearMetricsMetaCache } from '../monitor/services/metrics';
 import { clearMonitorHistoryCache } from './monitor-compat';
-import { estimateHistoryRetention } from '../utils/history-retention-estimate';
 import { getDatabase, type AppDatabase } from '../db/provider';
 import {
   bestEffortRecordHealthEvent,
@@ -91,7 +90,6 @@ const RECORD_PERSISTENCE_SETTING_KEYS = new Set([
   'record_enabled',
   'record_persist_interval_sec',
   'ping_record_persist_interval_sec',
-  'record_high_watermark_rows',
 ]);
 const HISTORY_RETENTION_SETTING_KEYS = new Set(['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time']);
 const SETTINGS_SCOPE_KEYS = {
@@ -114,7 +112,6 @@ const SETTINGS_SCOPE_KEYS = {
     'live_poll_active_max_duration_sec',
     'record_persist_interval_sec',
     'ping_record_persist_interval_sec',
-    'record_high_watermark_rows',
     'offline_confirm_rounds',
   ],
   notification: [
@@ -466,18 +463,6 @@ async function syncLiveClientMeta(c: AdminContext, client: LiveClientMeta): Prom
   }));
 }
 
-async function syncAgentAuthClient(c: AdminContext, client: db.Client): Promise<void> {
-  if (!client.token_hash) return;
-  const { token: _token, ...safeClient } = client;
-  const stub = liveDataStub(c);
-  const response = await stub.fetch(new Request('https://do/agent-auth', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ client: { ...safeClient, token: '' } }),
-  }));
-  if (!response.ok) throw new Error('Agent auth snapshot was not acknowledged');
-}
-
 async function removeLiveClient(c: AdminContext, uuid: string): Promise<void> {
   const stub = liveDataStub(c);
   await stub.fetch(new Request('https://do/client-remove', {
@@ -517,12 +502,6 @@ export async function generateUniqueClientToken(
   return token;
 }
 
-async function getInstallToken(database: db.QueryDatabase, uuid: string): Promise<{ token: string } | null> {
-  const client = await db.getClientTokenMeta(database, uuid);
-  if (!client) return null;
-  // Agent secrets are issued once, never retrieved from stored legacy values.
-  return { token: '' };
-}
 
 async function refreshLivePingTasks(c: AdminContext): Promise<void> {
   try {
@@ -951,7 +930,6 @@ adminRoutes.post('/clients/add', async (c) => {
     await timed(metrics, 'post_write_cache', async () => {
       await Promise.all([
         syncLiveClientMeta(c, safeClient).catch(() => undefined),
-        syncAgentAuthClient(c, createdClient).catch(() => undefined),
         publicMetadataPurge.catch(() => undefined),
         purgeAdminClientsEdgeCache(c),
       ]);
@@ -993,7 +971,6 @@ adminRoutes.post('/clients/:uuid/edit', async (c) => {
     await timed(metrics, 'post_write_cache', async () => {
       await Promise.all([
         syncLiveClientMeta(c, safeClient).catch(() => undefined),
-        syncAgentAuthClient(c, updatedClient).catch(() => undefined),
         publicMetadataPurge.catch(() => undefined),
         purgeAdminClientsEdgeCache(c),
       ]);
@@ -1114,18 +1091,15 @@ adminRoutes.post('/clients/:uuid/remove', async (c) => {
 });
 
 // Stored Agent credentials are hash-only; never reveal legacy plaintext.
-adminRoutes.post('/clients/:uuid/token/install', async (c) => {
+adminRoutes.post('/clients/:uuid/enrollment', async (c) => {
   const uuid = c.req.param('uuid');
   const database = getDatabase(c.env);
-  const installToken = await getInstallToken(database, uuid);
-  if (!installToken) {
+  const enrollment = generateAgentToken();
+  if (!await db.createEnrollment(database, uuid, enrollment)) {
     return c.json({ error: '客户端不存在' }, 404);
   }
-  const { token } = installToken;
-  if (!token) {
-    return c.json({ error: 'Token 明文不存在，请手动重置 Token 后再复制安装命令' }, 409);
-  }
-  return c.json({ token, rotated: false });
+  c.header('Cache-Control', 'no-store');
+  return c.json({ enrollment, expires_in: 600 });
 });
 
 adminRoutes.post('/clients/:uuid/token/rotate', async (c) => {
@@ -1144,16 +1118,13 @@ adminRoutes.post('/clients/:uuid/token/rotate', async (c) => {
       return c.json({ error: '生成新 Token 失败，请重试' }, 500);
     }
 
-    const updatedClient = await db.rotateClientToken(database, uuid, token);
+    await db.rotateClientToken(database, uuid, token);
     invalidateAdminClientsCache();
     invalidateAdminPublicMetadata(c).catch(() => undefined);
     invalidateAgentClientAuthCache(client);
     invalidateAgentClientAuthCache({ uuid, token });
     await disconnectLiveClient(c, uuid);
-    await Promise.all([
-      updatedClient ? syncAgentAuthClient(c, updatedClient) : Promise.resolve(),
-      purgeAdminClientsEdgeCache(c),
-    ]);
+    await purgeAdminClientsEdgeCache(c);
     await db.insertAuditLog(database, c.get('username')!, 'client_token_rotate', `重置客户端 Token: ${client.name || uuid}`);
     return c.json({ success: true, token });
   } catch (error) {
@@ -1571,27 +1542,6 @@ adminRoutes.get('/settings', async (c) => {
     const keys = [...SETTINGS_SCOPE_KEYS[scope as keyof typeof SETTINGS_SCOPE_KEYS]];
     const settings = buildAdminSettings(await db.getSettingsByKeys(database, keys, fresh));
     const scoped = Object.fromEntries(keys.map((key) => [key, settings[key]]));
-    if (scope === 'general') {
-      const [storage, clients] = await Promise.all([
-        db.getHistoryStorageBytes(database).catch(() => null),
-        db.listClientIds(database).catch(() => []),
-      ]);
-      scoped.history_retention_capacity = storage ? JSON.stringify(estimateHistoryRetention(
-        storage,
-        {
-          record_preserve_time: Number(settings.record_preserve_time),
-          ping_record_preserve_time: Number(settings.ping_record_preserve_time),
-          rollup_preserve_time: Number(settings.rollup_preserve_time),
-        },
-        {
-          record_preserve_time: Number(settings.record_preserve_time),
-          ping_record_preserve_time: Number(settings.ping_record_preserve_time),
-          rollup_preserve_time: Number(settings.rollup_preserve_time),
-        },
-        clients.length,
-        Number(settings.record_high_watermark_rows),
-      )) : '';
-    }
     const response = redactAdminSettings(scoped);
     if (!fresh) adminSettingsScopeCache.set(scope, { value: response, expiresAt: Date.now() + ADMIN_SETTINGS_SCOPE_CACHE_MS });
     return c.json(response);
@@ -1676,38 +1626,6 @@ adminRoutes.post('/settings', async (c) => {
       const retentionInvariant = validateHistoryRetentionInvariant({ ...currentHistoryRetention, ...normalized.settings });
       if (retentionInvariant) return c.json({ error: retentionInvariant }, 400);
 
-      try {
-        const [stored, storage, clients] = await Promise.all([
-          db.getSettingsByKeys(database, ['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time', 'record_high_watermark_rows'], true),
-          db.getHistoryStorageBytes(database),
-          db.listClientIds(database),
-        ]);
-        const current = buildAdminSettings(stored);
-        const target = buildAdminSettings({ ...stored, ...normalized.settings });
-        const estimate = estimateHistoryRetention(storage,
-          {
-            record_preserve_time: Number(current.record_preserve_time),
-            ping_record_preserve_time: Number(current.ping_record_preserve_time),
-            rollup_preserve_time: Number(current.rollup_preserve_time),
-          },
-          {
-            record_preserve_time: Number(target.record_preserve_time),
-            ping_record_preserve_time: Number(target.ping_record_preserve_time),
-            rollup_preserve_time: Number(target.rollup_preserve_time),
-          },
-          clients.length,
-          Number(target.record_high_watermark_rows),
-        );
-        if (estimate.capacity_risk && estimate.projected_rows > Number(target.record_high_watermark_rows)) {
-          return c.json({
-            error: '保留期调整后的历史容量估算超过写入预算，请先提高预算或缩短保留期',
-            retention_estimate: estimate,
-          }, 409);
-        }
-      } catch {
-        // If estimation dependencies are unavailable, keep the existing save path;
-        // the UI cannot rely on an estimate as a transactional quota guarantee.
-      }
     }
 
     const currentSettings = buildAdminSettings(

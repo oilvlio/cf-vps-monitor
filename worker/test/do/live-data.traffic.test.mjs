@@ -5,9 +5,9 @@ import { createDurableState, createSocket, createWorkerLoader } from '../../test
 // 固定时钟：1_800_000_000_000 ms = 2027-01-15T08:00:00Z。
 const NOW = 1_800_000_000_000;
 
-function fixture({ resetDay, totals, applyImpl, importImpl } = {}) {
+function fixture({ resetDay, totals, applyImpl } = {}) {
   const node = { uuid: 'node', name: 'Managed node', hidden: false, sort_order: 1, ...(resetDay ? { traffic_reset_day: resetDay } : {}) };
-  const calls = { apply: [], import: [], order: [] };
+  const calls = { apply: [], order: [] };
   class Clock extends Date {
     constructor(...args) { super(...(args.length ? args : [NOW])); }
     static now() { return NOW; }
@@ -25,26 +25,19 @@ function fixture({ resetDay, totals, applyImpl, importImpl } = {}) {
       if (applyImpl) return applyImpl(samples, from, to);
       return totals ?? { up: 10_000, down: 20_000, applied: samples.length };
     },
-    importTrafficHistory: async (_database, client, days, baseline) => {
-      calls.order.push('import');
-      calls.import.push({ client, days: structuredClone(days), baseline: structuredClone(baseline) });
-      if (importImpl) return importImpl();
-      return days.length;
-    },
   } });
   const { LiveDataDO } = loader.load('worker/src/do/live-data.ts');
   const object = new LiveDataDO(storage.state, {});
   return {
-    object, storage, calls,
+    object, storage, calls, loader,
     agent() {
       const socket = createSocket({ role: 'agent', clientId: 'node', clientName: 'Agent supplied name', hidden: false });
       object.registerSession(socket.ws, socket.ws.deserializeAttachment());
       storage.sockets.push(socket.ws);
       return socket;
     },
-    // 落盘快照对只有指标变化的上报会节流；这些用例关心的是对外展示的最新值，
-    // 内存里的 lastKnownClients 与落盘快照经过同一份 compactLiveReport，形状一致。
-    storedReport: () => (object.lastKnownClients.get('node') ?? storage.values.get('http-live:node')).lastReport,
+    // 这些用例关心的是对外展示的最新值；lastKnownClients 已按 compactLiveReport 精简。
+    storedReport: () => object.lastKnownClients.get('node').lastReport,
   };
 }
 
@@ -83,8 +76,7 @@ test('the first sample is applied inline and the period total replaces the agent
   assert.equal(stored.net_total_up, 10_000);
   assert.equal(stored.net_total_down, 20_000);
   assert.equal('traffic_sample' in stored, false, 'the wire-only field must not leak into live state');
-  assert.equal('traffic_import' in stored, false);
-  assert.equal('traffic_imported' in (await response.json()), false);
+  assert.deepEqual(await response.json(), { success: true, persisted: false, queued: true });
   const snapshot = await (await f.object.fetch(new Request('https://do/live'))).json();
   assert.equal(snapshot.data.node.traffic_period_start, '2027-01-01', 'the monitor period comes from accepted server-side aggregation, not the Agent field');
 });
@@ -136,7 +128,7 @@ test('the date range uses the agent\'s local date (UTC offset), not the server\'
   assert.equal(f.calls.apply[0].to, '2027-01-14');
 });
 
-test('the aggregation period survives snapshots, offline retention and cold start at short-month and timezone boundaries', async () => {
+test('HTTP aggregation respects month boundaries and is restored by a report after a cold start', async () => {
   const f = fixture({ resetDay: 31 });
   const sampleTime = Date.parse('2026-03-01T01:00:00Z');
   await post(f, [sampleAt(sampleTime, 1000, 2000, { utc_offset: -12 * 3600 })]);
@@ -145,11 +137,18 @@ test('the aggregation period survives snapshots, offline retention and cold star
   assert.equal(f.storedReport().traffic_period_start, '2026-01-31');
   const snapshot = await (await f.object.fetch(new Request('https://do/live'))).json();
   assert.equal(snapshot.data.node.traffic_period_start, '2026-01-31');
-  const { LiveDataDO } = createWorkerLoader().load('worker/src/do/live-data.ts');
+  const { LiveDataDO } = f.loader.load('worker/src/do/live-data.ts');
   const cold = new LiveDataDO(f.storage.state, {});
-  await cold.httpClientsReady;
+  await cold.stateReady;
   const restored = await (await cold.fetch(new Request('https://do/live'))).json();
-  assert.equal((restored.data.node ?? restored.last_known.node).traffic_period_start, '2026-01-31');
+  assert.deepEqual(restored.data, {});
+  assert.deepEqual(restored.last_known, {});
+  const response = await cold.fetch(new Request('https://do/client-report', {
+    method: 'POST', body: JSON.stringify({ uuid: 'node', reports: [sampleAt(sampleTime, 1000, 2000, { utc_offset: -12 * 3600 })] }),
+  }));
+  assert.equal(response.status, 200);
+  await f.storage.drain();
+  assert.equal((await (await cold.fetch(new Request('https://do/live'))).json()).data.node.traffic_period_start, '2026-01-31');
 });
 
 test('crossing a billing-period boundary refreshes the total immediately, with an empty (read-only) call', async () => {
@@ -204,27 +203,6 @@ test('only one apply per node is in flight at a time', async () => {
   assert.equal(f.calls.apply.length, 3, 'once finished, the next due sample goes through');
 });
 
-test('legacy history is imported before the first sample is applied, and acknowledged', async () => {
-  const f = fixture();
-  const legacy = {
-    days: [{ date: '2027-01-10', up: 500, down: 600 }],
-    baseline: { scope: 'scope-a', boot: 1780000000, interfaces: nic(900, 1900) },
-  };
-  const response = await post(f, [{ ...sampleAt(T0), traffic_import: legacy }]);
-  assert.deepEqual(f.calls.order, ['import', 'apply'], 'the baseline must exist before the first live sample is processed');
-  assert.deepEqual(f.calls.import[0].days, legacy.days);
-  assert.deepEqual(f.calls.import[0].baseline, legacy.baseline);
-  assert.equal((await response.json()).traffic_imported, true);
-});
-
-test('a failed legacy import is not acknowledged, so the agent keeps its old state file and retries', async () => {
-  const f = fixture({ importImpl: () => { throw new Error('database unavailable'); } });
-  const response = await post(f, [{ ...sampleAt(T0), traffic_import: { days: [{ date: '2027-01-10', up: 1, down: 1 }] } }]);
-  assert.equal(response.status, 200);
-  assert.equal('traffic_imported' in (await response.json()), false);
-  assert.equal(f.calls.apply.length, 1, 'live accounting continues regardless');
-});
-
 test('legacy agents without traffic fields pass through untouched and never reach the traffic RPCs', async () => {
   const f = fixture();
   await post(f, [{ timestamp: T0, cpu: 5, net_total_up: 123_456, net_total_down: 654_321, traffic_period_start: '2099-01-01' }]);
@@ -243,15 +221,7 @@ test('a malformed sample is dropped and the report is accepted as before', async
   assert.equal('traffic_sample' in f.storedReport(), false);
 });
 
-test('websocket: the ack confirms a legacy import and otherwise stays exactly as before', async () => {
-  const f = fixture();
-  const agent = f.agent();
-  await f.object.webSocketMessage(agent.ws, JSON.stringify({ type: 'report', data: { ...sampleAt(T0), traffic_import: { days: [{ date: '2027-01-10', up: 1, down: 1 }] } } }));
-  await f.storage.drain();
-  const first = agent.messages.find(message => message.type === 'ack');
-  assert.equal(first.traffic_imported, true);
-  assert.equal(f.storedReport === undefined, false);
-
+test('websocket: the ack contains only the report receipt', async () => {
   const g = fixture();
   const plain = g.agent();
   await g.object.webSocketMessage(plain.ws, JSON.stringify({ type: 'report', data: sampleAt(T0) }));

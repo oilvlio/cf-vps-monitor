@@ -3,6 +3,7 @@ set -eu
 
 SERVER=""
 TOKEN=""
+ENROLLMENT=""
 NODE_NAME="$(hostname 2>/dev/null || echo node)"
 INTERVAL="3"
 PING_INTERVAL="120"
@@ -52,12 +53,13 @@ has() {
 usage() {
   cat <<'EOF'
 Usage:
-  ./install.sh --server https://worker.example.com --token TOKEN [options]
+  ./install.sh --server https://worker.example.com --enrollment CODE [options]
   ./install.sh --uninstall [options]
 
 Options:
   --server URL              Worker URL, required.
-  --token TOKEN             Agent token from admin panel. Required.
+  --enrollment CODE         One-time code (10 minutes); optional when upgrading with local credentials.
+  --token TOKEN             Legacy runtime credential (optional).
   --name NAME               Node name, default: hostname.
   --interval SECONDS        Report interval, default: 3.
   --ping-interval SECONDS   Ping task poll interval, default: 120.
@@ -1467,6 +1469,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     -s|--server) SERVER="${2:-}"; shift 2 ;;
     -t|--token) TOKEN="${2:-}"; shift 2 ;;
+    --enrollment) ENROLLMENT="${2:-}"; shift 2 ;;
     -n|--name) NODE_NAME="${2:-}"; shift 2 ;;
     --interval) INTERVAL="${2:-}"; shift 2 ;;
     --ping-interval) PING_INTERVAL="${2:-}"; shift 2 ;;
@@ -1522,8 +1525,23 @@ if [ "$UNINSTALL" = "1" ]; then
   exit 0
 fi
 
-[ -n "$SERVER" ] && [ -n "$TOKEN" ] || {
-  echo "--server and --token are required for install or upgrade." >&2
+# Read only the credential assignment, never execute the existing configuration.
+if [ -z "$TOKEN" ]; then
+  credential_source="$ENV_FILE"
+  case "$SERVICE_MODE" in
+    launchctl) credential_source="$RUNNER_FILE" ;;
+    systemd) credential_source="/etc/${SERVICE_NAME}.env" ;;
+    openrc) credential_source="/etc/conf.d/${SERVICE_NAME}" ;;
+  esac
+  if [ -f "$credential_source" ]; then
+    TOKEN="$(sed -n 's/^CF_MONITOR_TOKEN=//p' "$credential_source" | head -n 1 | tr -d "'\"")"
+  fi
+fi
+if [ -f "$INSTALL_DIR/runtime-token" ]; then
+  TOKEN="$(cat "$INSTALL_DIR/runtime-token")"
+fi
+[ -n "$SERVER" ] && { [ -n "$TOKEN" ] || [ -n "$ENROLLMENT" ]; } || {
+  echo "--server and --enrollment are required for a new install; upgrades reuse local credentials." >&2
   usage
   exit 1
 }
@@ -1534,6 +1552,17 @@ case "$SERVICE_MODE" in
 esac
 
 prepare_binary
+
+if [ -n "$ENROLLMENT" ]; then
+  if [ "$DRY_RUN" = 1 ]; then
+    TOKEN="<local-runtime-token>"
+  else
+    mkdir -p "$INSTALL_DIR"
+    if [ "$SERVICE_MODE" = user ]; then chmod 700 "$INSTALL_DIR"; else chmod 755 "$INSTALL_DIR"; fi
+    agent_write_marker
+    TOKEN="$(CF_MONITOR_TOKEN="$TOKEN" "$WORK_BIN" --server "$SERVER" --enrollment "$ENROLLMENT" --credential-file "$INSTALL_DIR/runtime-token" --enroll-only)" || die 'Enrollment failed; generate a new installation command and retry.'
+  fi
+fi
 
 case "$SERVICE_MODE" in
   systemd) install_systemd ;;

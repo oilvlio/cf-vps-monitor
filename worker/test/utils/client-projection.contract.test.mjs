@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createDurableState, createWorkerLoader } from '../../test-support/worker-module.mjs';
+import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 
 test('public REST and metadata projections preserve billing fields and exclude administrative extensions', () => {
   const loader = createWorkerLoader();
@@ -19,29 +19,6 @@ test('public REST and metadata projections preserve billing fields and exclude a
   for (const key of ['traffic_reset_day', 'auto_renewal', 'expired_at']) assert.equal(Object.hasOwn(patch, key), false);
   const agent = projectAgentClientMetadata(client);
   for (const key of ['traffic_reset_day', 'auto_renewal', 'expired_at']) assert.equal(Object.hasOwn(agent, key), false);
-});
-
-test('durable Agent auth snapshot and HTTP parser preserve reset day and nullable expiry across cold restart', async () => {
-  const loader = createWorkerLoader({ expose: { 'worker/src/routes/client.ts': ['normalizeLiveAgentAuthClient'] } });
-  const { LiveDataDO } = loader.load('worker/src/do/live-data.ts');
-  const { normalizeLiveAgentAuthClient } = loader.load('worker/src/routes/client.ts');
-  const storage = createDurableState();
-  const object = new LiveDataDO(storage.state, {});
-  const client = { uuid: 'node', token: 'private-token', token_hash: 'hash', traffic_reset_day: 23, auto_renewal: true, expired_at: null };
-  const response = await object.fetch(new Request('https://do/agent-auth', { method: 'POST', body: JSON.stringify({ client }) }));
-  assert.equal(response.status, 200);
-  await storage.drain();
-  const cold = new LiveDataDO(storage.state, {});
-  const lookup = await cold.fetch(new Request('https://do/agent-auth/lookup', { method: 'POST', body: JSON.stringify({ token_hash: 'hash' }) }));
-  assert.equal(lookup.status, 200);
-  const snapshot = (await lookup.json()).client;
-  for (const row of [snapshot, normalizeLiveAgentAuthClient(snapshot)]) {
-    assert.equal(row.traffic_reset_day, 23);
-    assert.equal(row.auto_renewal, true);
-    assert.equal(row.expired_at, null);
-    assert.equal(row.token, '');
-  }
-  await storage.drain();
 });
 
 test('Monitor timestamps accept numeric seconds, milliseconds and ISO strings without calendar coercion', () => {

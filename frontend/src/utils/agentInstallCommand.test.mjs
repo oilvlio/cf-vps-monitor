@@ -16,7 +16,7 @@ const CF_MONITOR_REPOSITORY = CF_MONITOR_AGENT_REPOSITORY;
 
 const base = {
   serverUrl: 'https://panel.example',
-  token: 'token123',
+  enrollment: 'enrollment123456789',
   options: { ...defaultAgentInstallOptions },
   instanceId: '33bc95df-513d-41be-8d98-30979fb17029',
   nodeName: 'node-123',
@@ -24,7 +24,7 @@ const base = {
 
 assert.equal(
   buildAgentInstallCommand({ platform: 'unix', ...base }),
-   `wget -qO- 'https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download/install.sh' | sh -s -- '-s' 'https://panel.example' '-t' 'token123' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029'`,
+   `wget -qO- 'https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download/install.sh' | sh -s -- '-s' 'https://panel.example' '--enrollment' 'enrollment123456789' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029'`,
 );
 
 assert.equal(
@@ -33,7 +33,7 @@ assert.equal(
     ...base,
     options: { ...defaultAgentInstallOptions, downloadProxy: '127.0.0.1:10808' },
   }),
-   `wget -qO- 'https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download/install.sh' | sh -s -- '-s' 'https://panel.example' '-t' 'token123' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029' '--proxy' 'http://127.0.0.1:10808'`,
+   `wget -qO- 'https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download/install.sh' | sh -s -- '-s' 'https://panel.example' '--enrollment' 'enrollment123456789' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029' '--proxy' 'http://127.0.0.1:10808'`,
 );
 
 assert.equal(
@@ -42,7 +42,7 @@ assert.equal(
     ...base,
     options: { ...defaultAgentInstallOptions, installMode: 'user' },
   }),
-   `wget -qO- 'https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download/install.sh' | sh -s -- '-s' 'https://panel.example' '-t' 'token123' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029' '--install-mode' 'user'`,
+   `wget -qO- 'https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download/install.sh' | sh -s -- '-s' 'https://panel.example' '--enrollment' 'enrollment123456789' '--repository' '${CF_MONITOR_REPOSITORY}' '-n' 'node-123' '-i' '33bc95df-513d-41be-8d98-30979fb17029' '--install-mode' 'user'`,
 );
 
 assert.equal(

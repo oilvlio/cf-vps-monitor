@@ -127,7 +127,7 @@ test('Agent WebSocket rejects malformed tokens before lookup and rate limits val
     getClientIdentityByToken: async () => { lookups++; return { uuid: 'node', name: 'Node' }; },
     markClientTokenUsed: async () => ({}),
   } }).load('worker/src/routes/client.ts');
-  const env = { RATE_LIMIT_3000: { limit: async () => ({ success: true }) }, RATE_LIMIT_30: { limit: async () => ({ success: false }) } };
+  const env = { RATE_LIMIT_120: { limit: async () => ({ success: false }) } };
   const get = token => clientRoutes.request('/report', { headers: { Authorization: `Bearer ${token}`, Upgrade: 'websocket' } }, env);
   assert.equal((await get('invalid')).status, 401);
   assert.equal(lookups, 0);

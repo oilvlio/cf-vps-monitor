@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 
@@ -88,24 +87,4 @@ test('history read: monitor host aggregation goes through the same service', asy
   });
   assert.equal(calls[0][0], 'host-aggregated');
   assert.deepEqual(calls[0].slice(1), [{}, 'node', 'a', 'b', 7200, 1500, 120]);
-});
-
-test('history read: routes and monitor do not reimplement the raw/rollup choice', () => {
-  for (const file of [
-    'worker/src/routes/public.ts',
-    'worker/src/monitor/services/metrics.ts',
-  ]) {
-    const source = readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8');
-    for (const symbol of [
-      'getPingRollupRange',
-      'getPingRecordsForTasksRangeBucketed',
-      'getPingStatsFromRollupRange',
-      'getPingStatsForTasksRange',
-    ]) {
-      assert.ok(
-        !source.includes(symbol),
-        `${file} 不应直接挑选 ${symbol}，统一走 services/read/history`,
-      );
-    }
-  }
 });

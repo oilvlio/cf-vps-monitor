@@ -22,23 +22,6 @@ export interface TrafficSample {
   interfaces: Record<string, TrafficCounterPair>;
 }
 
-export interface TrafficImportDay {
-  date: string;
-  up: number;
-  down: number;
-}
-
-export interface TrafficImportBaseline {
-  scope: string;
-  boot: number;
-  interfaces: Record<string, TrafficCounterPair>;
-}
-
-export interface TrafficImport {
-  days: TrafficImportDay[];
-  baseline: TrafficImportBaseline | null;
-}
-
 /**
  * 两次落库之间的最小间隔。名义上约 2 分钟（与 ping record 同节奏），取 100 秒是为了容忍 Agent 采样抖动：
  * 空闲时 Agent 每 120 秒采一次，若门槛恰好是 120 秒，稍快一点的样本会被跳过、实际变成每 240 秒一次。
@@ -51,7 +34,6 @@ export const MAX_TRAFFIC_BYTES = 1_000_000_000_000_000;
 const MAX_INTERFACES = 64;
 const MAX_INTERFACE_NAME_LENGTH = 64;
 const MAX_SCOPE_LENGTH = 64;
-const MAX_IMPORT_DAYS = 400;
 /** UTC 偏移的合法范围：UTC-12 到 UTC+14。 */
 const MIN_UTC_OFFSET_SECONDS = -12 * 3600;
 const MAX_UTC_OFFSET_SECONDS = 14 * 3600;
@@ -78,10 +60,6 @@ function dateKeyToUtcMs(key: string): number | null {
   // 往返校验：拒绝 2026-02-31 这类会被 Date 自动进位的日期。
   if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
   return ms;
-}
-
-export function isValidDateKey(key: unknown): key is string {
-  return typeof key === 'string' && dateKeyToUtcMs(key) !== null;
 }
 
 /** 样本所在的 Agent 本地日期（YYYY-MM-DD）：UTC 时间加上 Agent 上报的偏移。 */
@@ -229,29 +207,4 @@ export function estimateTrafficDelta(base: TrafficSample | undefined, current: T
  */
 export function nextTrafficBase(previous: TrafficSample | undefined, applied: TrafficSample): TrafficSample {
   return applied.boot > 0 || !previous ? applied : { ...applied, boot: previous.boot };
-}
-
-/** 取一批 report 里第一个 traffic_import（Agent 只把它挂在信封的第一份 report 上）。 */
-export function parseTrafficImport(reports: JsonObject[]): TrafficImport | null {
-  const raw = reports.map(report => report.traffic_import).find(isRecord);
-  if (!raw) return null;
-  const days: TrafficImportDay[] = [];
-  if (Array.isArray(raw.days)) {
-    for (const entry of raw.days.slice(0, MAX_IMPORT_DAYS)) {
-      if (!isRecord(entry) || !isValidDateKey(entry.date)) continue;
-      const up = toBytes(entry.up);
-      const down = toBytes(entry.down);
-      if (up === null || down === null) continue;
-      days.push({ date: entry.date, up, down });
-    }
-  }
-  let baseline: TrafficImportBaseline | null = null;
-  if (isRecord(raw.baseline)) {
-    const scope = typeof raw.baseline.scope === 'string' ? raw.baseline.scope : '';
-    const interfaces = parseInterfaces(raw.baseline.interfaces);
-    if (scope !== '' && scope.length <= MAX_SCOPE_LENGTH && interfaces) {
-      baseline = { scope, boot: toBytes(raw.baseline.boot) ?? 0, interfaces };
-    }
-  }
-  return days.length > 0 || baseline ? { days, baseline } : null;
 }

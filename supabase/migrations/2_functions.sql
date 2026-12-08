@@ -48,7 +48,11 @@ drop function if exists public.cfm_ensure_history_time_partitions(integer);
 drop function if exists public.cfm_prune_ping_time_partitions(timestamp with time zone, timestamp with time zone);
 drop function if exists public.cfm_prune_history_time_partitions(timestamp with time zone);
 drop function if exists public.cfm_history_storage_usage();
+drop function if exists public.cfm_history_storage_bytes();
 drop function if exists public.cfm_bounded_storage_row_counts(integer);
+-- Fixed forward rollups never queue or recompute completed buckets.
+drop function if exists cfm_internal.rollup_bucket(text, text, integer, timestamptz);
+drop table if exists cfm_internal.rollup_dirty;
 -- GPU history is retired; drop its RPCs so an upgraded install converges.
 drop function if exists public.cfm_insert_gpu_snapshot(text, text, jsonb);
 drop function if exists public.cfm_gpu_records(text, text, text, integer);
@@ -58,6 +62,25 @@ drop function if exists public.cfm_gpu_rollup_range(text, text, text);
 -- Backup/restore was removed from the product; drop its RPCs so upgrades converge.
 drop function if exists public.cfm_backup_configuration_snapshot();
 drop function if exists public.cfm_restore_backup_data(jsonb);
+
+-- Retire the delivery ledger on existing installations as well.
+drop trigger if exists cfm_client_delivery_retirement on public.clients;
+drop trigger if exists cfm_offline_delivery_retirement on public.offline_notifications;
+drop trigger if exists cfm_expiry_delivery_retirement on public.expiry_notifications;
+drop trigger if exists cfm_load_delivery_retirement on public.load_notifications;
+drop function if exists public.cfm_claim_notification_delivery(text, text, timestamptz, bigint);
+drop function if exists public.cfm_complete_notification_delivery(text, text, text, boolean, timestamptz, bigint);
+drop function if exists public.cfm_cleanup_notification_delivery_state(timestamptz, integer, integer);
+drop function if exists public.cfm_mark_offline_notification_sent(text, text, text);
+drop function if exists public.cfm_record_offline_transition(text, text, text, text, text, bigint, text);
+drop function if exists public.cfm_mark_expiry_notification_sent(text, text, text);
+drop function if exists public.cfm_mark_load_notification_sent(integer, text, text, text);
+drop function if exists cfm_internal.retire_entity_notification_deliveries();
+drop function if exists cfm_internal.retire_client_notification_deliveries(text);
+drop function if exists cfm_internal.retire_notification_deliveries(text[]);
+drop function if exists cfm_internal.notification_delivery_entity_exists(text, boolean);
+drop function if exists cfm_internal.notification_delivery_token_matches(text, text);
+drop table if exists cfm_internal.notification_delivery_state;
 
 CREATE OR REPLACE FUNCTION public.cfm_public_settings()
  RETURNS jsonb
@@ -266,17 +289,60 @@ $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_agent_client_by_token(input_token_hash text, input_token text DEFAULT ''::text)
  RETURNS jsonb
- LANGUAGE sql
- STABLE
+ LANGUAGE plpgsql
  SET search_path TO 'public'
 AS $function$
-  select to_jsonb(row_data)
+begin
+  update clients set token_hash = pending_token_hash, pending_token_hash = null,
+    token = null, token_rotated_at = now(), updated_at = now()
+  where pending_token_hash = input_token_hash and input_token_hash <> '';
+  return (select to_jsonb(row_data) - 'pending_token_hash'
   from (
     select *
     from clients
     where token_hash = input_token_hash and input_token_hash <> ''
     limit 1
-  ) row_data;
+  ) row_data);
+end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_promote_pending_token(input_uuid text, input_token_hash text)
+ RETURNS boolean LANGUAGE sql SET search_path TO 'public' AS $function$
+  with promoted as (
+    update clients set token_hash = pending_token_hash, pending_token_hash = null,
+      token = null, token_rotated_at = now(), updated_at = now()
+    where uuid = input_uuid and pending_token_hash = input_token_hash
+    returning 1
+  ) select exists(select 1 from promoted);
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_create_enrollment(input_uuid text, input_hash text)
+ RETURNS boolean LANGUAGE plpgsql SET search_path TO 'public' AS $function$
+begin
+  perform 1 from clients where uuid = input_uuid for update;
+  if not found then return false; end if;
+  delete from enrollment_tokens where client = input_uuid or expires_at <= now();
+  insert into enrollment_tokens(token_hash, client, expires_at)
+    values (input_hash, input_uuid, now() + interval '10 minutes');
+  return true;
+end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_enroll(input_hash text, input_token_hash text)
+ RETURNS boolean LANGUAGE plpgsql SET search_path TO 'public' AS $function$
+declare target text;
+begin
+  if input_token_hash !~ '^sha256:[0-9a-f]{64}$' then return false; end if;
+  select client into target from enrollment_tokens where token_hash = input_hash;
+  if target is null then return false; end if;
+  perform 1 from clients where uuid = target for update;
+  if not found then return false; end if;
+  update enrollment_tokens set used_at = now()
+    where token_hash = input_hash and used_at is null and expires_at > now();
+  if not found then return false; end if;
+  update clients set pending_token_hash = input_token_hash where uuid = target;
+  return true;
+end;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_client_token_exists(input_token_hash text, input_token text DEFAULT ''::text)
@@ -336,14 +402,13 @@ $function$;
 CREATE OR REPLACE FUNCTION public.cfm_agent_client_identity_by_token(input_token_hash text, input_token text DEFAULT ''::text)
  RETURNS jsonb
  LANGUAGE sql
- STABLE
  SET search_path TO 'public'
 AS $function$
   select to_jsonb(row_data)
   from (
     select uuid, coalesce(token, '') as token, token_last_used_ip, token_rotated_at, created_at, name, hidden
-    from clients
-    where token_hash = input_token_hash and input_token_hash <> ''
+    from jsonb_populate_record(null::clients, cfm_agent_client_by_token(input_token_hash))
+    where uuid is not null
     limit 1
   ) row_data;
 $function$;
@@ -395,6 +460,7 @@ CREATE OR REPLACE FUNCTION public.cfm_rotate_client_token(input_uuid text, input
 AS $function$
   update clients
   set token = null,
+      pending_token_hash = null,
       token_hash = input_token_hash,
       token_last_used_at = null,
       token_last_used_ip = '',
@@ -478,7 +544,6 @@ declare
   removed integer := 0;
   host_deleted integer := 0;
   ping_deleted integer := 0;
-  dirty_deleted integer := 0;
 begin
   select coalesce(array_agg(distinct trim(item)), array[]::text[])
   into ids
@@ -489,7 +554,7 @@ begin
     return jsonb_build_object(
       'removed', 0,
       'deleted_records', jsonb_build_object(
-        'host_rollup', 0, 'ping_rollup', 0, 'rollup_dirty', 0
+        'host_rollup', 0, 'ping_rollup', 0
       )
     );
   end if;
@@ -506,15 +571,11 @@ begin
   delete from ping_rollup where client = any(ids);
   get diagnostics ping_deleted = row_count;
 
-  delete from cfm_internal.rollup_dirty where client = any(ids);
-  get diagnostics dirty_deleted = row_count;
-
   return jsonb_build_object(
     'removed', removed,
     'deleted_records', jsonb_build_object(
       'host_rollup', host_deleted,
-      'ping_rollup', ping_deleted,
-      'rollup_dirty', dirty_deleted
+      'ping_rollup', ping_deleted
     )
   );
 end;
@@ -642,7 +703,6 @@ declare
   expiry_notifications_deleted integer := 0;
   host_rollup_deleted integer := 0;
   ping_rollup_deleted integer := 0;
-  dirty_deleted integer := 0;
 begin
   with candidates as (
     select p.id,
@@ -727,11 +787,6 @@ begin
      or not exists (select 1 from ping_tasks t where t.id = r.task_id);
   get diagnostics ping_rollup_deleted = row_count;
 
-  delete from cfm_internal.rollup_dirty d
-  where not exists (select 1 from clients c where c.uuid = d.client)
-     or (d.family = 'ping' and not exists (select 1 from ping_tasks t where t.id = d.task_id));
-  get diagnostics dirty_deleted = row_count;
-
   return jsonb_build_object(
     'ping_tasks_updated', ping_tasks_updated,
     'load_notifications_updated', load_notifications_updated,
@@ -739,8 +794,7 @@ begin
     'expiry_notifications_deleted', expiry_notifications_deleted,
     'offline_notifications_deleted', offline_notifications_deleted,
     'host_rollup_deleted', host_rollup_deleted,
-    'ping_rollup_deleted', ping_rollup_deleted,
-    'rollup_dirty_deleted', dirty_deleted
+    'ping_rollup_deleted', ping_rollup_deleted
   );
 end;
 $function$;
@@ -1106,7 +1160,6 @@ begin
   delete from public.ping_tasks where id = input_id returning to_jsonb(ping_tasks.*) into removed;
 
   delete from public.ping_rollup where task_id = input_id;
-  delete from cfm_internal.rollup_dirty where family = 'ping' and task_id = input_id;
 
   return removed;
 end;
@@ -1172,7 +1225,6 @@ declare
   fam record;
   client_id text;
   cutoff timestamptz;
-  wm timestamptz;
   n integer;
   total bigint := 0;
   counts jsonb := '{}'::jsonb;
@@ -1184,18 +1236,19 @@ begin
     return jsonb_build_object('deleted_rows',0,'deleted',counts);
   end if;
   for fam in select * from (values
-    ('records','time','record_preserve_time','host'),
-    ('ping_snapshots','time','ping_record_preserve_time','ping'),
-    ('host_rollup','bucket_start','rollup_preserve_time',null),
-    ('ping_rollup','bucket_start','rollup_preserve_time',null)
-  ) as v(tbl,col,retention_key,gate_family) loop
+    ('records','time','record_preserve_time'),
+    ('ping_snapshots','time','ping_record_preserve_time'),
+    ('host_rollup','bucket_start','rollup_preserve_time'),
+    ('ping_rollup','bucket_start','rollup_preserve_time')
+  ) as v(tbl,col,retention_key) loop
     cutoff := input_now - make_interval(hours => cfm_internal.retention_hours(fam.retention_key));
-    if fam.gate_family is not null then
-      select rs.watermark into wm from cfm_internal.rollup_state rs where rs.family=fam.gate_family;
-      cutoff := least(cutoff,coalesce(wm,'-infinity'::timestamptz)-interval '2 hours');
-    end if;
     family_total := 0;
-    for client_id in select uuid from public.clients order by uuid loop
+    -- Probe by client so the existing primary keys serve the expiry check.
+    -- Only clients with eligible rows enter the write path.
+    for client_id in execute format(
+      'select c.uuid from public.clients c cross join lateral
+        (select 1 from public.%I h where h.client=c.uuid and h.%I < $1 limit 1) expired
+       order by c.uuid', fam.tbl,fam.col) using cutoff loop
       -- Exactly one capped deletion per node/table. No retry loop, backlog
       -- scan or continuation state; the next scheduled prune makes progress.
       execute format('delete from public.%I where ctid in
@@ -1208,6 +1261,9 @@ begin
     counts := counts || jsonb_build_object(fam.tbl,family_total);
   end loop;
   result := jsonb_build_object('deleted_rows',total,'deleted',counts);
+  if total = 0 then
+    return result;
+  end if;
   insert into public.settings(key,value) values ('history_last_prune',
     (result || jsonb_build_object('checked_at',input_now))::text)
   on conflict(key) do update set value=excluded.value;
@@ -1229,10 +1285,7 @@ AS $function$
       'rollups',now()-make_interval(hours=>cfm_internal.retention_hours('rollup_preserve_time'))),
     'rollups',(select jsonb_object_agg(f.family,jsonb_build_object(
       'watermark',rs.watermark,
-      'lag_seconds',case when rs.watermark is null then null else greatest(0,extract(epoch from now()-rs.watermark))::bigint end,
-      'dirty_buckets',(select count(*) from cfm_internal.rollup_dirty d where d.family=f.family),
-      'oldest_dirty_at',(select min(queued_at) from cfm_internal.rollup_dirty d where d.family=f.family),
-      'oldest_dirty_age_seconds',(select extract(epoch from now()-min(queued_at))::bigint from cfm_internal.rollup_dirty d where d.family=f.family)))
+      'lag_seconds',case when rs.watermark is null then null else greatest(0,extract(epoch from now()-rs.watermark))::bigint end))
       from (values ('host'),('ping')) f(family) left join cfm_internal.rollup_state rs using(family)),
     'last_prune',(select value::jsonb from public.settings where key='history_last_prune'));
 $function$;
@@ -1318,35 +1371,15 @@ AS $function$
   select count(*)::integer from upserted;
 $function$;
 
-CREATE OR REPLACE FUNCTION cfm_internal.notification_delivery_token_matches(input_key text, input_token text)
+CREATE OR REPLACE FUNCTION public.cfm_mark_expiry_notification_sent(input_client text, input_time text)
  RETURNS boolean
  LANGUAGE plpgsql
  SET search_path TO 'public'
 AS $function$
 begin
-  perform 1 from cfm_internal.notification_delivery_state
-  where key = input_key and claim_token = input_token and status = 'sent' and retired_at is null
-  for update;
+  update expiry_notifications set last_notified = greatest(last_notified, input_time::timestamptz)
+  where client = input_client and enable <> 0;
   return found;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_mark_expiry_notification_sent(input_client text, input_time text, input_token text DEFAULT NULL::text)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  -- Keep the same owner -> rule -> ledger lock order as claim and restore.
-  perform 1 from clients where uuid = input_client for update;
-  if not found then return false; end if;
-  perform 1 from expiry_notifications where client = input_client and enable <> 0 for update;
-  if not found then return false; end if;
-  if not cfm_internal.notification_delivery_token_matches('expiry:' || input_client, input_token) then
-    return false;
-  end if;
-  update expiry_notifications set last_notified = nullif(input_time, '')::timestamptz where client = input_client;
-  return true;
 end;
 $function$;
 
@@ -1680,10 +1713,6 @@ AS $function$
 declare
   values_json jsonb;
   observed_at timestamptz;
-  bucket_start timestamptz;
-  watermark timestamptz;
-  late_window interval;
-  changed integer;
 begin
   if input_client is null or input_results is null or jsonb_typeof(input_results) <> 'array' then
     return;
@@ -1693,14 +1722,6 @@ begin
   -- Ping uses the agent's observedAt, but a future clock must not create future
   -- buckets. Clamp it forward in time only.
   observed_at := least(observed_at, now());
-
-  late_window := make_interval(hours => greatest(
-    2,
-    cfm_internal.retention_hours('ping_record_preserve_time') - 24
-  ));
-  if observed_at < now() - late_window then
-    return;
-  end if;
 
   if not cfm_internal.raw_write_allowed('public.ping_snapshots'::regclass, observed_at) then
     return;
@@ -1726,26 +1747,6 @@ begin
   on conflict (client, time) do update
     set values_json = ping_snapshots.values_json || excluded.values_json
     where not (ping_snapshots.values_json @> excluded.values_json);
-  get diagnostics changed = row_count;
-  -- A byte-identical retransmission must not churn the row nor re-queue the
-  -- bucket, so the dirty enqueue below only runs when something changed.
-  if changed = 0 then
-    return;
-  end if;
-
-  bucket_start := date_bin(interval '6 minutes', observed_at, timestamptz '1970-01-01');
-  select rs.watermark into watermark
-  from cfm_internal.rollup_state rs
-  where rs.family = 'ping';
-
-  if watermark is not null and bucket_start + interval '6 minutes' <= watermark then
-    insert into cfm_internal.rollup_dirty(family, client, task_id, bucket_start)
-    select 'ping', input_client, t.id::integer, bucket_start
-    from jsonb_object_keys(values_json) as key
-    join public.ping_tasks t on t.id::text = key
-    where t.id between 1 and 2147483647
-    on conflict do nothing;
-  end if;
 end;
 $function$;
 
@@ -1958,32 +1959,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_history_storage_bytes()
- RETURNS jsonb
- LANGUAGE sql
- STABLE SECURITY DEFINER
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-  select jsonb_build_object(
-    'records', pg_total_relation_size('public.records'::regclass),
-    'ping_snapshots', pg_total_relation_size('public.ping_snapshots'::regclass),
-    'ping_rollup', pg_total_relation_size('public.ping_rollup'::regclass),
-    'host_rollup', pg_total_relation_size('public.host_rollup'::regclass),
-    'total',
-      pg_total_relation_size('public.records'::regclass)
-      + pg_total_relation_size('public.ping_snapshots'::regclass)
-      + pg_total_relation_size('public.host_rollup'::regclass)
-      + pg_total_relation_size('public.ping_rollup'::regclass)
-  ) || jsonb_build_object('allocated_bytes',
-      pg_total_relation_size('public.records'::regclass)
-      + pg_total_relation_size('public.ping_snapshots'::regclass)
-      + pg_total_relation_size('public.host_rollup'::regclass)
-      + pg_total_relation_size('public.ping_rollup'::regclass)) || jsonb_build_object(
-    'measurement','relation-bytes',
-    'live_rows',(select count(*) from records)+(select count(*) from ping_snapshots)+(select count(*) from host_rollup)+(select count(*) from ping_rollup),
-    'row_counts',jsonb_build_object('records',(select count(*) from records),'ping_snapshots',(select count(*) from ping_snapshots),'host_rollup',(select count(*) from host_rollup),'ping_rollup',(select count(*) from ping_rollup)));
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_public_ping_tasks()
  RETURNS jsonb
  LANGUAGE sql
@@ -2157,41 +2132,6 @@ AS $function$
   where last_failed_at < input_before_time::timestamptz
     and (locked_until is null or locked_until < now());
 $function$;
-
-CREATE OR REPLACE FUNCTION cfm_internal.retire_notification_deliveries(input_keys text[])
- RETURNS void
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  delivery_key text;
-begin
-  for delivery_key in select distinct key from unnest(input_keys) item(key) order by key
-  loop
-    -- Claims lock their owner before the ledger. Delete/replace already holds
-    -- that same owner, so a concurrently created claim cannot escape retirement.
-    update cfm_internal.notification_delivery_state
-    set retired_at = coalesce(retired_at, now())
-    where key = delivery_key;
-    delete from cfm_internal.notification_delivery_state
-    where key = delivery_key and not (
-      status = 'pending' and claim_token is not null and next_attempt_at > now()
-    );
-  end loop;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION cfm_internal.retire_client_notification_deliveries(input_client text)
- RETURNS void
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  select cfm_internal.retire_notification_deliveries(coalesce(array_agg(key order by key), array[]::text[]))
-  from cfm_internal.notification_delivery_state
-  where key in ('offline:' || input_client, 'expiry:' || input_client)
-    or (key ~ '^load:[0-9]+:.+$' and substring(key from '^load:[0-9]+:(.+)$') = input_client);
-$function$;
-
 
 CREATE OR REPLACE FUNCTION public.cfm_insert_audit_log(input_user text, input_action text, input_detail text, input_level text DEFAULT 'info'::text)
  RETURNS void
@@ -2511,56 +2451,38 @@ AS $function$
   select count(*)::integer from upserted;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_mark_offline_notification_sent(input_client text, input_time text, input_token text DEFAULT NULL::text)
+CREATE OR REPLACE FUNCTION public.cfm_mark_offline_notification_sent(input_client text, input_time text)
  RETURNS boolean
  LANGUAGE plpgsql
  SET search_path TO 'public'
 AS $function$
 begin
-  -- Keep the same owner -> rule -> ledger lock order as claim and restore.
-  perform 1 from clients where uuid = input_client for update;
-  if not found then return false; end if;
-  perform 1 from offline_notifications where client = input_client and enable <> 0 for update;
-  if not found then return false; end if;
-  if not cfm_internal.notification_delivery_token_matches('offline:' || input_client, input_token) then
-    return false;
-  end if;
-  update offline_notifications set last_notified = nullif(input_time, '')::timestamptz where client = input_client;
-  return true;
+  update offline_notifications set last_notified = nullif(input_time, '')::timestamptz
+  where client = input_client and enable <> 0;
+  return found;
 end;
 $function$;
 
 -- 记录一次离线/恢复转换，并把「本次离线起点」和「本月累计离线」落到规则行。
--- 与 cfm_mark_offline_notification_sent 共用同一套 owner -> rule -> ledger 锁顺序
--- 和投递 token 校验，避免通知成功后状态被另一路请求覆盖。
 CREATE OR REPLACE FUNCTION public.cfm_record_offline_transition(
   input_client text,
   input_phase text,
   input_time text DEFAULT NULL::text,
   input_since text DEFAULT NULL::text,
   input_month_key text DEFAULT NULL::text,
-  input_month_offline_ms bigint DEFAULT NULL::bigint,
-  input_token text DEFAULT NULL::text
+  input_month_offline_ms bigint DEFAULT NULL::bigint
 )
  RETURNS boolean
  LANGUAGE plpgsql
  SET search_path TO 'public'
 AS $function$
 begin
-  perform 1 from clients where uuid = input_client for update;
-  if not found then return false; end if;
-  perform 1 from offline_notifications where client = input_client and enable <> 0 for update;
-  if not found then return false; end if;
-  if not cfm_internal.notification_delivery_token_matches('offline:' || input_client, input_token) then
-    return false;
-  end if;
-
   if input_phase = 'offline' then
     update offline_notifications
        set last_notified = nullif(input_time, '')::timestamptz,
            offline_since = coalesce(offline_since, nullif(input_since, '')::timestamptz)
-     where client = input_client;
-    return true;
+     where client = input_client and enable <> 0 and last_notified is null;
+    return found;
   end if;
 
   if input_phase = 'recovery' then
@@ -2569,8 +2491,8 @@ begin
            offline_since = null,
            month_key = nullif(input_month_key, ''),
            month_offline_ms = coalesce(input_month_offline_ms, 0)
-     where client = input_client;
-    return true;
+     where client = input_client and enable <> 0 and last_notified is not null;
+    return found;
   end if;
 
   return false;
@@ -2630,242 +2552,16 @@ AS $function$
   select count(*)::integer from upserted;
 $function$;
 
-CREATE OR REPLACE FUNCTION cfm_internal.notification_delivery_entity_exists(input_key text, input_lock boolean DEFAULT false)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  entity_id text;
-  client_id text;
-  key_parts text[];
-begin
-  if input_key like 'offline:%' or input_key like 'expiry:%' then
-    client_id := substring(input_key from position(':' in input_key) + 1);
-    if client_id = '' then return null; end if;
-    if input_lock then
-      perform 1 from clients where uuid = client_id for share;
-    else
-      perform 1 from clients where uuid = client_id;
-    end if;
-    if not found then return false; end if;
-    if input_key like 'offline:%' then
-      if input_lock then
-        perform 1 from offline_notifications where client = client_id and enable <> 0 for share;
-      else
-        perform 1 from offline_notifications where client = client_id and enable <> 0;
-      end if;
-    else
-      if input_lock then
-        perform 1 from expiry_notifications where client = client_id and enable <> 0 for share;
-      else
-        perform 1 from expiry_notifications where client = client_id and enable <> 0;
-      end if;
-    end if;
-    return found;
-  elsif input_key ~ '^load:[0-9]+:.+$' then
-    key_parts := regexp_match(input_key, '^load:([0-9]+):(.+)$');
-    entity_id := key_parts[1];
-    client_id := key_parts[2];
-    if input_lock then
-      perform 1 from clients where uuid = client_id for share;
-    else
-      perform 1 from clients where uuid = client_id;
-    end if;
-    if not found then return false; end if;
-    if input_lock then
-      perform 1 from load_notifications
-      where id::text = entity_id and (clients = '[]'::jsonb or clients ? client_id) for share;
-    else
-      perform 1 from load_notifications
-      where id::text = entity_id and (clients = '[]'::jsonb or clients ? client_id);
-    end if;
-    return found;
-  end if;
-  return null;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_claim_notification_delivery(input_key text, input_event_id text, input_now timestamp with time zone, input_repeat_ms bigint DEFAULT 0)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  current_state cfm_internal.notification_delivery_state%rowtype;
-  token text;
-begin
-  if input_now is null then raise exception 'notification delivery time is required'; end if;
-  if cfm_internal.notification_delivery_entity_exists(input_key, true) is false then
-    return jsonb_build_object('claimed', false, 'delivered', false, 'token', null);
-  end if;
-  insert into cfm_internal.notification_delivery_state
-    (key, event_id, status, attempts, next_attempt_at, updated_at)
-  values (input_key, input_event_id, 'pending', 0, input_now, input_now)
-  on conflict (key) do nothing;
-
-  select * into current_state from cfm_internal.notification_delivery_state
-  where key = input_key for update;
-  if current_state.status = 'pending' and current_state.claim_token is not null
-    and current_state.next_attempt_at > input_now then
-    return jsonb_build_object('claimed', false, 'delivered', false, 'token', null);
-  end if;
-  if current_state.retired_at is null and current_state.event_id = input_event_id then
-    if current_state.status = 'sent' and coalesce(input_repeat_ms, 0) <= 0 then
-      -- Pre-upgrade sent rows did not retain a completion credential. Create one
-      -- lazily without re-sending or changing their original delivery time.
-      token := coalesce(current_state.claim_token, gen_random_uuid()::text);
-      update cfm_internal.notification_delivery_state set claim_token = token where key = input_key;
-      return jsonb_build_object('claimed', false, 'delivered', true, 'token', token);
-    end if;
-    if current_state.next_attempt_at > input_now then
-      return jsonb_build_object('claimed', false, 'delivered', false, 'token', null);
-    end if;
-  end if;
-
-  token := gen_random_uuid()::text;
-  update cfm_internal.notification_delivery_state
-  set event_id = input_event_id, status = 'pending', claim_token = token,
-      retired_at = null, delivered_at = null,
-      attempts = case when current_state.retired_at is not null or current_state.event_id <> input_event_id or current_state.status = 'sent'
-        then 1 else least(current_state.attempts + 1, 100000) end,
-      next_attempt_at = input_now + interval '90 seconds', updated_at = input_now
-  where key = input_key;
-  return jsonb_build_object('claimed', true, 'delivered', false, 'token', token);
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_complete_notification_delivery(input_key text, input_event_id text, input_token text, input_success boolean, input_now timestamp with time zone, input_repeat_ms bigint DEFAULT 0)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  changed integer;
-begin
-  perform 1 from cfm_internal.notification_delivery_state
-  where key = input_key and event_id = input_event_id and claim_token = input_token and status = 'pending'
-  for update;
-  if not found then return false; end if;
-  delete from cfm_internal.notification_delivery_state
-  where key = input_key and event_id = input_event_id and claim_token = input_token
-    and status = 'pending' and retired_at is not null;
-  if found then return false; end if;
-  update cfm_internal.notification_delivery_state
-  set status = case when input_success then 'sent' else 'failed' end,
-      delivered_at = case when input_success then input_now else delivered_at end,
-      next_attempt_at = input_now + make_interval(secs => case when input_success
-        then least(greatest(coalesce(input_repeat_ms, 0), 0), 604800000) / 1000.0
-        else least(1800, 120 * power(2, least(greatest(attempts - 1, 0), 4))) end),
-      claim_token = case when input_success then input_token else null end, updated_at = input_now
-  where key = input_key and event_id = input_event_id
-    and claim_token = input_token and status = 'pending' and retired_at is null;
-  get diagnostics changed = row_count;
-  return changed = 1;
-end;
-$function$;
-
-
-CREATE OR REPLACE FUNCTION cfm_internal.retire_entity_notification_deliveries()
- RETURNS trigger
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  delivery_keys text[];
-begin
-  if tg_table_name = 'clients' then
-    if tg_op = 'DELETE' then
-      perform cfm_internal.retire_client_notification_deliveries(old.uuid);
-    elsif new.expired_at is distinct from old.expired_at then
-      perform cfm_internal.retire_notification_deliveries(array['expiry:' || old.uuid]);
-    end if;
-  elsif tg_table_name = 'offline_notifications' then
-    if tg_op = 'DELETE' or row(new.enable, new.grace_period) is distinct from row(old.enable, old.grace_period) then
-      perform cfm_internal.retire_notification_deliveries(array['offline:' || old.client]);
-    end if;
-  elsif tg_table_name = 'expiry_notifications' then
-    if tg_op = 'DELETE' or row(new.enable, new.advance_days) is distinct from row(old.enable, old.advance_days) then
-      perform cfm_internal.retire_notification_deliveries(array['expiry:' || old.client]);
-    end if;
-  elsif tg_table_name = 'load_notifications' then
-    if tg_op = 'DELETE' or row(new.clients, new.metric, new.threshold, new.ratio, new.interval_min)
-      is distinct from row(old.clients, old.metric, old.threshold, old.ratio, old.interval_min) then
-      select coalesce(array_agg(key order by key), array[]::text[]) into delivery_keys
-      from cfm_internal.notification_delivery_state where key like 'load:' || old.id::text || ':%';
-      perform cfm_internal.retire_notification_deliveries(delivery_keys);
-    end if;
-  end if;
-  if tg_op = 'DELETE' then return old; end if;
-  return new;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_cleanup_notification_delivery_state(input_now timestamp with time zone, input_batch_size integer DEFAULT 1000, input_max_batches integer DEFAULT 1)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  safe_batch integer := least(greatest(coalesce(input_batch_size, 1000), 1), 5000);
-  safe_batches integer := least(greatest(coalesce(input_max_batches, 1), 1), 20);
-  batch integer;
-  changed integer;
-  removed integer;
-  total_removed integer := 0;
-  remaining boolean;
-begin
-  if input_now is null then raise exception 'notification cleanup time is required'; end if;
-  for batch in 1..safe_batches loop
-    with candidates as materialized (
-      select key, status = 'pending' and claim_token is not null and next_attempt_at > input_now as active
-      from cfm_internal.notification_delivery_state
-      where (retired_at is not null and not (status = 'pending' and claim_token is not null and next_attempt_at > input_now))
-        or (retired_at is null and cfm_internal.notification_delivery_entity_exists(key, false) is false)
-      order by key
-      limit safe_batch
-      for update skip locked
-    ), retired as (
-      update cfm_internal.notification_delivery_state s
-      set retired_at = input_now
-      from candidates c where s.key = c.key and c.active and s.retired_at is null
-      returning 1
-    ), deleted as (
-      delete from cfm_internal.notification_delivery_state s
-      using candidates c where s.key = c.key and not c.active
-      returning 1
-    )
-    select (select count(*) from retired) + (select count(*) from deleted), (select count(*) from deleted)
-      into changed, removed;
-    total_removed := total_removed + removed;
-    exit when changed = 0;
-  end loop;
-  -- Waiting leases remain unfinished work for the next Cron; they are never
-  -- deleted just to make a cleanup pass appear complete.
-  select exists (
-    select 1 from cfm_internal.notification_delivery_state
-    where retired_at is not null or cfm_internal.notification_delivery_entity_exists(key, false) is false
-  ) into remaining;
-  return jsonb_build_object('notification_delivery_state', total_removed, 'has_more', remaining);
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_mark_load_notification_sent(input_id integer, input_client text, input_time text, input_token text)
+CREATE OR REPLACE FUNCTION public.cfm_mark_load_notification_sent(input_id integer, input_client text, input_time text)
  RETURNS boolean
  LANGUAGE plpgsql
  SET search_path TO 'public'
 AS $function$
 begin
-  perform 1 from clients where uuid = input_client for update;
-  if not found then return false; end if;
-  perform 1 from load_notifications
-  where id = input_id and (clients = '[]'::jsonb or clients ? input_client) for update;
-  if not found then return false; end if;
-  if not cfm_internal.notification_delivery_token_matches('load:' || input_id::text || ':' || input_client, input_token) then
-    return false;
-  end if;
-  update load_notifications set last_notified = nullif(input_time, '')::timestamptz where id = input_id;
-  return true;
+  update load_notifications set last_notified = greatest(last_notified, input_time::timestamptz)
+  where id = input_id and (clients = '[]'::jsonb or clients ? input_client)
+    and exists (select 1 from clients where uuid = input_client);
+  return found;
 end;
 $function$;
 
@@ -3359,72 +3055,8 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_traffic_import(input_client text, input_days jsonb, input_baseline jsonb)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  item jsonb;
-  v_day date;
-  v_up bigint;
-  v_down bigint;
-  handled integer := 0;
-begin
-  if input_days is not null and jsonb_typeof(input_days) = 'array' then
-    if jsonb_array_length(input_days) > 400 then
-      raise exception 'too_many_days' using errcode = '22023';
-    end if;
-    for item in select value from jsonb_array_elements(input_days) loop
-      begin
-        -- is distinct from：缺字段时 jsonb_typeof 是 null，<> 会得到 null 而绕过校验。
-        if jsonb_typeof(item) is distinct from 'object'
-          or jsonb_typeof(item -> 'up') is distinct from 'number'
-          or jsonb_typeof(item -> 'down') is distinct from 'number' then
-          continue;
-        end if;
-        v_day := (item ->> 'date')::date;
-        v_up := least(greatest(floor((item ->> 'up')::numeric), 0), 1000000000000000)::bigint;
-        v_down := least(greatest(floor((item ->> 'down')::numeric), 0), 1000000000000000)::bigint;
-      exception when others then
-        continue;
-      end;
-      if v_day between current_date - 400 and current_date + 2 then
-        insert into traffic_daily (client, day, up, down, updated_at)
-        values (input_client, v_day, v_up, v_down, now())
-        on conflict (client, day) do update
-          set up = greatest(traffic_daily.up, excluded.up),
-              down = greatest(traffic_daily.down, excluded.down),
-              updated_at = now()
-          where traffic_daily.up < excluded.up or traffic_daily.down < excluded.down;
-      end if;
-      handled := handled + 1;
-    end loop;
-  end if;
-
-  if jsonb_typeof(input_baseline) = 'object'
-    and jsonb_typeof(input_baseline -> 'scope') = 'string'
-    and coalesce(input_baseline ->> 'scope', '') <> ''
-    and jsonb_typeof(input_baseline -> 'interfaces') = 'object'
-    and (select count(*) from jsonb_object_keys(input_baseline -> 'interfaces')) <= 128 then
-    insert into traffic_counter_state (client, scope, boot, interfaces, last_ts)
-    values (
-      input_client,
-      input_baseline ->> 'scope',
-      case when jsonb_typeof(input_baseline -> 'boot') = 'number'
-        then greatest(floor((input_baseline ->> 'boot')::numeric), 0)::bigint else 0 end,
-      input_baseline -> 'interfaces',
-      1
-    )
-    on conflict (client) do update
-      set scope = excluded.scope, boot = excluded.boot, interfaces = excluded.interfaces,
-          last_ts = 1, updated_at = now()
-      where traffic_counter_state.last_ts = 0;
-  end if;
-
-  return jsonb_build_object('days', handled);
-end;
-$function$;
+-- Retire the legacy local-traffic import RPC on migration replay as well.
+drop function if exists public.cfm_traffic_import(text, jsonb, jsonb);
 
 CREATE OR REPLACE FUNCTION public.cfm_home_ping_rows(input_start text, input_end text, input_row_limit integer DEFAULT 400)
  RETURNS jsonb
@@ -3474,8 +3106,6 @@ AS $function$
 declare
   observed_at timestamptz;
   client_id text;
-  bucket_start timestamptz;
-  watermark timestamptz;
 begin
   if input_record is null or jsonb_typeof(input_record) <> 'object' then
     return;
@@ -3543,16 +3173,6 @@ begin
     connections_udp = excluded.connections_udp,
     uptime = excluded.uptime;
 
-  bucket_start := date_bin(interval '30 minutes', observed_at, timestamptz '1970-01-01');
-  select rs.watermark into watermark
-  from cfm_internal.rollup_state rs
-  where rs.family = 'host';
-
-  if watermark is not null and bucket_start + interval '30 minutes' <= watermark then
-    insert into cfm_internal.rollup_dirty(family, client, task_id, bucket_start)
-    values ('host', client_id, 0, bucket_start)
-    on conflict do nothing;
-  end if;
 end;
 $function$;
 
@@ -4095,46 +3715,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION cfm_internal.rollup_bucket(p_family text, p_client text, p_task_id integer, p_bucket_start timestamp with time zone)
- RETURNS integer
- LANGUAGE plpgsql
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-declare
-  has_raw boolean := false;
-  bucket_end timestamptz := p_bucket_start + case when p_family='ping' then interval '6 minutes' else interval '30 minutes' end;
-begin
-  if p_family = 'host' then
-    select exists (
-      select 1 from public.records
-      where client = p_client and time >= p_bucket_start and time < bucket_end
-    ) into has_raw;
-  elsif p_family = 'ping' then
-    select exists (
-      select 1 from public.ping_snapshots
-      where client = p_client and time >= p_bucket_start and time < bucket_end
-        and values_json ? p_task_id::text
-    ) into has_raw;
-  else
-    raise exception 'unknown rollup family: %', p_family using errcode = '22023';
-  end if;
-
-  -- Raw rows can disappear only when the prune watermark has already moved past
-  -- the bucket. Keeping the existing rollup is safer than deleting it.
-  if not has_raw then
-    return 0;
-  end if;
-
-  return cfm_internal.rollup_range(
-    p_family,
-    p_bucket_start,
-    bucket_end,
-    p_client,
-    case when p_family = 'ping' then nullif(p_task_id, 0) else null end
-  );
-end;
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_build_rollup(input_family text, input_now timestamp with time zone DEFAULT now(), input_max_buckets integer DEFAULT 48)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -4151,11 +3731,8 @@ declare
   work_from timestamptz;
   work_to timestamptz;
   floor_now timestamptz;
-  dirty record;
-  dirty_processed integer := 0;
   buckets integer := 0;
   failed_buckets integer := 0;
-  bucket_start_ts timestamptz;
 begin
   if fam not in ('host', 'ping') then
     raise exception 'unknown rollup family: %', input_family using errcode = '22023';
@@ -4163,26 +3740,6 @@ begin
 
   perform pg_advisory_xact_lock(hashtext('cfm_build_rollup:' || fam));
 
-
-  for dirty in
-    select * from cfm_internal.rollup_dirty
-    where family = fam
-    order by bucket_start
-    limit max_buckets
-  loop
-    -- Keep failed work queued; successful buckets can still commit independently.
-    begin
-      perform cfm_internal.rollup_bucket(fam, dirty.client, dirty.task_id, dirty.bucket_start);
-      delete from cfm_internal.rollup_dirty
-      where family = fam
-        and client = dirty.client
-        and task_id = dirty.task_id
-        and bucket_start = dirty.bucket_start;
-      dirty_processed := dirty_processed + 1;
-    exception when others then
-      failed_buckets := failed_buckets + 1;
-    end;
-  end loop;
 
   retention_hours := cfm_internal.retention_hours('rollup_preserve_time');
   floor_now := date_bin(step, input_now, timestamptz '1970-01-01');
@@ -4217,23 +3774,15 @@ begin
   work_to := least(floor_now, watermark + max_buckets * step);
 
   if work_to > watermark then
-    work_from := watermark - interval '2 hours';
+    work_from := watermark;
     begin
       perform cfm_internal.rollup_range(fam, work_from, work_to);
     exception when others then
-      -- Advance only through a contiguous successful prefix. A failed bucket
-      -- must remain reachable on the next pass, including the overlap window.
-      bucket_start_ts := work_from;
-      while bucket_start_ts < work_to loop
-        begin
-          perform cfm_internal.rollup_range(fam, bucket_start_ts, bucket_start_ts + step);
-        exception when others then
-          failed_buckets := failed_buckets + 1;
-          work_to := greatest(watermark, bucket_start_ts);
-          exit;
-        end;
-        bucket_start_ts := bucket_start_ts + step;
-      end loop;
+      -- A failed pass leaves the watermark unchanged. The next scheduled pass
+      -- retries from that fixed bucket; late samples are intentionally not
+      -- recomputed after the watermark has moved.
+      failed_buckets := 1;
+      work_to := watermark;
     end;
     buckets := floor(extract(epoch from (work_to - watermark)) / extract(epoch from step))::integer;
     update cfm_internal.rollup_state
@@ -4245,15 +3794,12 @@ begin
   from cfm_internal.rollup_state rs
   where rs.family = fam;
 
-  perform public.cfm_history_prune(input_now);
-
   return jsonb_build_object(
     'family', fam,
     'watermark', watermark,
     'buckets', buckets,
-    'dirty', dirty_processed,
     'failed_buckets', failed_buckets,
-    'has_more', watermark < floor_now or exists (select 1 from cfm_internal.rollup_dirty where family = fam)
+    'has_more', watermark < floor_now
   );
 end;
 $function$;
@@ -4278,10 +3824,8 @@ AS $function$
     select r.* from ping_rollup r cross join args a join ids i on i.task_id=r.task_id
     where r.client=a.client and r.bucket_start >= a.start_at
       and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.end_at
-      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.watermark - interval '2 hours'
+      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.watermark
       and a.step_sec % r.bucket_sec = 0
-      and not exists (select 1 from cfm_internal.rollup_dirty d where d.family='ping'
-        and d.client=r.client and d.task_id=r.task_id and d.bucket_start=r.bucket_start)
   ), covered_slots as materialized (
     select c.task_id, slot from covered c cross join lateral generate_series(
       c.bucket_start,c.bucket_start+make_interval(secs=>c.bucket_sec)-interval '6 minutes',interval '6 minutes') slot
@@ -4359,9 +3903,7 @@ AS $function$
     select r.* from ping_rollup r cross join args a join ids i on i.task_id=r.task_id
     where r.client=a.client and r.bucket_start >= a.start_at
       and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.end_at
-      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.watermark - interval '2 hours'
-      and not exists (select 1 from cfm_internal.rollup_dirty d where d.family='ping'
-        and d.client=r.client and d.task_id=r.task_id and d.bucket_start=r.bucket_start)
+      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.watermark
   ), covered_slots as materialized (
     select c.task_id, slot from covered c cross join lateral generate_series(
       c.bucket_start,c.bucket_start+make_interval(secs=>c.bucket_sec)-interval '6 minutes',interval '6 minutes') slot
@@ -4471,22 +4013,6 @@ grant execute on function public.cfm_ping_stats_from_rollup(text, jsonb, text, t
 grant execute on function cfm_internal.setting_hours(text, integer, integer, integer) to cf_monitor_app, service_role;
 grant execute on function cfm_internal.retention_hours(text) to cf_monitor_app, service_role;
 grant execute on function cfm_internal.read_raw_from(text, timestamp with time zone) to cf_monitor_app, service_role;
-grant execute on function cfm_internal.notification_delivery_entity_exists(text, boolean) to service_role;
-grant execute on function cfm_internal.notification_delivery_token_matches(text, text) to service_role;
-grant execute on function cfm_internal.retire_notification_deliveries(text[]) to service_role;
-grant execute on function cfm_internal.retire_client_notification_deliveries(text) to service_role;
-
-create or replace trigger cfm_client_delivery_retirement after delete or update of expired_at on public.clients
-for each row execute function cfm_internal.retire_entity_notification_deliveries();
-
-create or replace trigger cfm_offline_delivery_retirement after delete or update on public.offline_notifications
-for each row execute function cfm_internal.retire_entity_notification_deliveries();
-
-create or replace trigger cfm_expiry_delivery_retirement after delete or update on public.expiry_notifications
-for each row execute function cfm_internal.retire_entity_notification_deliveries();
-
-create or replace trigger cfm_load_delivery_retirement after delete or update on public.load_notifications
-for each row execute function cfm_internal.retire_entity_notification_deliveries();
 
 
 

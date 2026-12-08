@@ -31,7 +31,7 @@ function runDeployment({ verificationStatus = 0, ciGateStatus = 0, buildStatus =
   try {
     new Function('mkdirSync', 'readFileSync', 'rmSync', 'writeFileSync', 'dirname', 'join', 'fileURLToPath', 'spawnSync', 'process', 'console', 'prepareCloudflareVerificationEnv', 'resolveAgentRepository', source)(
       path => writes.push(path),
-      () => 'name = "synthetic-worker"\nmain = "worker/src/index.ts"\n[[ratelimits]]\nname = "RATE_LIMIT_30"\nnamespace_id = "4039130"\n[vars]\nSUPABASE_URL = "https://PROJECT_REF.supabase.co"\n',
+      () => 'name = "synthetic-worker"\nmain = "worker/src/index.ts"\n[[ratelimits]]\nname = "RATE_LIMIT_120"\nnamespace_id = "4039120"\n[vars]\nSUPABASE_URL = "https://PROJECT_REF.supabase.co"\n',
       path => writes.push(path), (path, value) => { writes.push(path); if (path.endsWith('.toml')) configs.push(value); }, dirname, join, fileURLToPath, spawn, fakeProcess,
       { log() {}, error() {} },
       () => { if (preparationFails) throw new Error('Synthetic tool preparation failure'); return fakeProcess.env; },

@@ -13,7 +13,7 @@ test('full and every scoped settings response redact all schema-sensitive fields
   const loader = createWorkerLoader({ db: {
     getAllSettings: async () => stored,
     getSettingsByKeys: async (_db, keys) => Object.fromEntries(keys.map(key => [key, stored[key]]).filter(([, value]) => value !== undefined)),
-    getHistoryStorageBytes: async () => null, listClientIds: async () => [],
+    listClientIds: async () => [],
   }, expose: { 'worker/src/routes/admin.ts': ['SETTINGS_SCOPE_KEYS'] } });
   const { adminRoutes, SETTINGS_SCOPE_KEYS } = loader.load('worker/src/routes/admin.ts');
   const { SETTING_SCHEMA, PUBLIC_SETTING_KEYS, buildPublicSettings } = loader.load('worker/src/settings/schema.ts');

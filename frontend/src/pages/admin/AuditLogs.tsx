@@ -74,8 +74,6 @@ const actionLabels: Record<string, { label: string; variant: BadgeVariant }> = {
   traffic_error: { label: '流量统计错误', variant: 'danger' },
   do_basic_info_sync_error: { label: '基础信息同步错误', variant: 'danger' },
   do_record_persistence_error: { label: '记录持久化错误', variant: 'danger' },
-  do_record_capacity_error: { label: '记录容量检查错误', variant: 'danger' },
-  do_record_capacity_high_watermark: { label: '记录容量接近上限', variant: 'warning' },
   ping_persistence_error: { label: 'Ping 持久化错误', variant: 'danger' },
   telegram_error: { label: 'Telegram 通知错误', variant: 'danger' },
   email_error: { label: '邮件通知错误', variant: 'danger' },

@@ -72,7 +72,7 @@ test('host rollup stores mergeable 30-minute sufficient statistics', async () =>
   }
 });
 
-test('the watermark heals a six-hour cron gap without a permanent hole', async () => {
+test('the watermark advances through a cron gap and leaves later arrivals in raw history', async () => {
   const database = await createTestDatabase();
   try {
     await seedClient(database);
@@ -95,29 +95,24 @@ test('the watermark heals a six-hour cron gap without a permanent hole', async (
 
     // A late sample arrives for a gap bucket that was already crossed.
     await insertRecord(database, '2026-09-01T03:05:00Z', 30);
-    await database.exec(`
-      insert into cfm_internal.rollup_dirty(family, client, task_id, bucket_start)
-      values ('host', '${CLIENT}', 0, '2026-09-01T03:00:00Z')
-    `);
 
     const late = await rpc(database, 'cfm_build_rollup', {
       input_family: 'host', input_now: '2026-09-01T07:30:00Z', input_max_buckets: 48,
     });
-    assert.equal(late.dirty, 1);
+    assert.equal(late.failed_buckets, 0);
 
     const caught = await database.query(`
       select bucket_start, sample_count, max_cpu from host_rollup
       where client = $1 and bucket_start = '2026-09-01T03:00:00Z'
     `, [CLIENT]);
-    assert.equal(caught.rows.length, 1);
-    assert.equal(caught.rows[0].sample_count, 1);
-    assert.equal(caught.rows[0].max_cpu, 30);
+    assert.equal(caught.rows.length, 0, 'completed buckets are not revisited');
+    assert.equal((await database.query('select count(*)::int n from records where client=$1', [CLIENT])).rows[0].n, 3);
   } finally {
     await database.close();
   }
 });
 
-test('a dirty bucket re-roll replaces the whole bucket instead of accumulating', async () => {
+test('late samples cannot change a completed host bucket', async () => {
   const database = await createTestDatabase();
   try {
     await seedClient(database);
@@ -127,23 +122,16 @@ test('a dirty bucket re-roll replaces the whole bucket instead of accumulating',
     });
 
     await insertRecord(database, '2026-09-01T00:15:00Z', 30);
-    await database.exec(`
-      insert into cfm_internal.rollup_dirty(family, client, task_id, bucket_start)
-      values ('host', '${CLIENT}', 0, '2026-09-01T00:00:00Z')
-    `);
 
     const built = await rpc(database, 'cfm_build_rollup', {
       input_family: 'host', input_now: '2026-09-01T01:30:00Z', input_max_buckets: 48,
     });
-    assert.equal(built.dirty, 1);
+    assert.equal(built.failed_buckets, 0);
 
     const rows = await database.query(`
       select sample_count, sum_cpu, min_cpu, max_cpu from host_rollup where client = $1
     `, [CLIENT]);
-    assert.deepEqual(rows.rows, [{ sample_count: 2, sum_cpu: 40, min_cpu: 10, max_cpu: 30 }]);
-
-    const dirty = await database.query(`select count(*)::integer as n from cfm_internal.rollup_dirty`);
-    assert.equal(dirty.rows[0].n, 0);
+    assert.deepEqual(rows.rows, [{ sample_count: 1, sum_cpu: 10, min_cpu: 10, max_cpu: 10 }]);
   } finally {
     await database.close();
   }

@@ -26,8 +26,8 @@ import { verifyMfaToken } from './auth/mfa-token';
 import { getAdminSessionToken, getMfaStepUpToken, verifyAdminWriteRequest } from './auth/session';
 import { buildAdminSettings } from './settings/schema';
 import { bestEffortRecordHealthEvent, errorDetail, type StoredHealthComponent } from './utils/observability';
-import { NOTIFICATION_DISPATCH_SETTING_KEYS, deliverNotification, dispatchNotification } from './utils/notification-dispatch';
-import { currentScheduledBudget, rotateScheduledItems, scheduledItems, ScheduledBudget, ScheduledBudgetExceeded, withScheduledBudget, type ScheduledCursorContext } from './utils/scheduled-budget';
+import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification } from './utils/notification-dispatch';
+import { rotateScheduledItems, scheduledItems, ScheduledBudget, ScheduledBudgetExceeded, withScheduledBudget, type ScheduledBudgetContext } from './utils/scheduled-budget';
 import { clearScheduledDatabaseStartupFailure, recordScheduledDatabaseStartupFailure } from './utils/scheduled-observability';
 import { sanitizeSetupDiagnosticDetail } from './utils/setup-diagnostics';
 import { getCloudflareClientIp } from './utils/request-ip';
@@ -86,7 +86,6 @@ const CSRF_REJECTION_AUDIT_THROTTLE_MAX_ENTRIES = 512;
 const ADMIN_SESSION_EDGE_CACHE_SECONDS = 30;
 const RECORD_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const RECORD_CLEANUP_LAST_RUN_KEY = 'maintenance_last_cleanup_at';
-const SCHEDULED_CURSOR_KEY = 'maintenance_cron_cursors';
 const csrfRejectionAuditThrottle = new Map<string, { expiresAt: number }>();
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -470,10 +469,9 @@ const SCHEDULED_SETTING_KEYS = [
   'offline_notify_never_reported',
   'offline_confirm_rounds',
   RECORD_CLEANUP_LAST_RUN_KEY,
-  SCHEDULED_CURSOR_KEY,
 ];
 
-interface ScheduledRunContext extends ScheduledCursorContext {
+interface ScheduledRunContext extends ScheduledBudgetContext {
   database: db.QueryDatabase;
   env: Bindings;
   getSettings(): Promise<ScheduledSettings>;
@@ -491,44 +489,17 @@ function normalizeScheduledClientIds(clientIds: string[] | undefined): string[] 
   )].sort();
 }
 
-export function createScheduledRunContext(env: Bindings): ScheduledRunContext {
-  const database = getDatabase(env);
+export function createScheduledRunContext(env: Bindings, budget?: ScheduledBudget): ScheduledRunContext {
+  const baseDatabase = getDatabase(env);
+  const database = budget ? { ...baseDatabase, env: { ...baseDatabase.env, scheduledBudget: budget } } : baseDatabase;
   let settingsPromise: Promise<ScheduledSettings> | null = null;
   let adminSettingsPromise: Promise<ScheduledAdminSettings> | null = null;
   let clientsPromise: Promise<ScheduledMonitorClient[]> | null = null;
   const clientsByIdsPromises = new Map<string, Promise<ScheduledMonitorClient[]>>();
-  let cursors: Record<string, string> | null = null;
-  let cursorLoad: Promise<Record<string, string>> | null = null;
-  let cursorsChanged = false;
-  const loadCursors = () => cursorLoad ||= (async () => {
-    settingsPromise ||= db.getSettingsByKeys(database, SCHEDULED_SETTING_KEYS, true);
-    const settings = await settingsPromise;
-    try {
-      const value: unknown = JSON.parse(settings[SCHEDULED_CURSOR_KEY] || '{}');
-      cursors = value && typeof value === 'object' && !Array.isArray(value)
-        ? Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
-        : {};
-    } catch { cursors = {}; }
-    return cursors;
-  })();
-
   return {
     database,
     env,
-    budget: currentScheduledBudget(),
-    async orderScheduledItems<T>(key: string, items: readonly T[], identify: (item: T) => string): Promise<T[]> {
-      const state = await loadCursors();
-      const start = Math.max(0, items.findIndex(item => identify(item) === state[key]));
-      return [...items.slice(start), ...items.slice(0, start)];
-    },
-    advanceScheduledCursor(key, nextIdentity) {
-      if (!cursors) return;
-      cursors[key] = nextIdentity;
-      cursorsChanged = true;
-    },
-    async flushScheduledCursors() {
-      if (cursorsChanged && cursors) await db.setSetting(database, SCHEDULED_CURSOR_KEY, JSON.stringify(cursors));
-    },
+    budget,
     getSettings() {
       settingsPromise ||= db.getSettingsByKeys(database, SCHEDULED_SETTING_KEYS, true);
       return settingsPromise;
@@ -564,44 +535,31 @@ export function createScheduledRunContext(env: Bindings): ScheduledRunContext {
 async function sendNotification(
   context: ScheduledRunContext,
   notification: NotificationMessage,
-  delivery: { key: string; eventId: string; repeatMs?: number },
-  now: Date,
-  onDelivered?: (token: string) => Promise<boolean>,
+  onDelivered: () => Promise<boolean>,
 ): Promise<boolean> {
   const settings = await context.getAdminSettings();
-  const send = () => dispatchNotification(context.database, settings, notification, {
+  const sent = await dispatchNotification(context.database, settings, notification, {
+    budget: context.budget,
     deps: { recordHealth: bestEffortRecordHealthEvent },
   });
-  if (settings.notification_method === 'none') return send();
-  const time = now.toISOString();
-  const repeatMs = delivery.repeatMs ?? 0;
-  return deliverNotification({
-    claim: () => db.claimNotificationDelivery(context.database, delivery.key, delivery.eventId, time, repeatMs),
-    complete: (token, success) => db.completeNotificationDelivery(
-      context.database, delivery.key, delivery.eventId, token, success, time, repeatMs,
-    ),
-    send,
-    onDelivered,
-  });
+  return sent && await onDelivered();
 }
 
 async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promise<void> {
   context.budget?.ensureCanStart(8);
   const settings = await context.getSettings();
+  // One history prune per scheduled pass, independent of the daily audit gate.
+  // The RPC skips DELETEs and its status write when no eligible rows exist.
+  const maintenance = await db.maintainHistory(context.database, now.toISOString());
   const lastCleanupAt = Date.parse(settings[RECORD_CLEANUP_LAST_RUN_KEY] || '');
-  if (Number.isFinite(lastCleanupAt) && now.getTime() - lastCleanupAt < RECORD_CLEANUP_INTERVAL_MS) {
-    return;
-  }
+  const cleanupIdle = Number.isFinite(lastCleanupAt) && now.getTime() - lastCleanupAt < RECORD_CLEANUP_INTERVAL_MS;
   const auditHours = Math.max(24, Number(settings['audit_log_preserve_time'] || 2160));
 
   const auditBefore = new Date(now.getTime() - auditHours * 60 * 60 * 1000).toISOString();
 
-  const auditDeleted = await db.deleteOldAuditLogs(context.database, auditBefore);
-  const maintenance = await db.maintainHistory(context.database, now.toISOString());
-  const deliveryDeleted = await db.cleanupNotificationDeliveryState(context.database, now.toISOString(), {
-    batchSize: 1000, maxBatches: 1,
-  });
-  const hasMore = auditDeleted.has_more || deliveryDeleted.has_more;
+  const auditDeleted = cleanupIdle ? { audit_logs: 0, has_more: false }
+    : await db.deleteOldAuditLogs(context.database, auditBefore);
+  const hasMore = auditDeleted.has_more;
   const deleted = {
     records: maintenance.deleted.records || 0,
     ping_records: 0,
@@ -609,11 +567,9 @@ async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promis
     ping_rollup: maintenance.deleted.ping_rollup || 0,
     host_rollup: maintenance.deleted.host_rollup || 0,
     audit_logs: auditDeleted.audit_logs,
-    notification_delivery_state: deliveryDeleted.notification_delivery_state,
   };
-  // Audit/delivery cleanup retain their own continuation contracts. History
-  // pruning has no continuation state and also runs after each rollup build.
-  if (!hasMore) {
+  // Audit cleanup retains its own continuation contract.
+  if (!cleanupIdle && !hasMore) {
     await db.setSetting(context.database, RECORD_CLEANUP_LAST_RUN_KEY, now.toISOString());
   }
   const deletedRows = Object.values(deleted).reduce((sum, value) => sum + Number(value || 0), 0);
@@ -637,10 +593,12 @@ async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promis
 async function fetchOfflineLiveness(
   env: Bindings,
   items: Array<{ uuid: string; graceMs: number; fallbackLastSeen: number }>,
+  budget?: ScheduledBudget,
 ): Promise<Record<string, { lastSeen: number | null; offline: boolean; streak: number }> | null> {
   if (items.length === 0) return {};
   try {
     const stub = liveDataStub(env.LIVE_DATA);
+    budget?.consume();
     const response = await stub.fetch('https://do/offline-evaluate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -683,6 +641,7 @@ async function runOfflineCheck(context: ScheduledRunContext, now: Date): Promise
         fallbackLastSeen: Number.isFinite(recordTime) ? recordTime : 0,
       };
     }),
+    context.budget,
   );
 
   if (!liveness) {
@@ -698,7 +657,8 @@ async function runOfflineCheck(context: ScheduledRunContext, now: Date): Promise
 
   const streakThreshold = Math.max(1, Number(settings.offline_confirm_rounds || DEFAULT_OFFLINE_CONFIRM_ROUNDS));
 
-  for await (const item of scheduledItems(context, 'offline', enabled, item => item.client)) {
+  const rotation = Math.floor(now.getTime() / 120_000);
+  for await (const item of scheduledItems(context, rotateScheduledItems(enabled, rotation))) {
     const client = clientMap.get(item.client);
     if (!client) continue;
 
@@ -739,12 +699,10 @@ async function runOfflineCheck(context: ScheduledRunContext, now: Date): Promise
         createdAt: event.createdAt,
         eventTime: now,
       });
-      const sent = await sendNotification(context, message, { key: `offline:${item.client}`, eventId: `offline:${lastTime || client.created_at || 'never'}` }, now,
-      token => db.recordOfflineTransition(context.database, item.client, {
+      const sent = await sendNotification(context, message, () => db.recordOfflineTransition(context.database, item.client, {
         phase: 'offline',
         time: now.toISOString(),
         since: offlineSince,
-        token,
       }));
       if (!sent) continue;
       const lastSeenLabel = event.lastSeenLabel === '从未上报'
@@ -778,12 +736,10 @@ async function runOfflineCheck(context: ScheduledRunContext, now: Date): Promise
       monthOfflineMs,
       eventTime: now,
     });
-    const sent = await sendNotification(context, message, { key: `offline:${item.client}`, eventId: `recovery:${item.last_notified}` }, now,
-    token => db.recordOfflineTransition(context.database, item.client, {
+    const sent = await sendNotification(context, message, () => db.recordOfflineTransition(context.database, item.client, {
       phase: 'recovery',
       monthKey,
       monthOfflineMs,
-      token,
     }));
     if (!sent) continue;
     await db.insertAuditLog(context.database, 'system', 'online_notify', `已发送恢复上线: ${client.name || client.uuid}，离线 ${offlineMinutes} 分钟后恢复上线，本月累计离线 ${formatOfflineDuration(monthOfflineMs)}，最新上报 ${formatNotificationTime(event.recoveredAt)}`);
@@ -828,7 +784,8 @@ async function runExpiryCheck(context: ScheduledRunContext, now: Date): Promise<
   const clients = await context.getClients(enabled.map(item => item.client));
   const clientMap = new Map(clients.map(client => [client.uuid, client]));
 
-  for await (const item of scheduledItems(context, 'expiry', enabled, item => item.client)) {
+  const rotation = Math.floor(now.getTime() / 120_000);
+  for await (const item of scheduledItems(context, rotateScheduledItems(enabled, rotation))) {
     const client = clientMap.get(item.client);
     if (!client) continue;
 
@@ -846,9 +803,8 @@ async function runExpiryCheck(context: ScheduledRunContext, now: Date): Promise<
       daysLeft: candidate.daysLeft,
       eventTime: now,
     });
-    const sent = await sendNotification(context, message, {
-      key: `expiry:${item.client}`, eventId: `${candidate.expiredAt}:${candidate.stageDays}`,
-    }, now, token => db.markExpiryNotificationSent(context.database, item.client, now.toISOString(), token));
+    const sent = await sendNotification(context, message,
+      () => db.markExpiryNotificationSent(context.database, item.client, now.toISOString()));
     if (!sent) continue;
     await db.insertAuditLog(context.database, 'system', 'expiry_notify', `已发送到期提醒: ${client.name || client.uuid} - ${candidate.daysLeft} 天`);
   }
@@ -891,8 +847,7 @@ async function runLoadCheck(context: ScheduledRunContext, now: Date): Promise<vo
     const ratio = Math.max(0, Math.min(1, Number(rule.ratio ?? 0.8)));
     const metric = rule.metric;
     const label = metricLabel[metric] || metric;
-    // Delivery/cooldown is tracked per target. A successful node must not put
-    // failed nodes in this rule into the full alert interval.
+    if (rule.id == null) continue;
 
     const targetClients: string[] = rule.clients.length > 0
       ? rule.clients
@@ -917,13 +872,16 @@ async function runLoadCheck(context: ScheduledRunContext, now: Date): Promise<vo
     group.plans.push({ rule, ratio, label, targetClients: uniqueTargetClients });
   }
 
-  const rotation = Math.floor(now.getTime() / 120_000);
-  const groupIdentity = (group: LoadNotificationGroup) => `${group.metric}:${group.threshold}:${Date.parse(group.endTime) - Date.parse(group.startTime)}`;
-  const orderedGroups = context.orderScheduledItems
-    ? await context.orderScheduledItems('load_groups', [...groups.values()], groupIdentity)
-    : rotateScheduledItems([...groups.values()], rotation);
+  // Rotate load work on a ten-minute cadence. The cron itself runs every two
+  // minutes, so using the cron slot as the seed would repeat the same ordering
+  // when a fixture (or a delayed invocation) advances by five slots at once.
+  const rotation = Math.floor(now.getTime() / 600_000);
+  const orderedGroups = rotateScheduledItems([...groups.values()], rotation);
   for (let groupIndex = 0; groupIndex < orderedGroups.length; groupIndex += 1) {
     const group = orderedGroups[groupIndex];
+    const orderedPlans = rotateScheduledItems(group.plans, rotation).filter(({ rule }) =>
+      !(now.getTime() - Date.parse(rule.last_notified ?? '') < Math.max(1, Number(rule.interval_min || 15)) * 60_000));
+    if (orderedPlans.length === 0) continue;
     context.budget?.ensureCanStart(15);
     const statsByClient = await db.getLoadMetricWindowStatsForClients(
       context.database,
@@ -934,19 +892,12 @@ async function runLoadCheck(context: ScheduledRunContext, now: Date): Promise<vo
       group.threshold,
     );
 
-    const planCursorKey = `load_plans:${groupIdentity(group)}`;
-    const orderedPlans = context.orderScheduledItems
-      ? await context.orderScheduledItems(planCursorKey, group.plans, plan => String(plan.rule.id))
-      : rotateScheduledItems(group.plans, rotation);
-    for (let planIndex = 0; planIndex < orderedPlans.length; planIndex += 1) {
-      const plan = orderedPlans[planIndex];
-      const completed = () => {
-        // These are round-robin starting positions, not completion claims for
-        // entire groups. Each rule's unfinished target keeps its own identity.
-        context.advanceScheduledCursor?.('load_groups', groupIdentity(orderedGroups[(groupIndex + 1) % orderedGroups.length]));
-        context.advanceScheduledCursor?.(planCursorKey, String(orderedPlans[(planIndex + 1) % orderedPlans.length].rule.id));
-      };
-      for await (const clientUuid of scheduledItems(context, `load:${plan.rule.id}`, plan.targetClients, value => value, 14, completed)) {
+    for (const plan of orderedPlans) {
+      for await (const clientUuid of scheduledItems(
+        context,
+        rotateScheduledItems(plan.targetClients, rotation + groupIndex),
+        14,
+      )) {
         const client = clientMap.get(clientUuid);
         if (!client) continue;
 
@@ -966,12 +917,10 @@ async function runLoadCheck(context: ScheduledRunContext, now: Date): Promise<vo
           requiredRatio: plan.ratio,
           eventTime: now,
         });
-        const sent = await sendNotification(context, message, {
-          key: `load:${plan.rule.id}:${clientUuid}`,
-          eventId: `${group.metric}:${group.threshold}:${plan.ratio}:${plan.rule.interval_min}`,
-          repeatMs: Math.max(1, Number(plan.rule.interval_min || 15)) * 60_000,
-        }, now, token => plan.rule.id == null ? Promise.resolve(false) : db.markLoadNotificationSent(
-          context.database, plan.rule.id, clientUuid, now.toISOString(), token,
+        const ruleId = plan.rule.id;
+        if (ruleId == null) continue;
+        const sent = await sendNotification(context, message, () => db.markLoadNotificationSent(
+          context.database, ruleId, clientUuid, now.toISOString(),
         ));
         if (!sent) continue;
         await db.insertAuditLog(context.database, 'system', 'load_notify', `已发送负载告警: ${client.name || clientUuid} - ${plan.label}`);
@@ -1016,10 +965,11 @@ async function runScheduled(env: Bindings): Promise<void> {
   const budget = new ScheduledBudget();
   await withScheduledBudget(budget, async () => {
     const now = new Date();
-    const context = createScheduledRunContext(env);
+    const context = createScheduledRunContext(env, budget);
     const steps = [
       ['cron_rollup', 'cron_rollup_error', '历史分桶', async () => {
-        // Both families keep watermark and late-sample recomputation.
+        // Both families use one fixed-grain forward watermark. Late samples
+        // after the watermark are accepted as raw data but not re-aggregated.
         const results: Partial<Record<db.RollupFamily, Record<string, unknown>>> = {};
         const failures: string[] = [];
         for (const family of ['host', 'ping'] as const) {
@@ -1035,8 +985,8 @@ async function runScheduled(env: Bindings): Promise<void> {
           }
         }
         if (failures.length > 0) throw new Error(failures.join('; '));
-        // A degraded pass retains failed buckets for retry. Record failures
-        // once per cron so repeated retry failures remain visible.
+        // A failed pass leaves the fixed watermark unchanged and is retried by
+        // a later pass; late samples after the watermark are not re-aggregated.
         const failedBuckets = Object.values(results).reduce(
           (sum, value) => sum + (Number((value as { failed_buckets?: unknown })?.failed_buckets) || 0),
           0,
@@ -1046,7 +996,7 @@ async function runScheduled(env: Bindings): Promise<void> {
             context.database,
             'system',
             'cron_rollup_degraded',
-            `历史分桶跳过 ${failedBuckets} 个损坏桶，水位线继续推进`,
+            `历史分桶本轮失败 ${failedBuckets} 个批次，固定水位将在后续任务重试`,
             'warning',
           );
         }
@@ -1057,13 +1007,9 @@ async function runScheduled(env: Bindings): Promise<void> {
       ['cron_offline', 'cron_offline_error', '离线告警检查', () => runOfflineCheck(context, now)],
       ['cron_expiry', 'cron_expiry_error', '到期提醒检查', () => runExpiryCheck(context, now)],
     ] as const;
-    try {
-      for (const [component, action, label, step] of rotateScheduledItems(steps, Math.floor(now.getTime() / 120_000))) {
-        if (!budget.canStart(5)) break;
-        await runScheduledStep(context, component, action, label, step);
-      }
-    } finally {
-      await budget.complete(async () => { await context.flushScheduledCursors?.(); });
+    for (const [component, action, label, step] of rotateScheduledItems(steps, Math.floor(now.getTime() / 120_000))) {
+      if (!budget.canStart(5)) break;
+      await runScheduledStep(context, component, action, label, step);
     }
   });
 }

@@ -4,10 +4,8 @@ import test from 'node:test';
 const {
   collectTrafficSamples,
   estimateTrafficDelta,
-  isValidDateKey,
   localDateKey,
   nextTrafficBase,
-  parseTrafficImport,
   parseTrafficSample,
   selectDueSamples,
   trafficPeriodStart,
@@ -44,9 +42,8 @@ test('period start follows the reset day, including month-end clamping', () => {
 });
 
 test('date keys are validated by round trip; local date = UTC time + the agent\'s offset', () => {
-  assert.equal(isValidDateKey('2026-10-31'), true);
-  for (const bad of ['2026-02-31', '2026-13-01', '2026-1-1', 'abc', '', 20261031, null, undefined, '2026-10-31T00:00:00Z']) {
-    assert.equal(isValidDateKey(bad), false, String(bad));
+  for (const bad of ['2026-02-31', '2026-13-01', '2026-1-1', 'abc', '', '2026-10-31T00:00:00Z']) {
+    assert.throws(() => trafficPeriodStart(1, bad), RangeError, bad);
   }
   const utc2330 = Date.UTC(2026, 9, 31, 23, 30);
   assert.equal(localDateKey(utc2330, 0), '2026-10-31');
@@ -119,38 +116,6 @@ test('selectDueSamples thins samples to about one per two minutes without losing
   const idle = [at(0), at(119), at(240), at(359)];
   assert.equal(selectDueSamples(idle, undefined, gap).length, 4);
   assert.deepEqual(selectDueSamples([], undefined, gap), []);
-});
-
-test('a legacy import is parsed strictly: bad days are dropped, an unusable baseline is ignored', () => {
-  assert.equal(parseTrafficImport([{ cpu: 1 }]), null);
-  assert.equal(parseTrafficImport([{ traffic_import: 'x' }]), null);
-  assert.equal(parseTrafficImport([{ traffic_import: { days: [{ date: 'bad', up: 1, down: 1 }] } }]), null);
-
-  const parsed = parseTrafficImport([
-    { cpu: 1 },
-    { traffic_import: {
-      days: [
-        { date: '2026-10-30', up: 100, down: 200 },
-        { date: '2026-02-31', up: 1, down: 1 },
-        { date: '2026-10-29', up: -5, down: 1 },
-        { date: '2026-10-28', up: 7.9, down: 1e30 },
-        'x',
-      ],
-      baseline: { scope: 'abc', boot: 1780000000, interfaces: { eth0: { up: 1100, down: 2300 } } },
-    } },
-    { traffic_import: { days: [{ date: '2026-10-01', up: 999, down: 999 }] } },
-  ]);
-  assert.deepEqual(parsed.days, [
-    { date: '2026-10-30', up: 100, down: 200 },
-    { date: '2026-10-28', up: 7, down: 1_000_000_000_000_000 },
-  ]);
-  assert.deepEqual(parsed.baseline, { scope: 'abc', boot: 1780000000, interfaces: { eth0: { up: 1100, down: 2300 } } });
-
-  const noBaseline = parseTrafficImport([{ traffic_import: { days: [{ date: '2026-10-30', up: 1, down: 1 }], baseline: { scope: '', interfaces: {} } } }]);
-  assert.equal(noBaseline.baseline, null);
-  const baselineOnly = parseTrafficImport([{ traffic_import: { baseline: { scope: 'abc', interfaces: { eth0: { up: 1, down: 1 } } } } }]);
-  assert.deepEqual(baselineOnly.days, []);
-  assert.equal(baselineOnly.baseline.boot, 0);
 });
 
 const mk = (ts, up, down, extra = {}) => ({ ts, boot: 1780000000, scope: 's', utc_offset: 0, interfaces: { eth0: { up, down } }, ...extra });

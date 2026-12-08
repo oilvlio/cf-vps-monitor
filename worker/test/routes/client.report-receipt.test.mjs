@@ -25,28 +25,13 @@ test('a valid live receipt is accepted while ordinary history remains asynchrono
   const result = await updateLiveReport(context(async () => Response.json({ success: true, persisted: false, queued: true })),
     'node', 'Fixture', false, normalizeMonitorReport({ cpu: 23 }), Date.now());
   assert.equal(result.persisted, false);
-  assert.equal(result.trafficImported, false, 'an agent without legacy history receives no import confirmation');
+  assert.deepEqual(Object.keys(result), ['persisted']);
 });
 
-test('a confirmed legacy traffic import is returned to the caller', async () => {
-  const result = await updateLiveReport(context(async () => Response.json({ success: true, persisted: false, queued: true, traffic_imported: true })),
-    'node', 'Fixture', false, normalizeMonitorReport({ cpu: 23 }), Date.now());
-  assert.equal(result.trafficImported, true);
-  const ignored = await updateLiveReport(context(async () => Response.json({ success: true, persisted: false, queued: true, traffic_imported: 'yes' })),
-    'node', 'Fixture', false, normalizeMonitorReport({ cpu: 23 }), Date.now());
-  assert.equal(ignored.trafficImported, false, 'only a literal true confirms the import');
-});
-
-test('the authenticated ordinary HTTP route fails an unpersisted report and accepts its saved retry', async () => {
+test('the authenticated HTTP route accepts live reports', async () => {
   const token = 'a'.repeat(64);
   const row = { uuid: 'node', name: 'Fixture', token, hidden: false, ipv4: '', ipv6: '', region: '' };
   const state = createDurableState();
-  const put = state.state.storage.put;
-  let fail = true;
-  state.state.storage.put = async (key, value) => {
-    if (fail && key === 'http-live:node') throw new Error('Synthetic durable snapshot rejection');
-    return put(key, value);
-  };
   const production = createWorkerLoader({ db: {
     getClientByToken: async () => row, getClient: async () => row,
     markClientTokenUsed: async () => ({ updated: false, previous_ip: null }), getSettingsByKeys: async () => ({ record_enabled: 'false' }),
@@ -66,13 +51,12 @@ test('the authenticated ordinary HTTP route fails an unpersisted report and acce
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ cpu }),
   }), env, { waitUntil: promise => state.state.waitUntil(promise) });
-  const rejected = await send(23);
-  assert.equal(rejected.status, 500);
-  assert.equal(state.values.has('http-live:node'), false);
-  fail = false;
+  const first = await send(23);
+  assert.equal(first.status, 200);
+  assert.equal(object.clients.get('node').lastReport.cpu, 23);
   const accepted = await send(24);
   assert.equal(accepted.status, 200);
   assert.deepEqual(await accepted.json(), { success: true, persisted: false });
-  assert.equal(state.values.get('http-live:node').lastReport.cpu, 24);
+  assert.equal(object.clients.get('node').lastReport.cpu, 24);
   await state.drain();
 });

@@ -142,8 +142,8 @@ test('RPCs with mutating verbs are classified as writes', async () => {
   const { supabaseRpcMode } = await import('../../../src/db/supabase-api/rpc-policy.ts');
   for (const name of [
     'cfm_set_settings', 'cfm_update_client', 'cfm_create_ping_task', 'cfm_delete_clients',
-    'cfm_mark_offline_notification_sent', 'cfm_traffic_apply_samples', 'cfm_traffic_import',
-    'cfm_history_prune', 'cfm_build_rollup', 'cfm_claim_notification_delivery',
+    'cfm_mark_offline_notification_sent', 'cfm_traffic_apply_samples',
+    'cfm_history_prune', 'cfm_build_rollup',
     'cfm_try_claim_audit_throttle', 'cfm_unclassified_future_mutation',
   ]) {
     assert.equal(supabaseRpcMode(name), 'write', `${name} must never be retried`);

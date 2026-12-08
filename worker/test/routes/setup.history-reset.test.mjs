@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
 import { loadTypeScriptFunctions } from '../../../scripts/test-support/typescript.mjs';
 import { createTestDatabase } from '../../../scripts/test-support/postgres.mjs';
 
@@ -21,9 +20,6 @@ test('history reset preflight detects the same layouts as the destructive schema
     await database.exec('drop table host_rollup');
     await database.exec('alter table public.ping_snapshots add column batch_hash text');
     assert.equal(await historyResetRequired('project', 'token'), true);
-    const source = await readFile(new URL('../../src/routes/setup.ts', import.meta.url), 'utf8');
-    assert.ok(source.indexOf('await historyResetRequired(projectRef, accessToken)') < source.indexOf('const result = await applyBundledMigrations'));
-    assert.match(source, /resetRequired && payload\.confirmHistoryReset !== true/);
   } finally {
     await database.close();
   }

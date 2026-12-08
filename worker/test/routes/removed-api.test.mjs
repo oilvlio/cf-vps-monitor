@@ -16,19 +16,20 @@ test('unused API routes are no longer registered', async () => {
   }
 });
 
-test('install Token endpoint never returns stored legacy plaintext', async () => {
-  let client = { token: 'synthetic-token' };
+test('enrollment endpoint issues a code; legacy install Token route is removed', async () => {
+  let exists = true;
   const { adminRoutes } = createWorkerLoader({ db: {
-    getClientTokenMeta: async () => client,
+    createEnrollment: async (_db, uuid, code) => {
+      assert.equal(uuid, 'node');
+      assert.match(code, /^[a-f0-9]{64}$/);
+      return exists;
+    },
   } }).load('worker/src/routes/admin.ts');
-  const request = () => adminRoutes.request('/clients/node/token/install', { method: 'POST' }, {});
-  for (let i = 0; i < 2; i++) {
-    const response = await request();
-    assert.equal(response.status, 409);
-    assert.ok(!JSON.stringify(await response.json()).includes('synthetic-token'));
-  }
-  client = { token_hash: 'hash' };
-  assert.equal((await request()).status, 409);
-  client = null;
+  assert.equal((await adminRoutes.request('/clients/node/token/install', { method: 'POST' }, {})).status, 404);
+  const request = () => adminRoutes.request('/clients/node/enrollment', { method: 'POST' }, {});
+  const response = await request();
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).expires_in, 600);
+  exists = false;
   assert.equal((await request()).status, 404);
 });

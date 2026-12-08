@@ -21,16 +21,20 @@ for (const source of [migration, generated]) {
     'cfm_delete_old_records', 'cfm_delete_old_ping_records', 'cfm_delete_old_ping_rollup',
     'cfm_expired_row_counts', 'cfm_ensure_ping_time_partitions', 'cfm_ensure_history_time_partitions',
     'cfm_prune_ping_time_partitions', 'cfm_prune_history_time_partitions',
-    'cfm_history_storage_usage', 'cfm_bounded_storage_row_counts',
+    'cfm_history_storage_usage', 'cfm_history_storage_bytes', 'cfm_bounded_storage_row_counts',
     'cfm_insert_gpu_snapshot', 'cfm_gpu_records', 'cfm_gpu_records_paged',
     'cfm_gpu_records_cursor', 'cfm_gpu_rollup_range',
     'cfm_backup_configuration_snapshot', 'cfm_restore_backup_data',
     'cfm_ping_records_paged', 'cfm_ping_records_cursor',
+    'cfm_traffic_import',
+    'cfm_claim_notification_delivery', 'cfm_complete_notification_delivery',
+    'cfm_cleanup_notification_delivery_state', 'cfm_mark_offline_notification_sent',
+    'cfm_record_offline_transition', 'cfm_mark_expiry_notification_sent',
+    'cfm_mark_load_notification_sent',
   ];
-  const allowed = new RegExp(
-    `drop function if exists public\\.(?!${retired.map(name => `${name}\\b`).join('|')})`, 'i',
-  );
-  assert.doesNotMatch(source, allowed);
+  for (const match of source.matchAll(/drop function if exists public\.([a-z0-9_]+)/gi)) {
+    assert.ok(retired.includes(match[1]), `unexpected public function retirement: ${match[1]}`);
+  }
   assert.match(source, /where n\.nspname = 'public' and p\.prokind = 'f'[\s\S]*?revoke all on function %s from public, anon, authenticated[\s\S]*?grant execute on function %s to service_role/i);
 }
 
@@ -52,7 +56,7 @@ test('offline marker RPC keeps its effective privileges when the migrations are 
         exists (select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner)))
           where grantee = 0 and privilege_type = 'EXECUTE') as public_execute
         from pg_proc p
-        where p.oid = to_regprocedure('public.cfm_mark_offline_notification_sent(text,text,text)')`);
+        where p.oid = to_regprocedure('public.cfm_mark_offline_notification_sent(text,text)')`);
       assert.deepEqual(rows, [{ anon_execute: false,
         authenticated_execute: false, service_execute: true, public_execute: false }]);
     }
@@ -60,7 +64,7 @@ test('offline marker RPC keeps its effective privileges when the migrations are 
       await database.exec(`set role ${role}`);
       try {
         await assert.rejects(rpc(database, 'cfm_mark_offline_notification_sent', {
-          input_client: 'offline-gate', input_time: '', input_token: 'synthetic-token',
+          input_client: 'offline-gate', input_time: '',
         }), { code: '42501' });
       } finally { await database.exec('reset role'); }
     }
@@ -78,16 +82,8 @@ test('offline marker RPC keeps its effective privileges when the migrations are 
     await rpc(database, 'cfm_set_offline_notifications', {
       input_items: [{ client: 'offline-gate', enable: true }],
     });
-    const claim = await rpc(database, 'cfm_claim_notification_delivery', {
-      input_key: 'offline:offline-gate', input_event_id: 'synthetic-outage', input_now: '2026-09-09T00:00:00Z',
-    });
-    assert.equal(claim.claimed, true);
-    assert.equal(await rpc(database, 'cfm_complete_notification_delivery', {
-      input_key: 'offline:offline-gate', input_event_id: 'synthetic-outage', input_token: claim.token,
-      input_success: true, input_now: '2026-09-09T00:00:01Z',
-    }), true);
     const mark = input_time => rpc(database, 'cfm_mark_offline_notification_sent', {
-      input_client: 'offline-gate', input_time, input_token: claim.token,
+      input_client: 'offline-gate', input_time,
     });
     assert.equal(await mark('2026-09-09T00:00:01Z'), true);
     assert.equal((await marker()).toISOString(), '2026-09-09T00:00:01.000Z');

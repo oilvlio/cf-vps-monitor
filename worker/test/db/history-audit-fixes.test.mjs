@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createTestDatabase, rpc, applyMigration } from '../../../scripts/test-support/postgres.mjs';
+import { createTestDatabase, rpc } from '../../../scripts/test-support/postgres.mjs';
 import { createRealPostgresDatabase, hasRealPostgres } from '../../../scripts/test-support/real-postgres.mjs';
 
 for (const engine of ['PGlite', 'Postgres']) {
-test(`${engine}: rollup failures retain retry state; retention changes preserve data; raw percentiles stay exact`, { skip: engine === 'Postgres' && !hasRealPostgres() }, async t => {
+test(`${engine}: rollup failures leave a fixed watermark; retention changes preserve data; raw percentiles stay exact`, { skip: engine === 'Postgres' && !hasRealPostgres() }, async t => {
   const db = engine === 'Postgres' ? await createRealPostgresDatabase() : await createTestDatabase();
   if (engine === 'Postgres') db.exec = sql => db.query(sql);
   t.after(() => db.close());
@@ -59,16 +59,10 @@ test(`${engine}: rollup failures retain retry state; retention changes preserve 
 
   const watermark = new Date(old).toISOString();
   await db.query("insert into cfm_internal.rollup_state(family,watermark) values ('ping',$1) on conflict(family) do update set watermark=excluded.watermark", [watermark]);
-  await db.query("insert into cfm_internal.rollup_dirty(family,client,task_id,bucket_start) values ('ping','audit',1,$1) on conflict do nothing", [watermark]);
-  await db.exec("create or replace function cfm_internal.rollup_bucket(p_family text,p_client text,p_task_id integer,p_bucket_start timestamptz) returns integer language plpgsql as $$ begin raise exception 'injected failure'; end $$; create or replace function cfm_internal.rollup_range(p_family text,p_from timestamptz,p_to timestamptz,p_client text default null,p_task_id integer default null) returns integer language plpgsql as $$ begin raise exception 'injected failure'; end $$;");
+  await db.exec("create or replace function cfm_internal.rollup_range(p_family text,p_from timestamptz,p_to timestamptz,p_client text default null,p_task_id integer default null) returns integer language plpgsql as $$ begin raise exception 'injected failure'; end $$;");
   const failed = await rpc(db, 'cfm_build_rollup', { input_family: 'ping', input_now: new Date(now).toISOString(), input_max_buckets: 1 });
   assert.ok(failed.failed_buckets > 0);
   assert.equal(new Date(failed.watermark).getTime(), old);
-  assert.equal((await db.query("select count(*)::int n from cfm_internal.rollup_dirty where family='ping'")).rows[0].n, 1);
-  await applyMigration(db, '2_functions');
-  const recovered = await rpc(db, 'cfm_build_rollup', { input_family: 'ping', input_now: new Date(now).toISOString(), input_max_buckets: 1 });
-  assert.equal(recovered.failed_buckets, 0);
-  assert.equal(new Date(recovered.watermark).getTime(), old + 360_000);
-  assert.equal((await db.query("select count(*)::int n from cfm_internal.rollup_dirty where family='ping'")).rows[0].n, 0);
+  assert.equal((await db.query("select to_regclass('cfm_internal.rollup_dirty') as relation")).rows[0].relation, null);
 });
 }

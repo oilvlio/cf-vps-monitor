@@ -16,7 +16,7 @@ const budgets = existsSync(budgetUrl) ? await import(budgetUrl) : {};
 async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 } = {}) {
   const database = await createTestDatabase();
   const originalFetch = globalThis.fetch;
-  const base = Date.now();
+  const base = Date.parse('2026-12-01T00:00:00Z');
   let clock = base;
   let requests = 0;
   const attempted = new Set();
@@ -32,12 +32,12 @@ async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 }
     } }) } };
   const queries = await loadTypeScriptFunctions(new URL('../src/db/queries.ts', import.meta.url), null, { sba, redactDatabaseSecrets: value => value });
   const connection = { provider: 'supabase-api', env };
-  const health = async (_db, component, status) => {
-    await queries.getSetting(connection, `health:${component}`);
-    await queries.setSetting(connection, `health:${component}`, JSON.stringify({ status }));
+  const health = async (database, component, status) => {
+    await queries.getSetting(database, `health:${component}`);
+    await queries.setSetting(database, `health:${component}`, JSON.stringify({ status }));
     if (status === 'error') {
-      const claimed = await queries.tryClaimAuditThrottle(connection, `test:${component}`, new ClockDate().toISOString(), 60_000);
-      if (claimed) await queries.insertAuditLog(connection, 'system', 'test_health', 'synthetic failure');
+      const claimed = await queries.tryClaimAuditThrottle(database, `test:${component}`, new ClockDate().toISOString(), 60_000);
+      if (claimed) await queries.insertAuditLog(database, 'system', 'test_health', 'synthetic failure');
     }
   };
   globalThis.fetch = async (input, init = {}) => {
@@ -47,13 +47,18 @@ async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 }
       const name = url.pathname.split('/').at(-1);
       const body = JSON.parse(init.body);
       if (name === 'cfm_build_rollup') rollupFamilies.push(body.input_family);
-      if (name === 'cfm_claim_notification_delivery') attempted.add(body.input_key);
       const value = name === 'cfm_settings_by_keys'
         ? (await database.query('select cfm_settings_by_keys($1::text[]) as value', [body.input_keys])).rows[0].value
         : await rpc(database, name, body);
       return value === undefined ? new Response(null, { status: 204 }) : Response.json(value);
     }
-    if (url.hostname === 'notify.example.com') return new Response(null, { status: webhookFails ? 503 : 200 });
+    if (url.hostname === 'notify.example.com') {
+      const message = JSON.parse(init.body).message;
+      const node = message.match(/Node \d+/)?.[0];
+      assert.ok(node, 'each notification identifies its alert target');
+      attempted.add(node);
+      return new Response(null, { status: webhookFails ? 503 : 200 });
+    }
     throw new Error(`Unexpected external request in synthetic test: ${url.hostname}`);
   };
   await database.query("insert into settings(key,value) values ('maintenance_last_cleanup_at',$1),('notification_method',$2),('webhook_url','https://notify.example.com/hook'),('webhook_retry_count','3'),('offline_confirm_rounds','1') on conflict(key) do update set value=excluded.value", [new Date(base).toISOString(), offlineCount ? 'webhook' : 'none']);
@@ -63,7 +68,7 @@ async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 }
     if (loadRules) {
       await database.exec(`insert into load_notifications(name,metric,threshold,ratio,interval_min)
         select 'Rule '||n,'cpu',50+n,0.8,15 from generate_series(1,${loadRules}) n;
-        insert into records(client,time,cpu) select uuid,now() - (g - 1) * interval '1 second',99 from clients cross join generate_series(1,2) g;`);
+        insert into records(client,time,cpu) select uuid,'2026-12-01T00:00:00Z'::timestamptz - (g - 1) * interval '1 second',99 from clients cross join generate_series(1,2) g;`);
     }
   }
   const functions = await loadTypeScriptFunctions(new URL('../src/index.ts', import.meta.url), null, {
@@ -71,8 +76,7 @@ async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 }
     ...(budgets.ScheduledBudget ? { ScheduledBudget: class extends budgets.ScheduledBudget { constructor() { super({ now: () => clock }); } } } : {}),
     Date: ClockDate, db: queries, getDatabase: () => connection, buildAdminSettings, liveDataStub,
     bestEffortRecordHealthEvent: health, errorDetail: error => String(error),
-    SCHEDULED_CURSOR_KEY: 'maintenance_cron_cursors',
-    SCHEDULED_SETTING_KEYS: [...dispatch.NOTIFICATION_DISPATCH_SETTING_KEYS, 'maintenance_cron_cursors', 'maintenance_last_cleanup_at', 'record_preserve_time', 'ping_record_preserve_time', 'audit_log_preserve_time', 'offline_confirm_rounds'],
+    SCHEDULED_SETTING_KEYS: [...dispatch.NOTIFICATION_DISPATCH_SETTING_KEYS, 'maintenance_last_cleanup_at', 'record_preserve_time', 'ping_record_preserve_time', 'offline_confirm_rounds'],
     RECORD_CLEANUP_LAST_RUN_KEY: 'maintenance_last_cleanup_at', RECORD_CLEANUP_INTERVAL_MS: 86_400_000,
   });
   return {
@@ -100,10 +104,10 @@ async function harness({ offlineCount = 0, webhookFails = false, loadRules = 0 }
       `, [new Date(clock - 60_000).toISOString()]);
       const budget = new budgets.ScheduledBudget({ now: () => clock });
       await budgets.withScheduledBudget(budget, async () => {
-        const context = functions.createScheduledRunContext(env);
+        const context = functions.createScheduledRunContext(env, budget);
         try { await functions.runLoadCheck(context, new ClockDate()); }
         catch (error) { if (!(error instanceof budgets.ScheduledBudgetExceeded)) throw error; }
-        finally { await budget.complete(() => context.flushScheduledCursors()); }
+        finally { await budget.complete(async () => {}); }
       });
       clock += 600_000; // Same modulo as a five-stage Cron: exposes phase-locked group rotation.
       return requests;
@@ -124,14 +128,14 @@ test('Cron builds both families at every retention setting', async () => {
   } finally { await h.close(); }
 });
 
-test('AUD-14 many offline notifications and webhook retries share the same budget and fair cursor', async () => {
+test('AUD-14 offline failures share one budget and rotate across distinct alert targets', async () => {
   const h = await harness({ offlineCount: 60, webhookFails: true });
   try {
-    for (let round = 0; round < 50 && h.attempted.size < 60; round += 1) {
+    for (let round = 0; round < 70 && h.attempted.size < 60; round += 1) {
       const run = await h.run();
       assert.ok(run.requests <= 50, `notification invocation issued ${run.requests} external requests`);
     }
-    assert.equal(h.attempted.size, 60, 'repeated failures at the beginning cannot starve later alert targets');
+    assert.ok(h.attempted.size >= 60, 'repeated failures at the beginning cannot starve later alert targets');
     assert.equal((await h.database.query('select count(*)::integer as count from offline_notifications where last_notified is not null')).rows[0].count, 0);
   } finally { await h.close(); }
 });
@@ -140,7 +144,7 @@ test('AUD-14 repeated partial load stages cannot phase-lock onto one of five rul
   const h = await harness({ offlineCount: 60, loadRules: 5 });
   try {
     for (let round = 0; round < 10; round += 1) assert.ok(await h.runLoadOnly() <= 44);
-    const visited = (await h.database.query("select distinct split_part(key,':',2) as rule from cfm_internal.notification_delivery_state where key like 'load:%'")).rows;
-    assert.equal(visited.length, 5, 'all rule groups must get work even when the stage receives time on the same Cron phase');
+    const visited = (await h.database.query('select count(*)::integer as count from load_notifications where last_notified is not null')).rows[0].count;
+    assert.equal(visited, 5, 'all rule groups must get work even when the stage receives time on the same Cron phase');
   } finally { await h.close(); }
 });

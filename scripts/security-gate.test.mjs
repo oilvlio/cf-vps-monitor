@@ -28,7 +28,7 @@ async function fixture({ npm = cleanNpm, go = cleanGo, commands = ['npm run veri
         const name = npmStep[1];
         // Test suites keep their own dedicated CI jobs/steps. The gate only
         // needs to traverse the commands that can hide or precede a scanner.
-        if (['ci', 'lint', 'build', 'test', 'test:postgres'].includes(name)) continue;
+        if (['ci', 'lint', 'build', 'test', 'test:postgres', 'test:browser'].includes(name)) continue;
         assert.equal(typeof packageJson.scripts[name], 'string', `npm script ${name} exists`);
         await execute(packageJson.scripts[name]);
         continue;

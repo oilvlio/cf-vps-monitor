@@ -16,7 +16,7 @@ function receipt(ws, envelope) {
   });
 }
 
-test('basic-information HTTP sync is asynchronous while WebSocket delivery retains SQL retry semantics', { timeout: 90000 }, async t => {
+test('basic-information sync is best-effort on HTTP and retried on a later WebSocket report', { timeout: 90000 }, async t => {
   let failUpdate = true;
   const f = await createRuntimeFixture({ rpcHook: ({ name, phase }) => {
     if (name === 'cfm_update_client' && phase === 'before' && failUpdate) {
@@ -49,22 +49,28 @@ test('basic-information HTTP sync is asynchronous while WebSocket delivery retai
   });
 
   for (const type of ['report', 'reports']) {
-    await t.test(`WebSocket ${type} retains basic info on error and acknowledges a persisted retry`, async () => {
+    await t.test(`WebSocket ${type} retries basic info on a later report after an error`, async () => {
       const namespace = await f.mf.getDurableObjectNamespace('LIVE_DATA');
       const stub = namespace.get(namespace.idFromName(`basic-info-${type}`));
-      const upgraded = await stub.fetch('https://do/?role=agent&id=basic-info-node&name=Synthetic', {
-        headers: { Upgrade: 'websocket', 'X-CF-Monitor-Report-Retry': '1' },
-      });
-      assert.equal(upgraded.status, 101);
-      const ws = upgraded.webSocket;
-      ws.accept();
-      t.after(() => { try { ws.close(); } catch {} });
+      const connect = async () => {
+        const upgraded = await stub.fetch('https://do/?role=agent&id=basic-info-node&name=Synthetic', {
+          headers: { Upgrade: 'websocket' },
+        });
+        assert.equal(upgraded.status, 101);
+        const ws = upgraded.webSocket;
+        ws.accept();
+        t.after(() => { try { ws.close(); } catch {} });
+        return ws;
+      };
       const report = { cpu: 22, timestamp: Date.now(), basic_info: { os: `confirmed-${type}` } };
       const envelope = type === 'report' ? { type, data: report } : { type, reports: [report] };
-      assert.equal((await receipt(ws, envelope)).type, 'error', 'An unsaved WebSocket basic-info update must retain its lease');
+      const rejected = await receipt(await connect(), envelope);
+      assert.equal(rejected.type, 'error');
+      assert.equal(rejected.code, 'REPORT_TEMPORARY_FAILURE');
+      assert.equal(Object.hasOwn(rejected, 'retryable'), false);
       assert.equal(await storedOs(), 'before');
       failUpdate = false;
-      assert.equal((await receipt(ws, envelope)).type, 'ack');
+      assert.equal((await receipt(await connect(), envelope)).type, 'ack');
       assert.equal(await storedOs(), report.basic_info.os);
     });
   }

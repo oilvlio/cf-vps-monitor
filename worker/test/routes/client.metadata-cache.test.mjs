@@ -15,10 +15,8 @@ async function fixture(ipv6 = '') {
     markClientTokenUsed: async () => ({ updated: false }), tryClaimAuditThrottle: async () => true,
     isIpChangeNotificationEnabled: async () => true, insertAuditLog: async (...args) => audits.push(args),
   } });
-  const { hashAgentToken } = loader.load('worker/src/utils/client.ts');
   const { LiveDataDO } = loader.load('worker/src/do/live-data.ts');
   const object = new LiveDataDO(state.state, {});
-  await object.fetch(new Request('https://do/agent-auth', { method: 'POST', body: JSON.stringify({ client: { ...row, token_hash: await hashAgentToken(token) } }) }));
   const env = { LIVE_DATA: { idFromName: x => x, get: () => ({ fetch: r => object.fetch(r) }) }, RATE_LIMIT_120: { limit: async () => ({ success: true }) } };
   return { token, state, loader, object, env, writes, audits };
 }

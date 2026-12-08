@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 
@@ -88,19 +87,4 @@ test('live read: entry and number helpers keep online/offline precedence', () =>
   assert.equal(service.liveNumber({ value: '4.5' }, 'value'), 4.5);
   assert.equal(service.liveNumber({ value: 'nope' }, 'value'), 0);
   assert.equal(service.liveNumber(null, 'value'), 0);
-});
-
-test('live read: every realtime/native path uses the shared reader', () => {
-  const files = [
-    'worker/src/routes/public.ts',
-    'worker/src/routes/websocket.ts',
-    'worker/src/monitor/services/nodes.ts',
-  ];
-  for (const file of files) {
-    const source = readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8');
-    assert.ok(
-      !source.includes('https://do/live'),
-      `${file} 不应自己拼 DO /live 请求，统一走 services/read/live`,
-    );
-  }
 });

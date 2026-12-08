@@ -143,7 +143,7 @@ test('Monitor traffic totals failures cannot publish and cache zero traffic', as
 test('Monitor uses one fixed native check, falling back locally only when unavailable', async () => {
   for (const binding of ['allowed', 'limited', 'unavailable', 'missing']) {
     const f = fixture();
-    if (binding !== 'missing') f.env.RATE_LIMIT_3000 = { limit: async () => {
+    if (binding !== 'missing') f.env.RATE_LIMIT_120 = { limit: async () => {
       if (binding === 'unavailable') throw new Error('limiter unavailable');
       return { success: binding !== 'limited' };
     } };
@@ -153,7 +153,7 @@ test('Monitor uses one fixed native check, falling back locally only when unavai
       header() {}, json: (value, status) => Response.json(value, { status }),
     }));
     const results = await Promise.all(contexts.map(c => guardMonitorMetrics(c, 'monitor-metrics')));
-    assert.equal(results.filter(Boolean).length, binding === 'allowed' ? 0 : binding === 'limited' ? 3001 : 1, binding);
+    assert.equal(results.filter(Boolean).length, binding === 'allowed' ? 0 : binding === 'limited' ? 3001 : 2881, binding);
     if (binding !== 'allowed') assert.equal(results.at(-1).status, 429);
   }
 });

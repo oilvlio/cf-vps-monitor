@@ -7,6 +7,18 @@ import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 
 export type QueryDatabase = AppDatabase;
 
+export function createEnrollment(database: QueryDatabase, uuid: string, code: string): Promise<boolean> {
+  return sba.createSupabaseEnrollment(database.env, uuid, code);
+}
+
+export function enrollClient(database: QueryDatabase, code: string, tokenHash: string): Promise<boolean> {
+  return sba.enrollSupabaseClient(database.env, code, tokenHash);
+}
+
+export function promotePendingClientToken(database: QueryDatabase, uuid: string, token: string): Promise<boolean> {
+  return sba.promoteSupabasePendingToken(database.env, uuid, token);
+}
+
 function filterSettings(settings: Record<string, string>, keys: string[]): Record<string, string> {
   return Object.fromEntries(keys.flatMap(key => key in settings ? [[key, settings[key]]] : []));
 }
@@ -203,18 +215,6 @@ export async function clearObservedLoginRateLimits(database: QueryDatabase, stat
 
 export async function deleteLoginRateLimitsBefore(database: QueryDatabase, beforeTime: string): Promise<void> {
   return sba.deleteSupabaseLoginRateLimitsBefore(database.env, beforeTime);
-}
-
-export async function claimNotificationDelivery(
-  database: QueryDatabase, key: string, eventId: string, now: string, repeatMs: number,
-): Promise<t.NotificationDeliveryClaim> {
-  return sba.claimSupabaseNotificationDelivery(database.env, key, eventId, now, repeatMs);
-}
-
-export async function completeNotificationDelivery(
-  database: QueryDatabase, key: string, eventId: string, token: string, success: boolean, now: string, repeatMs: number,
-): Promise<boolean> {
-  return sba.completeSupabaseNotificationDelivery(database.env, key, eventId, token, success, now, repeatMs);
 }
 
 export async function getSetting(database: QueryDatabase, key: string): Promise<string | null> {
@@ -571,8 +571,6 @@ export async function setHomePingTask(
 }
 
 export type TrafficSamplePayload = sba.TrafficSamplePayload;
-export type TrafficImportDay = sba.TrafficImportDay;
-export type TrafficImportBaseline = sba.TrafficImportBaseline;
 
 export async function applyTrafficSamples(
   database: QueryDatabase,
@@ -582,15 +580,6 @@ export async function applyTrafficSamples(
   to: string,
 ): Promise<{ up: number; down: number; applied: number }> {
   return sba.applySupabaseTrafficSamples(database.env, client, samples, from, to);
-}
-
-export async function importTrafficHistory(
-  database: QueryDatabase,
-  client: string,
-  days: TrafficImportDay[],
-  baseline: TrafficImportBaseline | null,
-): Promise<number> {
-  return sba.importSupabaseTrafficHistory(database.env, client, days, baseline);
 }
 
 export async function getHomePingRows(
@@ -648,10 +637,6 @@ export async function deleteOldAuditLogs(
 }
 
 
-export async function getHistoryStorageBytes(database: QueryDatabase): Promise<t.HistoryTableByteSizes> {
-  return sba.getSupabaseHistoryStorageBytes(database.env);
-}
-
 export async function getHistoryMaintenanceStatus(database: QueryDatabase): Promise<t.HistoryMaintenanceStatus> {
   return sba.getSupabaseHistoryMaintenanceStatus(database.env);
 }
@@ -664,10 +649,6 @@ export async function listOfflineNotifications(database: QueryDatabase, _fresh =
 
 export async function setOfflineNotifications(database: QueryDatabase, items: t.OfflineNotificationUpdate[]): Promise<number> {
   return sba.setSupabaseOfflineNotifications(database.env, items);
-}
-
-export async function markOfflineNotificationSent(database: QueryDatabase, client: string, time: string | null, token: string): Promise<boolean> {
-  return sba.markSupabaseOfflineNotificationSent(database.env, client, time, token);
 }
 
 export async function recordOfflineTransition(database: QueryDatabase, client: string, transition: t.OfflineTransition): Promise<boolean> {
@@ -696,20 +677,14 @@ export async function setExpiryNotifications(database: QueryDatabase, items: t.E
   return sba.setSupabaseExpiryNotifications(database.env, items);
 }
 
-export async function markExpiryNotificationSent(database: QueryDatabase, client: string, time: string, token: string): Promise<boolean> {
-  return sba.markSupabaseExpiryNotificationSent(database.env, client, time, token);
+export async function markExpiryNotificationSent(database: QueryDatabase, client: string, time: string): Promise<boolean> {
+  return sba.markSupabaseExpiryNotificationSent(database.env, client, time);
 }
 
 export async function markLoadNotificationSent(
-  database: QueryDatabase, id: number, client: string, time: string, token: string,
+  database: QueryDatabase, id: number, client: string, time: string,
 ): Promise<boolean> {
-  return sba.markSupabaseLoadNotificationSent(database.env, id, client, time, token);
-}
-
-export async function cleanupNotificationDeliveryState(
-  database: QueryDatabase, now: string, options: t.NotificationDeliveryCleanupOptions = {},
-): Promise<t.NotificationDeliveryCleanupResult> {
-  return sba.cleanupSupabaseNotificationDeliveryState(database.env, now, options);
+  return sba.markSupabaseLoadNotificationSent(database.env, id, client, time);
 }
 
 export async function listLoadNotifications(database: QueryDatabase, _fresh = false): Promise<t.LoadNotification[]> {

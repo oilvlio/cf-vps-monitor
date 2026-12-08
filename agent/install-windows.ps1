@@ -6,6 +6,8 @@ param(
   [Alias("t")]
   [string]$Token,
 
+  [string]$Enrollment,
+
   [Alias("n")]
   [string]$Name = $env:COMPUTERNAME,
   [Alias("Interval")]
@@ -713,8 +715,17 @@ if ($Uninstall) {
   exit 0
 }
 
-if ([string]::IsNullOrWhiteSpace($Server) -or [string]::IsNullOrWhiteSpace($Token)) {
-  throw "-Server and -Token are required for install or upgrade."
+$script:ExistingInstall = (Test-Path -LiteralPath (Join-Path $InstallDir '.cf-vps-monitor-instance.json')) -or
+  (Test-Path -LiteralPath (Join-Path $InstallDir '.cf-vps-monitor-owned'))
+if (-not $Token -and $script:ExistingInstall -and (Test-Path -LiteralPath $runnerPath)) {
+  $match = [regex]::Match([IO.File]::ReadAllText($runnerPath), '(?m)^\$env:CF_MONITOR_TOKEN = ''([A-Za-z0-9._:-]+)''\r?$')
+  if ($match.Success) { $Token = $match.Groups[1].Value }
+}
+$credentialPath = Join-Path $InstallDir 'runtime-token'
+if (Test-Path -LiteralPath $credentialPath) { $Token = [IO.File]::ReadAllText($credentialPath).Trim() }
+if (-not $Enrollment -and -not $Token) { throw 'Existing Agent credential was not found. Provide a new one-time -Enrollment code.' }
+if ([string]::IsNullOrWhiteSpace($Server) -or (-not $Token -and -not $Enrollment)) {
+  throw "-Server and -Enrollment are required for a new install; upgrades reuse local credentials."
 }
 
 if ($BinaryPath -ne "" -and ($BinaryUrl -ne "" -or $BuildFromSource)) {
@@ -793,6 +804,13 @@ if ($DryRun) {
   exit 0
 }
 
+if ($Enrollment) {
+  New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+  Write-AgentInstallMarker
+  $Token = & $BinaryPath --server $Server --token "$Token" --enrollment $Enrollment --credential-file $credentialPath --enroll-only
+  if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed; generate a new installation command and retry.' }
+}
+
 $runnerContent = @"
 `$ErrorActionPreference = "Stop"
 `$env:CF_MONITOR_SERVER = $(ConvertTo-PowerShellLiteral $Server)
@@ -805,7 +823,6 @@ $runnerContent = @"
 `$env:CF_MONITOR_NIC_EXCLUDE = $(ConvertTo-PowerShellLiteral $NicExclude)
 `$env:CF_MONITOR_ENABLE_GPU = $(ConvertTo-PowerShellLiteral $(if ($EnableGpu) { 'true' } else { 'false' }))
 `$env:CF_MONITOR_LOG_LEVEL = $(ConvertTo-PowerShellLiteral $LogLevel)
-`$env:CF_MONITOR_TRAFFIC_STATE_FILE = Join-Path `$PSScriptRoot "state\traffic-state.json"
 `$logPath = Join-Path `$PSScriptRoot "state\agent.log"
 `$runnerLogPath = Join-Path `$PSScriptRoot "state\runner.log"
 Set-Location `$PSScriptRoot

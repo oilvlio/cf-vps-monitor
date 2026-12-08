@@ -373,7 +373,7 @@ function GenerateCommandDialog({ client, open, onOpenChange }: { client: Command
     let cancelled = false;
     if (open) {
       setInstallOptions({ ...defaultAgentInstallOptions });
-      setAgentToken(client.token || '');
+      setAgentToken('');
       fetchPublicSettings()
         .then(d => {
           if (!cancelled) setServerUrl(d.script_domain || window.location.origin);
@@ -387,25 +387,21 @@ function GenerateCommandDialog({ client, open, onOpenChange }: { client: Command
 
   useEffect(() => {
     if (!open) return;
-    if (client.token) {
-      setLoadingToken(false);
-      return;
-    }
     let cancelled = false;
     setLoadingToken(true);
     void (async () => {
       try {
-        const result = await apiFetch('/admin/clients/' + client.uuid + '/token/install', { method: 'POST' });
+        const result = await apiFetch('/admin/clients/' + client.uuid + '/enrollment', { method: 'POST' });
         if (cancelled) return;
-        if (typeof result.token === 'string' && result.token) {
-          setAgentToken(result.token);
+        if (typeof result.enrollment === 'string' && result.enrollment) {
+          setAgentToken(result.enrollment);
         } else {
-          toast.error(result.error || '获取 Token 失败');
+          toast.error(result.error || '获取一次性注册码失败');
           onOpenChange(false);
         }
       } catch (error) {
         if (!cancelled) {
-          toast.error(error instanceof Error ? error.message : '获取 Token 失败');
+          toast.error(error instanceof Error ? error.message : '获取一次性注册码失败');
           onOpenChange(false);
         }
       } finally {
@@ -426,7 +422,7 @@ function GenerateCommandDialog({ client, open, onOpenChange }: { client: Command
   const cmd = buildAgentInstallCommand({
       platform,
       serverUrl: normalizedServerUrl,
-      token: agentToken,
+      enrollment: agentToken,
       options: installOptions,
       instanceId: client.uuid,
       nodeName: client.name,
@@ -443,7 +439,7 @@ function GenerateCommandDialog({ client, open, onOpenChange }: { client: Command
       open={open}
       onOpenChange={onOpenChange}
       title="生成 CF VPS Monitor Agent 安装命令"
-      description={`节点: ${client.name}`}
+      description={`节点: ${client.name}。注册码 10 分钟内有效，仅可使用一次；升级复用本机凭据。`}
       size="xl"
       className="admin-command-dialog"
       footer={(
@@ -463,7 +459,7 @@ function GenerateCommandDialog({ client, open, onOpenChange }: { client: Command
         options={[{ value: 'unix', label: 'Unix 自动检测' }, { value: 'windows', label: 'Windows' }]}
       />
 
-      <pre className="sa-code-block sa-pre admin-command-code" aria-label="安装命令">{loadingToken ? '正在获取 Token...' : cmd}</pre>
+      <pre className="sa-code-block sa-pre admin-command-code" aria-label="安装命令">{loadingToken ? '正在获取一次性注册码...' : cmd}</pre>
 
       <div className="sa-form-grid">
         <div className="sa-form-span">
@@ -475,6 +471,12 @@ function GenerateCommandDialog({ client, open, onOpenChange }: { client: Command
           value={installOptions.installMode}
           onChange={(v) => setOption('installMode', v as AgentInstallOptions['installMode'])}
           options={[{ value: 'auto', label: '自动选择' }, { value: 'system', label: '系统服务' }, { value: 'user', label: '用户模式' }]}
+        />
+        <FormSelect
+          label="上报通道"
+          value={installOptions.reportMode}
+          onChange={(v) => setOption('reportMode', v as AgentInstallOptions['reportMode'])}
+          options={[{ value: 'websocket', label: 'WebSocket（失败自动降级 HTTP）' }, { value: 'http', label: 'HTTP（仅 HTTP）' }]}
         />
         <FormInput label="GitHub 代理" value={installOptions.ghproxy} onChange={(v) => setOption('ghproxy', v)} placeholder="为空则不使用代理" />
         <FormInput label="下载代理" value={installOptions.downloadProxy} onChange={(v) => setOption('downloadProxy', v)} placeholder="例如 http://127.0.0.1:10808" />

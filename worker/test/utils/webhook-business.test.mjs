@@ -15,17 +15,12 @@ function loadSender() {
   return createWorkerLoader().load('worker/src/utils/webhook.ts').sendWebhookMessage;
 }
 
-test('R-D04 provider outcomes propagate through real dispatch, health and SQL delivery state', async t => {
+test('R-D04 provider outcomes propagate through real dispatch and health state', async t => {
   const sql = await createTestDatabase();
   try {
-    let nextId = 1;
     for (const provider of providers) {
       for (const successful of [false, true]) {
         await t.test(`${provider.format} explicit ${successful ? 'success' : 'business rejection'}`, async () => {
-          const id = nextId++;
-          const owner = `webhook-node-${id}`;
-          await sql.query('insert into clients(uuid,name) values ($1,$2)', [owner, 'Synthetic']);
-          await sql.query('insert into offline_notifications(client,enable) values ($1,1)', [owner]);
           let requests = 0;
           const loader = createWorkerLoader({ db: null, globals: {
             fetch: async (input, init) => {
@@ -52,35 +47,20 @@ test('R-D04 provider outcomes propagate through real dispatch, health and SQL de
               return Response.json(successful ? provider.success : provider.failure);
             },
           } });
-          const queries = loader.load('worker/src/db/queries.ts');
           const { recordHealthEvent } = loader.load('worker/src/utils/observability.ts');
-          const { deliverNotification, dispatchNotification } = loader.load('worker/src/utils/notification-dispatch.ts');
+          const { dispatchNotification } = loader.load('worker/src/utils/notification-dispatch.ts');
           const database = { provider: 'supabase', env: { SUPABASE_URL: 'https://database.audit.example.com', SUPABASE_SECRET_KEY: 'sb_secret_synthetic' } };
-          const key = `offline:${owner}`;
-          const eventId = `down:${id}`;
-          const now = '2026-09-09T10:00:00Z';
-          const deliver = () => deliverNotification({
-            claim: () => queries.claimNotificationDelivery(database, key, eventId, now, 0),
-            complete: (token, sent) => queries.completeNotificationDelivery(database, key, eventId, token, sent, now, 0),
-            send: () => dispatchNotification(database, {
+          const delivered = await dispatchNotification(database, {
               notification_method: 'webhook', webhook_format: provider.format,
               webhook_url: hookUrl, webhook_retry_count: '3',
-            }, notification, { deps: { recordHealth: recordHealthEvent } }),
-          });
-          const delivered = await deliver();
-          const state = (await sql.query('select status from cfm_internal.notification_delivery_state where key=$1', [key])).rows[0];
+            }, notification, { deps: { recordHealth: recordHealthEvent } });
           const health = JSON.parse((await sql.query("select value from settings where key='health:webhook'")).rows[0].value);
-          assert.deepEqual({ delivered, deliveryStatus: state.status, healthStatus: health.status, requests }, {
+          assert.deepEqual({ delivered, healthStatus: health.status, requests }, {
             delivered: successful,
-            deliveryStatus: successful ? 'sent' : 'failed',
             healthStatus: successful ? 'ok' : 'error',
             requests: 1,
           });
           assert.doesNotMatch(health.detail, /synthetic-(response|request)-secret/);
-          if (successful) {
-            assert.equal(await deliver(), true);
-            assert.equal(requests, 1, 'a completed event is not sent a second time');
-          }
         });
       }
     }

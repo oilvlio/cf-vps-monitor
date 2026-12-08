@@ -21,7 +21,7 @@ const EXACT_PROTECTED_PATHS = new Set([
   '/api/admin/themes/delete',
 ]);
 
-const CLIENT_SECRET_PATH = /^\/api\/admin\/clients\/[^/]+\/(?:edit|home-ping|remove|token\/(?:install|rotate))$/;
+const CLIENT_SECRET_PATH = /^\/api\/admin\/clients\/[^/]+\/(?:edit|home-ping|remove|enrollment|token\/(?:install|rotate))$/;
 const NOTIFICATION_RULE_PATH = /^\/api\/admin\/notification\/(?:offline\/edit|ipchange\/edit|expiry\/edit|load\/(?:add|[^/]+))$/;
 const PING_WRITE_PATH = /^\/api\/admin\/ping\/(?:add|edit|assign|reorder|delete)$/;
 

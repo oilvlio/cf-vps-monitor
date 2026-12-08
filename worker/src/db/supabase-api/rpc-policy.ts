@@ -28,8 +28,6 @@ export const SUPABASE_RPC_RETRY_BASE_DELAY_MS = 150;
 // 这样新增写接口即使忘了登记动词，也不会因为响应丢失而被重放。
 const READ_RPC_NAMES = new Set([
   'cfm_admin_clients',
-  'cfm_agent_client_by_token',
-  'cfm_agent_client_identity_by_token',
   'cfm_audit_logs_paged',
   'cfm_client',
   'cfm_client_capacity_counts',
@@ -40,7 +38,6 @@ const READ_RPC_NAMES = new Set([
   'cfm_clients_by_ids',
   'cfm_expiry_notifications',
   'cfm_history_maintenance_status',
-  'cfm_history_storage_bytes',
   'cfm_home_ping_assignments',
   'cfm_home_ping_rows',
   'cfm_ip_change_notification_enabled',

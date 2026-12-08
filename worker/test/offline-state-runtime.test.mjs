@@ -15,13 +15,13 @@ function reportAndAck(ws, report) {
       if (message.type === 'error') finish(new Error(message.code));
       else if (message.type === 'ack') finish(null, message);
     };
-    const timeout = setTimeout(() => finish(new Error('A durable report was not acknowledged')), 8000);
+    const timeout = setTimeout(() => finish(new Error('A live report was not acknowledged')), 8000);
     ws.addEventListener('message', listener);
     ws.send(JSON.stringify({ type: 'report', data: report }));
   });
 }
 
-test('native Durable Object storage retains offline HTTP and WebSocket metrics across Worker restarts', { timeout: 90000 }, async t => {
+test('native restarts clear live reports until the next Agent report', { timeout: 90000 }, async t => {
   const f = await createRuntimeFixture({
     persistDurableObjects: true,
     rpcHook: ({ name, phase }) => name === 'cfm_settings_by_keys' && phase === 'before'
@@ -74,32 +74,44 @@ test('native Durable Object storage retains offline HTTP and WebSocket metrics a
   assert.ok(httpReceiptTime >= httpAcceptedAt);
   await f.restart();
   stub = await getStub();
-  await t.test('native reconstruction keeps the HTTP lease and never recreates a closed WebSocket lease', async () => {
-    const live = await snapshot();
-    assert.deepEqual(live.online, ['offline-http']);
-    assert.equal(live.data['offline-http'].cpu, 19);
-    assert.equal(live.last_known['offline-ws'].cpu, 47);
-  });
-
-  // Exercise the actual minimum HTTP lease and native expiry alarm.
-  await new Promise(resolve => setTimeout(resolve, Math.max(0, httpReceiptTime + 31000 - Date.now())));
-  await t.test('native HTTP expiry retains the original receipt time and final measurements', async () => {
+  await t.test('native reconstruction clears both HTTP and disconnected WebSocket reports', async () => {
     const live = await snapshot();
     assert.deepEqual(live.online, []);
-    assert.equal(live.last_known['offline-http'].cpu, 19);
-    assert.equal(live.last_known['offline-http'].disk, 0);
-    assert.equal(live.last_known['offline-http'].disk_total, 1000);
-    assert.equal(live.last_known['offline-http'].lastReportTime, httpReceiptTime);
+    assert.equal(live.data['offline-http'], undefined);
+    assert.equal(live.last_known['offline-http'], undefined);
+    assert.deepEqual(live.last_known, {});
+  });
+
+  // Exercise the actual minimum HTTP lease and native expiry alarm. HTTP live
+  // state is ephemeral, so a new report restores presence without writing a
+  // durable snapshot that a future cold start could resurrect.
+  assert.equal((await mutate('client-report', { uuid: 'offline-http', ttl_ms: 30000,
+    report: { cpu: 19, disk: 0, disk_total: 1000, timestamp: Date.now() },
+  })).status, 200);
+  const refreshedReceiptTime = (await snapshot()).data['offline-http'].lastReportTime;
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, refreshedReceiptTime + 31000 - Date.now())));
+  await t.test('native HTTP lease expiry does not restore online state', async () => {
+    const live = await snapshot();
+    assert.deepEqual(live.online, []);
+    assert.equal(live.data['offline-http'], undefined);
+    assert.equal(live.last_known['offline-ws'], undefined);
   });
 
   const hidden = { ...controls[0], hidden: true, name: 'Hidden stored socket' };
   await mutate('client-meta', { uuid: hidden.uuid, name: hidden.name, hidden: true, client: hidden });
+  assert.equal((await mutate('client-report', { uuid: hidden.uuid,
+    report: { cpu: 53, timestamp: Date.now() },
+  })).status, 200);
+  assert.equal((await snapshot()).data[hidden.uuid], undefined);
+  assert.equal((await snapshot(true)).data[hidden.uuid].name, hidden.name);
   await f.restart();
   stub = await getStub();
-  await t.test('hidden offline reports remain private after a native restart', async () => {
-    assert.equal((await snapshot()).last_known['offline-ws'], undefined);
-    assert.equal((await snapshot(true)).last_known['offline-ws'].name, hidden.name);
-    assert.equal((await snapshot()).last_known['offline-http'].cpu, 19);
+  await t.test('native restart clears hidden reports and retained HTTP reports', async () => {
+    for (const includeHidden of [false, true]) {
+      const live = await snapshot(includeHidden);
+      assert.deepEqual(live.online, []);
+      assert.deepEqual(live.last_known, {});
+    }
   });
   await mutate('client-remove', { uuid: 'offline-ws' });
   await mutate('client-remove', { uuid: 'offline-http' });

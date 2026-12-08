@@ -91,7 +91,7 @@ test('DO HTTP, WebSocket and background failures are logged even if health stora
   object.resolveReportClientControl = async () => { throw new Error('synthetic live state failure'); };
   const response = await object.fetch(new Request('https://do/client-report', { method: 'POST', body: JSON.stringify({ uuid: 'node', report: { cpu: 1 } }) }));
   assert.equal(response.status, 503);
-  const socket = createSocket({ role: 'agent', clientId: 'node', clientName: 'Node', reportRetry: true });
+  const socket = createSocket({ role: 'agent', clientId: 'node', clientName: 'Node' });
   object.registerSession(socket.ws, socket.ws.deserializeAttachment());
   await object.webSocketMessage(socket.ws, JSON.stringify({ type: 'report', data: { cpu: 2 } }));
   assert.ok(socket.messages.some(value => value.code === 'REPORT_TEMPORARY_FAILURE'));

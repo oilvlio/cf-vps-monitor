@@ -368,6 +368,8 @@ function GenerateCommandDialog({ client, open, onOpenChange }: { client: Command
   const [installOptions, setInstallOptions] = useState<AgentInstallOptions>(defaultAgentInstallOptions);
   const [agentToken, setAgentToken] = useState('');
   const [loadingToken, setLoadingToken] = useState(false);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
 
   useEffect(() => {
     let cancelled = false;
@@ -383,7 +385,7 @@ function GenerateCommandDialog({ client, open, onOpenChange }: { client: Command
         });
     }
     return () => { cancelled = true; };
-  }, [client.token, open]);
+  }, [client.uuid, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -397,19 +399,19 @@ function GenerateCommandDialog({ client, open, onOpenChange }: { client: Command
           setAgentToken(result.enrollment);
         } else {
           toast.error(result.error || '获取一次性注册码失败');
-          onOpenChange(false);
+          onOpenChangeRef.current(false);
         }
       } catch (error) {
         if (!cancelled) {
           toast.error(error instanceof Error ? error.message : '获取一次性注册码失败');
-          onOpenChange(false);
+          onOpenChangeRef.current(false);
         }
       } finally {
         if (!cancelled) setLoadingToken(false);
       }
     })();
     return () => { cancelled = true; };
-  }, [apiFetch, client.token, client.uuid, onOpenChange, open]);
+  }, [apiFetch, client.uuid, open]);
 
   const setOption = <K extends keyof AgentInstallOptions>(key: K, value: AgentInstallOptions[K]) => {
     setInstallOptions(prev => ({ ...prev, [key]: value }));

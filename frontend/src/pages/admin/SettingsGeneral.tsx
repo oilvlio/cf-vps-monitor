@@ -32,6 +32,7 @@ const DEFAULT_VIEWER_TTL_SEC = 120;
 const DEFAULT_RECORD_PERSIST_SEC = 120;
 const DEFAULT_PING_RECORD_PERSIST_SEC = 120;
 const DEFAULT_OFFLINE_CONFIRM_ROUNDS = 3;
+const DEFAULT_GEOIP_LOOKUP_URL = 'https://get.geojs.io/v1/ip/geo/{ip}.json';
 
 function clampInteger(value: unknown, fallback: number, min: number, max: number): number {
   const parsed = Number(value);
@@ -294,6 +295,26 @@ export default function SettingsGeneral() {
             value={field('ping_record_persist_interval_sec', DEFAULT_PING_RECORD_PERSIST_SEC)}
             onChange={(value) => updateSetting('ping_record_persist_interval_sec', value)}
             hint="每隔多久测一次网络延迟，最少 60 秒。结果暂存在内存，随下一次 Agent 上报发送一次，按探测时间入库。发送或落库失败会丢失，不确认、不补发；与主机历史存档间隔独立。"
+          />
+        </Rows>
+      </Card>
+
+      <Card>
+        <CardHeader title="IP 归属地探测" description="当节点与 Cloudflare 未提供详细城市信息时，由服务端按公网 IP 查询归属地" />
+        <Rows>
+          <SwitchRow
+            label="启用外部 IP 归属地探测"
+            checked={getSettingValue(settings, 'geoip_lookup_enabled', 'true') !== 'false'}
+            onChange={(checked) => updateSetting('geoip_lookup_enabled', checked ? 'true' : 'false')}
+            description="关闭后仅使用探针或请求来源自带的地区信息，不再请求外部 GeoIP 接口。"
+          />
+          <Field
+            label="IP 归属地探测 URL"
+            placeholder={DEFAULT_GEOIP_LOOKUP_URL}
+            value={field('geoip_lookup_url', DEFAULT_GEOIP_LOOKUP_URL)}
+            onChange={(value) => updateSetting('geoip_lookup_url', value)}
+            disabled={getSettingValue(settings, 'geoip_lookup_enabled', 'true') === 'false'}
+            hint="使用 {ip} 作为公网 IP 占位符；返回 JSON 中的 city / region / country_code 字段会自动拼接为地区。"
           />
         </Rows>
       </Card>

@@ -28,6 +28,11 @@ export type AgentInstallOptions = {
   // Agent 日志等级；常规的上报 / ack 行属于 debug，默认 info 不会写入。
   logLevel: AgentLogLevel;
   reportMode: 'websocket' | 'http';
+  reportInterval: string;
+  pingInterval: string;
+  reconnectInterval: string;
+  publicIpv4Urls: string;
+  publicIpv6Urls: string;
 };
 
 export const defaultAgentInstallOptions: AgentInstallOptions = {
@@ -49,6 +54,11 @@ export const defaultAgentInstallOptions: AgentInstallOptions = {
   enableGpu: false,
   logLevel: 'info',
   reportMode: 'websocket',
+  reportInterval: '',
+  pingInterval: '',
+  reconnectInterval: '',
+  publicIpv4Urls: '',
+  publicIpv6Urls: '',
 };
 
 export const CF_MONITOR_BRANCH = 'main';
@@ -235,6 +245,17 @@ export function buildAgentInstallCommand({
   const enableGpu = Boolean(options.enableGpu);
   const logLevel = normalizeLogLevel(options.logLevel);
   const reportMode = options.reportMode === 'http' ? 'http' : 'websocket';
+  const parsePositiveInt = (raw?: string) => {
+    const trimmed = (raw || '').trim();
+    if (!/^\d+$/.test(trimmed)) return '';
+    const num = Number(trimmed);
+    return Number.isSafeInteger(num) && num > 0 ? String(num) : '';
+  };
+  const reportInterval = parsePositiveInt(options.reportInterval);
+  const pingInterval = parsePositiveInt(options.pingInterval);
+  const reconnectInterval = parsePositiveInt(options.reconnectInterval);
+  const publicIpv4Urls = (options.publicIpv4Urls || '').trim();
+  const publicIpv6Urls = (options.publicIpv6Urls || '').trim();
 
   switch (platform) {
     case 'unix': {
@@ -255,6 +276,11 @@ export function buildAgentInstallCommand({
       if (nicExclude) args.push('--nic-exclude', nicExclude);
       if (!allowHostLoad) args.push('--no-host-load');
       if (hostCpuCores) args.push('--host-cpu-cores', hostCpuCores);
+      if (reportInterval) args.push('--interval', reportInterval);
+      if (pingInterval) args.push('--ping-interval', pingInterval);
+      if (reconnectInterval) args.push('--reconnect-interval', reconnectInterval);
+      if (publicIpv4Urls) args.push('--public-ipv4-urls', publicIpv4Urls);
+      if (publicIpv6Urls) args.push('--public-ipv6-urls', publicIpv6Urls);
       if (logLevel !== 'info') args.push('--log-level', logLevel);
       if (reportMode === 'http') args.push('--mode', 'http');
       if (enableGpu) args.push('--enable-gpu');
@@ -278,6 +304,11 @@ export function buildAgentInstallCommand({
       if (mountExclude) args.push('-MountExclude', mountExclude);
       if (nicInclude) args.push('-NicInclude', nicInclude);
       if (nicExclude) args.push('-NicExclude', nicExclude);
+      if (reportInterval) args.push('-Interval', reportInterval);
+      if (pingInterval) args.push('-PingInterval', pingInterval);
+      if (reconnectInterval) args.push('-ReconnectInterval', reconnectInterval);
+      if (publicIpv4Urls) args.push('-PublicIpv4Urls', publicIpv4Urls);
+      if (publicIpv6Urls) args.push('-PublicIpv6Urls', publicIpv6Urls);
       if (logLevel !== 'info') args.push('-LogLevel', logLevel);
       if (reportMode === 'http') args.push('-Mode', 'http');
       // 开关参数必须排在最后：下面按奇偶位置给取值加引号。

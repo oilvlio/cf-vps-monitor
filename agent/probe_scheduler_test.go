@@ -510,3 +510,51 @@ func TestPingResultsKeepActualProbeTimes(t *testing.T) {
 		t.Fatalf("next due = %v, want one interval after the slot (%d)", due, first.Timestamp+intervalSec*1000)
 	}
 }
+
+func TestPublicIPProbePolicySwitch(t *testing.T) {
+	oldEnabled := publicIPProbeEnabled.Load()
+	publicIPCache.Lock()
+	old4, old6, oldExpiry := publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt
+	publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt = "192.0.2.99", "2001:db8::99", time.Now().Add(time.Hour)
+	publicIPCache.Unlock()
+	t.Cleanup(func() {
+		publicIPProbeEnabled.Store(oldEnabled)
+		publicIPCache.Lock()
+		publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt = old4, old6, oldExpiry
+		publicIPCache.Unlock()
+	})
+
+	publicIPProbeEnabled.Store(false)
+	if v4, v6 := cachedPublicIPAddresses(); v4 != "" || v6 != "" {
+		t.Fatalf("disabled probe returned (%q, %q), want empty", v4, v6)
+	}
+
+	preparer := &reportPreparer{lastBasicInfoAt: time.Now()}
+	if !applyPublicIPProbePolicy(agentPolicy{PublicIPProbe: true}, preparer) {
+		t.Fatal("expected false -> true transition to report enabled")
+	}
+	if !publicIPProbeEnabled.Load() {
+		t.Fatal("expected publicIPProbeEnabled to be true")
+	}
+	if !preparer.lastBasicInfoAt.IsZero() {
+		t.Fatal("expected lastBasicInfoAt to reset on false -> true transition")
+	}
+	if applyPublicIPProbePolicy(agentPolicy{PublicIPProbe: true}, preparer) {
+		t.Fatal("expected steady true -> true not to trigger transition")
+	}
+
+	publicIPCache.Lock()
+	publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt = "192.0.2.99", "2001:db8::99", time.Now().Add(time.Hour)
+	publicIPCache.Unlock()
+	if applyPublicIPProbePolicy(agentPolicy{PublicIPProbe: false}, preparer) {
+		t.Fatal("expected true -> false transition not to trigger immediate probe")
+	}
+	if publicIPProbeEnabled.Load() {
+		t.Fatal("expected publicIPProbeEnabled to be false")
+	}
+	publicIPCache.Lock()
+	defer publicIPCache.Unlock()
+	if publicIPCache.ipv4 != "" || publicIPCache.ipv6 != "" || !publicIPCache.expiresAt.IsZero() {
+		t.Fatal("expected publicIPCache to be cleared when disabled")
+	}
+}

@@ -84,6 +84,9 @@ const LIVE_POLICY_SETTING_KEYS = new Set([
   'live_poll_active_interval_sec',
   'live_poll_idle_interval_sec',
   'live_poll_active_max_duration_sec',
+  'enable_ip_change_notification',
+  'geoip_lookup_enabled',
+  'geoip_lookup_url',
 ]);
 const RECORD_PERSISTENCE_SETTING_KEYS = new Set([
   'record_enabled',
@@ -113,6 +116,8 @@ const SETTINGS_SCOPE_KEYS = {
     'record_persist_interval_sec',
     'ping_record_persist_interval_sec',
     'offline_confirm_rounds',
+    'geoip_lookup_enabled',
+    'geoip_lookup_url',
   ],
   notification: [
     'notification_method',
@@ -449,7 +454,11 @@ async function listAdminPingTasksCached(database: db.QueryDatabase, force = fals
   return merged;
 }
 
-async function syncLiveClientMeta(c: AdminContext, client: LiveClientMeta): Promise<void> {
+async function syncLiveClientMeta(
+  c: AdminContext,
+  client: LiveClientMeta,
+  networkOverrides?: Partial<Record<'ipv4' | 'ipv6' | 'region', string>>,
+): Promise<void> {
   const stub = liveDataStub(c);
   await stub.fetch(new Request('https://do/client-meta', {
     method: 'POST',
@@ -459,6 +468,7 @@ async function syncLiveClientMeta(c: AdminContext, client: LiveClientMeta): Prom
       uuid: client.uuid,
       name: client.name,
       hidden: Boolean(client.hidden),
+      ...(networkOverrides && Object.keys(networkOverrides).length > 0 ? { networkOverrides } : {}),
     }),
   }));
 }
@@ -944,9 +954,16 @@ adminRoutes.post('/clients/add', async (c) => {
     const publicMetadataPurge = invalidateAdminPublicMetadata(c);
     invalidateAgentClientAuthCache({ uuid, token });
     invalidateAllowedClientIdsCache();
+    const networkOverrides: Partial<Record<'ipv4' | 'ipv6' | 'region', string>> = {};
+    for (const key of ['ipv4', 'ipv6', 'region'] as const) {
+      if (Object.prototype.hasOwnProperty.call(validated.client, key)) {
+        const rawVal = (validated.client as Record<string, unknown>)[key];
+        networkOverrides[key] = typeof rawVal === 'string' ? rawVal.trim() : '';
+      }
+    }
     await timed(metrics, 'post_write_cache', async () => {
       await Promise.all([
-        syncLiveClientMeta(c, safeClient).catch(() => undefined),
+        syncLiveClientMeta(c, safeClient, networkOverrides).catch(() => undefined),
         publicMetadataPurge.catch(() => undefined),
         purgeAdminClientsEdgeCache(c),
       ]);
@@ -1771,6 +1788,14 @@ adminRoutes.post('/notification/ipchange/edit', async (c) => {
       return c.json({ error: 'IP 变更通知校验失败', details: errors }, 400);
     }
     const changed = await db.setIpChangeNotifications(database, normalized);
+    if (changed > 0) {
+      const stub = liveDataObjectStub(c.env.LIVE_DATA);
+      c.executionCtx?.waitUntil(
+        postLiveDataRefreshWithRetry(stub, '/ip-change-notifications-refresh').catch((error) => {
+          console.error('[ipchange] post-save refresh failed:', errorDetail(error));
+        }),
+      );
+    }
     return c.json({ success: true, updated: normalized.length, changed, noop: changed === 0 });
   } catch {
     return c.json({ error: '保存失败' }, 500);

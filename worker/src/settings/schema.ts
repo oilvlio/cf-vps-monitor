@@ -278,6 +278,17 @@ export const SETTING_SCHEMA = {
     defaultValue: 'false',
     public: false,
   },
+  geoip_lookup_enabled: {
+    type: 'boolean',
+    defaultValue: 'true',
+    public: false,
+  },
+  geoip_lookup_url: {
+    type: 'string',
+    defaultValue: 'https://get.geojs.io/v1/ip/geo/{ip}.json',
+    public: false,
+    maxLength: 512,
+  },
   offline_notify_never_reported: {
     type: 'boolean',
     defaultValue: 'true',
@@ -461,6 +472,27 @@ export function normalizeSettingValue(
           return { ok: false, error: 'Telegram Bot Token 格式无效，请填写 BotFather 提供的完整 Token' };
         }
         normalized = text;
+      }
+      else if (key === 'geoip_lookup_url') {
+        if (value === '' || value === null || value === undefined) {
+          normalized = '';
+        } else if (typeof value !== 'string') {
+          normalized = null;
+        } else {
+          const trimmed = value.trim();
+          if (!trimmed) {
+            normalized = '';
+          } else {
+            try {
+              const parsed = new URL(trimmed.replace(/\{ip\}/g, '1.1.1.1'));
+              normalized = (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password && parsed.hostname
+                ? trimmed
+                : null;
+            } catch {
+              normalized = null;
+            }
+          }
+        }
       }
       else if (key === 'webhook_content_type') normalized = normalizeWebhookContentType(value);
       else if (key === 'webhook_headers_json') normalized = normalizeWebhookHeadersJson(value);

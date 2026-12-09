@@ -73,13 +73,18 @@ const LIVE_VIEWER_WS_PROTOCOL = 'cf-monitor-viewer';
 const HOT_PATH_HEALTH_OK_THROTTLE_MS = 60 * 60 * 1000;
 const POLICY_SETTING_CACHE_MS = 10 * 60_000;
 const PING_TASK_CACHE_MS = 10 * 60_000;
+const IP_CHANGE_NOTIFY_CACHE_MS = 10 * 60_000;
 const DO_SETTINGS_CACHE_KEY = 'do:settings-cache:v1';
 const DO_PING_TASKS_CACHE_KEY = 'do:ping-tasks-cache:v1';
+const DO_IP_CHANGE_CACHE_KEY = 'do:ip-change-cache:v1';
+const DO_MANUAL_NETWORK_OVERRIDES_KEY = 'do:manual-network-overrides:v1';
+const DEFAULT_GEOIP_LOOKUP_URL = 'https://get.geojs.io/v1/ip/geo/{ip}.json';
 const AGENT_POLICY_SETTING_KEYS = [
   'live_poll_active_interval_sec',
   'live_poll_idle_interval_sec',
   'live_poll_active_max_duration_sec',
   'ping_record_persist_interval_sec',
+  'enable_ip_change_notification',
 ];
 const RECORD_PERSISTENCE_SETTING_KEYS = [
   'record_enabled',
@@ -87,7 +92,11 @@ const RECORD_PERSISTENCE_SETTING_KEYS = [
   'ping_record_persist_interval_sec',
   'ping_record_preserve_time',
 ];
-const DO_SETTING_KEYS = [...new Set([...AGENT_POLICY_SETTING_KEYS, ...RECORD_PERSISTENCE_SETTING_KEYS])];
+const GEOIP_SETTING_KEYS = [
+  'geoip_lookup_enabled',
+  'geoip_lookup_url',
+];
+const DO_SETTING_KEYS = [...new Set([...AGENT_POLICY_SETTING_KEYS, ...RECORD_PERSISTENCE_SETTING_KEYS, ...GEOIP_SETTING_KEYS])];
 const HTTP_CLIENT_MIN_TTL_MS = 30_000;
 const HTTP_CLIENT_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const HTTP_CLIENT_REPORT_MAX_BODY_BYTES = 512 * 1024;
@@ -183,6 +192,7 @@ interface AgentPolicySettings {
   idleIntervalSec: number;
   viewerHoldSec: number;
   pingIntervalSec: number;
+  enableIpChangeNotification: boolean;
 }
 
 interface AgentPolicyMessage {
@@ -198,6 +208,7 @@ interface AgentPolicyMessage {
   ping_tasks: db.PingTask[];
   policy_ttl_sec: number;
   idle_policy_ttl_sec: number;
+  public_ip_probe: boolean;
   // 只有在后台确实存有该节点的重置日时才下发；缺省时探针保留自己的
   // --traffic-reset-day / 环境变量取值，不会被一个「默认 1」悄悄改掉。
   traffic_reset_day?: number;
@@ -246,10 +257,10 @@ function uniqueGeoParts(parts: string[]): string[] {
   return result;
 }
 
-function regionFromGeoJsBody(body: unknown): string {
+function regionFromGeoIpBody(body: unknown): string {
   const city = geoText(body, 'city');
-  const regionName = geoText(body, 'region');
-  const country = geoText(body, 'country_code') || geoText(body, 'country');
+  const regionName = geoText(body, 'region') || geoText(body, 'regionName') || geoText(body, 'region_name');
+  const country = geoText(body, 'country_code') || geoText(body, 'countryCode') || geoText(body, 'country') || geoText(body, 'country_name');
   return uniqueGeoParts([city, regionName, country]).join(', ');
 }
 
@@ -385,6 +396,7 @@ export class LiveDataDO {
     idleIntervalSec: 120,
     viewerHoldSec: 120,
     pingIntervalSec: 120,
+    enableIpChangeNotification: false,
   };
   private policySettingsCheckedAt: number = 0;
   private policySettingsPending: Promise<AgentPolicySettings> | null = null;
@@ -392,6 +404,8 @@ export class LiveDataDO {
   private pingTasksCache: { value: db.PingTask[]; expiresAt: number } | null = null;
   private pingTasksPending: Promise<db.PingTask[]> | null = null;
   private pingTaskTimeouts: db.PingTaskClientTimeout[] = [];
+  private ipChangeNotifyCache: { enabledClients: Set<string>; expiresAt: number } | null = null;
+  private ipChangeNotifyPending: Promise<Set<string>> | null = null;
   private adminClientsUpdatedAt: number | null = null;
   private adminClientsSnapshot: AdminClientsSnapshot | null = null;
   private adminClientMetadata = new Map<string, JsonObject>();
@@ -432,6 +446,9 @@ export class LiveDataDO {
   private metadataSyncQueues = new Map<string, Promise<void>>();
 
   private geoRegionCache = new Map<string, { region: string; expiresAt: number }>();
+  private geoipLookupEnabled = true;
+  private geoipLookupUrl = DEFAULT_GEOIP_LOOKUP_URL;
+  private manualNetworkOverrides = new Map<string, Partial<Record<'ipv4' | 'ipv6' | 'region', string>>>();
 
   constructor(state: DurableObjectState, env: LiveDataEnv) {
     this.state = state;
@@ -451,8 +468,18 @@ export class LiveDataDO {
       idleIntervalSec: this.boundIntegerSetting(settings.live_poll_idle_interval_sec, 120, 60, 3600),
       viewerHoldSec: this.boundIntegerSetting(settings.live_poll_active_max_duration_sec, 120, 60, 3600),
       pingIntervalSec: this.boundIntegerSetting(settings.ping_record_persist_interval_sec, 120, 60, 3600),
+      enableIpChangeNotification: settings.enable_ip_change_notification === 'true',
     };
     this.policySettingsCheckedAt = checkedAt;
+
+    this.geoipLookupEnabled = settings.geoip_lookup_enabled !== 'false';
+    const nextGeoipUrl = typeof settings.geoip_lookup_url === 'string'
+      ? settings.geoip_lookup_url.trim()
+      : DEFAULT_GEOIP_LOOKUP_URL;
+    if (nextGeoipUrl !== this.geoipLookupUrl) {
+      this.geoRegionCache.clear();
+      this.geoipLookupUrl = nextGeoipUrl;
+    }
 
     this.recordPersistenceEnabled = normalizeRecordPersistenceEnabled(settings);
     const intervalSec = Number(settings.record_persist_interval_sec);
@@ -472,11 +499,25 @@ export class LiveDataDO {
   }
 
   private async hydrateStoredState(): Promise<void> {
-    const [lastLeftAt, cachedSettings, cachedPingTasks] = await Promise.all([
+    const [lastLeftAt, cachedSettings, cachedPingTasks, cachedIpChange, storedOverrides] = await Promise.all([
       this.state.storage.get<number>(VIEWER_LAST_LEFT_AT_KEY),
       this.state.storage.get<{ settings?: Record<string, string>; checkedAt?: number }>(DO_SETTINGS_CACHE_KEY),
       this.state.storage.get<{ tasks?: db.PingTask[]; timeouts?: db.PingTaskClientTimeout[]; checkedAt?: number }>(DO_PING_TASKS_CACHE_KEY),
+      this.state.storage.get<{ clients?: string[]; checkedAt?: number }>(DO_IP_CHANGE_CACHE_KEY),
+      this.state.storage.get<Record<string, Partial<Record<'ipv4' | 'ipv6' | 'region', string>>>>(DO_MANUAL_NETWORK_OVERRIDES_KEY),
     ]);
+    if (storedOverrides && isObjectPayload(storedOverrides)) {
+      for (const [uuid, entry] of Object.entries(storedOverrides)) {
+        if (!isObjectPayload(entry)) continue;
+        const clean: Partial<Record<'ipv4' | 'ipv6' | 'region', string>> = {};
+        for (const field of ['ipv4', 'ipv6', 'region'] as const) {
+          if (typeof entry[field] === 'string' && entry[field].trim() !== '') {
+            clean[field] = entry[field].trim();
+          }
+        }
+        if (Object.keys(clean).length > 0) this.manualNetworkOverrides.set(uuid, clean);
+      }
+    }
     if (typeof lastLeftAt === 'number' && Number.isFinite(lastLeftAt) && lastLeftAt > 0) {
       this.lastViewerLeftAt = lastLeftAt;
     }
@@ -500,6 +541,18 @@ export class LiveDataDO {
       this.pingTasksCache = {
         value: cachedPingTasks.tasks,
         expiresAt: cachedPingTasks.checkedAt + PING_TASK_CACHE_MS,
+      };
+    }
+    if (
+      cachedIpChange &&
+      Array.isArray(cachedIpChange.clients) &&
+      typeof cachedIpChange.checkedAt === 'number' &&
+      Number.isFinite(cachedIpChange.checkedAt) &&
+      cachedIpChange.checkedAt > 0
+    ) {
+      this.ipChangeNotifyCache = {
+        enabledClients: new Set(cachedIpChange.clients.map(String)),
+        expiresAt: cachedIpChange.checkedAt + IP_CHANGE_NOTIFY_CACHE_MS,
       };
     }
     await this.readAdminClientsSnapshot();
@@ -680,7 +733,7 @@ export class LiveDataDO {
     }
   }
 
-  private sanitizeReport(report: MonitorReportPayload, network?: ReportNetworkMetadata): MonitorReportPayload {
+  private sanitizeReport(report: MonitorReportPayload, network?: ReportNetworkMetadata, clientId?: string): MonitorReportPayload {
     const {
       token,
       authorization,
@@ -715,6 +768,13 @@ export class LiveDataDO {
     }
     if (typeof safeReport.region === 'string' && !this.isUsefulRegion(safeReport.region)) {
       delete safeReport.region;
+    }
+
+    const override = clientId ? this.manualNetworkOverrides.get(clientId) : undefined;
+    if (override) {
+      if (override.ipv4) safeReport.ipv4 = override.ipv4;
+      if (override.ipv6) safeReport.ipv6 = override.ipv6;
+      if (override.region) safeReport.region = override.region;
     }
 
     return safeReport as MonitorReportPayload;
@@ -1156,6 +1216,7 @@ export class LiveDataDO {
     const report = this.sanitizeReport(
       normalizeMonitorReport(data),
       network || (ws ? this.getSessionAttachment(ws) || undefined : undefined),
+      clientId,
     );
     if (typeof trustedTrafficPeriodStart === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(trustedTrafficPeriodStart)) {
       report.traffic_period_start = trustedTrafficPeriodStart;
@@ -1194,12 +1255,14 @@ export class LiveDataDO {
       this.networkMetadataLifecycles.set(clientId, lifecycle);
     }
     const isCurrent = () => this.networkMetadataLifecycles.get(clientId) === lifecycle;
+    const override = this.manualNetworkOverrides.get(clientId);
     const patch: JsonObject = {};
-    if (typeof report.ipv4 === 'string' && isPublicIpAddress(report.ipv4)) patch.ipv4 = report.ipv4.trim();
-    if (typeof report.ipv6 === 'string' && isPublicIpAddress(report.ipv6)) patch.ipv6 = report.ipv6.trim();
-    if (typeof report.region === 'string' && this.isUsefulRegion(report.region)) patch.region = report.region.trim();
-    if (!isDetailedRegion(String(patch.region || ''))) {
-      const inferredRegion = await this.inferRegionFromPublicIp(String(patch.ipv4 || patch.ipv6 || ''));
+    if (!override?.ipv4 && typeof report.ipv4 === 'string' && isPublicIpAddress(report.ipv4)) patch.ipv4 = report.ipv4.trim();
+    if (!override?.ipv6 && typeof report.ipv6 === 'string' && isPublicIpAddress(report.ipv6)) patch.ipv6 = report.ipv6.trim();
+    if (!override?.region && typeof report.region === 'string' && this.isUsefulRegion(report.region)) patch.region = report.region.trim();
+    if (!override?.region && !isDetailedRegion(String(patch.region || ''))) {
+      const lookupIp = String(patch.ipv4 || patch.ipv6 || override?.ipv4 || override?.ipv6 || '');
+      const inferredRegion = await this.inferRegionFromPublicIp(lookupIp);
       if (inferredRegion && (!patch.region || isDetailedRegion(inferredRegion))) patch.region = inferredRegion;
     }
     if (!isCurrent() || Object.keys(patch).length === 0) return;
@@ -1244,19 +1307,20 @@ export class LiveDataDO {
     const current = source ? this.controlledClientState(source) : null;
     if (!current || (current.expiresAt !== undefined && current.expiresAt <= now)) return;
 
+    const override = this.manualNetworkOverrides.get(clientId);
     const nextReport: MonitorReportPayload = { ...current.lastReport };
     let changed = false;
-    const ipv4 = typeof patch.ipv4 === 'string' && isPublicIpAddress(patch.ipv4) ? patch.ipv4.trim() : '';
+    const ipv4 = !override?.ipv4 && typeof patch.ipv4 === 'string' && isPublicIpAddress(patch.ipv4) ? patch.ipv4.trim() : '';
     if (ipv4 && nextReport.ipv4 !== ipv4) {
       nextReport.ipv4 = ipv4;
       changed = true;
     }
-    const ipv6 = typeof patch.ipv6 === 'string' && isPublicIpAddress(patch.ipv6) ? patch.ipv6.trim() : '';
+    const ipv6 = !override?.ipv6 && typeof patch.ipv6 === 'string' && isPublicIpAddress(patch.ipv6) ? patch.ipv6.trim() : '';
     if (ipv6 && nextReport.ipv6 !== ipv6) {
       nextReport.ipv6 = ipv6;
       changed = true;
     }
-    const region = typeof patch.region === 'string' && this.isUsefulRegion(patch.region) ? patch.region.trim() : '';
+    const region = !override?.region && typeof patch.region === 'string' && this.isUsefulRegion(patch.region) ? patch.region.trim() : '';
     if (region && nextReport.region !== region) {
       nextReport.region = region;
       changed = true;
@@ -1282,18 +1346,25 @@ export class LiveDataDO {
   }
 
   private async inferRegionFromPublicIp(ip: string): Promise<string> {
+    if (!this.geoipLookupEnabled || !this.geoipLookupUrl) return '';
     const publicIp = ip.trim();
     if (!isPublicIpAddress(publicIp)) return '';
     const now = Date.now();
     const cached = this.geoRegionCache.get(publicIp);
     if (cached && cached.expiresAt > now) return cached.region;
 
-    const response = await fetch(`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(publicIp)}.json`, {
+    const encodedIp = encodeURIComponent(publicIp);
+    const targetUrl = this.geoipLookupUrl.includes('{ip}')
+      ? this.geoipLookupUrl.replace(/\{ip\}/g, encodedIp)
+      : `${this.geoipLookupUrl}${this.geoipLookupUrl.endsWith('/') ? '' : '/'}${encodedIp}`;
+    if (!targetUrl) return '';
+
+    const response = await fetch(targetUrl, {
       signal: AbortSignal.timeout(1500),
     }).catch(() => null);
     if (!response?.ok) return '';
     const body = await response.json().catch(() => null);
-    const region = regionFromGeoJsBody(body);
+    const region = regionFromGeoIpBody(body);
     if (!this.isUsefulRegion(region)) return '';
     this.geoRegionCache.set(publicIp, { region, expiresAt: now + GEO_REGION_CACHE_MS });
     return region;
@@ -1441,6 +1512,43 @@ export class LiveDataDO {
     this.pingTasksCache = null;
     this.pingTasksPending = null;
     this.state.waitUntil(this.state.storage.delete(DO_PING_TASKS_CACHE_KEY).catch(() => undefined));
+  }
+
+  private async getIpChangeEnabledClients(now: number, forceRefresh = false): Promise<Set<string>> {
+    const database = this.getQueryDatabase();
+    if (!database) return this.ipChangeNotifyCache?.enabledClients ?? new Set();
+    if (!forceRefresh && this.ipChangeNotifyCache && this.ipChangeNotifyCache.expiresAt > now) {
+      return this.ipChangeNotifyCache.enabledClients;
+    }
+    if (!forceRefresh && this.ipChangeNotifyPending) return this.ipChangeNotifyPending;
+
+    const pending = db.listIpChangeNotifications(database, true).then(async (rows) => {
+      const enabledClients = new Set<string>();
+      for (const row of rows) {
+        if (row.enable && row.client) enabledClients.add(row.client);
+      }
+      this.ipChangeNotifyCache = {
+        enabledClients,
+        expiresAt: now + IP_CHANGE_NOTIFY_CACHE_MS,
+      };
+      await this.state.storage.put(DO_IP_CHANGE_CACHE_KEY, {
+        clients: [...enabledClients],
+        checkedAt: now,
+      }).catch(() => undefined);
+      return enabledClients;
+    }).catch(() => this.ipChangeNotifyCache?.enabledClients ?? new Set<string>());
+    this.ipChangeNotifyPending = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.ipChangeNotifyPending === pending) this.ipChangeNotifyPending = null;
+    }
+  }
+
+  private invalidateIpChangeNotifyCache(): void {
+    this.ipChangeNotifyCache = null;
+    this.ipChangeNotifyPending = null;
+    this.state.waitUntil(this.state.storage.delete(DO_IP_CHANGE_CACHE_KEY).catch(() => undefined));
   }
 
   private activeViewerCount(now = Date.now()): number {
@@ -1621,6 +1729,11 @@ export class LiveDataDO {
     const pingTasks = this.pingTasksForClient(await this.getPingTasks(now), clientId);
     const version = await pingPolicyVersion(pingTasks, settings.pingIntervalSec);
     const trafficResetDay = await this.trafficResetDayFor(clientId);
+    const publicIpProbe = Boolean(
+      settings.enableIpChangeNotification &&
+      clientId &&
+      (await this.getIpChangeEnabledClients(now, forceRefreshSettings)).has(clientId),
+    );
     // 外部查询可能跨过宽限期终点；下发时按当前观看状态决定模式。
     now = Date.now();
     const viewerCount = this.activeViewerCount();
@@ -1639,6 +1752,7 @@ export class LiveDataDO {
       ping_tasks: pingTasks,
       policy_ttl_sec: mode === 'active' ? 30 : 120,
       idle_policy_ttl_sec: 120,
+      public_ip_probe: publicIpProbe,
       traffic_reset_day: trafficResetDay,
       timestamp: now,
     };
@@ -1669,9 +1783,16 @@ export class LiveDataDO {
     reportNow = false,
     forceRefreshSettings = false,
   ): Promise<void> {
+    if (forceRefreshSettings) {
+      const settings = await this.getAgentPolicySettings(now, true);
+      await Promise.all([
+        this.getPingTasks(now, true),
+        settings.enableIpChangeNotification ? this.getIpChangeEnabledClients(now, true) : Promise.resolve(),
+      ]);
+    }
     for (const [id, session] of this.sessions) {
       if (this.sessionRoles.get(id) !== 'agent') continue;
-      this.sendAgentPolicy(session, await this.buildAgentPolicy(now, reportNow, forceRefreshSettings, id));
+      this.sendAgentPolicy(session, await this.buildAgentPolicy(now, reportNow, false, id));
     }
   }
 
@@ -1946,11 +2067,35 @@ export class LiveDataDO {
     // The durable control row owns name/visibility for both live and retained
     // reports, so rewriting a possibly newer metric snapshot is unnecessary.
     await this.upsertAdminClientSnapshot(client);
+    const networkOverrides = isObjectPayload(meta.networkOverrides) ? meta.networkOverrides : null;
+    if (networkOverrides) {
+      const existingOverride = { ...(this.manualNetworkOverrides.get(uuid) || {}) };
+      for (const field of ['ipv4', 'ipv6', 'region'] as const) {
+        if (!Object.prototype.hasOwnProperty.call(networkOverrides, field)) continue;
+        const val = typeof networkOverrides[field] === 'string' ? networkOverrides[field].trim() : '';
+        if (val) existingOverride[field] = val;
+        else delete existingOverride[field];
+      }
+      if (Object.keys(existingOverride).length > 0) this.manualNetworkOverrides.set(uuid, existingOverride);
+      else this.manualNetworkOverrides.delete(uuid);
+      this.networkMetadataSignatures.delete(uuid);
+      await this.state.storage.put(DO_MANUAL_NETWORK_OVERRIDES_KEY, Object.fromEntries(this.manualNetworkOverrides));
+    }
     const cached = this.clients.get(uuid);
     const current = cached && (!cached.expiresAt || cached.expiresAt > Date.now()) ? cached : undefined;
     if (cached && !current) this.clients.delete(uuid);
     const retained = cached || this.lastKnownClients.get(uuid);
-    const next = retained ? this.controlledClientState(retained) : null;
+    let next = retained ? this.controlledClientState(retained) : null;
+    if (next && networkOverrides) {
+      const updatedReport: MonitorReportPayload = { ...next.lastReport };
+      for (const field of ['ipv4', 'ipv6', 'region'] as const) {
+        if (!Object.prototype.hasOwnProperty.call(networkOverrides, field)) continue;
+        const val = typeof networkOverrides[field] === 'string' ? networkOverrides[field].trim() : '';
+        if (val) updatedReport[field] = val;
+        else delete updatedReport[field];
+      }
+      next = { ...next, lastReport: updatedReport };
+    }
     if (next) {
       this.lastKnownClients.set(uuid, { ...next, lastReport: compactLiveReport(next.lastReport) });
       if (current) this.clients.set(uuid, next);
@@ -2041,6 +2186,9 @@ export class LiveDataDO {
       }
       this.basicInfoSignatures.delete(meta.uuid);
       this.networkMetadataSignatures.delete(meta.uuid);
+      if (this.manualNetworkOverrides.delete(meta.uuid)) {
+        await this.state.storage.put(DO_MANUAL_NETWORK_OVERRIDES_KEY, Object.fromEntries(this.manualNetworkOverrides));
+      }
       this.trafficTotals.delete(meta.uuid);
       this.trafficResetDays.delete(meta.uuid);
       this.trafficErrorAt.delete(meta.uuid);
@@ -2421,6 +2569,12 @@ export class LiveDataDO {
 
     if (request.method === 'POST' && url.pathname === '/ping-tasks-refresh') {
       this.invalidatePingTasksCache();
+      await this.broadcastAgentPolicy(Date.now(), false, true);
+      return Response.json({ success: true });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/ip-change-notifications-refresh') {
+      this.invalidateIpChangeNotifyCache();
       await this.broadcastAgentPolicy(Date.now(), false, true);
       return Response.json({ success: true });
     }

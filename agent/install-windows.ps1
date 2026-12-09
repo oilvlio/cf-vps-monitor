@@ -13,6 +13,7 @@ param(
   [Alias("Interval")]
   [int]$ReportInterval = 3,
   [int]$PingInterval = 120,
+  [int]$ReconnectInterval = 5,
   [ValidateSet("websocket", "http")]
   [string]$Mode = "websocket",
   [Alias("i")]
@@ -33,6 +34,10 @@ param(
   [string]$MountExclude = "",
   [string]$NicInclude = "",
   [string]$NicExclude = "",
+  [bool]$AllowHostLoad = $true,
+  [int]$HostCpuCores = 0,
+  [string]$PublicIpv4Urls = "",
+  [string]$PublicIpv6Urls = "",
   [switch]$DisableWebSsh,
   [switch]$DisableAutoUpdate,
   [switch]$IgnoreUnsafeCert,
@@ -510,8 +515,15 @@ function Wait-AgentInstanceStarted {
   throw 'Agent startup could not be confirmed within 15 seconds.'
 }
 
+function ConvertTo-EnvValue {
+  param([string]$Value)
+  if ($null -eq $Value) { $Value = "" }
+  $escaped = $Value.Replace('\', '\\').Replace('"', '\"').Replace('$', '\$')
+  return '"' + $escaped + '"'
+}
+
 function Install-AgentInstance {
-  param([string]$RunnerContent)
+  param([string]$RunnerContent, [string]$ConfigContent)
   $null = Assert-AgentInstallDirectory -Directory $InstallDir -Id $NormalizedInstanceId -TaskName $ServiceName
   Assert-AgentSystemResources -Directory $InstallDir -Id $NormalizedInstanceId -TaskName $ServiceName
   New-Item -ItemType Directory -Force $InstallDir | Out-Null
@@ -520,6 +532,7 @@ function Install-AgentInstance {
   New-Item -ItemType Directory -Path $stageDir | Out-Null
   $stagedExe = Join-Path $stageDir 'new-agent.exe'
   $stagedRunner = Join-Path $stageDir 'new-runner.ps1'
+  $stagedConfig = Join-Path $stageDir 'new-agent.env'
   $markerPath = Join-Path $InstallDir '.cf-vps-monitor-instance.json'
   $previousTask = Get-ScheduledTask -TaskName $ServiceName -TaskPath '\' -ErrorAction SilentlyContinue
   $previousTaskXml = if ($previousTask) { Export-ScheduledTask -TaskName $ServiceName -TaskPath '\' -ErrorAction Stop } else { $null }
@@ -535,7 +548,8 @@ function Install-AgentInstance {
     Copy-Item -LiteralPath $BinaryPath -Destination $stagedExe -Force
     if ((Get-Item -LiteralPath $stagedExe).Length -eq 0) { throw 'Staged Agent executable is empty.' }
     [IO.File]::WriteAllText($stagedRunner, $RunnerContent, [Text.UTF8Encoding]::new($true))
-    foreach ($file in @($targetExe, $runnerPath, $markerPath)) {
+    [IO.File]::WriteAllText($stagedConfig, $ConfigContent, [Text.UTF8Encoding]::new($false))
+    foreach ($file in @($targetExe, $runnerPath, $configPath, $markerPath)) {
       if (Test-Path -LiteralPath $file -PathType Leaf) {
         $backup = Join-Path $stageDir ('old-' + (Split-Path $file -Leaf))
         Copy-Item -LiteralPath $file -Destination $backup
@@ -549,6 +563,7 @@ function Install-AgentInstance {
     Stop-AgentInstanceProcesses $targetExe
     Copy-Item -LiteralPath $stagedExe -Destination $targetExe -Force
     Copy-Item -LiteralPath $stagedRunner -Destination $runnerPath -Force
+    Copy-Item -LiteralPath $stagedConfig -Destination $configPath -Force
     Write-AgentInstallMarker
 
     takeown.exe /F $InstallDir /R /A /D Y 2>$null | Out-Null
@@ -693,6 +708,7 @@ Assert-AgentSystemResources -Directory $InstallDir -Id $NormalizedInstanceId -Ta
 
 $targetExe = Join-Path $InstallDir "cf-vps-monitor-agent.exe"
 $runnerPath = Join-Path $InstallDir "run-agent.ps1"
+$configPath = Join-Path $InstallDir "agent.env"
 $StateDir = Join-Path $InstallDir "state"
 $AgentLogPath = Join-Path $StateDir "agent.log"
 
@@ -811,25 +827,36 @@ if ($Enrollment) {
   if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed; generate a new installation command and retry.' }
 }
 
+$configContent = @"
+CF_MONITOR_SERVER=$(ConvertTo-EnvValue $Server)
+CF_MONITOR_TOKEN=$(ConvertTo-EnvValue $Token)
+CF_MONITOR_NAME=$(ConvertTo-EnvValue $Name)
+CF_MONITOR_INTERVAL=$(ConvertTo-EnvValue "$ReportInterval")
+CF_MONITOR_PING_INTERVAL=$(ConvertTo-EnvValue "$PingInterval")
+CF_MONITOR_RECONNECT_INTERVAL=$(ConvertTo-EnvValue "$ReconnectInterval")
+CF_MONITOR_MODE=$(ConvertTo-EnvValue $Mode)
+CF_MONITOR_MOUNT_INCLUDE=$(ConvertTo-EnvValue $MountInclude)
+CF_MONITOR_MOUNT_EXCLUDE=$(ConvertTo-EnvValue $MountExclude)
+CF_MONITOR_NIC_INCLUDE=$(ConvertTo-EnvValue $NicInclude)
+CF_MONITOR_NIC_EXCLUDE=$(ConvertTo-EnvValue $NicExclude)
+CF_MONITOR_ALLOW_HOST_LOAD=$(ConvertTo-EnvValue $(if ($AllowHostLoad) { 'true' } else { 'false' }))
+CF_MONITOR_HOST_CPU_CORES=$(ConvertTo-EnvValue "$HostCpuCores")
+CF_MONITOR_ENABLE_GPU=$(ConvertTo-EnvValue $(if ($EnableGpu) { 'true' } else { 'false' }))
+CF_MONITOR_LOG_LEVEL=$(ConvertTo-EnvValue $LogLevel)
+CF_MONITOR_PUBLIC_IPV4_URLS=$(ConvertTo-EnvValue $PublicIpv4Urls)
+CF_MONITOR_PUBLIC_IPV6_URLS=$(ConvertTo-EnvValue $PublicIpv6Urls)
+"@
+
 $runnerContent = @"
 `$ErrorActionPreference = "Stop"
-`$env:CF_MONITOR_SERVER = $(ConvertTo-PowerShellLiteral $Server)
-`$env:CF_MONITOR_TOKEN = $(ConvertTo-PowerShellLiteral $Token)
-`$env:CF_MONITOR_NAME = $(ConvertTo-PowerShellLiteral $Name)
-`$env:CF_MONITOR_MODE = $(ConvertTo-PowerShellLiteral $Mode)
-`$env:CF_MONITOR_MOUNT_INCLUDE = $(ConvertTo-PowerShellLiteral $MountInclude)
-`$env:CF_MONITOR_MOUNT_EXCLUDE = $(ConvertTo-PowerShellLiteral $MountExclude)
-`$env:CF_MONITOR_NIC_INCLUDE = $(ConvertTo-PowerShellLiteral $NicInclude)
-`$env:CF_MONITOR_NIC_EXCLUDE = $(ConvertTo-PowerShellLiteral $NicExclude)
-`$env:CF_MONITOR_ENABLE_GPU = $(ConvertTo-PowerShellLiteral $(if ($EnableGpu) { 'true' } else { 'false' }))
-`$env:CF_MONITOR_LOG_LEVEL = $(ConvertTo-PowerShellLiteral $LogLevel)
 `$logPath = Join-Path `$PSScriptRoot "state\agent.log"
 `$runnerLogPath = Join-Path `$PSScriptRoot "state\runner.log"
+`$configFile = Join-Path `$PSScriptRoot "agent.env"
 Set-Location `$PSScriptRoot
 
 try {
   `$agentPath = Join-Path `$PSScriptRoot "cf-vps-monitor-agent.exe"
-  `$command = '"' + `$agentPath + '" --interval $ReportInterval --ping-interval $PingInterval >> "' + `$logPath + '" 2>&1'
+  `$command = '"' + `$agentPath + '" --config "' + `$configFile + '" >> "' + `$logPath + '" 2>&1'
   & `$env:ComSpec /d /c `$command
   `$exitCode = `$LASTEXITCODE
 } catch {
@@ -838,4 +865,4 @@ try {
 }
 exit `$exitCode
 "@
-Install-AgentInstance -RunnerContent $runnerContent
+Install-AgentInstance -RunnerContent $runnerContent -ConfigContent $configContent

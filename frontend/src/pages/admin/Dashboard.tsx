@@ -487,6 +487,11 @@ function GenerateCommandDialog({ client, open, onOpenChange }: { client: Command
         <FormInput label="Release Tag" value={installOptions.releaseTag || ''} onChange={(v) => setOption('releaseTag', v)} placeholder="为空则使用最新发布版" />
         <FormInput label="二进制下载地址" value={installOptions.binaryUrl || ''} onChange={(v) => setOption('binaryUrl', v)} placeholder="为空则自动下载预编译二进制" />
         <FormInput label="SHA256SUMS 地址" value={installOptions.checksumUrl || ''} onChange={(v) => setOption('checksumUrl', v)} placeholder="自定义二进制地址必须填写" />
+        <FormInput label="上报间隔 (秒)" value={installOptions.reportInterval} onChange={(v) => setOption('reportInterval', v)} type="number" min={1} step={1} placeholder="默认 3（写入配置文件，仍受后台策略动态调整）" />
+        <FormInput label="Ping 间隔 (秒)" value={installOptions.pingInterval} onChange={(v) => setOption('pingInterval', v)} type="number" min={1} step={1} placeholder="默认 120（写入配置文件，仍受后台策略动态调整）" />
+        <FormInput label="重连间隔 (秒)" value={installOptions.reconnectInterval} onChange={(v) => setOption('reconnectInterval', v)} type="number" min={1} step={1} placeholder="默认 5" />
+        <FormInput label="公网 IPv4 探测 URL" value={installOptions.publicIpv4Urls} onChange={(v) => setOption('publicIpv4Urls', v)} placeholder="逗号分隔，默认 https://api.ipify.org,https://ipv4.icanhazip.com" />
+        <FormInput label="公网 IPv6 探测 URL" value={installOptions.publicIpv6Urls} onChange={(v) => setOption('publicIpv6Urls', v)} placeholder="逗号分隔，默认 https://api6.ipify.org,https://ipv6.icanhazip.com" />
         <FormInput label="磁盘包含" value={installOptions.mountInclude} onChange={(v) => setOption('mountInclude', v)} placeholder="例如 /,/data,/dev/sd*" />
         <FormInput label="磁盘排除" value={installOptions.mountExclude} onChange={(v) => setOption('mountExclude', v)} placeholder="例如 /boot,tmpfs,/run" />
         <FormInput label="网卡包含" value={installOptions.nicInclude} onChange={(v) => setOption('nicInclude', v)} placeholder="例如 eth*,ens*" />
@@ -578,6 +583,7 @@ function EditDialog({ client, open, onOpenChange, onSaved }: { client: AdminClie
     if (client) setForm({
       name: client.name || '', remark: client.remark || '', public_remark: client.public_remark || '',
       group: client.group || '', tags: client.tags || '',
+      ipv4: client.ipv4 || '', ipv6: client.ipv6 || '', region: client.region || '',
       price: client.price ?? 0, currency: client.currency || '¥', billing_cycle: client.billing_cycle || 30,
       traffic_limit_form: createTrafficLimitFormValue(client.traffic_limit, client.traffic_limit_type),
       traffic_reset_day: client.traffic_reset_day || 1,
@@ -613,6 +619,15 @@ function EditDialog({ client, open, onOpenChange, onSaved }: { client: AdminClie
       }
       payload.traffic_reset_day = resetDay;
       if (payload.expired_at === '') payload.expired_at = null;
+      for (const netKey of ['ipv4', 'ipv6', 'region'] as const) {
+        const nextVal = String(payload[netKey] ?? '').trim();
+        const prevVal = String(client[netKey] ?? '').trim();
+        if (nextVal === prevVal) {
+          delete payload[netKey];
+        } else {
+          payload[netKey] = nextVal;
+        }
+      }
       const result = await apiFetch('/admin/clients/' + client.uuid + '/edit', { method: 'POST', body: JSON.stringify(payload) });
       if (result.success || result.uuid) {
         const saved = result.client && typeof result.client === 'object' && typeof result.client.uuid === 'string'
@@ -653,6 +668,30 @@ function EditDialog({ client, open, onOpenChange, onSaved }: { client: AdminClie
         <FormInput label="公开备注" value={String(form.public_remark || '')} onChange={v => update('public_remark', v)} textarea rows={2} />
         <FormInput label="分组" value={String(form.group || '')} onChange={v => update('group', v)} />
         <FormInput label="标签 (分号分隔)" value={String(form.tags || '')} onChange={v => update('tags', v)} />
+
+        <FormSection title="网络与地区" />
+        <FormInput
+          label="IPv4"
+          value={String(form.ipv4 || '')}
+          onChange={v => update('ipv4', v)}
+          placeholder="留空由探针或服务端自动识别"
+          hint="手动填写后将锁定该字段，不会被探针后续上报覆盖；清空保存即可恢复自动识别。"
+        />
+        <FormInput
+          label="IPv6"
+          value={String(form.ipv6 || '')}
+          onChange={v => update('ipv6', v)}
+          placeholder="留空由探针或服务端自动识别"
+        />
+        <div className="sa-form-span">
+          <FormInput
+            label="地区 (Region)"
+            value={String(form.region || '')}
+            onChange={v => update('region', v)}
+            placeholder="例如 Singapore / Tokyo, JP（留空自动识别）"
+            hint="经代理连接时可在此手动指定真实归属地；清空保存后恢复 GeoIP / 请求来源自动识别。"
+          />
+        </div>
 
         <FormSection title="计费信息" />
         <FormInput

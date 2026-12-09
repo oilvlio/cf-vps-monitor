@@ -7,6 +7,7 @@ ENROLLMENT=""
 NODE_NAME="$(hostname 2>/dev/null || echo node)"
 INTERVAL="3"
 PING_INTERVAL="120"
+RECONNECT_INTERVAL="5"
 MODE="websocket"
 INSTALL_MODE="auto"
 INSTALL_DIR=""
@@ -38,6 +39,8 @@ ALLOW_HOST_LOAD="1"
 HOST_CPU_CORES="0"
 ENABLE_GPU="0"
 LOG_LEVEL="info"
+PUBLIC_IPV4_URLS=""
+PUBLIC_IPV6_URLS=""
 AGENT_USER="cf-vps-monitor-agent"
 OS_NAME="$(uname -s | tr '[:upper:]' '[:lower:]')"
 
@@ -63,6 +66,9 @@ Options:
   --name NAME               Node name, default: hostname.
   --interval SECONDS        Report interval, default: 3.
   --ping-interval SECONDS   Ping task poll interval, default: 120.
+  --reconnect-interval SEC  WebSocket reconnect interval, default: 5.
+  --public-ipv4-urls URLS   Comma-separated public IPv4 probe URLs.
+  --public-ipv6-urls URLS   Comma-separated public IPv6 probe URLs.
   --mode MODE               websocket or http, default: websocket.
   --instance-id ID          Instance id used for default names and paths.
   --install-mode MODE       auto, system, or user. Default: auto.
@@ -426,7 +432,9 @@ agent_legacy_owned() (
         agent_config_line "$UNIT_FILE" "WorkingDirectory=$INSTALL_DIR" "WorkingDirectory=$(systemd_path "$INSTALL_DIR/")" &&
         agent_config_line "$UNIT_FILE" "EnvironmentFile=$ENV_FILE" "EnvironmentFile=$(systemd_path "$ENV_FILE")" || exit 1
       [ "$(grep -c '^ExecStart=' "$UNIT_FILE")" = 1 ] || exit 1
-      grep -Fq -- "ExecStart=$INSTALL_DIR/cf-vps-monitor-agent --interval " "$UNIT_FILE" ||
+      grep -Fq -- "ExecStart=$INSTALL_DIR/cf-vps-monitor-agent --config " "$UNIT_FILE" ||
+        grep -Fq -- "ExecStart=$(systemd_exec "$INSTALL_DIR/cf-vps-monitor-agent") --config " "$UNIT_FILE" ||
+        grep -Fq -- "ExecStart=$INSTALL_DIR/cf-vps-monitor-agent --interval " "$UNIT_FILE" ||
         grep -Fq -- "ExecStart=$(systemd_exec "$INSTALL_DIR/cf-vps-monitor-agent") --interval " "$UNIT_FILE" || exit 1
       ;;
     openrc)
@@ -896,7 +904,12 @@ CF_MONITOR_NIC_EXCLUDE=$($env_quote "$NIC_EXCLUDE")
 CF_MONITOR_ALLOW_HOST_LOAD=$($env_quote "$ALLOW_HOST_LOAD")
 CF_MONITOR_ENABLE_GPU=$($env_quote "$ENABLE_GPU")
 CF_MONITOR_HOST_CPU_CORES=$($env_quote "$HOST_CPU_CORES")
+CF_MONITOR_INTERVAL=$($env_quote "$INTERVAL")
+CF_MONITOR_PING_INTERVAL=$($env_quote "$PING_INTERVAL")
+CF_MONITOR_RECONNECT_INTERVAL=$($env_quote "$RECONNECT_INTERVAL")
 CF_MONITOR_LOG_LEVEL=$($env_quote "$LOG_LEVEL")
+CF_MONITOR_PUBLIC_IPV4_URLS=$($env_quote "$PUBLIC_IPV4_URLS")
+CF_MONITOR_PUBLIC_IPV6_URLS=$($env_quote "$PUBLIC_IPV6_URLS")
 EOF
 }
 
@@ -910,7 +923,8 @@ validate_common() {
   for pair in \
     "server:$SERVER" "token:$TOKEN" "name:$NODE_NAME" "mode:$MODE" \
     "mount-include:$MOUNT_INCLUDE" "mount-exclude:$MOUNT_EXCLUDE" \
-    "nic-include:$NIC_INCLUDE" "nic-exclude:$NIC_EXCLUDE"
+    "nic-include:$NIC_INCLUDE" "nic-exclude:$NIC_EXCLUDE" \
+    "public-ipv4-urls:$PUBLIC_IPV4_URLS" "public-ipv6-urls:$PUBLIC_IPV6_URLS"
   do
     reject_newline "${pair%%:*}" "${pair#*:}"
   done
@@ -1006,7 +1020,7 @@ User=${AGENT_USER}
 Group=${AGENT_USER}
 EnvironmentFile=$(systemd_path "$ENV_FILE")
 WorkingDirectory=$(systemd_path "$INSTALL_DIR/")
-ExecStart=$(systemd_exec "$INSTALL_DIR/cf-vps-monitor-agent") --interval ${INTERVAL} --ping-interval ${PING_INTERVAL}
+ExecStart=$(systemd_exec "$INSTALL_DIR/cf-vps-monitor-agent") --config $(systemd_exec "$ENV_FILE")
 Restart=always
 RestartSec=5
 AmbientCapabilities=CAP_NET_RAW
@@ -1050,7 +1064,7 @@ install_openrc() {
 name="CF VPS Monitor Agent"
 description="CF VPS Monitor Agent"
 command=$(shell_quote "$INSTALL_DIR/cf-vps-monitor-agent")
-command_args="--interval ${INTERVAL} --ping-interval ${PING_INTERVAL}"
+command_args="--config $(shell_quote "$ENV_FILE")"
 command_user="${AGENT_USER}:${AGENT_USER}"
 supervisor=supervise-daemon
 respawn_delay=5
@@ -1066,7 +1080,9 @@ depend() {
 start_pre() {
   export CF_MONITOR_SERVER CF_MONITOR_TOKEN CF_MONITOR_NAME CF_MONITOR_MODE
   export CF_MONITOR_MOUNT_INCLUDE CF_MONITOR_MOUNT_EXCLUDE CF_MONITOR_NIC_INCLUDE CF_MONITOR_NIC_EXCLUDE
+  export CF_MONITOR_INTERVAL CF_MONITOR_PING_INTERVAL CF_MONITOR_RECONNECT_INTERVAL
   export CF_MONITOR_ALLOW_HOST_LOAD CF_MONITOR_ENABLE_GPU CF_MONITOR_HOST_CPU_CORES CF_MONITOR_LOG_LEVEL
+  export CF_MONITOR_PUBLIC_IPV4_URLS CF_MONITOR_PUBLIC_IPV6_URLS
   _cf_log_path="\$output_log"
   while [ -n "\$_cf_log_path" ]; do
     if [ -L "\$_cf_log_path" ]; then
@@ -1102,11 +1118,12 @@ install_launchctl() {
   agent_assert_instance 0 || return 1
   run mkdir -p "$INSTALL_DIR"
   copy_binary_to "$WORK_BIN" "$INSTALL_DIR/cf-vps-monitor-agent"
+  LAUNCHD_ENV_FILE="${INSTALL_DIR}/agent.env"
+  write_file "$LAUNCHD_ENV_FILE" "600" "$(env_content)"
   RUNNER_CONTENT=$(cat <<EOF
 #!/bin/sh
 set -eu
-$(env_content | sed 's/^/export /')
-exec $(shell_quote "${INSTALL_DIR}/cf-vps-monitor-agent") --interval ${INTERVAL} --ping-interval ${PING_INTERVAL}
+exec $(shell_quote "${INSTALL_DIR}/cf-vps-monitor-agent") --config $(shell_quote "$LAUNCHD_ENV_FILE")
 EOF
 )
   write_file "$RUNNER_FILE" "700" "$RUNNER_CONTENT"
@@ -1293,8 +1310,10 @@ set -eu
 . $(shell_quote "$ENV_FILE")
 export CF_MONITOR_SERVER CF_MONITOR_TOKEN CF_MONITOR_NAME CF_MONITOR_MODE
 export CF_MONITOR_MOUNT_INCLUDE CF_MONITOR_MOUNT_EXCLUDE CF_MONITOR_NIC_INCLUDE CF_MONITOR_NIC_EXCLUDE
+export CF_MONITOR_INTERVAL CF_MONITOR_PING_INTERVAL CF_MONITOR_RECONNECT_INTERVAL
 export CF_MONITOR_ALLOW_HOST_LOAD CF_MONITOR_ENABLE_GPU CF_MONITOR_HOST_CPU_CORES CF_MONITOR_LOG_LEVEL
-exec $(shell_quote "${INSTALL_DIR}/cf-vps-monitor-agent") --interval ${INTERVAL} --ping-interval ${PING_INTERVAL}
+export CF_MONITOR_PUBLIC_IPV4_URLS CF_MONITOR_PUBLIC_IPV6_URLS
+exec $(shell_quote "${INSTALL_DIR}/cf-vps-monitor-agent") --config $(shell_quote "$ENV_FILE")
 EOF
 )
   write_file "$RUNNER_FILE" "700" "$RUNNER_CONTENT"
@@ -1473,6 +1492,9 @@ while [ "$#" -gt 0 ]; do
     -n|--name) NODE_NAME="${2:-}"; shift 2 ;;
     --interval) INTERVAL="${2:-}"; shift 2 ;;
     --ping-interval) PING_INTERVAL="${2:-}"; shift 2 ;;
+    --reconnect-interval) RECONNECT_INTERVAL="${2:-}"; shift 2 ;;
+    --public-ipv4-urls) PUBLIC_IPV4_URLS="${2:-}"; shift 2 ;;
+    --public-ipv6-urls) PUBLIC_IPV6_URLS="${2:-}"; shift 2 ;;
     --mode) MODE="${2:-}"; shift 2 ;;
     -i|--instance-id) INSTANCE_ID="${2:-}"; shift 2 ;;
     --install-mode) INSTALL_MODE="${2:-}"; shift 2 ;;

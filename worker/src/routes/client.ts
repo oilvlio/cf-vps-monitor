@@ -64,6 +64,7 @@ const AGENT_POLICY_SETTING_KEYS = [
   'live_poll_idle_interval_sec',
   'live_poll_active_max_duration_sec',
   'ping_record_persist_interval_sec',
+  'enable_ip_change_notification',
 ];
 
 type AgentAuthCacheEntry<T> = { value: T | null; expiresAt: number };
@@ -674,6 +675,12 @@ async function fallbackAgentPolicy(database: db.QueryDatabase, uuid?: string) {
     : [];
   const client = uuid ? await db.getClient(database, uuid).catch(() => null) : null;
   const trafficResetDay = Number(client?.traffic_reset_day);
+  const enableIpChangeNotification = settings.enable_ip_change_notification === 'true';
+  const publicIpProbe = Boolean(
+    enableIpChangeNotification &&
+    uuid &&
+    (await db.isIpChangeNotificationEnabled(database, uuid).catch(() => false)),
+  );
   return {
     type: 'policy',
     mode: 'idle',
@@ -687,6 +694,7 @@ async function fallbackAgentPolicy(database: db.QueryDatabase, uuid?: string) {
     viewer_ttl_sec: Math.floor(viewerTtlSec),
     policy_ttl_sec: 120,
     idle_policy_ttl_sec: 120,
+    public_ip_probe: publicIpProbe,
     ...(Number.isInteger(trafficResetDay) && trafficResetDay >= 1 && trafficResetDay <= 31
       ? { traffic_reset_day: trafficResetDay }
       : {}),

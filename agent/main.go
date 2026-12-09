@@ -153,6 +153,7 @@ var (
 	allowHostLoad       bool
 	hostCPUCores        int
 	enableGPU           bool
+	configFile          string
 	logLevelName        string
 	publicIPv4ProbeURLs = []string{
 		"https://api.ipify.org",
@@ -164,6 +165,7 @@ var (
 	}
 	publicIPv4ProbeURLsRaw string
 	publicIPv6ProbeURLsRaw string
+	publicIPProbeEnabled   atomic.Bool
 	publicIPCache          = struct {
 		sync.Mutex
 		ipv4      string
@@ -418,6 +420,7 @@ type serverMessage struct {
 	ViewerTTLSec      int        `json:"viewer_ttl_sec,omitempty"`
 	PolicyTTL         int        `json:"policy_ttl_sec,omitempty"`
 	IdlePolicyTTL     int        `json:"idle_policy_ttl_sec,omitempty"`
+	PublicIPProbe     bool       `json:"public_ip_probe,omitempty"`
 }
 
 type agentPolicy = serverMessage
@@ -457,6 +460,7 @@ type safeWebSocketConn struct {
 }
 
 func init() {
+	flag.StringVar(&configFile, "config", "", "Path to key=value config file (or set CF_MONITOR_CONFIG)")
 	flag.StringVar(&enrollmentCode, "enrollment", "", "One-time enrollment code")
 	flag.StringVar(&credentialFile, "credential-file", "", "Local runtime credential file")
 	flag.BoolVar(&enrollOnly, "enroll-only", false, "Enroll and print the local credential for the installer")
@@ -551,36 +555,153 @@ func main() {
 	logInfof("shutdown complete")
 }
 
+func parseConfigValue(raw string) string {
+	val := strings.TrimSpace(raw)
+	if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
+		inner := val[1 : len(val)-1]
+		return strings.ReplaceAll(inner, "'\\''", "'")
+	}
+	if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+		inner := val[1 : len(val)-1]
+		var out strings.Builder
+		out.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				next := inner[i+1]
+				switch next {
+				case 'n':
+					out.WriteByte('\n')
+					i++
+					continue
+				case 'r':
+					out.WriteByte('\r')
+					i++
+					continue
+				case 't':
+					out.WriteByte('\t')
+					i++
+					continue
+				case '\\', '"', '$':
+					out.WriteByte(next)
+					i++
+					continue
+				}
+			}
+			out.WriteByte(inner[i])
+		}
+		return out.String()
+	}
+	if idx := strings.Index(val, " #"); idx >= 0 {
+		val = strings.TrimSpace(val[:idx])
+	}
+	return val
+}
+
+func parseConfigContent(content string) map[string]string {
+	values := make(map[string]string)
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		eqIdx := strings.IndexByte(line, '=')
+		if eqIdx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eqIdx])
+		if key == "" {
+			continue
+		}
+		values[key] = parseConfigValue(line[eqIdx+1:])
+	}
+	return values
+}
+
+func loadConfigFile(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseConfigContent(string(data)), nil
+}
+
+func lookupConfigValue(cfg map[string]string, key string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	if cfg != nil {
+		return cfg[key]
+	}
+	return ""
+}
+
 func applyEnvDefaults() {
-	if token == "" {
-		token = os.Getenv("CF_MONITOR_TOKEN")
+	cfgPath := strings.TrimSpace(configFile)
+	if cfgPath == "" {
+		cfgPath = strings.TrimSpace(os.Getenv("CF_MONITOR_CONFIG"))
 	}
-	if serverURL == "" {
-		serverURL = os.Getenv("CF_MONITOR_SERVER")
+	var cfg map[string]string
+	if cfgPath != "" {
+		loaded, err := loadConfigFile(cfgPath)
+		if err != nil {
+			logFatalf("[config] failed to read config file %q: %v", cfgPath, err)
+		}
+		cfg = loaded
 	}
-	if clientName == "" {
-		clientName = os.Getenv("CF_MONITOR_NAME")
+
+	if v := lookupConfigValue(cfg, "CF_MONITOR_ENROLLMENT"); !flagWasSet("enrollment") && v != "" {
+		enrollmentCode = v
 	}
-	if level := os.Getenv("CF_MONITOR_LOG_LEVEL"); !flagWasSet("log-level") && level != "" {
+	if v := lookupConfigValue(cfg, "CF_MONITOR_CREDENTIAL_FILE"); !flagWasSet("credential-file") && v != "" {
+		credentialFile = v
+	}
+	if v := lookupConfigValue(cfg, "CF_MONITOR_TOKEN"); !flagWasSet("token") && v != "" {
+		token = v
+	}
+	if v := lookupConfigValue(cfg, "CF_MONITOR_SERVER"); !flagWasSet("server") && v != "" {
+		serverURL = v
+	}
+	if v := lookupConfigValue(cfg, "CF_MONITOR_NAME"); !flagWasSet("name") && v != "" {
+		clientName = v
+	}
+	if v := strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_INTERVAL")); !flagWasSet("interval") && v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			reportInterval = parsed
+		}
+	}
+	if v := strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_PING_INTERVAL")); !flagWasSet("ping-interval") && v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			pingInterval = parsed
+		}
+	}
+	if v := strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_RECONNECT_INTERVAL")); !flagWasSet("reconnect-interval") && v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			reconnectInterval = parsed
+		}
+	}
+	if level := lookupConfigValue(cfg, "CF_MONITOR_LOG_LEVEL"); !flagWasSet("log-level") && level != "" {
 		logLevelName = level
 	}
-	if mode := os.Getenv("CF_MONITOR_MODE"); !flagWasSet("mode") && mode != "" {
+	if mode := lookupConfigValue(cfg, "CF_MONITOR_MODE"); !flagWasSet("mode") && mode != "" {
 		reportMode = mode
 	}
-	if mountInclude == "" {
-		mountInclude = os.Getenv("CF_MONITOR_MOUNT_INCLUDE")
+	if v := lookupConfigValue(cfg, "CF_MONITOR_MOUNT_INCLUDE"); !flagWasSet("mount-include") && v != "" {
+		mountInclude = v
 	}
-	if mountExclude == "" {
-		mountExclude = os.Getenv("CF_MONITOR_MOUNT_EXCLUDE")
+	if v := lookupConfigValue(cfg, "CF_MONITOR_MOUNT_EXCLUDE"); !flagWasSet("mount-exclude") && v != "" {
+		mountExclude = v
 	}
-	if nicInclude == "" {
-		nicInclude = os.Getenv("CF_MONITOR_NIC_INCLUDE")
+	if v := lookupConfigValue(cfg, "CF_MONITOR_NIC_INCLUDE"); !flagWasSet("nic-include") && v != "" {
+		nicInclude = v
 	}
-	if nicExclude == "" {
-		nicExclude = os.Getenv("CF_MONITOR_NIC_EXCLUDE")
+	if v := lookupConfigValue(cfg, "CF_MONITOR_NIC_EXCLUDE"); !flagWasSet("nic-exclude") && v != "" {
+		nicExclude = v
 	}
 	if !flagWasSet("allow-host-load") {
-		switch strings.ToLower(strings.TrimSpace(os.Getenv("CF_MONITOR_ALLOW_HOST_LOAD"))) {
+		switch strings.ToLower(strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_ALLOW_HOST_LOAD"))) {
 		case "1", "true", "yes", "on":
 			allowHostLoad = true
 		case "0", "false", "no", "off":
@@ -588,7 +709,7 @@ func applyEnvDefaults() {
 		}
 	}
 	if !flagWasSet("enable-gpu") {
-		switch strings.ToLower(strings.TrimSpace(os.Getenv("CF_MONITOR_ENABLE_GPU"))) {
+		switch strings.ToLower(strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_ENABLE_GPU"))) {
 		case "1", "true", "yes", "on":
 			enableGPU = true
 		case "0", "false", "no", "off":
@@ -596,17 +717,17 @@ func applyEnvDefaults() {
 		}
 	}
 	if !flagWasSet("host-cpu-cores") {
-		if value := strings.TrimSpace(os.Getenv("CF_MONITOR_HOST_CPU_CORES")); value != "" {
+		if value := strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_HOST_CPU_CORES")); value != "" {
 			if parsed, err := strconv.Atoi(value); err == nil && parsed > 0 {
 				hostCPUCores = parsed
 			}
 		}
 	}
-	if publicIPv4ProbeURLsRaw == "" {
-		publicIPv4ProbeURLsRaw = os.Getenv("CF_MONITOR_PUBLIC_IPV4_URLS")
+	if v := lookupConfigValue(cfg, "CF_MONITOR_PUBLIC_IPV4_URLS"); !flagWasSet("public-ipv4-urls") && v != "" {
+		publicIPv4ProbeURLsRaw = v
 	}
-	if publicIPv6ProbeURLsRaw == "" {
-		publicIPv6ProbeURLsRaw = os.Getenv("CF_MONITOR_PUBLIC_IPV6_URLS")
+	if v := lookupConfigValue(cfg, "CF_MONITOR_PUBLIC_IPV6_URLS"); !flagWasSet("public-ipv6-urls") && v != "" {
+		publicIPv6ProbeURLsRaw = v
 	}
 }
 
@@ -1358,6 +1479,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 				}
 				policyExpiresAt = time.Now().Add(time.Duration(ttl) * time.Second)
 				pingState.applyPolicy(policy)
+				applyPublicIPProbePolicy(policy, preparer)
 				nextSampleInterval, nextUploadInterval := policyDurations(policy, currentSampleInterval)
 				if nextSampleInterval != currentSampleInterval || nextUploadInterval != currentUploadInterval {
 					currentSampleInterval = nextSampleInterval
@@ -1677,10 +1799,12 @@ func runWebSocketSession(
 				continue
 			}
 			pingState.applyPolicy(policy)
+			probeEnabledNow := applyPublicIPProbePolicy(policy, preparer)
+			triggerImmediateReport := policy.ReportNow || probeEnabledNow
 			nextInterval, nextUploadInterval := policyDurations(policy, currentInterval)
 			now := time.Now()
-			resetSample := nextInterval != currentInterval || policy.ReportNow
-			resetUpload := nextUploadInterval != currentUploadInterval || policy.ReportNow
+			resetSample := nextInterval != currentInterval || triggerImmediateReport
+			resetUpload := nextUploadInterval != currentUploadInterval || triggerImmediateReport
 			if resetSample {
 				nextSampleAt = now.Add(nextInterval)
 			}
@@ -1689,7 +1813,7 @@ func runWebSocketSession(
 			}
 			currentInterval, currentUploadInterval = nextInterval, nextUploadInterval
 			reportInterval = int(currentInterval / time.Second)
-			if policy.ReportNow {
+			if triggerImmediateReport {
 				pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentInterval), maxReportsPerEnvelope)
 				uploadReady = true
 				if err := flush(); err != nil {
@@ -1698,7 +1822,7 @@ func runWebSocketSession(
 			}
 			// Unchanged policy refreshes retain both deadlines, including overdue ones.
 			// ReportNow may itself take longer than an interval; do not catch up in a burst.
-			if policy.ReportNow {
+			if triggerImmediateReport {
 				nextSampleAt = nextReportDeadline(nextSampleAt, currentInterval, time.Now())
 				nextUploadAt = nextReportDeadline(nextUploadAt, currentUploadInterval, time.Now())
 			}
@@ -1901,7 +2025,36 @@ func publicIPAddresses() (string, string) {
 	return ipv4, ipv6
 }
 
+func resetPublicIPCache() {
+	publicIPCache.Lock()
+	publicIPCache.ipv4 = ""
+	publicIPCache.ipv6 = ""
+	publicIPCache.expiresAt = time.Time{}
+	publicIPCache.Unlock()
+}
+
+func applyPublicIPProbePolicy(policy agentPolicy, preparer *reportPreparer) bool {
+	prev := publicIPProbeEnabled.Swap(policy.PublicIPProbe)
+	if !policy.PublicIPProbe {
+		if prev {
+			resetPublicIPCache()
+		}
+		return false
+	}
+	if !prev {
+		resetPublicIPCache()
+		if preparer != nil {
+			preparer.lastBasicInfoAt = time.Time{}
+		}
+		return true
+	}
+	return false
+}
+
 func cachedPublicIPAddresses() (string, string) {
+	if !publicIPProbeEnabled.Load() {
+		return "", ""
+	}
 	now := time.Now()
 	publicIPCache.Lock()
 	if now.Before(publicIPCache.expiresAt) {
@@ -1925,9 +2078,12 @@ func cachedPublicIPAddresses() (string, string) {
 }
 
 func localIPAddresses() (string, string) {
-	ipv4, ipv6 := cachedPublicIPAddresses()
-	if ipv4 != "" && ipv6 != "" {
-		return ipv4, ipv6
+	var ipv4, ipv6 string
+	if publicIPProbeEnabled.Load() {
+		ipv4, ipv6 = cachedPublicIPAddresses()
+		if ipv4 != "" && ipv6 != "" {
+			return ipv4, ipv6
+		}
 	}
 
 	if ipv4 == "" {

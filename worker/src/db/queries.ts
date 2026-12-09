@@ -27,7 +27,6 @@ export async function getClient(database: QueryDatabase, uuid: string): Promise<
   return sba.getSupabaseClient(database.env, uuid);
 }
 
-
 export async function getClientTokenMeta(database: QueryDatabase, uuid: string): Promise<t.ClientTokenMeta | null> {
   return sba.getSupabaseClientTokenMeta(database.env, uuid);
 }
@@ -56,14 +55,9 @@ export async function listClients(database: QueryDatabase, _fresh = false): Prom
   return sba.getSupabaseAdminClients(database.env);
 }
 
-export async function countClientCapacityTargets(database: QueryDatabase): Promise<t.ClientCapacityCounts> {
-  return sba.getSupabaseClientCapacityCounts(database.env);
-}
-
 export async function listPublicClientRows(database: QueryDatabase, _fresh = false): Promise<t.PublicClientRow[]> {
   return sba.getSupabasePublicClients(database.env);
 }
-
 
 export async function listScheduledClientRows(database: QueryDatabase): Promise<t.ScheduledClientRow[]> {
   return sba.listSupabaseScheduledClientRows(database.env);
@@ -116,8 +110,6 @@ export async function reorderClients(database: QueryDatabase, orderedUuids: stri
 export async function countUsers(database: QueryDatabase): Promise<number> {
   return sba.countSupabaseUsers(database.env);
 }
-
-
 
 export async function createInitialAdmin(
   database: QueryDatabase,
@@ -173,7 +165,6 @@ export async function consumeRecoveryCode(database: QueryDatabase, uuid: string,
   return sba.consumeSupabaseRecoveryCode(database.env, uuid, codeHash);
 }
 
-
 export async function updateUserUsernameAndRotateSession(database: QueryDatabase, uuid: string, username: string): Promise<t.User | null> {
   return sba.updateSupabaseUserUsernameAndRotateSession(database.env, uuid, username);
 }
@@ -190,11 +181,6 @@ export async function updateUserPasswordAndRotateSession(
   return sba.updateSupabaseUserPasswordAndRotateSession(database.env, uuid, hashedPassword);
 }
 
-export async function rotateUserSession(database: QueryDatabase, uuid: string): Promise<t.User | null> {
-  return sba.rotateSupabaseUserSession(database.env, uuid);
-}
-
-
 export async function getLoginRateLimitsByBuckets(database: QueryDatabase, buckets: string[]): Promise<Map<string, t.LoginRateLimit>> {
   const rows = await sba.getSupabaseLoginRateLimitsByBuckets(database.env, buckets);
   return new Map(rows.map(row => [row.bucket, row]));
@@ -208,10 +194,6 @@ export async function clearObservedLoginRateLimits(database: QueryDatabase, stat
   if (states.length === 0) return;
   return sba.clearSupabaseObservedLoginFailures(database.env, states);
 }
-
-
-
-
 
 export async function deleteLoginRateLimitsBefore(database: QueryDatabase, beforeTime: string): Promise<void> {
   return sba.deleteSupabaseLoginRateLimitsBefore(database.env, beforeTime);
@@ -239,7 +221,7 @@ function settingsCacheScope(database: QueryDatabase): string {
   return url || 'default';
 }
 
-export function invalidateSettingsCache(database?: QueryDatabase, keys?: string[]): void {
+function invalidateSettingsCache(database?: QueryDatabase, keys?: string[]): void {
   const store = getSettingsCacheStore();
   if (!database) {
     store.clear();
@@ -301,7 +283,6 @@ export async function getSettingsByKeys(database: QueryDatabase, keys: string[],
   return filterSettings(fetched, uniqueKeys);
 }
 
-
 export async function setSetting(database: QueryDatabase, key: string, value: string): Promise<void> {
   await sba.setSupabaseSettings(database.env, { [key]: value });
   invalidateSettingsCache(database, [key]);
@@ -320,14 +301,8 @@ export async function getTheme(database: QueryDatabase, short: string): Promise<
   return sba.getSupabaseTheme(database.env, short);
 }
 
-
-
 export async function listPingTasks(database: QueryDatabase, _fresh = false): Promise<t.PingTask[]> {
   return sba.getSupabasePublicPingTasks(database.env);
-}
-
-export async function listPingTaskEstimateRows(database: QueryDatabase): Promise<t.PingTaskEstimateRow[]> {
-  return sba.getSupabasePingTaskEstimateRows(database.env);
 }
 
 export async function listPingTaskClientTimeouts(database: QueryDatabase): Promise<t.PingTaskClientTimeout[]> {
@@ -339,15 +314,6 @@ export function setClientPingAssignment(
   timeouts: Array<{ taskId: number; timeoutMs: number | null }>,
 ): Promise<t.ClientPingAssignmentResult> {
   return sba.setSupabaseClientPingAssignment(database.env, client, desired, base, timeouts);
-}
-
-export async function setPingTaskClientTimeout(
-  database: QueryDatabase,
-  taskId: number,
-  client: string,
-  timeoutMs: number | null,
-): Promise<t.PingTaskClientTimeout | null> {
-  return sba.setSupabasePingTaskClientTimeout(database.env, taskId, client, timeoutMs);
 }
 
 export async function createPingTask(database: QueryDatabase, task: t.PingTask): Promise<t.PingTask> {
@@ -391,17 +357,6 @@ export async function persistClientReportsBatch(
 
 export async function getRecentRecords(database: QueryDatabase, client: string, limit: number = 30): Promise<t.MonitorRecord[]> {
   return sba.getSupabaseRecentRecords(database.env, client, limit);
-}
-
-
-export async function getRecordsByTimeRangeLimited(
-  database: QueryDatabase,
-  client: string,
-  start: string,
-  end: string,
-  limit: number,
-): Promise<t.MonitorRecord[]> {
-  return sba.getSupabaseRecordsByTimeRangeLimited(database.env, client, start, end, limit);
 }
 
 export async function getRecordsByTimeRangeBucketed(
@@ -542,14 +497,12 @@ export async function getRecordsByTimeRangeCursor(
   return sba.getSupabaseRecordsByTimeRangeCursor(database.env, client, start, end, cursor, limit);
 }
 
-
 export async function getLatestRecordTimesForClients(
   database: QueryDatabase,
   clients: string[],
 ): Promise<Array<{ client: string; last_time: string }>> {
   return sba.getSupabaseLatestRecordTimesForClients(database.env, clients);
 }
-
 
 export async function maintainHistory(database: QueryDatabase, now: string): Promise<t.HistoryMaintenanceResult> {
   return sba.maintainSupabaseHistory(database.env, now);
@@ -564,25 +517,6 @@ export async function buildRollup(
   maxBuckets = 48,
 ): Promise<Record<string, unknown>> {
   return sba.buildSupabaseRollup(database.env, family, now, maxBuckets);
-}
-
-export async function insertPingSnapshot(database: QueryDatabase, client: string, time: string, results: t.PingSnapshotInput[]): Promise<void> {
-  return sba.insertSupabasePingSnapshot(database.env, client, time, results);
-}
-
-export async function getPingRecords(database: QueryDatabase, client: string, taskId: number, limit: number = 120): Promise<t.PingHistoryRecord[]> {
-  return sba.getSupabasePingRecords(database.env, client, taskId, limit);
-}
-
-export async function getPingRecordsForTasks(
-  database: QueryDatabase,
-  client: string,
-  taskIds: number[] | t.PingTaskHistoryRequest[],
-  limit: number = 120,
-  _baseIntervalSec?: number,
-  cursor?: string,
-): Promise<Record<string, t.PingHistoryRecord[]>> {
-  return sba.getSupabasePingRecordsForTasks(database.env, client, taskIds, limit, cursor);
 }
 
 export async function getPingRecordsForTasksRange(
@@ -681,32 +615,6 @@ export async function getHomePingRows(
   return sba.getSupabaseHomePingRows(database.env, start, end, rowLimit);
 }
 
-
-export async function getPingRecordsPaged(
-  database: QueryDatabase,
-  client: string,
-  taskId: number,
-  page: number = 1,
-  limit: number = 120,
-  start?: string,
-  end?: string,
-): Promise<t.PagedResult<t.PingHistoryRecord>> {
-  return sba.getSupabasePingRecordsPaged(database.env, client, taskId, page, limit, start, end);
-}
-
-export async function getPingRecordsCursor(
-  database: QueryDatabase,
-  client: string,
-  taskId: number,
-  cursor: string | undefined,
-  limit: number = 120,
-  start?: string,
-  end?: string,
-): Promise<t.PagedResult<t.PingHistoryRecord>> {
-  return sba.getSupabasePingRecordsCursor(database.env, client, taskId, cursor, limit, start, end);
-}
-
-
 export async function getLoadMetricWindowStatsForClients(
   database: QueryDatabase,
   clients: string[],
@@ -726,16 +634,13 @@ export async function deleteOldAuditLogs(
   return sba.deleteSupabaseOldAuditLogs(database.env, beforeTime, options);
 }
 
-
 export async function getHistoryMaintenanceStatus(database: QueryDatabase): Promise<t.HistoryMaintenanceStatus> {
   return sba.getSupabaseHistoryMaintenanceStatus(database.env);
 }
 
-
 export async function listOfflineNotifications(database: QueryDatabase, _fresh = false): Promise<t.OfflineNotification[]> {
   return sba.listSupabaseOfflineNotifications(database.env);
 }
-
 
 export async function setOfflineNotifications(database: QueryDatabase, items: t.OfflineNotificationUpdate[]): Promise<number> {
   return sba.setSupabaseOfflineNotifications(database.env, items);
@@ -757,11 +662,9 @@ export async function setIpChangeNotifications(database: QueryDatabase, items: t
   return sba.setSupabaseIpChangeNotifications(database.env, items);
 }
 
-
 export async function listExpiryNotifications(database: QueryDatabase, _fresh = false): Promise<t.ExpiryNotification[]> {
   return sba.listSupabaseExpiryNotifications(database.env);
 }
-
 
 export async function setExpiryNotifications(database: QueryDatabase, items: t.ExpiryNotificationUpdate[]): Promise<number> {
   return sba.setSupabaseExpiryNotifications(database.env, items);

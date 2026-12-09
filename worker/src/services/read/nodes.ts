@@ -1,7 +1,7 @@
 /**
  * 节点读形状的共享定义。
  *
- * `getPublicClientsSnapshot`（原生 `/api/clients`、`/api/legacy/nodes`、
+ * `getPublicClientsSnapshot`（原生 `/api/clients`、
  * bootstrap）和 monitor 的 `loadNodes`（`/api/nodes`）都从同一份 PublicClient
  * 列表出发：一个按后台排序生成 monitor 节点，一个把 tags 拆成数组给原生面板。
  * 把“排序”和“tags 展开”放在这里，避免两边对同一行数据给出不同的节点顺序/形状。

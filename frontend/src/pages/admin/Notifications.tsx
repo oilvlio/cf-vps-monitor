@@ -152,21 +152,17 @@ export default function AdminNotifications() {
   const clientsLoadedRef = useRef(false);
   const clientsLoadPromiseRef = useRef<Promise<NotificationClient[]> | null>(null);
 
-  // Offline tab state
+  // Client rule tabs (offline / expiry / ipchange) state
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedClients, setSelectedClients] = useState<string[]>([]);
-  const [batchDialogOpen, setBatchDialogOpen] = useState(false);
-  const [batchForm, setBatchForm] = useState({ enable: true, grace_period: DEFAULT_GRACE_PERIOD_SEC });
-  const [batchGraceMixed, setBatchGraceMixed] = useState(false);
-  const [editDialogOpen, setEditDialogOpen] = useState(false);
-  const [editingOffline, setEditingOffline] = useState<string | null>(null);
-  const [editForm, setEditForm] = useState({ enable: false, grace_period: DEFAULT_GRACE_PERIOD_SEC });
-  const [expiryBatchDialogOpen, setExpiryBatchDialogOpen] = useState(false);
-  const [expiryBatchForm, setExpiryBatchForm] = useState({ enable: true, advance_days: DEFAULT_EXPIRY_ADVANCE_DAYS });
-  const [expiryBatchDaysMixed, setExpiryBatchDaysMixed] = useState(false);
-  const [expiryEditDialogOpen, setExpiryEditDialogOpen] = useState(false);
-  const [editingExpiry, setEditingExpiry] = useState<string | null>(null);
-  const [expiryEditForm, setExpiryEditForm] = useState({ enable: false, advance_days: DEFAULT_EXPIRY_ADVANCE_DAYS });
+  const [ruleDialog, setRuleDialog] = useState<{
+    kind: 'offline' | 'expiry';
+    mode: 'single' | 'batch';
+    clientUuid?: string;
+    enable: boolean;
+    value: number;
+    mixed?: boolean;
+  } | null>(null);
 
   // Load tab state
   const [loadDialogOpen, setLoadDialogOpen] = useState(false);
@@ -229,61 +225,52 @@ export default function AdminNotifications() {
     }
   }, [apiFetch, loadedTabs.settings, markTabLoaded, setTabBusy]);
 
-  const loadOfflineTab = useCallback(async (force = false) => {
-    if (!force && loadedTabs.offline) return;
-    setTabBusy('offline', true);
-    const results = await Promise.allSettled([
-      apiFetch('/admin/notification/offline'),
-      ensureClientsLoaded(),
-    ]);
-    const [offData] = results.map((result) => result.status === 'fulfilled' ? result.value : null);
-    if (Array.isArray(offData)) setOfflineNotifications(offData as OfflineNotification[]);
+  const loadClientScopedTab = useCallback(async (
+    tab: 'offline' | 'expiry' | 'load',
+    endpoint: string,
+    errorMessage: string,
+    onData: (data: unknown) => void,
+    force = false,
+  ) => {
+    if (!force && loadedTabs[tab]) return;
+    setTabBusy(tab, true);
+    const results = await Promise.allSettled([apiFetch(endpoint), ensureClientsLoaded()]);
+    const data = results[0].status === 'fulfilled' ? results[0].value : null;
+    if (Array.isArray(data)) onData(data);
     if (results.some((result) => result.status === 'rejected')) {
-      toast.error('离线通知数据加载失败，请稍后刷新');
+      toast.error(errorMessage);
     } else {
-      markTabLoaded('offline');
+      markTabLoaded(tab);
     }
-    setTabBusy('offline', false);
-  }, [apiFetch, ensureClientsLoaded, loadedTabs.offline, markTabLoaded, setTabBusy]);
+    setTabBusy(tab, false);
+  }, [apiFetch, ensureClientsLoaded, loadedTabs, markTabLoaded, setTabBusy]);
 
-  const loadExpiryTab = useCallback(async (force = false) => {
-    if (!force && loadedTabs.expiry) return;
-    setTabBusy('expiry', true);
-    const results = await Promise.allSettled([
-      apiFetch('/admin/notification/expiry'),
-      ensureClientsLoaded(),
-    ]);
-    const [expiryData] = results.map((result) => result.status === 'fulfilled' ? result.value : null);
-    if (Array.isArray(expiryData)) setExpiryNotifications(expiryData as ExpiryNotification[]);
-    if (results.some((result) => result.status === 'rejected')) {
-      toast.error('到期通知数据加载失败，请稍后刷新');
-    } else {
-      markTabLoaded('expiry');
-    }
-    setTabBusy('expiry', false);
-  }, [apiFetch, ensureClientsLoaded, loadedTabs.expiry, markTabLoaded, setTabBusy]);
+  const loadOfflineTab = useCallback((force = false) => loadClientScopedTab(
+    'offline',
+    '/admin/notification/offline',
+    '离线通知数据加载失败，请稍后刷新',
+    (data) => setOfflineNotifications(data as OfflineNotification[]),
+    force,
+  ), [loadClientScopedTab]);
 
-  const loadLoadTab = useCallback(async (force = false) => {
-    if (!force && loadedTabs.load) return;
-    setTabBusy('load', true);
-    const results = await Promise.allSettled([
-      apiFetch('/admin/notification/load'),
-      ensureClientsLoaded(),
-    ]);
-    const [loadRulesData] = results.map((result) => result.status === 'fulfilled' ? result.value : null);
-    if (Array.isArray(loadRulesData)) {
-      setLoadNotifications((loadRulesData as LoadNotification[]).map((item) => ({
-        ...item,
-        clients: Array.isArray(item.clients) ? item.clients : [],
-      })));
-    }
-    if (results.some((result) => result.status === 'rejected')) {
-      toast.error('负载通知数据加载失败，请稍后刷新');
-    } else {
-      markTabLoaded('load');
-    }
-    setTabBusy('load', false);
-  }, [apiFetch, ensureClientsLoaded, loadedTabs.load, markTabLoaded, setTabBusy]);
+  const loadExpiryTab = useCallback((force = false) => loadClientScopedTab(
+    'expiry',
+    '/admin/notification/expiry',
+    '到期通知数据加载失败，请稍后刷新',
+    (data) => setExpiryNotifications(data as ExpiryNotification[]),
+    force,
+  ), [loadClientScopedTab]);
+
+  const loadLoadTab = useCallback((force = false) => loadClientScopedTab(
+    'load',
+    '/admin/notification/load',
+    '负载通知数据加载失败，请稍后刷新',
+    (data) => setLoadNotifications((data as LoadNotification[]).map((item) => ({
+      ...item,
+      clients: Array.isArray(item.clients) ? item.clients : [],
+    }))),
+    force,
+  ), [loadClientScopedTab]);
 
   const loadIpChangeTab = useCallback(async (force = false) => {
     if (!force && loadedTabs.ipchange) return;
@@ -363,89 +350,6 @@ export default function AdminNotifications() {
     }
   });
 
-  // ─── Offline: toggle ───
-  const toggleOffline = (clientUuid: string, enable: boolean) => runAction('offline:' + clientUuid, async () => {
-    const result = await apiFetch('/admin/notification/offline/edit', {
-      method: 'POST',
-      body: JSON.stringify({ client: clientUuid, enable, grace_period: notificationMap.get(clientUuid)?.grace_period ?? DEFAULT_GRACE_PERIOD_SEC }),
-    });
-    if (result.success) {
-      toast.success(enable ? '已开启离线通知' : '已关闭离线通知');
-      await loadOfflineTab(true);
-    } else {
-      toast.error(result.error || '操作失败');
-    }
-  });
-
-  // ─── Offline: single edit ───
-  const openEditDialog = (clientUuid: string) => {
-    const existing = notificationMap.get(clientUuid);
-    setEditingOffline(clientUuid);
-    setEditForm({
-      enable: existing?.enable || false,
-      grace_period: existing?.grace_period || DEFAULT_GRACE_PERIOD_SEC,
-    });
-    setEditDialogOpen(true);
-  };
-
-  const saveSingleEdit = () => runAction('offline:edit', async () => {
-    if (!editingOffline) return;
-    const result = await apiFetch('/admin/notification/offline/edit', {
-      method: 'POST',
-      body: JSON.stringify({
-        client: editingOffline,
-        enable: editForm.enable,
-        grace_period: editForm.grace_period,
-      }),
-    });
-    if (result.success) {
-      toast.success('已更新');
-      setEditDialogOpen(false);
-      await loadOfflineTab(true);
-    } else {
-      toast.error(result.error || '更新失败');
-    }
-  });
-
-  // ─── Offline: batch edit ───
-  const openBatchDialog = () => {
-    if (selectedClients.length === 0) {
-      toast.error('请先选择服务器');
-      return;
-    }
-    // 预填选中节点的当前值而非固定数字：全部相同取该值，不一致取众数并提示。
-    // 未配置过通知的节点按默认值计入，使统计覆盖全部选中项。
-    const summary = summarizeSelectionValue(
-      selectedClients.map(
-        (uuid) => notificationMap.get(uuid)?.grace_period || DEFAULT_GRACE_PERIOD_SEC,
-      ),
-      DEFAULT_GRACE_PERIOD_SEC,
-    );
-    setBatchForm({ enable: true, grace_period: summary.value });
-    setBatchGraceMixed(!summary.consistent);
-    setBatchDialogOpen(true);
-  };
-
-  const saveBatchEdit = () => runAction('offline:batch', async () => {
-    const payload = selectedClients.map((uuid) => ({
-      client: uuid,
-      enable: batchForm.enable,
-      grace_period: batchForm.grace_period,
-    }));
-    const result = await apiFetch('/admin/notification/offline/edit', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    if (result.success) {
-      toast.success(`已批量更新 ${selectedClients.length} 个节点`);
-      setBatchDialogOpen(false);
-      setSelectedClients([]);
-      await loadOfflineTab(true);
-    } else {
-      toast.error('批量更新失败');
-    }
-  });
-
   const toggleSelectAll = () => {
     if (selectedClients.length === filteredClients.length && filteredClients.length > 0) {
       setSelectedClients([]);
@@ -460,84 +364,93 @@ export default function AdminNotifications() {
       : current.filter((id) => id !== uuid));
   };
 
-  const toggleExpiry = (clientUuid: string, enable: boolean) => runAction('expiry:' + clientUuid, async () => {
-    const existing = expiryNotificationMap.get(clientUuid);
-    const result = await apiFetch('/admin/notification/expiry/edit', {
-      method: 'POST',
-      body: JSON.stringify({ client: clientUuid, enable, advance_days: existing?.advance_days || 7 }),
+  const toggleClientRule = (kind: 'offline' | 'expiry', clientUuid: string, enable: boolean) =>
+    runAction(`${kind}:${clientUuid}`, async () => {
+      const body = kind === 'offline'
+        ? { client: clientUuid, enable, grace_period: notificationMap.get(clientUuid)?.grace_period ?? DEFAULT_GRACE_PERIOD_SEC }
+        : { client: clientUuid, enable, advance_days: expiryNotificationMap.get(clientUuid)?.advance_days || DEFAULT_EXPIRY_ADVANCE_DAYS };
+      const result = await apiFetch(`/admin/notification/${kind}/edit`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      if (result.success) {
+        toast.success(`${enable ? '已开启' : '已关闭'}${kind === 'offline' ? '离线通知' : '到期通知'}`);
+        await (kind === 'offline' ? loadOfflineTab(true) : loadExpiryTab(true));
+      } else {
+        toast.error(result.error || '操作失败');
+      }
     });
-    if (result.success) {
-      toast.success(enable ? '已开启到期通知' : '已关闭到期通知');
-      await loadExpiryTab(true);
-    } else {
-      toast.error(result.error || '操作失败');
+
+  const openRuleDialog = (kind: 'offline' | 'expiry', mode: 'single' | 'batch', clientUuid?: string) => {
+    const defaultValue = kind === 'offline' ? DEFAULT_GRACE_PERIOD_SEC : DEFAULT_EXPIRY_ADVANCE_DAYS;
+    const readValue = (uuid: string) => kind === 'offline'
+      ? (notificationMap.get(uuid)?.grace_period || defaultValue)
+      : (expiryNotificationMap.get(uuid)?.advance_days || defaultValue);
+
+    if (mode === 'single') {
+      if (!clientUuid) return;
+      const existing = kind === 'offline' ? notificationMap.get(clientUuid) : expiryNotificationMap.get(clientUuid);
+      setRuleDialog({
+        kind,
+        mode,
+        clientUuid,
+        enable: existing?.enable || false,
+        value: readValue(clientUuid),
+      });
+      return;
     }
-  });
 
-  const openExpiryEditDialog = (clientUuid: string) => {
-    const existing = expiryNotificationMap.get(clientUuid);
-    setEditingExpiry(clientUuid);
-    setExpiryEditForm({
-      enable: existing?.enable || false,
-      advance_days: existing?.advance_days || DEFAULT_EXPIRY_ADVANCE_DAYS,
-    });
-    setExpiryEditDialogOpen(true);
-  };
-
-  const saveExpirySingleEdit = () => runAction('expiry:edit', async () => {
-    if (!editingExpiry) return;
-    const result = await apiFetch('/admin/notification/expiry/edit', {
-      method: 'POST',
-      body: JSON.stringify({
-        client: editingExpiry,
-        enable: expiryEditForm.enable,
-        advance_days: expiryEditForm.advance_days,
-      }),
-    });
-    if (result.success) {
-      toast.success('已更新');
-      setExpiryEditDialogOpen(false);
-      await loadExpiryTab(true);
-    } else {
-      toast.error(result.error || '更新失败');
-    }
-  });
-
-  const openExpiryBatchDialog = () => {
     if (selectedClients.length === 0) {
       toast.error('请先选择服务器');
       return;
     }
-    const summary = summarizeSelectionValue(
-      selectedClients.map(
-        (uuid) => expiryNotificationMap.get(uuid)?.advance_days || DEFAULT_EXPIRY_ADVANCE_DAYS,
-      ),
-      DEFAULT_EXPIRY_ADVANCE_DAYS,
-    );
-    setExpiryBatchForm({ enable: true, advance_days: summary.value });
-    setExpiryBatchDaysMixed(!summary.consistent);
-    setExpiryBatchDialogOpen(true);
+    // 预填选中节点的当前值而非固定数字：全部相同取该值，不一致取众数并提示。
+    const summary = summarizeSelectionValue(selectedClients.map(readValue), defaultValue);
+    setRuleDialog({
+      kind,
+      mode,
+      enable: true,
+      value: summary.value,
+      mixed: !summary.consistent,
+    });
   };
 
-  const saveExpiryBatchEdit = () => runAction('expiry:batch', async () => {
-    const payload = selectedClients.map((uuid) => ({
-      client: uuid,
-      enable: expiryBatchForm.enable,
-      advance_days: expiryBatchForm.advance_days,
-    }));
-    const result = await apiFetch('/admin/notification/expiry/edit', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+  const saveRuleDialog = () => {
+    if (!ruleDialog) return;
+    const { kind, mode, clientUuid, enable, value } = ruleDialog;
+    const fieldName = kind === 'offline' ? 'grace_period' : 'advance_days';
+    return runAction(`${kind}:${mode === 'single' ? 'edit' : 'batch'}`, async () => {
+      if (mode === 'single') {
+        if (!clientUuid) return;
+        const result = await apiFetch(`/admin/notification/${kind}/edit`, {
+          method: 'POST',
+          body: JSON.stringify({ client: clientUuid, enable, [fieldName]: value }),
+        });
+        if (result.success) {
+          toast.success('已更新');
+          setRuleDialog(null);
+          await (kind === 'offline' ? loadOfflineTab(true) : loadExpiryTab(true));
+        } else {
+          toast.error(result.error || '更新失败');
+        }
+        return;
+      }
+
+      const payload = selectedClients.map((uuid) => ({ client: uuid, enable, [fieldName]: value }));
+      const result = await apiFetch(`/admin/notification/${kind}/edit`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (result.success) {
+        toast.success(`已批量更新 ${selectedClients.length} 个节点`);
+        setRuleDialog(null);
+        setSelectedClients([]);
+        await (kind === 'offline' ? loadOfflineTab(true) : loadExpiryTab(true));
+      } else {
+        toast.error('批量更新失败');
+      }
     });
-    if (result.success) {
-      toast.success(`已批量更新 ${selectedClients.length} 个节点`);
-      setExpiryBatchDialogOpen(false);
-      setSelectedClients([]);
-      await loadExpiryTab(true);
-    } else {
-      toast.error('批量更新失败');
-    }
-  });
+  };
 
   // ─── Settings: global notification channel ───
   const updateSetting = (key: string, value: string) => {
@@ -1001,9 +914,12 @@ export default function AdminNotifications() {
         )
       )}
 
-      {/* ─── 离线通知 ─── */}
-      {activeTab === 'offline' && (
-        tabLoading.offline ? <Loading /> : (
+      {/* ─── 离线通知 / 到期通知 ─── */}
+      {(activeTab === 'offline' || activeTab === 'expiry') && (() => {
+        const kind = activeTab;
+        if (tabLoading[kind]) return <Loading />;
+        const isExpiry = kind === 'expiry';
+        return (
           <Card>
             <div className="sa-toolbar">
               <div className="sa-toolbar-group">
@@ -1024,7 +940,7 @@ export default function AdminNotifications() {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={openBatchDialog}
+                  onClick={() => openRuleDialog(kind, 'batch')}
                   disabled={selectedClients.length === 0}
                 >
                   <Pencil size={14} /> 批量编辑
@@ -1046,7 +962,8 @@ export default function AdminNotifications() {
                     </th>
                     <th>服务器</th>
                     <th>状态</th>
-                    <th className="sa-col-md">宽限期</th>
+                    <th className="sa-col-md">{isExpiry ? '提前提醒' : '宽限期'}</th>
+                    {isExpiry && <th className="sa-col-md">到期时间</th>}
                     <th className="sa-col-lg">最后通知</th>
                     <th className="sa-td-actions">操作</th>
                   </tr>
@@ -1054,15 +971,20 @@ export default function AdminNotifications() {
                 <tbody>
                   {filteredClients.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="sa-empty">
+                      <td colSpan={isExpiry ? 7 : 6} className="sa-empty">
                         {searchTerm ? '没有匹配的服务器' : '暂无服务器'}
                       </td>
                     </tr>
                   ) : filteredClients.map((client) => {
-                    const notification = notificationMap.get(client.uuid);
+                    const offlineRule = notificationMap.get(client.uuid);
+                    const expiryRule = expiryNotificationMap.get(client.uuid);
                     const displayIp = clientDisplayIp(client);
-                    const enabled = notification?.enable || false;
-                    const gracePeriod = notification?.grace_period || DEFAULT_GRACE_PERIOD_SEC;
+                    const enabled = isExpiry ? (expiryRule?.enable || false) : (offlineRule?.enable || false);
+                    const thresholdText = isExpiry
+                      ? `${expiryRule?.advance_days || DEFAULT_EXPIRY_ADVANCE_DAYS} 天`
+                      : `${offlineRule?.grace_period || DEFAULT_GRACE_PERIOD_SEC} 秒`;
+                    const expiredAtText = client.expired_at ? new Date(client.expired_at).toLocaleDateString('zh-CN') : '';
+                    const lastNotified = isExpiry ? expiryRule?.last_notified : offlineRule?.last_notified;
                     return (
                       <tr key={client.uuid} className={`sa-tr${selectedClients.includes(client.uuid) ? ' is-selected' : ''}`}>
                         <td className="sa-td-narrow">
@@ -1081,13 +1003,18 @@ export default function AdminNotifications() {
                         <td>
                           <Switch
                             checked={enabled}
-                            onCheckedChange={(value) => toggleOffline(client.uuid, value)}
-                            disabled={pendingActions.has(`offline:${client.uuid}`)}
-                            aria-label={`${client.name || '未命名'} 离线通知`}
+                            onCheckedChange={(value) => toggleClientRule(kind, client.uuid, value)}
+                            disabled={pendingActions.has(`${kind}:${client.uuid}`)}
+                            aria-label={`${client.name || '未命名'} ${isExpiry ? '到期通知' : '离线通知'}`}
                           />
                         </td>
-                        <td className="sa-col-md">{gracePeriod} 秒</td>
-                        <td className="sa-col-lg sa-muted">{formatLastNotified(notification?.last_notified)}</td>
+                        <td className="sa-col-md">{thresholdText}</td>
+                        {isExpiry && (
+                          <td className="sa-col-md">
+                            {expiredAtText ? <span className="sa-muted">{expiredAtText}</span> : <Badge variant="warning">未设置</Badge>}
+                          </td>
+                        )}
+                        <td className="sa-col-lg sa-muted">{formatLastNotified(lastNotified)}</td>
                         <td className="sa-td-actions">
                           <span className="admin-row-actions">
                             <button
@@ -1095,7 +1022,7 @@ export default function AdminNotifications() {
                               className="admin-icon-button admin-row-action"
                               aria-label={`编辑 ${client.name || '未命名'}`}
                               title="编辑"
-                              onClick={() => openEditDialog(client.uuid)}
+                              onClick={() => openRuleDialog(kind, 'single', client.uuid)}
                             >
                               <Pencil size={14} />
                             </button>
@@ -1109,126 +1036,8 @@ export default function AdminNotifications() {
             </div>
             <div className="sa-table-footer">共 {filteredClients.length} 台服务器</div>
           </Card>
-        )
-      )}
-
-      {/* ─── 到期通知 ─── */}
-      {activeTab === 'expiry' && (
-        tabLoading.expiry ? <Loading /> : (
-          <Card>
-            <div className="sa-toolbar">
-              <div className="sa-toolbar-group">
-                <div className="sa-search">
-                  <Search size={14} aria-hidden="true" />
-                  <input
-                    className="sa-input"
-                    style={{ width: 220 }}
-                    placeholder="搜索服务器"
-                    aria-label="搜索服务器"
-                    value={searchTerm}
-                    onChange={(event) => setSearchTerm(event.target.value)}
-                  />
-                </div>
-                <span className="sa-muted">已选 {selectedClients.length}</span>
-              </div>
-              <div className="sa-toolbar-group">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={openExpiryBatchDialog}
-                  disabled={selectedClients.length === 0}
-                >
-                  <Pencil size={14} /> 批量编辑
-                </Button>
-              </div>
-            </div>
-
-            <div className="sa-table-scroll">
-              <table className="sa-table">
-                <thead>
-                  <tr>
-                    <th className="sa-td-narrow">
-                      <Checkbox
-                        checked={selectedAll}
-                        indeterminate={selectedClients.length > 0 && !selectedAll}
-                        onCheckedChange={toggleSelectAll}
-                        aria-label="全选服务器"
-                      />
-                    </th>
-                    <th>服务器</th>
-                    <th>状态</th>
-                    <th className="sa-col-md">提前提醒</th>
-                    <th className="sa-col-md">到期时间</th>
-                    <th className="sa-col-lg">最后通知</th>
-                    <th className="sa-td-actions">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredClients.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="sa-empty">
-                        {searchTerm ? '没有匹配的服务器' : '暂无服务器'}
-                      </td>
-                    </tr>
-                  ) : filteredClients.map((client) => {
-                    const notification = expiryNotificationMap.get(client.uuid);
-                    const displayIp = clientDisplayIp(client);
-                    const enabled = notification?.enable || false;
-                    const advanceDays = notification?.advance_days || DEFAULT_EXPIRY_ADVANCE_DAYS;
-                    const expiredAtText = client.expired_at
-                      ? new Date(client.expired_at).toLocaleDateString('zh-CN')
-                      : '';
-                    return (
-                      <tr key={client.uuid} className={`sa-tr${selectedClients.includes(client.uuid) ? ' is-selected' : ''}`}>
-                        <td className="sa-td-narrow">
-                          <Checkbox
-                            checked={selectedClients.includes(client.uuid)}
-                            onCheckedChange={(checked) => setClientSelected(client.uuid, checked)}
-                            aria-label={`选择 ${client.name || '未命名'}`}
-                          />
-                        </td>
-                        <td className="sa-td-name">
-                          <span className="sa-name-cell">
-                            <span className="sa-ellipsis sa-cell-name" title={client.name || '未命名'}>{client.name || '未命名'}</span>
-                            {displayIp && <span className="sa-mono sa-muted sa-cell-ip sa-ellipsis" title={displayIp}>{displayIp}</span>}
-                          </span>
-                        </td>
-                        <td>
-                          <Switch
-                            checked={enabled}
-                            onCheckedChange={(value) => toggleExpiry(client.uuid, value)}
-                            disabled={pendingActions.has(`expiry:${client.uuid}`)}
-                            aria-label={`${client.name || '未命名'} 到期通知`}
-                          />
-                        </td>
-                        <td className="sa-col-md">{advanceDays} 天</td>
-                        <td className="sa-col-md">
-                          {expiredAtText ? <span className="sa-muted">{expiredAtText}</span> : <Badge variant="warning">未设置</Badge>}
-                        </td>
-                        <td className="sa-col-lg sa-muted">{formatLastNotified(notification?.last_notified)}</td>
-                        <td className="sa-td-actions">
-                          <span className="admin-row-actions">
-                            <button
-                              type="button"
-                              className="admin-icon-button admin-row-action"
-                              aria-label={`编辑 ${client.name || '未命名'}`}
-                              title="编辑"
-                              onClick={() => openExpiryEditDialog(client.uuid)}
-                            >
-                              <Pencil size={14} />
-                            </button>
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-            <div className="sa-table-footer">共 {filteredClients.length} 台服务器</div>
-          </Card>
-        )
-      )}
+        );
+      })()}
 
       {/* ─── 负载通知 ─── */}
       {activeTab === 'load' && (
@@ -1388,137 +1197,57 @@ export default function AdminNotifications() {
         )
       )}
 
-      {/* ─── 离线通知：单个编辑 ─── */}
+      {/* ─── 离线 / 到期通知：单个或批量编辑 ─── */}
       <Dialog
-        open={editDialogOpen}
-        onOpenChange={setEditDialogOpen}
+        open={Boolean(ruleDialog)}
+        onOpenChange={(open) => { if (!open) setRuleDialog(null); }}
         size="sm"
-        title="编辑离线通知"
-        description={editingOffline ? activeClientName(editingOffline) : undefined}
-        footer={(
+        title={ruleDialog
+          ? `${ruleDialog.mode === 'batch' ? '批量' : ''}编辑${ruleDialog.kind === 'offline' ? '离线通知' : '到期通知'}`
+          : ''}
+        description={ruleDialog
+          ? (ruleDialog.mode === 'single'
+            ? (ruleDialog.clientUuid ? activeClientName(ruleDialog.clientUuid) : undefined)
+            : `将为 ${selectedClients.length} 个选中节点统一设置${ruleDialog.kind === 'offline' ? '离线通知' : '到期提醒'}参数`)
+          : undefined}
+        footer={ruleDialog ? (
           <>
-            <Button variant="outline" onClick={() => setEditDialogOpen(false)}>取消</Button>
-            <Button onClick={() => void saveSingleEdit()} disabled={pendingActions.has('offline:edit')}>
-              {pendingActions.has('offline:edit') ? '保存中…' : '保存'}
+            <Button variant="outline" onClick={() => setRuleDialog(null)}>取消</Button>
+            <Button
+              onClick={() => void saveRuleDialog()}
+              disabled={pendingActions.has(`${ruleDialog.kind}:${ruleDialog.mode === 'single' ? 'edit' : 'batch'}`)}
+            >
+              {pendingActions.has(`${ruleDialog.kind}:${ruleDialog.mode === 'single' ? 'edit' : 'batch'}`)
+                ? '保存中…'
+                : (ruleDialog.mode === 'batch' ? `保存（${selectedClients.length} 节点）` : '保存')}
             </Button>
           </>
-        )}
+        ) : undefined}
       >
-        <FormSwitch
-          label="状态"
-          checked={editForm.enable}
-          onCheckedChange={(value) => setEditForm({ ...editForm, enable: value })}
-        />
-        <FormInput
-          label="宽限期（秒）"
-          type="number"
-          value={String(editForm.grace_period)}
-          onChange={(value) => setEditForm({ ...editForm, grace_period: value === '' ? 0 : Number(value) })}
-          hint="服务器离线超过该时间后才会发送通知，避免网络抖动误报。"
-        />
-      </Dialog>
-
-      {/* ─── 离线通知：批量编辑 ─── */}
-      <Dialog
-        open={batchDialogOpen}
-        onOpenChange={setBatchDialogOpen}
-        size="sm"
-        title="批量编辑离线通知"
-        description={`将为 ${selectedClients.length} 个选中节点统一设置离线通知参数`}
-        footer={(
+        {ruleDialog && (
           <>
-            <Button variant="outline" onClick={() => setBatchDialogOpen(false)}>取消</Button>
-            <Button onClick={() => void saveBatchEdit()} disabled={pendingActions.has('offline:batch')}>
-              {pendingActions.has('offline:batch') ? '保存中…' : `保存（${selectedClients.length} 节点）`}
-            </Button>
+            <FormSwitch
+              label="状态"
+              checked={ruleDialog.enable}
+              onCheckedChange={(value) => setRuleDialog((prev) => prev ? { ...prev, enable: value } : null)}
+            />
+            <FormInput
+              label={ruleDialog.kind === 'offline' ? '宽限期（秒）' : '提前天数'}
+              type="number"
+              min={ruleDialog.kind === 'expiry' ? 1 : undefined}
+              max={ruleDialog.kind === 'expiry' ? 365 : undefined}
+              value={String(ruleDialog.value)}
+              onChange={(value) => setRuleDialog((prev) => prev ? { ...prev, value: value === '' ? 0 : Number(value) } : null)}
+              hint={ruleDialog.kind === 'offline'
+                ? '服务器离线超过该时间后才会发送通知，避免网络抖动误报。'
+                : '节点到期前进入该天数窗口时发送一次提醒。'}
+            />
+            {ruleDialog.mode === 'batch' && ruleDialog.mixed && (
+              <Notice tone="warning" title="选中节点当前值不一致">
+                已填入出现最多的值；保存后将统一为该值。
+              </Notice>
+            )}
           </>
-        )}
-      >
-        <FormSwitch
-          label="状态"
-          checked={batchForm.enable}
-          onCheckedChange={(value) => setBatchForm({ ...batchForm, enable: value })}
-        />
-        <FormInput
-          label="宽限期（秒）"
-          type="number"
-          value={String(batchForm.grace_period)}
-          onChange={(value) => setBatchForm({ ...batchForm, grace_period: value === '' ? 0 : Number(value) })}
-          hint="服务器离线超过该时间后才会发送通知。"
-        />
-        {batchGraceMixed && (
-          <Notice tone="warning" title="选中节点当前值不一致">
-            已填入出现最多的值；保存后将统一为该值。
-          </Notice>
-        )}
-      </Dialog>
-
-      {/* ─── 到期通知：单个编辑 ─── */}
-      <Dialog
-        open={expiryEditDialogOpen}
-        onOpenChange={setExpiryEditDialogOpen}
-        size="sm"
-        title="编辑到期通知"
-        description={editingExpiry ? activeClientName(editingExpiry) : undefined}
-        footer={(
-          <>
-            <Button variant="outline" onClick={() => setExpiryEditDialogOpen(false)}>取消</Button>
-            <Button onClick={() => void saveExpirySingleEdit()} disabled={pendingActions.has('expiry:edit')}>
-              {pendingActions.has('expiry:edit') ? '保存中…' : '保存'}
-            </Button>
-          </>
-        )}
-      >
-        <FormSwitch
-          label="状态"
-          checked={expiryEditForm.enable}
-          onCheckedChange={(value) => setExpiryEditForm({ ...expiryEditForm, enable: value })}
-        />
-        <FormInput
-          label="提前天数"
-          type="number"
-          min={1}
-          max={365}
-          value={String(expiryEditForm.advance_days)}
-          onChange={(value) => setExpiryEditForm({ ...expiryEditForm, advance_days: value === '' ? 0 : Number(value) })}
-          hint="节点到期前进入该天数窗口时发送一次提醒。"
-        />
-      </Dialog>
-
-      {/* ─── 到期通知：批量编辑 ─── */}
-      <Dialog
-        open={expiryBatchDialogOpen}
-        onOpenChange={setExpiryBatchDialogOpen}
-        size="sm"
-        title="批量编辑到期通知"
-        description={`将为 ${selectedClients.length} 个选中节点统一设置到期提醒参数`}
-        footer={(
-          <>
-            <Button variant="outline" onClick={() => setExpiryBatchDialogOpen(false)}>取消</Button>
-            <Button onClick={() => void saveExpiryBatchEdit()} disabled={pendingActions.has('expiry:batch')}>
-              {pendingActions.has('expiry:batch') ? '保存中…' : `保存（${selectedClients.length} 节点）`}
-            </Button>
-          </>
-        )}
-      >
-        <FormSwitch
-          label="状态"
-          checked={expiryBatchForm.enable}
-          onCheckedChange={(value) => setExpiryBatchForm({ ...expiryBatchForm, enable: value })}
-        />
-        <FormInput
-          label="提前天数"
-          type="number"
-          min={1}
-          max={365}
-          value={String(expiryBatchForm.advance_days)}
-          onChange={(value) => setExpiryBatchForm({ ...expiryBatchForm, advance_days: value === '' ? 0 : Number(value) })}
-          hint="节点到期前进入该天数窗口时发送一次提醒。"
-        />
-        {expiryBatchDaysMixed && (
-          <Notice tone="warning" title="选中节点当前值不一致">
-            已填入出现最多的值；保存后将统一为该值。
-          </Notice>
         )}
       </Dialog>
 

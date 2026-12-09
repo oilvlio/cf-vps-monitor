@@ -751,78 +751,14 @@ function AddDialog({ open, onOpenChange, onSaved }: { open: boolean; onOpenChang
   );
 }
 
-function DeleteDialog({ client, open, onOpenChange, onDeleted }: { client: AdminClient | null; open: boolean; onOpenChange: (v: boolean) => void; onDeleted: (uuid: string) => void }) {
-  const apiFetch = useApi();
-  const [deleting, setDeleting] = useState(false);
-
-  const handleDelete = async () => {
-    if (!client) return;
-    setDeleting(true);
-    try {
-      const result = await apiFetch('/admin/clients/' + client.uuid + '/remove', {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      if (result.success) { toast.success('已删除 ' + client.name); onOpenChange(false); onDeleted(client.uuid); }
-      else toast.error(result.error || '删除失败');
-    } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '删除失败');
-    } finally {
-      setDeleting(false);
-    }
-  };
-
-  return <ConfirmDialog
-    open={open}
-    onOpenChange={onOpenChange}
-    title="确认删除"
-    description={<>确定要删除服务器 <strong>{client?.name}</strong> 吗？此操作不可撤销。</>}
-    confirmLabel={deleting ? '删除中...' : '确认删除'}
-    destructive
-    keepOpenOnConfirm
-    confirmDisabled={deleting}
-    onConfirm={handleDelete}
-  />;
-}
-
-function RotateTokenDialog({ client, open, onOpenChange, onRotated }: { client: AdminClient | null; open: boolean; onOpenChange: (v: boolean) => void; onRotated: (token?: string) => void }) {
-  const apiFetch = useApi();
-  const [rotating, setRotating] = useState(false);
-
-  const handleRotate = async () => {
-    if (!client) return;
-    setRotating(true);
-    try {
-      const result = await apiFetch('/admin/clients/' + client.uuid + '/token/rotate', {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      if (result.success) {
-        toast.success('Token 已重置，请重新复制安装命令');
-        onOpenChange(false);
-        onRotated(typeof result.token === 'string' ? result.token : undefined);
-      } else {
-        toast.error(result.error || '重置 Token 失败');
-      }
-    } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '重置 Token 失败');
-    } finally {
-      setRotating(false);
-    }
-  };
-
-  return <ConfirmDialog
-    open={open}
-    onOpenChange={onOpenChange}
-    title="重置 Agent Token"
-    description={<><p>确定要重置 <strong>{client?.name}</strong> 的 Agent Token 吗？</p><p>旧 Agent 会立刻无法继续上报，需要用新的安装命令或配置重新启动。</p></>}
-    confirmLabel={rotating ? '重置中...' : '确认重置'}
-    destructive
-    keepOpenOnConfirm
-    confirmDisabled={rotating}
-    onConfirm={handleRotate}
-  />;
-}
+type DashboardModal =
+  | { type: 'add' }
+  | { type: 'batchDelete' }
+  | { type: 'edit'; client: AdminClient }
+  | { type: 'delete'; client: AdminClient }
+  | { type: 'rotate'; client: AdminClient }
+  | { type: 'detail'; client: AdminClient }
+  | { type: 'cmd'; client: CommandClient };
 
 export default function AdminDashboard() {
   const apiFetch = useApi();
@@ -848,17 +784,8 @@ export default function AdminDashboard() {
   const [statusFilter, setStatusFilter] = useState<NodeStatusFilter>('all');
   const [sortKey, setSortKey] = useState<AdminSortKey>('manual');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
-  const [addOpen, setAddOpen] = useState(false);
-  const [editClient, setEditClient] = useState<AdminClient | null>(null);
-  const [editOpen, setEditOpen] = useState(false);
-  const [deleteClient, setDeleteClient] = useState<AdminClient | null>(null);
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const [rotateTokenClient, setRotateTokenClient] = useState<AdminClient | null>(null);
-  const [rotateTokenOpen, setRotateTokenOpen] = useState(false);
-  const [detailClient, setDetailClient] = useState<AdminClient | null>(null);
-  const [detailOpen, setDetailOpen] = useState(false);
-  const [cmdClient, setCmdClient] = useState<CommandClient | null>(null);
-  const [cmdOpen, setCmdOpen] = useState(false);
+  const [modal, setModal] = useState<DashboardModal | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const liveData: LiveDataMap = useMemo(() => normalizeLiveData(rawLiveData), [rawLiveData]);
   const sensors = useSensors(
@@ -868,7 +795,6 @@ export default function AdminDashboard() {
 
   // 批量选择
   const [selectedNodes, setSelectedNodes] = useState<string[]>([]);
-  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
 
   const toggleSelect = (uuid: string) => {
     setSelectedNodes(prev => prev.includes(uuid) ? prev.filter(id => id !== uuid) : [...prev, uuid]);
@@ -903,19 +829,48 @@ export default function AdminDashboard() {
     } catch (error) { toast.error(error instanceof Error ? error.message : '批量隐藏失败'); }
   };
 
-  const batchDeleteNodes = async () => {
+  const handleConfirmModal = async () => {
+    if (!modal) return;
+    setConfirmBusy(true);
     try {
-      const result = await apiFetch('/admin/clients/batch-remove', {
-        method: 'POST',
-        body: JSON.stringify({ uuids: selectedNodes }),
-      });
-      if (!result.success) throw new Error(result.error || '批量删除失败');
-      toast.success(`已删除 ${result.removed ?? selectedNodes.length} 个节点`);
-      updateClients((prev) => prev.filter((client) => !selectedNodes.includes(client.uuid)));
-      setSelectedNodes([]);
-      setBatchDeleteOpen(false);
-      notifyPublicDataUpdated({ clients: { remove: selectedNodes } });
-    } catch (error) { toast.error(error instanceof Error ? error.message : '批量删除失败'); }
+      if (modal.type === 'batchDelete') {
+        const result = await apiFetch('/admin/clients/batch-remove', {
+          method: 'POST',
+          body: JSON.stringify({ uuids: selectedNodes }),
+        });
+        if (!result.success) throw new Error(result.error || '批量删除失败');
+        toast.success(`已删除 ${result.removed ?? selectedNodes.length} 个节点`);
+        updateClients((prev) => prev.filter((client) => !selectedNodes.includes(client.uuid)));
+        setSelectedNodes([]);
+        setModal(null);
+        notifyPublicDataUpdated({ clients: { remove: selectedNodes } });
+      } else if (modal.type === 'delete') {
+        const result = await apiFetch('/admin/clients/' + modal.client.uuid + '/remove', {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        if (!result.success) throw new Error(result.error || '删除失败');
+        toast.success('已删除 ' + modal.client.name);
+        setModal(null);
+        updateClients((prev) => prev.filter((client) => client.uuid !== modal.client.uuid));
+        notifyPublicDataUpdated({ clients: { remove: [modal.client.uuid] } });
+      } else if (modal.type === 'rotate') {
+        const result = await apiFetch('/admin/clients/' + modal.client.uuid + '/token/rotate', {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        if (!result.success) throw new Error(result.error || '重置 Token 失败');
+        toast.success('Token 已重置，请重新复制安装命令');
+        void loadClients(true);
+        const token = typeof result.token === 'string' ? result.token : undefined;
+        setModal(token ? { type: 'cmd', client: { uuid: modal.client.uuid, name: modal.client.name, token } } : null);
+      }
+    } catch (error) {
+      const fallback = modal.type === 'rotate' ? '重置 Token 失败' : modal.type === 'batchDelete' ? '批量删除失败' : '删除失败';
+      toast.error(error instanceof Error ? error.message : fallback);
+    } finally {
+      setConfirmBusy(false);
+    }
   };
 
   const sortedClients = useMemo(() => {
@@ -1157,7 +1112,7 @@ export default function AdminDashboard() {
             <button type="button" className="admin-icon-button admin-refresh-button" onClick={() => { void loadClients(true); void refreshLive(); }} title="刷新" aria-label="刷新">
               <RefreshCw size={14} />
             </button>
-            <SaButton className="admin-add-server-button" size="sm" onClick={() => setAddOpen(true)}><Plus size={16} /> 添加服务器</SaButton>
+            <SaButton className="admin-add-server-button" size="sm" onClick={() => setModal({ type: 'add' })}><Plus size={16} /> 添加服务器</SaButton>
           </div>
         </div>
 
@@ -1169,7 +1124,7 @@ export default function AdminDashboard() {
             )}
             <span className="sa-selection-actions">
               <SaButton variant="outline" size="sm" onClick={batchHideNodes}><EyeOff size={14} /> 完全隐藏</SaButton>
-              <SaButton variant="destructive" size="sm" onClick={() => setBatchDeleteOpen(true)}><Trash2 size={14} /> 删除</SaButton>
+              <SaButton variant="destructive" size="sm" onClick={() => setModal({ type: 'batchDelete' })}><Trash2 size={14} /> 删除</SaButton>
               <SaButton variant="outline" size="sm" onClick={() => setSelectedNodes([])}>清除</SaButton>
             </span>
           </div>
@@ -1213,11 +1168,11 @@ export default function AdminDashboard() {
                       onSelect={toggleSelect}
                       liveData={liveData}
                       dragDisabled={dragDisabled}
-                      onDetail={(c) => { setDetailClient(c); setDetailOpen(true); }}
-                      onEdit={(c) => { setEditClient(c); setEditOpen(true); }}
-                      onDelete={(c) => { setDeleteClient(c); setDeleteOpen(true); }}
-                      onCmd={(c) => { setCmdClient(c); setCmdOpen(true); }}
-                      onRotateToken={(c) => { setRotateTokenClient(c); setRotateTokenOpen(true); }}
+                      onDetail={(client) => setModal({ type: 'detail', client })}
+                      onEdit={(client) => setModal({ type: 'edit', client })}
+                      onDelete={(client) => setModal({ type: 'delete', client })}
+                      onCmd={(client) => setModal({ type: 'cmd', client })}
+                      onRotateToken={(client) => setModal({ type: 'rotate', client })}
                     />
                   ))}
                 </tbody>
@@ -1227,15 +1182,30 @@ export default function AdminDashboard() {
         </DndContext>
         <div className="sa-table-footer">{clientsReady ? `当前 ${filtered.length} 个，共 ${clients.length} 个` : '数量未知'}</div>
       </SaCard>
-      <BatchDeleteDialog
-        count={selectedNodes.length}
-        open={batchDeleteOpen}
-        onOpenChange={setBatchDeleteOpen}
-        onConfirm={batchDeleteNodes}
+      <ConfirmDialog
+        open={modal?.type === 'batchDelete' || modal?.type === 'delete' || modal?.type === 'rotate'}
+        onOpenChange={(open) => { if (!open) setModal(null); }}
+        title={modal?.type === 'rotate' ? '重置 Agent Token' : modal?.type === 'batchDelete' ? '批量删除确认' : '确认删除'}
+        description={modal?.type === 'batchDelete'
+          ? `确定要删除选中的 ${selectedNodes.length} 个节点吗？此操作不可撤销。`
+          : modal?.type === 'delete'
+            ? <>确定要删除服务器 <strong>{modal.client.name}</strong> 吗？此操作不可撤销。</>
+            : modal?.type === 'rotate'
+              ? <><p>确定要重置 <strong>{modal.client.name}</strong> 的 Agent Token 吗？</p><p>旧 Agent 会立刻无法继续上报，需要用新的安装命令或配置重新启动。</p></>
+              : ''}
+        confirmLabel={modal?.type === 'rotate'
+          ? (confirmBusy ? '重置中...' : '确认重置')
+          : modal?.type === 'batchDelete'
+            ? (confirmBusy ? '删除中...' : `确认删除 ${selectedNodes.length} 个节点`)
+            : (confirmBusy ? '删除中...' : '确认删除')}
+        destructive
+        keepOpenOnConfirm
+        confirmDisabled={confirmBusy}
+        onConfirm={handleConfirmModal}
       />
       <AddDialog
-        open={addOpen}
-        onOpenChange={setAddOpen}
+        open={modal?.type === 'add'}
+        onOpenChange={(open) => { if (!open) setModal(null); }}
         onSaved={(created) => {
           if (created) {
             const optimistic = optimisticAdminClient(created);
@@ -1246,54 +1216,39 @@ export default function AdminDashboard() {
           } else {
             notifyPublicDataUpdated();
           }
-          if (created?.token) {
-            setCmdClient(created);
-            setCmdOpen(true);
-          }
+          if (created?.token) setModal({ type: 'cmd', client: created });
         }}
       />
-      <EditDialog client={editClient} open={editOpen} onOpenChange={setEditOpen} onSaved={(uuid, patch, saved) => {
-        const updated = saved || { ...(editClient || { uuid }), ...patch, uuid };
-        updateClients((prev) => prev.map((client) => client.uuid === uuid ? { ...client, ...updated } : client));
-        notifyPublicDataUpdated({
-          clients: {
-            upsert: [updated],
-            remove: updated.hidden ? [uuid] : undefined,
-          },
-        });
-      }} />
-      <RotateTokenDialog
-        client={rotateTokenClient}
-        open={rotateTokenOpen}
-        onOpenChange={setRotateTokenOpen}
-        onRotated={(token) => {
-          void loadClients(true);
-          if (rotateTokenClient && token) {
-            setCmdClient({ uuid: rotateTokenClient.uuid, name: rotateTokenClient.name, token });
-            setCmdOpen(true);
-          }
+      <EditDialog
+        client={modal?.type === 'edit' ? modal.client : null}
+        open={modal?.type === 'edit'}
+        onOpenChange={(open) => { if (!open) setModal(null); }}
+        onSaved={(uuid, patch, saved) => {
+          const baseClient = modal?.type === 'edit' ? modal.client : { uuid };
+          const updated = saved || { ...baseClient, ...patch, uuid };
+          updateClients((prev) => prev.map((client) => client.uuid === uuid ? { ...client, ...updated } : client));
+          notifyPublicDataUpdated({
+            clients: {
+              upsert: [updated],
+              remove: updated.hidden ? [uuid] : undefined,
+            },
+          });
         }}
       />
-      <DeleteDialog client={deleteClient} open={deleteOpen} onOpenChange={setDeleteOpen} onDeleted={(uuid) => {
-        updateClients((prev) => prev.filter((client) => client.uuid !== uuid));
-        notifyPublicDataUpdated({ clients: { remove: [uuid] } });
-      }} />
-      {detailClient && <DetailDialog client={detailClient} open={detailOpen} onOpenChange={setDetailOpen} />}
-      {cmdClient && <GenerateCommandDialog client={cmdClient} open={cmdOpen} onOpenChange={setCmdOpen} />}
+      {modal?.type === 'detail' && (
+        <DetailDialog
+          client={modal.client}
+          open
+          onOpenChange={(open) => { if (!open) setModal(null); }}
+        />
+      )}
+      {modal?.type === 'cmd' && (
+        <GenerateCommandDialog
+          client={modal.client}
+          open
+          onOpenChange={(open) => { if (!open) setModal(null); }}
+        />
+      )}
     </div>
-  );
-}
-
-function BatchDeleteDialog({ count, open, onOpenChange, onConfirm }: { count: number; open: boolean; onOpenChange: (v: boolean) => void; onConfirm: () => void }) {
-  return (
-    <ConfirmDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title="批量删除确认"
-      description={`确定要删除选中的 ${count} 个节点吗？此操作不可撤销。`}
-      confirmLabel={`确认删除 ${count} 个节点`}
-      destructive
-      onConfirm={onConfirm}
-    />
   );
 }

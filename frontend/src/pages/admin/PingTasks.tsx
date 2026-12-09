@@ -678,14 +678,16 @@ export default function AdminPingTasks() {
   const [clientsLoaded, setClientsLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [editingTask, setEditingTask] = useState<PingTask | null>(null);
-  const [deleteTask, setDeleteTask] = useState<PingTask | null>(null);
+  const [modal, setModal] = useState<
+    | { type: 'task'; task: PingTask | null }
+    | { type: 'delete'; task: PingTask }
+    | { type: 'assign'; client: ClientLite }
+    | null
+  >(null);
   const [viewMode, setViewMode] = useState<TaskViewMode>('task');
   const [taskSearch, setTaskSearch] = useState('');
   const [serverSearch, setServerSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<TaskScopeFilter>('all');
-  const [assignClient, setAssignClient] = useState<ClientLite | null>(null);
   // Agent 实际使用的探测间隔（全局设置）；读取失败时显示「—」，不猜一个数。
   const [probeIntervalSec, setProbeIntervalSec] = useState<number | null>(null);
 
@@ -806,14 +808,9 @@ export default function AdminPingTasks() {
   const activeSearch = viewMode === 'task' ? taskSearch : serverSearch;
   const currentResultCount = viewMode === 'task' ? filteredTasks.length : filteredServerRows.length;
 
-  const openAdd = () => {
-    setEditingTask(null);
-    setDialogOpen(true);
+  const openTaskModal = (task: PingTask | null) => {
+    setModal({ type: 'task', task });
     void ensureClients();
-  };
-
-  const openAssign = (client: ClientLite) => {
-    setAssignClient(client);
   };
 
   const mergeUpdatedTasks = (updated: PingTask[]) => {
@@ -821,22 +818,16 @@ export default function AdminPingTasks() {
     setTasks((current) => current.map((item) => updated.find((task) => task.id === item.id) ?? item));
   };
 
-  const openEdit = (task: PingTask) => {
-    setEditingTask(task);
-    setDialogOpen(true);
-    void ensureClients();
-  };
-
   const handleDelete = () => runAction('ping:delete', async () => {
-    if (!deleteTask) return;
+    if (modal?.type !== 'delete') return;
+    const deletedId = modal.task.id;
     const result = await apiFetch('/admin/ping/delete', {
       method: 'POST',
-      body: JSON.stringify({ id: deleteTask.id }),
+      body: JSON.stringify({ id: deletedId }),
     });
     if (result.success) {
       toast.success('删除成功');
-      const deletedId = deleteTask.id;
-      setDeleteTask(null);
+      setModal(null);
       setTasks((current) => current.filter((task) => task.id !== deletedId));
     } else {
       toast.error(result.error || '删除失败');
@@ -949,7 +940,7 @@ export default function AdminPingTasks() {
             </select>
           </div>
           <div className="sa-toolbar-group">
-            <SaButton size="sm" onClick={openAdd}><Plus size={16} /> 添加任务</SaButton>
+            <SaButton size="sm" onClick={() => openTaskModal(null)}><Plus size={16} /> 添加任务</SaButton>
           </div>
         </div>
 
@@ -991,8 +982,8 @@ export default function AdminPingTasks() {
                           task={task}
                           boundNames={getTaskScopeLabel(task, clients)}
                           probeIntervalSec={probeIntervalSec}
-                          onEdit={openEdit}
-                          onDelete={setDeleteTask}
+                          onEdit={openTaskModal}
+                          onDelete={(task) => setModal({ type: 'delete', task })}
                           dragDisabled={taskDragDisabled}
                         />
                       ))
@@ -1051,7 +1042,7 @@ export default function AdminPingTasks() {
                         </div>
                       </td>
                       <td className="sa-td-actions">
-                        <SaButton variant="outline" size="sm" onClick={() => openAssign(client)} aria-label={`分配 ${client.name} 的监控任务`}>
+                        <SaButton variant="outline" size="sm" onClick={() => setModal({ type: 'assign', client })} aria-label={`分配 ${client.name} 的监控任务`}>
                           <ListChecks size={14} /> 分配任务
                         </SaButton>
                       </td>
@@ -1066,10 +1057,10 @@ export default function AdminPingTasks() {
       </SaCard>
 
       <TaskDialog
-        open={dialogOpen}
-        onOpenChange={setDialogOpen}
+        open={modal?.type === 'task'}
+        onOpenChange={(open) => { if (!open) setModal(null); }}
         clients={clients}
-        editingTask={editingTask}
+        editingTask={modal?.type === 'task' ? modal.task : null}
         onSaved={(task) => {
           if (!task) {
             void loadData();
@@ -1085,9 +1076,9 @@ export default function AdminPingTasks() {
       />
 
       <NodeTasksDialog
-        client={assignClient}
+        client={modal?.type === 'assign' ? modal.client : null}
         tasks={tasks}
-        onClose={() => setAssignClient(null)}
+        onClose={() => setModal(null)}
         onSaved={(updated) => {
           mergeUpdatedTasks(updated);
           // 超时覆盖不在 assign 的返回任务里，重新拉一次列表保证下次打开显示最新值。
@@ -1096,10 +1087,10 @@ export default function AdminPingTasks() {
       />
 
       <ConfirmDialog
-        open={Boolean(deleteTask)}
-        onOpenChange={(open) => { if (!open) setDeleteTask(null); }}
+        open={modal?.type === 'delete'}
+        onOpenChange={(open) => { if (!open) setModal(null); }}
         title="删除 Ping 任务"
-        description={<>确定删除 <strong>{deleteTask?.name}</strong> 吗？相关 Ping 记录也会被清理。</>}
+        description={<>确定删除 <strong>{modal?.type === 'delete' ? modal.task.name : ''}</strong> 吗？相关 Ping 记录也会被清理。</>}
         confirmLabel="确认删除"
         destructive
         keepOpenOnConfirm

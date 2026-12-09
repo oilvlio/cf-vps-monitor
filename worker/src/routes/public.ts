@@ -61,7 +61,6 @@ const MAX_MFA_CHALLENGE_LENGTH = 4096;
 const MAX_MFA_CODE_LENGTH = 128;
 const MAX_PUBLIC_JSON_BYTES = 8 * 1024;
 const MAX_PUBLIC_RECORD_RANGE_MS = 30 * 24 * 60 * 60 * 1000;
-const MAX_PUBLIC_PING_RANGE_MS = 30 * 24 * 60 * 60 * 1000;
 const PUBLIC_RECORD_RANGE_SLOP_MS = 60 * 1000;
 const PUBLIC_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 
@@ -297,7 +296,6 @@ export function purgePublicMetadataEdgeCache(c: Context<{ Bindings: Bindings; Va
     '/api/public/bootstrap',
     '/api/clients',
     '/api/nodes',
-    '/api/legacy/nodes',
     '/api/public',
     '/api/task/ping',
     '/api/ping/home',
@@ -470,35 +468,6 @@ function readPublicHistoryPageParams(
     };
   }
   return { page, limit };
-}
-
-function readIntListParam(value: string | undefined, maxItems: number): number[] {
-  if (!value) return [];
-  return [...new Set(
-    value
-      .split(',')
-      .map((item) => Number.parseInt(item.trim(), 10))
-      .filter((item) => Number.isInteger(item) && item > 0),
-  )].slice(0, maxItems);
-}
-
-function readPingTaskHistorySpecs(value: string | undefined, maxItems: number): db.PingTaskHistoryRequest[] {
-  if (!value) return [];
-  const specs: db.PingTaskHistoryRequest[] = [];
-  const seen = new Set<number>();
-  for (const rawSpec of value.split(',')) {
-    const [rawTaskId, rawLimit, rawInterval] = rawSpec.split(':');
-    const taskId = Number.parseInt(rawTaskId || '', 10);
-    if (!Number.isInteger(taskId) || taskId <= 0 || seen.has(taskId)) continue;
-    seen.add(taskId);
-    specs.push({
-      taskId,
-      limit: readIntParam(rawLimit, 120, 1500),
-      intervalSec: readIntParam(rawInterval, 60, 86_400),
-    });
-    if (specs.length >= maxItems) break;
-  }
-  return specs;
 }
 
 function wantsPagedResponse(c: PublicContext): boolean {
@@ -1629,123 +1598,6 @@ publicRoutes.get('/records/load', async (c) => {
   return publicHistoryResult(c, prepared, recentRecords);
 });
 
-// 获取 Ping 记录
-publicRoutes.get('/records/ping', async (c) => {
-  const uuid = c.req.query('uuid');
-  const taskId = parseInt(c.req.query('task_id') || '0');
-  const start = c.req.query('start');
-  const end = c.req.query('end');
-  const limit = readIntParam(c.req.query('limit'), 120, 1500);
-
-  if (!uuid || !taskId) {
-    return c.json({ error: '缺少参数' }, 400);
-  }
-  if ((start !== undefined && !Number.isFinite(Date.parse(start)))
-    || (end !== undefined && !Number.isFinite(Date.parse(end)))) {
-    return c.json({ error: '时间范围格式无效' }, 400);
-  }
-  if (start && end) {
-    const rangeError = validatePublicTimeRange(start, end, MAX_PUBLIC_PING_RANGE_MS);
-    if (rangeError) return c.json({ error: rangeError }, 400);
-  }
-
-  const database = getDatabase(c.env);
-  const retentionHours = start && end
-    ? await publicRawRetentionHours(database, 'ping_record_preserve_time', PING_RAW_RETENTION_DEFAULT_HOURS, PING_RAW_RETENTION_MAX_HOURS)
-    : PING_RAW_RETENTION_DEFAULT_HOURS;
-  const prepared = await preparePublicHistoryRequest(c, database, uuid, 'records-ping', String(retentionHours));
-  if (prepared.response) return prepared.response;
-  if (!prepared.visible) {
-    if (wantsPagedResponse(c)) {
-      const params = readPublicHistoryPageParams(c, 120, 1000);
-      if ('response' in params) return params.response;
-      return publicHistoryResult(c, prepared, emptyPagedResult(params.page, params.limit));
-    }
-    return publicHistoryResult(c, prepared, []);
-  }
-
-  if (wantsPagedResponse(c)) {
-    const cursorParam = readTimeCursorParam(c.req.query('cursor'));
-    if (cursorParam.error) return c.json({ error: cursorParam.error }, 400);
-    if (cursorParam.cursor) {
-      return publicHistoryResult(c, prepared, await db.getPingRecordsCursor(database, uuid, taskId, cursorParam.cursor, limit, start, end));
-    }
-    const params = readPublicHistoryPageParams(c, 120, 1000);
-    if ('response' in params) return params.response;
-    return publicHistoryResult(c, prepared, await db.getPingRecordsPaged(database, uuid, taskId, params.page, params.limit, start, end));
-  }
-
-  if (start || end) {
-    const rangeMs = start && end ? Date.parse(end) - Date.parse(start) : 0;
-    const legacy = await db.getSettingsByKeys(database, ['ping_rollup_legacy_until']);
-    const legacyUntil = Date.parse(legacy.ping_rollup_legacy_until || '') || 0;
-    const plan = pingHistoryPlan(rangeMs, {
-      rangeStartMs: start ? Date.parse(start) : undefined,
-      rawRetentionHours: retentionHours,
-      rollupBucketSec: start && Date.parse(start) < legacyUntil ? 1800 : 360,
-    });
-    const result = await loadPingHistory(database, {
-      uuid, taskIds: [taskId], start, end, limit, plan,
-    });
-    return publicHistoryResult(c, prepared, result[String(taskId)] || []);
-  }
-  const records = await db.getPingRecords(database, uuid, taskId, limit);
-  return publicHistoryResult(c, prepared, records);
-});
-
-// 批量获取 Ping 记录。详情页用它一次读取多个任务，避免同一批 ping_snapshots 被重复扫描。
-publicRoutes.get('/records/ping/batch', async (c) => {
-  const uuid = c.req.query('uuid');
-  const start = c.req.query('start');
-  const end = c.req.query('end');
-  const taskSpecs = readPingTaskHistorySpecs(c.req.query('task_specs'), 16);
-  const taskIds = taskSpecs.length > 0
-    ? taskSpecs.map(task => task.taskId)
-    : readIntListParam(c.req.query('task_ids'), 16);
-  const limit = readIntParam(c.req.query('limit'), 120, 1500);
-  const baseIntervalSec = readIntParam(c.req.query('base_interval'), 60, 86_400);
-  const cursorParam = readTimeCursorParam(c.req.query('cursor'));
-  if (cursorParam.error) return c.json({ error: cursorParam.error }, 400);
-
-  if (!uuid || taskIds.length === 0) {
-    return c.json({ error: '缺少参数' }, 400);
-  }
-  if (start && end) {
-    const rangeError = validatePublicTimeRange(start, end, MAX_PUBLIC_PING_RANGE_MS);
-    if (rangeError) return c.json({ error: rangeError }, 400);
-  }
-
-  const database = getDatabase(c.env);
-  const retentionHours = start && end
-    ? await publicRawRetentionHours(database, 'ping_record_preserve_time', PING_RAW_RETENTION_DEFAULT_HOURS, PING_RAW_RETENTION_MAX_HOURS)
-    : PING_RAW_RETENTION_DEFAULT_HOURS;
-  const prepared = await preparePublicHistoryRequest(c, database, uuid, 'records-ping-batch', String(retentionHours));
-  if (prepared.response) return prepared.response;
-  if (!prepared.visible) return publicHistoryResult(c, prepared, {});
-
-  const records = start || end
-    ? await (async () => {
-      const rangeMs = start && end ? Date.parse(end) - Date.parse(start) : 0;
-      const legacy = await db.getSettingsByKeys(database, ['ping_rollup_legacy_until']);
-      const legacyUntil = Date.parse(legacy.ping_rollup_legacy_until || '') || 0;
-      const plan = pingHistoryPlan(rangeMs, {
-        rangeStartMs: start ? Date.parse(start) : undefined,
-        rawRetentionHours: retentionHours,
-        rollupBucketSec: start && Date.parse(start) < legacyUntil ? 1800 : 360,
-      });
-      return loadPingHistory(database, { uuid, taskIds, start, end, limit, plan });
-    })()
-    : await db.getPingRecordsForTasks(
-      database,
-      uuid,
-      taskSpecs.length > 0 ? taskSpecs : taskIds,
-      limit,
-      baseIntervalSec,
-      cursorParam.cursor,
-    );
-  return publicHistoryResult(c, prepared, records);
-});
-
 // 内置 Ping 图表与 Monitor 共用 hours/points、保留期和最终网格，一次返回曲线与整窗统计。
 publicRoutes.get('/records/ping/window', async (c) => {
   const uuid = c.req.query('uuid');
@@ -1821,18 +1673,6 @@ publicRoutes.get('/ping/home', async (c) => {
   }
   const summary = buildHomePingSummary(sources, nowMs);
   return includeHidden ? privateJsonResponse(summary) : setPublicMetadataResponse(c, summary, !fresh);
-});
-
-// 节点信息（兼容旧版格式）：`/api/nodes` 现在归 monitor 主题契约
-// （见 routes/monitor-compat.ts），这条原生形状挪到 `/api/legacy/nodes` 保留。
-publicRoutes.get('/legacy/nodes', async (c) => {
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const limited = includeHidden ? null : await guardPublicMetadata(c, 'nodes');
-  if (limited) return limited;
-  const cached = includeHidden ? null : await getCachedPublicMetadataResponse(c);
-  if (cached) return cached;
-  const snapshot = await getPublicClientsSnapshot(c, getDatabase(c.env), false, includeHidden);
-  return includeHidden ? privateJsonResponse(snapshot.nodes) : setPublicMetadataResponse(c, snapshot.nodes);
 });
 
 // 实时数据 - 代理到 Durable Object

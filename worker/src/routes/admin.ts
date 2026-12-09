@@ -42,7 +42,6 @@ import {
   invalidatePublicMetadataCache,
   loadLoginRateLimitStates,
   mfaRateLimitBuckets,
-  purgePublicMetadataEdgeCache,
   recordLoginFailure,
 } from './public';
 import { invalidateLiveViewerSettingsCache } from './websocket';
@@ -291,9 +290,9 @@ function invalidateAdminSettingsCache(): void {
   adminSettingsScopeCache.clear();
 }
 
-function invalidateAdminPublicMetadata(c: AdminContext): Promise<unknown[]> {
+function invalidateAdminPublicMetadata(_c?: AdminContext): Promise<void> {
   invalidatePublicMetadataCache();
-  return purgePublicMetadataEdgeCache(c);
+  return Promise.resolve();
 }
 
 function purgeAdminClientsEdgeCache(c: AdminContext): Promise<boolean> {

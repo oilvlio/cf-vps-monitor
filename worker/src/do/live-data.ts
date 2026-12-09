@@ -58,11 +58,13 @@ const MIN_RECORD_PERSIST_INTERVAL_MS = 3_000;
 const MAX_RECORD_PERSIST_INTERVAL_MS = 3_600_000;
 // 按用户配置的原始 Ping 保留期留一整天安全余量，避免迟到样本命中已删除分区。
 const DEFAULT_PING_OBSERVED_MAX_AGE_MS = (PING_RAW_RETENTION_DEFAULT_HOURS - 24) * 60 * 60 * 1000;
-const RECORD_SETTING_CACHE_MS = 30_000;
+const RECORD_SETTING_CACHE_MS = 10 * 60_000;
 const LIVE_VIEWER_WS_PROTOCOL = 'cf-monitor-viewer';
 const HOT_PATH_HEALTH_OK_THROTTLE_MS = 60 * 60 * 1000;
-const POLICY_SETTING_CACHE_MS = 30_000;
-const PING_TASK_CACHE_MS = 120_000;
+const POLICY_SETTING_CACHE_MS = 10 * 60_000;
+const PING_TASK_CACHE_MS = 10 * 60_000;
+const DO_SETTINGS_CACHE_KEY = 'do:settings-cache:v1';
+const DO_PING_TASKS_CACHE_KEY = 'do:ping-tasks-cache:v1';
 const AGENT_POLICY_SETTING_KEYS = [
   'live_poll_active_interval_sec',
   'live_poll_idle_interval_sec',
@@ -75,6 +77,7 @@ const RECORD_PERSISTENCE_SETTING_KEYS = [
   'ping_record_persist_interval_sec',
   'ping_record_preserve_time',
 ];
+const DO_SETTING_KEYS = [...new Set([...AGENT_POLICY_SETTING_KEYS, ...RECORD_PERSISTENCE_SETTING_KEYS])];
 const HTTP_CLIENT_MIN_TTL_MS = 30_000;
 const HTTP_CLIENT_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const HTTP_CLIENT_REPORT_MAX_BODY_BYTES = 512 * 1024;
@@ -273,6 +276,12 @@ interface PingPersistenceResult {
   observedAtMs?: number;
 }
 
+interface PendingTrafficWrite {
+  samples: TrafficSample[];
+  periodStart: string;
+  dateKey: string;
+}
+
 interface AdminClientsSnapshot {
   complete?: boolean;
   clients: JsonObject[];
@@ -360,6 +369,7 @@ export class LiveDataDO {
   };
   private policySettingsCheckedAt: number = 0;
   private policySettingsPending: Promise<AgentPolicySettings> | null = null;
+  private doSettingsPending: Promise<void> | null = null;
   private pingTasksCache: { value: db.PingTask[]; expiresAt: number } | null = null;
   private pingTasksPending: Promise<db.PingTask[]> | null = null;
   private pingTaskTimeouts: db.PingTaskClientTimeout[] = [];
@@ -415,10 +425,63 @@ export class LiveDataDO {
     this.stateReady = this.hydrateStoredState();
   }
 
+  private applyStoredDoSettings(rawSettings: Record<string, string>, checkedAt: number): void {
+    const settings = buildAdminSettings(rawSettings);
+    this.policySettings = {
+      activeIntervalSec: this.boundIntegerSetting(settings.live_poll_active_interval_sec, 3, 2, 300),
+      idleIntervalSec: this.boundIntegerSetting(settings.live_poll_idle_interval_sec, 120, 60, 3600),
+      viewerHoldSec: this.boundIntegerSetting(settings.live_poll_active_max_duration_sec, 120, 60, 3600),
+      pingIntervalSec: this.boundIntegerSetting(settings.ping_record_persist_interval_sec, 120, 60, 3600),
+    };
+    this.policySettingsCheckedAt = checkedAt;
+
+    this.recordPersistenceEnabled = normalizeRecordPersistenceEnabled(settings);
+    const intervalSec = Number(settings.record_persist_interval_sec);
+    const boundedIntervalSec = Number.isFinite(intervalSec)
+      ? Math.min(Math.max(Math.floor(intervalSec), 3), 3600)
+      : RECORD_PERSIST_INTERVAL_MS / 1000;
+    this.recordPersistIntervalMs = Math.min(
+      Math.max(boundedIntervalSec * 1000, MIN_RECORD_PERSIST_INTERVAL_MS),
+      MAX_RECORD_PERSIST_INTERVAL_MS,
+    );
+    const pingRetentionHours = Number(settings.ping_record_preserve_time);
+    const boundedPingRetentionHours = Number.isFinite(pingRetentionHours)
+      ? Math.min(Math.max(Math.floor(pingRetentionHours), RAW_RETENTION_MIN_HOURS), PING_RAW_RETENTION_MAX_HOURS)
+      : PING_RAW_RETENTION_DEFAULT_HOURS;
+    this.pingObservedMaxAgeMs = (boundedPingRetentionHours - 24) * 60 * 60 * 1000;
+    this.recordPersistenceCheckedAt = checkedAt;
+  }
+
   private async hydrateStoredState(): Promise<void> {
-    const lastLeftAt = await this.state.storage.get<number>(VIEWER_LAST_LEFT_AT_KEY);
+    const [lastLeftAt, cachedSettings, cachedPingTasks] = await Promise.all([
+      this.state.storage.get<number>(VIEWER_LAST_LEFT_AT_KEY),
+      this.state.storage.get<{ settings?: Record<string, string>; checkedAt?: number }>(DO_SETTINGS_CACHE_KEY),
+      this.state.storage.get<{ tasks?: db.PingTask[]; timeouts?: db.PingTaskClientTimeout[]; checkedAt?: number }>(DO_PING_TASKS_CACHE_KEY),
+    ]);
     if (typeof lastLeftAt === 'number' && Number.isFinite(lastLeftAt) && lastLeftAt > 0) {
       this.lastViewerLeftAt = lastLeftAt;
+    }
+    if (
+      cachedSettings &&
+      isObjectPayload(cachedSettings.settings) &&
+      typeof cachedSettings.checkedAt === 'number' &&
+      Number.isFinite(cachedSettings.checkedAt) &&
+      cachedSettings.checkedAt > 0
+    ) {
+      this.applyStoredDoSettings(cachedSettings.settings, cachedSettings.checkedAt);
+    }
+    if (
+      cachedPingTasks &&
+      Array.isArray(cachedPingTasks.tasks) &&
+      typeof cachedPingTasks.checkedAt === 'number' &&
+      Number.isFinite(cachedPingTasks.checkedAt) &&
+      cachedPingTasks.checkedAt > 0
+    ) {
+      this.pingTaskTimeouts = Array.isArray(cachedPingTasks.timeouts) ? cachedPingTasks.timeouts : [];
+      this.pingTasksCache = {
+        value: cachedPingTasks.tasks,
+        expiresAt: cachedPingTasks.checkedAt + PING_TASK_CACHE_MS,
+      };
     }
     await this.readAdminClientsSnapshot();
     await this.loadLastSeen();
@@ -1258,6 +1321,39 @@ export class LiveDataDO {
     return Math.min(Math.max(parsed, min), max);
   }
 
+  private async refreshDoSettings(now: number, forceRefresh = false): Promise<void> {
+    const database = this.getQueryDatabase();
+    if (!database) return;
+    if (
+      !forceRefresh &&
+      now - this.policySettingsCheckedAt < POLICY_SETTING_CACHE_MS &&
+      now - this.recordPersistenceCheckedAt < RECORD_SETTING_CACHE_MS
+    ) {
+      return;
+    }
+    if (!forceRefresh && this.doSettingsPending) return this.doSettingsPending;
+
+    const pending = (async () => {
+      const rawSettings = await db.getSettingsByKeys(database, DO_SETTING_KEYS, forceRefresh);
+      const previousIntervalSec = this.policySettings.activeIntervalSec;
+      this.applyStoredDoSettings(rawSettings, now);
+      await this.state.storage.put(DO_SETTINGS_CACHE_KEY, { settings: rawSettings, checkedAt: now }).catch(() => undefined);
+      if (previousIntervalSec !== this.policySettings.activeIntervalSec && this.hasOpenMonitorSubscriber()) {
+        // 尾帧与保活都只存在内存里，改间隔只需重排下一次闹钟。
+        if (this.monitorFramePendingAt) {
+          this.monitorFramePendingAt = this.monitorFrameAt + this.policySettings.activeIntervalSec * 1000;
+        }
+        this.state.waitUntil(this.scheduleExpiryAlarm(Date.now()));
+      }
+    })();
+    this.doSettingsPending = pending;
+    try {
+      await pending;
+    } finally {
+      if (this.doSettingsPending === pending) this.doSettingsPending = null;
+    }
+  }
+
   private async getAgentPolicySettings(now: number, forceRefresh = false): Promise<AgentPolicySettings> {
     const database = this.getQueryDatabase();
     if (!database) return this.policySettings;
@@ -1267,22 +1363,7 @@ export class LiveDataDO {
     if (!forceRefresh && this.policySettingsPending) return this.policySettingsPending;
 
     const pending = (async () => {
-      const settings = buildAdminSettings(await db.getSettingsByKeys(database, AGENT_POLICY_SETTING_KEYS));
-      const previousIntervalSec = this.policySettings.activeIntervalSec;
-      this.policySettings = {
-        activeIntervalSec: this.boundIntegerSetting(settings.live_poll_active_interval_sec, 3, 2, 300),
-        idleIntervalSec: this.boundIntegerSetting(settings.live_poll_idle_interval_sec, 120, 60, 3600),
-        viewerHoldSec: this.boundIntegerSetting(settings.live_poll_active_max_duration_sec, 120, 60, 3600),
-        pingIntervalSec: this.boundIntegerSetting(settings.ping_record_persist_interval_sec, 120, 60, 3600),
-      };
-      this.policySettingsCheckedAt = now;
-      if (previousIntervalSec !== this.policySettings.activeIntervalSec && this.hasOpenMonitorSubscriber()) {
-        // 尾帧与保活都只存在内存里，改间隔只需重排下一次闹钟。
-        if (this.monitorFramePendingAt) {
-          this.monitorFramePendingAt = this.monitorFrameAt + this.policySettings.activeIntervalSec * 1000;
-        }
-        this.state.waitUntil(this.scheduleExpiryAlarm(Date.now()));
-      }
+      await this.refreshDoSettings(now, forceRefresh);
       return this.policySettings;
     })();
     this.policySettingsPending = pending;
@@ -1314,12 +1395,13 @@ export class LiveDataDO {
     const pending = Promise.all([
       db.listPingTasks(database),
       typeof db.listPingTaskClientTimeouts === 'function' ? db.listPingTaskClientTimeouts(database) : [],
-    ]).then(([tasks, timeouts]) => {
+    ]).then(async ([tasks, timeouts]) => {
       this.pingTaskTimeouts = timeouts;
       this.pingTasksCache = {
         value: tasks,
         expiresAt: now + PING_TASK_CACHE_MS,
       };
+      await this.state.storage.put(DO_PING_TASKS_CACHE_KEY, { tasks, timeouts, checkedAt: now }).catch(() => undefined);
       return tasks;
     });
     this.pingTasksPending = pending;
@@ -1338,6 +1420,7 @@ export class LiveDataDO {
   private invalidatePingTasksCache(): void {
     this.pingTasksCache = null;
     this.pingTasksPending = null;
+    this.state.waitUntil(this.state.storage.delete(DO_PING_TASKS_CACHE_KEY).catch(() => undefined));
   }
 
   private activeViewerCount(now = Date.now()): number {
@@ -1375,7 +1458,8 @@ export class LiveDataDO {
     clientId: string,
     reports: JsonObject[],
     nowMs: number,
-  ): Promise<{ reports: JsonObject[]; periodStart: string | null }> {
+    deferBackgroundWrite = false,
+  ): Promise<{ reports: JsonObject[]; periodStart: string | null; pendingTraffic?: PendingTrafficWrite }> {
     if (!reports.some(report => 'traffic_sample' in report)) {
       // Legacy values are not synthesized from our cached totals. Do not attach
       // their period, or accept an Agent-supplied label for these values.
@@ -1389,6 +1473,7 @@ export class LiveDataDO {
 
     const samples = database ? collectTrafficSamples(reports, report => this.reportTimestamp(report, nowMs)) : [];
     let state = this.trafficTotals.get(clientId);
+    let pendingTraffic: PendingTrafficWrite | undefined;
     if (database && samples.length > 0) {
       const latest = samples[samples.length - 1];
       const resetDay = normalizeResetDay(await this.trafficResetDayFor(clientId));
@@ -1404,21 +1489,25 @@ export class LiveDataDO {
       const periodChanged = current.periodStart !== periodStart;
       if (!current.inFlight && (due.length > 0 || periodChanged)) {
         current.inFlight = true;
-        const task = db.applyTrafficSamples(database, clientId, due, periodStart, dateKey)
-          .then(totals => {
-            current.up = totals.up;
-            current.down = totals.down;
-            current.periodStart = periodStart;
-            if (due.length > 0) {
-              current.lastAppliedTs = due[due.length - 1].ts;
-              current.base = nextTrafficBase(current.base, due[due.length - 1]);
-            }
-          })
-          .catch(error => this.noteTrafficError(database, clientId, error))
-          .finally(() => { current.inFlight = false; });
-        // 还没有可用合计（首次 / 周期变了）时等结果，让这份 report 就带上正确的数字；否则放到后台，不拖慢上报。
-        if (periodChanged) await task;
-        else this.runBackground('do_record_persistence', task);
+        if (!periodChanged && deferBackgroundWrite) {
+          pendingTraffic = { samples: due, periodStart, dateKey };
+        } else {
+          const task = db.applyTrafficSamples(database, clientId, due, periodStart, dateKey)
+            .then(totals => {
+              current.up = totals.up;
+              current.down = totals.down;
+              current.periodStart = periodStart;
+              if (due.length > 0) {
+                current.lastAppliedTs = due[due.length - 1].ts;
+                current.base = nextTrafficBase(current.base, due[due.length - 1]);
+              }
+            })
+            .catch(error => this.noteTrafficError(database, clientId, error))
+            .finally(() => { current.inFlight = false; });
+          // 还没有可用合计（首次 / 周期变了）时等结果，让这份 report 就带上正确的数字；否则放到后台，不拖慢上报。
+          if (periodChanged) await task;
+          else this.runBackground('do_record_persistence', task);
+        }
       }
     }
 
@@ -1444,7 +1533,11 @@ export class LiveDataDO {
     });
     // Only the report whose totals we synthesized may carry their period label.
     const finalPeriod = prepared[prepared.length - 1]?.traffic_period_start;
-    return { reports: prepared, periodStart: typeof finalPeriod === 'string' ? finalPeriod : null };
+    return {
+      reports: prepared,
+      periodStart: typeof finalPeriod === 'string' ? finalPeriod : null,
+      pendingTraffic,
+    };
   }
 
   private pendingTraffic(
@@ -2111,7 +2204,7 @@ export class LiveDataDO {
       this.assertReportCurrent(lifecycle);
       const clientName = control.name;
       const hidden = control.hidden;
-      const traffic = await this.applyTraffic(clientId, reports, now);
+      const traffic = await this.applyTraffic(clientId, reports, now, true);
       reports = traffic.reports;
       this.assertReportCurrent(lifecycle);
       const reportsToPersist: Array<{ report: JsonObject; reportTime: number }> = [];
@@ -2145,8 +2238,7 @@ export class LiveDataDO {
       if (basicInfoReport && payload.metadata_external !== true) {
         this.runReportBackground(clientId, () => this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle));
       }
-      this.runReportBackground(clientId, () => this.persistPingResultsFromReports(clientId, pingRounds, now, lifecycle));
-      this.runBackground('do_record_persistence', this.persistReportsSequential(clientId, reportsToPersist));
+      this.runReportBackground(clientId, () => this.flushClientPersistence(clientId, reportsToPersist, pingRounds, traffic.pendingTraffic, now, lifecycle));
 
       return Response.json({
         success: true,
@@ -2253,16 +2345,6 @@ export class LiveDataDO {
       }
       throw error;
     }
-  }
-
-  private async persistPingResultsFromReports(
-    clientId: string,
-    reports: Array<{ report: JsonObject; reportTime: number }>,
-    nowMs: number,
-    lifecycle?: ReportLifecycle,
-  ): Promise<void> {
-    if (!reports.some(({ report }) => this.pingResultsFromReport(report).length > 0)) return;
-    await this.runPingWrite(clientId, () => this.persistQueuedPingRounds(clientId, reports, nowMs, lifecycle));
   }
 
   // HTTP 请求处理（用于 Agent 上报数据）
@@ -2459,7 +2541,7 @@ export class LiveDataDO {
       const received = data?.type === 'reports' && Array.isArray(data.reports)
         ? data.reports.slice(0, AGENT_REPORT_MAX_BATCH).filter(isObjectPayload)
         : [unwrapMonitorReportEnvelope(data)];
-      const traffic = await this.applyTraffic(clientId, received, now);
+      const traffic = await this.applyTraffic(clientId, received, now, true);
       const reports = traffic.reports;
       this.assertReportCurrent(lifecycle);
       const reportsToPersist: Array<{ report: JsonObject; reportTime: number }> = [];
@@ -2501,8 +2583,7 @@ export class LiveDataDO {
         }
       }
       this.runBackground('do_agent_policy', this.sendCurrentPolicyToAgent(ws, now, false, false, clientId));
-      this.runReportBackground(clientId, () => this.persistPingResultsFromReports(clientId, pingRounds, now, lifecycle));
-      this.runBackground('do_record_persistence', this.persistReportsSequential(clientId, reportsToPersist));
+      this.runReportBackground(clientId, () => this.flushClientPersistence(clientId, reportsToPersist, pingRounds, traffic.pendingTraffic, now, lifecycle));
     });
   }
 
@@ -2735,22 +2816,7 @@ export class LiveDataDO {
     }
 
     try {
-      const settings = buildAdminSettings(await db.getSettingsByKeys(database, RECORD_PERSISTENCE_SETTING_KEYS));
-      this.recordPersistenceEnabled = normalizeRecordPersistenceEnabled(settings);
-      const intervalSec = Number(settings.record_persist_interval_sec);
-      const boundedIntervalSec = Number.isFinite(intervalSec)
-        ? Math.min(Math.max(Math.floor(intervalSec), 3), 3600)
-        : RECORD_PERSIST_INTERVAL_MS / 1000;
-      this.recordPersistIntervalMs = Math.min(
-        Math.max(boundedIntervalSec * 1000, MIN_RECORD_PERSIST_INTERVAL_MS),
-        MAX_RECORD_PERSIST_INTERVAL_MS,
-      );
-      const pingRetentionHours = Number(settings.ping_record_preserve_time);
-      const boundedPingRetentionHours = Number.isFinite(pingRetentionHours)
-        ? Math.min(Math.max(Math.floor(pingRetentionHours), RAW_RETENTION_MIN_HOURS), PING_RAW_RETENTION_MAX_HOURS)
-        : PING_RAW_RETENTION_DEFAULT_HOURS;
-      this.pingObservedMaxAgeMs = (boundedPingRetentionHours - 24) * 60 * 60 * 1000;
-      this.recordPersistenceCheckedAt = now;
+      await this.refreshDoSettings(now, forceRefresh);
     } catch (error) {
       console.error('[live-data] record settings lookup failed:', errorDetail(error));
       await bestEffortRecordHealthEvent(
@@ -2842,6 +2908,176 @@ export class LiveDataDO {
     }
   }
 
+  private async flushClientPersistence(
+    clientId: string,
+    reportsToPersist: Array<{ report: JsonObject; reportTime: number }>,
+    pingReports: Array<{ report: JsonObject; reportTime: number }>,
+    pendingTraffic: PendingTrafficWrite | undefined,
+    nowMs: number,
+    lifecycle?: ReportLifecycle,
+  ): Promise<void> {
+    try {
+      await this.runPingWrite(clientId, async () => {
+        const database = this.getQueryDatabase();
+        if (!database) return;
+        if (lifecycle) this.assertReportCurrent(lifecycle);
+
+        // If a batch has multiple historical reports, flush older ones sequentially first.
+        if (reportsToPersist.length > 1) {
+          await this.persistReportsSequential(clientId, reportsToPersist.slice(0, -1));
+        }
+
+        const latestItem = reportsToPersist.length > 0 ? reportsToPersist[reportsToPersist.length - 1] : null;
+        let recordToPersist: db.MonitorRecord | null = null;
+        let recordTimeMs = nowMs;
+        let reservedRecordWrite = false;
+        const persistenceEnabled = (latestItem !== null || pingReports.some(({ report }) => this.pingResultsFromReport(report).length > 0))
+          ? await this.isRecordPersistenceEnabled(nowMs)
+          : false;
+
+        if (
+          latestItem &&
+          persistenceEnabled &&
+          latestItem.report &&
+          latestItem.report.type !== 'ping' &&
+          latestItem.report.type !== 'pong' &&
+          latestItem.report.type !== 'ping_result' &&
+          latestItem.reportTime >= (this.recordPersistBackoffUntil.get(clientId) || 0) &&
+          !this.recordWritesInFlight.has(clientId) &&
+          await this.isPersistDue(clientId, latestItem.reportTime)
+        ) {
+          this.recordWritesInFlight.add(clientId);
+          reservedRecordWrite = true;
+          recordTimeMs = latestItem.reportTime;
+          const normalizedReport = normalizeMonitorReport(latestItem.report);
+          recordToPersist = toMonitorRecord(clientId, new Date(recordTimeMs).toISOString(), normalizedReport);
+        }
+
+        const pingRoundsPayload: db.PersistClientReportPingRound[] = [];
+        try {
+          if (persistenceEnabled && pingReports.some(({ report }) => this.pingResultsFromReport(report).length > 0)) {
+            if (lifecycle) this.assertReportCurrent(lifecycle);
+            const tasks = await this.getPingTasks(nowMs);
+            const rounds = new Map<number, Map<number, PingPersistenceResult>>();
+            for (const { report, reportTime } of pingReports) {
+              const rawResults = this.pingResultsFromReport(report);
+              if (rawResults.length === 0) continue;
+              const validated = validatePingResults({ results: rawResults }, tasks, clientId);
+              if (!validated.ok) continue;
+              const accepted = this.normalizePingObservedAt(validated.results, reportTime);
+              if (accepted.length === 0) continue;
+              for (const result of accepted) {
+                const roundTime = result.observedAtMs ?? reportTime;
+                let byTask = rounds.get(roundTime);
+                if (!byTask) {
+                  byTask = new Map();
+                  rounds.set(roundTime, byTask);
+                }
+                byTask.set(result.taskId, result);
+              }
+            }
+            for (const [roundTime, byTask] of rounds) {
+              pingRoundsPayload.push({
+                time: new Date(roundTime).toISOString(),
+                results: [...byTask.values()],
+              });
+            }
+          }
+
+          if (!recordToPersist && pingRoundsPayload.length === 0 && !pendingTraffic) {
+            return;
+          }
+
+          if (lifecycle) this.assertReportCurrent(lifecycle);
+          const result = await db.persistClientReport(database, {
+            client: clientId,
+            record: recordToPersist,
+            pingRounds: pingRoundsPayload,
+            trafficSamples: pendingTraffic?.samples ?? [],
+            trafficFrom: pendingTraffic?.periodStart ?? null,
+            trafficTo: pendingTraffic?.dateKey ?? null,
+          });
+
+          if (recordToPersist && result.record_persisted) {
+            await this.markPersistSuccess(clientId, recordTimeMs);
+            this.recordPersistFailures.delete(clientId);
+            this.recordPersistBackoffUntil.delete(clientId);
+            await this.recordHotPathHealthOk(
+              'do_record_persistence',
+              `record persisted for ${clientId}`,
+              recordTimeMs,
+            );
+          }
+
+          if (pingRoundsPayload.length > 0) {
+            await this.recordHotPathHealthOk(
+              'ping_persistence',
+              `ping batch persisted for ${clientId}`,
+              nowMs,
+            );
+          }
+
+          if (pendingTraffic && result.traffic) {
+            const trafficState = this.trafficTotals.get(clientId);
+            if (trafficState) {
+              trafficState.up = result.traffic.up;
+              trafficState.down = result.traffic.down;
+              trafficState.periodStart = pendingTraffic.periodStart;
+              if (pendingTraffic.samples.length > 0) {
+                const lastSample = pendingTraffic.samples[pendingTraffic.samples.length - 1];
+                trafficState.lastAppliedTs = lastSample.ts;
+                trafficState.base = nextTrafficBase(trafficState.base, lastSample);
+              }
+            }
+          }
+        } catch (error) {
+          if (pendingTraffic) {
+            this.noteTrafficError(database, clientId, error);
+          }
+          if (recordToPersist) {
+            const failures = (this.recordPersistFailures.get(clientId) || 0) + 1;
+            this.recordPersistFailures.set(clientId, failures);
+            if (failures >= 2) {
+              const backoff = Math.min(
+                RECORD_PERSIST_BACKOFF_BASE_MS * (2 ** Math.min(failures - 2, 6)),
+                RECORD_PERSIST_BACKOFF_MAX_MS,
+              );
+              this.recordPersistBackoffUntil.set(clientId, recordTimeMs + backoff);
+            }
+            console.error('[live-data] record persistence failed:', clientId, errorDetail(error));
+            await bestEffortRecordHealthEvent(
+              database,
+              'do_record_persistence',
+              'error',
+              `record persist failed for ${clientId}: ${errorDetail(error)}`,
+              { auditAction: 'do_record_persistence_error' },
+            );
+          }
+          if (pingRoundsPayload.length > 0) {
+            console.error('[live-data] Ping persistence failed:', clientId, errorDetail(error));
+            await bestEffortRecordHealthEvent(
+              database,
+              'ping_persistence',
+              'error',
+              `ping batch persist failed for ${clientId}: ${errorDetail(error)}`,
+              { auditAction: 'ping_persistence_error' },
+            );
+            throw error;
+          }
+        } finally {
+          if (reservedRecordWrite) {
+            this.recordWritesInFlight.delete(clientId);
+          }
+        }
+      });
+    } finally {
+      if (pendingTraffic) {
+        const trafficState = this.trafficTotals.get(clientId);
+        if (trafficState) trafficState.inFlight = false;
+      }
+    }
+  }
+
   private async runPingWrite<T>(clientId: string, write: () => Promise<T>): Promise<T> {
     const previous = this.pingWriteQueues.get(clientId);
     const pending = (previous || Promise.resolve()).catch(() => {}).then(write);
@@ -2850,73 +3086,6 @@ export class LiveDataDO {
       return await pending;
     } finally {
       if (this.pingWriteQueues.get(clientId) === pending) this.pingWriteQueues.delete(clientId);
-    }
-  }
-
-  /**
-   * Persist all Ping results collected from one report batch. A SQL snapshot is
-   * keyed by (client, time), so reports at the same timestamp must be merged
-   * before calling the upsert RPC or later reports overwrite earlier task keys.
-   * Each batch is attempted once; failures are logged without durable replay.
-   */
-  private async persistQueuedPingRounds(
-    clientId: string,
-    reports: Array<{ report: JsonObject; reportTime: number }>,
-    nowMs: number,
-    lifecycle?: ReportLifecycle,
-  ): Promise<void> {
-    const database = this.getQueryDatabase();
-    if (!database) return;
-
-    try {
-      if (!(await this.isRecordPersistenceEnabled(nowMs))) return;
-      if (lifecycle) this.assertReportCurrent(lifecycle);
-
-      const tasks = await this.getPingTasks(nowMs);
-      const rounds = new Map<number, Map<number, PingPersistenceResult>>();
-
-      for (const { report, reportTime } of reports) {
-        const rawResults = this.pingResultsFromReport(report);
-        if (rawResults.length === 0) continue;
-        const validated = validatePingResults({ results: rawResults }, tasks, clientId);
-        if (!validated.ok) continue;
-        const accepted = this.normalizePingObservedAt(validated.results, reportTime);
-        if (accepted.length === 0) continue;
-
-        for (const result of accepted) {
-          // Agent backlog queues need not have equal lengths. Each task owns
-          // its probe time; the latest item in a report is not a shared round.
-          const roundTime = result.observedAtMs ?? reportTime;
-          let byTask = rounds.get(roundTime);
-          if (!byTask) {
-            byTask = new Map();
-            rounds.set(roundTime, byTask);
-          }
-          byTask.set(result.taskId, result);
-        }
-      }
-
-      if (rounds.size === 0) return;
-      for (const [roundTime, byTask] of rounds) {
-        if (lifecycle) this.assertReportCurrent(lifecycle);
-        await db.insertPingSnapshot(database, clientId, new Date(roundTime).toISOString(), [...byTask.values()]);
-      }
-      if (lifecycle) this.assertReportCurrent(lifecycle);
-      await this.recordHotPathHealthOk(
-        'ping_persistence',
-        `ping batch persisted for ${clientId}`,
-        nowMs,
-      );
-    } catch (error) {
-      console.error('[live-data] Ping persistence failed:', clientId, errorDetail(error));
-      await bestEffortRecordHealthEvent(
-        database,
-        'ping_persistence',
-        'error',
-        `ping batch persist failed for ${clientId}: ${errorDetail(error)}`,
-        { auditAction: 'ping_persistence_error' },
-      );
-      throw error;
     }
   }
 

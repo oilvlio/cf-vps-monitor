@@ -217,21 +217,99 @@ export async function deleteLoginRateLimitsBefore(database: QueryDatabase, befor
   return sba.deleteSupabaseLoginRateLimitsBefore(database.env, beforeTime);
 }
 
-export async function getSetting(database: QueryDatabase, key: string): Promise<string | null> {
-  return (await sba.getSupabaseSettingsByKeys(database.env, [key]))[key] ?? null;
+type SettingsCacheEntry = { value: string | undefined; expiresAt: number };
+type SettingsCacheStore = Map<string, Map<string, SettingsCacheEntry>>;
+
+function getSettingsCacheTtlMs(): number {
+  return 60_000;
 }
 
-export async function getSettingsByKeys(database: QueryDatabase, keys: string[], _fresh = false): Promise<Record<string, string>> {
-  return filterSettings(await sba.getSupabaseSettingsByKeys(database.env, keys), keys);
+function getSettingsCacheStore(): SettingsCacheStore {
+  const holder = getSettingsCacheStore as typeof getSettingsCacheStore & { store?: SettingsCacheStore };
+  if (!holder.store) {
+    holder.store = new Map();
+  }
+  return holder.store;
+}
+
+function settingsCacheScope(database: QueryDatabase): string {
+  const url = typeof (database.env as { SUPABASE_URL?: unknown })?.SUPABASE_URL === 'string'
+    ? (database.env as { SUPABASE_URL: string }).SUPABASE_URL.trim()
+    : '';
+  return url || 'default';
+}
+
+export function invalidateSettingsCache(database?: QueryDatabase, keys?: string[]): void {
+  const store = getSettingsCacheStore();
+  if (!database) {
+    store.clear();
+    return;
+  }
+  const cache = store.get(settingsCacheScope(database));
+  if (!cache) return;
+  if (!keys) {
+    cache.clear();
+    return;
+  }
+  for (const key of keys) cache.delete(key);
+}
+
+export async function getSetting(database: QueryDatabase, key: string): Promise<string | null> {
+  return (await getSettingsByKeys(database, [key]))[key] ?? null;
+}
+
+export async function getSettingsByKeys(database: QueryDatabase, keys: string[], fresh = false): Promise<Record<string, string>> {
+  const uniqueKeys = [...new Set(keys)].filter(Boolean);
+  if (uniqueKeys.length === 0) return {};
+
+  const store = getSettingsCacheStore();
+  const scope = settingsCacheScope(database);
+  let cache = store.get(scope);
+  if (!cache) {
+    cache = new Map();
+    store.set(scope, cache);
+  }
+
+  const now = Date.now();
+  if (!fresh) {
+    const missing: string[] = [];
+    const hit: Record<string, string> = {};
+    for (const key of uniqueKeys) {
+      const entry = cache.get(key);
+      if (!entry || entry.expiresAt <= now) {
+        missing.push(key);
+      } else if (entry.value !== undefined) {
+        hit[key] = entry.value;
+      }
+    }
+    if (missing.length === 0) return hit;
+    const fetched = await sba.getSupabaseSettingsByKeys(database.env, missing);
+    const expiresAt = Date.now() + getSettingsCacheTtlMs();
+    for (const key of missing) {
+      const value = key in fetched ? fetched[key] : undefined;
+      cache.set(key, { value, expiresAt });
+      if (value !== undefined) hit[key] = value;
+    }
+    return filterSettings(hit, uniqueKeys);
+  }
+
+  const fetched = await sba.getSupabaseSettingsByKeys(database.env, uniqueKeys);
+  const expiresAt = Date.now() + getSettingsCacheTtlMs();
+  for (const key of uniqueKeys) {
+    cache.set(key, { value: key in fetched ? fetched[key] : undefined, expiresAt });
+  }
+  return filterSettings(fetched, uniqueKeys);
 }
 
 
 export async function setSetting(database: QueryDatabase, key: string, value: string): Promise<void> {
-  return sba.setSupabaseSettings(database.env, { [key]: value });
+  await sba.setSupabaseSettings(database.env, { [key]: value });
+  invalidateSettingsCache(database, [key]);
 }
 
 export async function setSettings(database: QueryDatabase, settings: Record<string, string>): Promise<void> {
-  return sba.setSupabaseSettings(database.env, settings);
+  await sba.setSupabaseSettings(database.env, settings);
+  invalidateSettingsCache(database, Object.keys(settings));
 }
 
 export async function getAllSettings(database: QueryDatabase, _fresh = false): Promise<Record<string, string>> {
@@ -318,6 +396,17 @@ export async function deletePingTask(database: QueryDatabase, id: number): Promi
 
 export async function insertRecord(database: QueryDatabase, record: t.MonitorRecord): Promise<void> {
   return sba.insertSupabaseMonitorRecord(database.env, record);
+}
+
+export type PersistClientReportPingRound = sba.PersistClientReportPingRound;
+export type PersistClientReportInput = sba.PersistClientReportInput;
+export type PersistClientReportResult = sba.PersistClientReportResult;
+
+export async function persistClientReport(
+  database: QueryDatabase,
+  input: PersistClientReportInput,
+): Promise<PersistClientReportResult> {
+  return sba.persistSupabaseClientReport(database.env, input);
 }
 
 export async function getRecentRecords(database: QueryDatabase, client: string, limit: number = 30): Promise<t.MonitorRecord[]> {

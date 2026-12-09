@@ -23,7 +23,7 @@ head_sampling_rate = 1
 mode = "smart"
 
 [triggers]
-crons = ["*/2 * * * *"]
+crons = ["*/2 * * * *", "*/30 * * * *", "17 3 * * *"]
 
 # 高频入口只用原生 Rate Limiting 绑定（按机房近似计数，不占 DO 请求 / 写入额度）；
 # 敏感低频入口（管理员恢复 POST、Agent 鉴权失败、setup 初始化）仍走 RATE_LIMIT DO。

@@ -543,17 +543,19 @@ async function sendNotification(
 
 async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promise<void> {
   const settings = await context.getSettings();
-  // One history prune per scheduled pass, independent of the daily audit gate.
-  // The RPC skips DELETEs and its status write when no eligible rows exist.
-  const maintenance = await db.maintainHistory(context.database, now.toISOString());
   const lastCleanupAt = Date.parse(settings[RECORD_CLEANUP_LAST_RUN_KEY] || '');
-  const cleanupIdle = Number.isFinite(lastCleanupAt) && now.getTime() - lastCleanupAt < RECORD_CLEANUP_INTERVAL_MS;
+  const cleanupGateMs = Math.max(0, RECORD_CLEANUP_INTERVAL_MS - 5 * 60 * 1000);
+  const cleanupIdle = Number.isFinite(lastCleanupAt) && now.getTime() - lastCleanupAt < cleanupGateMs;
+  if (cleanupIdle) {
+    return;
+  }
+
+  const maintenance = await db.maintainHistory(context.database, now.toISOString());
   const auditHours = Math.min(750, Math.max(24, Number(settings['audit_log_preserve_time'] || 750)));
 
   const auditBefore = new Date(now.getTime() - auditHours * 60 * 60 * 1000).toISOString();
 
-  const auditDeleted = cleanupIdle ? { audit_logs: 0, has_more: false }
-    : await db.deleteOldAuditLogs(context.database, auditBefore);
+  const auditDeleted = await db.deleteOldAuditLogs(context.database, auditBefore);
   const hasMore = auditDeleted.has_more;
   const deleted = {
     records: maintenance.deleted.records || 0,
@@ -564,7 +566,7 @@ async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promis
     audit_logs: auditDeleted.audit_logs,
   };
   // Audit cleanup retains its own continuation contract.
-  if (!cleanupIdle && !hasMore) {
+  if (!hasMore) {
     await db.setSetting(context.database, RECORD_CLEANUP_LAST_RUN_KEY, now.toISOString());
   }
   const deletedRows = Object.values(deleted).reduce((sum, value) => sum + Number(value || 0), 0);
@@ -940,11 +942,17 @@ async function runScheduledStep(
   }
 }
 
-async function runScheduled(env: Bindings): Promise<void> {
+async function runScheduled(env: Bindings, cron?: string): Promise<void> {
   const now = new Date();
   const context = createScheduledRunContext(env);
-  const steps = [
-    ['cron_rollup', 'cron_rollup_error', '历史分桶', async () => {
+  const runAll = !cron || (cron !== '*/2 * * * *' && cron !== '*/30 * * * *' && cron !== '17 3 * * *');
+  const runHighFreq = runAll || cron === '*/2 * * * *';
+  const runMediumFreq = runAll || cron === '*/30 * * * *';
+  const runLowFreq = runAll || cron === '17 3 * * *';
+
+  const steps: Array<readonly [StoredHealthComponent, string, string, () => Promise<unknown>]> = [];
+  if (runMediumFreq) {
+    steps.push(['cron_rollup', 'cron_rollup_error', '历史分桶', async () => {
       // Both families use one fixed-grain forward watermark. Late samples
       // after the watermark are accepted as raw data but not re-aggregated.
       const results: Partial<Record<db.RollupFamily, Record<string, unknown>>> = {};
@@ -975,12 +983,20 @@ async function runScheduled(env: Bindings): Promise<void> {
         );
       }
       return results;
-    }],
-    ['cron_cleanup', 'cron_cleanup_error', '记录清理', () => runRecordCleanup(context, now)],
-    ['cron_load', 'cron_load_error', '负载告警检查', () => runLoadCheck(context, now)],
-    ['cron_offline', 'cron_offline_error', '离线告警检查', () => runOfflineCheck(context, now)],
-    ['cron_expiry', 'cron_expiry_error', '到期提醒检查', () => runExpiryCheck(context, now)],
-  ] as const;
+    }]);
+  }
+  if (runLowFreq) {
+    steps.push(['cron_cleanup', 'cron_cleanup_error', '记录清理', () => runRecordCleanup(context, now)]);
+  }
+  if (runHighFreq) {
+    steps.push(
+      ['cron_load', 'cron_load_error', '负载告警检查', () => runLoadCheck(context, now)],
+      ['cron_offline', 'cron_offline_error', '离线告警检查', () => runOfflineCheck(context, now)],
+    );
+  }
+  if (runMediumFreq) {
+    steps.push(['cron_expiry', 'cron_expiry_error', '到期提醒检查', () => runExpiryCheck(context, now)]);
+  }
   for (const [component, action, label, step] of steps) {
     await runScheduledStep(context, component, action, label, step);
   }
@@ -1000,11 +1016,11 @@ export default {
     }
     return app.fetch(request, env, ctx);
   },
-  async scheduled(_event: ScheduledController, env: Bindings, _ctx: ExecutionContext) {
+  async scheduled(event: ScheduledController, env: Bindings, _ctx: ExecutionContext) {
     try {
       await withDatabase(env, async () => {
         clearScheduledDatabaseStartupFailure();
-        await runScheduled(env);
+        await runScheduled(env, event.cron);
       });
     } catch (error) {
       recordScheduledDatabaseStartupFailure(error);

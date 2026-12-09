@@ -689,6 +689,53 @@ export function insertSupabasePingSnapshot(env: SupabaseApiEnv, client: string, 
   });
 }
 
+export interface PersistClientReportPingRound {
+  time: string;
+  results: PingSnapshotInput[];
+}
+
+export interface PersistClientReportInput {
+  client: string;
+  record?: MonitorRecord | null;
+  pingRounds?: PersistClientReportPingRound[];
+  trafficSamples?: TrafficSamplePayload[];
+  trafficFrom?: string | null;
+  trafficTo?: string | null;
+}
+
+export interface PersistClientReportResult {
+  record_persisted: boolean;
+  ping_rounds: number;
+  traffic: { up: number; down: number; applied: number } | null;
+}
+
+export async function persistSupabaseClientReport(
+  env: SupabaseApiEnv,
+  input: PersistClientReportInput,
+): Promise<PersistClientReportResult> {
+  const result = await callSupabaseRpc<{
+    record_persisted?: unknown;
+    ping_rounds?: unknown;
+    traffic?: { up?: unknown; down?: unknown; applied?: unknown } | null;
+  } | null>(env, 'cfm_persist_client_report', {
+    input_client: input.client,
+    input_record: input.record ?? null,
+    input_ping_rounds: input.pingRounds ?? [],
+    input_traffic_samples: input.trafficSamples ?? [],
+    input_traffic_from: input.trafficFrom ?? null,
+    input_traffic_to: input.trafficTo ?? null,
+  });
+  const toCount = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0);
+  const traffic = result?.traffic && typeof result.traffic === 'object'
+    ? { up: toCount(result.traffic.up), down: toCount(result.traffic.down), applied: toCount(result.traffic.applied) }
+    : null;
+  return {
+    record_persisted: result?.record_persisted === true,
+    ping_rounds: toCount(result?.ping_rounds),
+    traffic,
+  };
+}
+
 export function getSupabaseRecentRecords(env: SupabaseApiEnv, client: string, limit: number): Promise<MonitorRecord[]> {
   return callSupabaseRpc<MonitorRecord[]>(env, 'cfm_recent_records', {
     input_client: client,

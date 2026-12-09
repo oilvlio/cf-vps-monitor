@@ -90,6 +90,7 @@ const RECORD_PERSISTENCE_SETTING_KEYS = new Set([
   'record_enabled',
   'record_persist_interval_sec',
   'ping_record_persist_interval_sec',
+  'ping_record_preserve_time',
 ]);
 const HISTORY_RETENTION_SETTING_KEYS = new Set(['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time']);
 const SETTINGS_SCOPE_KEYS = {
@@ -503,12 +504,29 @@ export async function generateUniqueClientToken(
 }
 
 
+async function postLiveDataRefreshWithRetry(stub: DurableObjectStub, path: string): Promise<void> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await stub.fetch(new Request(`https://do${path}`, { method: 'POST' }));
+      if (response.ok) return;
+      lastError = new Error(`DO refresh ${path} returned ${response.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt === 0) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(`DO refresh ${path} failed`);
+}
+
 async function refreshLivePingTasks(c: AdminContext): Promise<void> {
   try {
     const stub = liveDataObjectStub(c.env.LIVE_DATA);
-    await stub.fetch(new Request('https://do/ping-tasks-refresh', { method: 'POST' }));
+    await postLiveDataRefreshWithRetry(stub, '/ping-tasks-refresh');
   } catch {
-    // The DO cache is short-lived; admin writes should not fail if refresh signalling is unavailable.
+    // Admin writes should not fail if refresh signalling is unavailable.
   }
 }
 
@@ -1668,10 +1686,9 @@ adminRoutes.post('/settings', async (c) => {
       const stub = liveDataObjectStub(c.env.LIVE_DATA);
       if (livePolicySettingsChanged) {
         invalidateLiveViewerSettingsCache();
-        background.push(stub.fetch(new Request('https://do/policy-refresh', { method: 'POST' })));
-      }
-      if (recordPersistenceSettingsChanged) {
-        background.push(stub.fetch(new Request('https://do/record-settings-refresh', { method: 'POST' })));
+        background.push(postLiveDataRefreshWithRetry(stub, '/policy-refresh'));
+      } else if (recordPersistenceSettingsChanged) {
+        background.push(postLiveDataRefreshWithRetry(stub, '/record-settings-refresh'));
       }
     }
     background.push(db.insertAuditLog(database, c.get('username')!, 'settings_edit', `修改系统设置: ${changedKeys.join(',')}`));

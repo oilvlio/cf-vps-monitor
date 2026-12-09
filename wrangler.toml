@@ -23,7 +23,7 @@ head_sampling_rate = 1
 mode = "smart"
 
 [triggers]
-crons = ["*/2 * * * *"]
+crons = ["*/2 * * * *", "*/30 * * * *", "17 3 * * *"]
 
 # 高频入口（公开读、Agent 正常上报、WebSocket 建连）只用原生
 # Rate Limiting 绑定：按机房近似计数，没有 DO 往返，也不占用 DO 的请求 / 写入额度。

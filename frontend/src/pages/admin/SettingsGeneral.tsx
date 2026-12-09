@@ -305,7 +305,7 @@ export default function SettingsGeneral() {
           <SwitchRow
             label="启用外部 IP 归属地探测"
             checked={getSettingValue(settings, 'geoip_lookup_enabled', 'true') !== 'false'}
-            onChange={(checked) => updateSetting('geoip_lookup_enabled', checked ? 'true' : 'false')}
+            onCheckedChange={(checked) => updateSetting('geoip_lookup_enabled', checked ? 'true' : 'false')}
             description="关闭后仅使用探针或请求来源自带的地区信息，不再请求外部 GeoIP 接口。"
           />
           <Field

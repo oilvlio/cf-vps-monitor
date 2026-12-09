@@ -51,3 +51,13 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      - name: Agent data race check
+        working-directory: agent
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race ./...
+
+      - name: Agent vulnerability check
+        working-directory: agent
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...

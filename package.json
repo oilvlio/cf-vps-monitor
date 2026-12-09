@@ -29,20 +29,21 @@
   "cloudflare": {
     "bindings": {
       "SUPABASE_URL": {
-        "description": "Supabase \u9879\u76ee\u7684 Project URL\uff0c\u4f8b\u5982 `https://PROJECT_REF.supabase.co`\u3002\u5728 Supabase Project Settings -> API \u91cc\u590d\u5236\u3002"
+        "description": "Supabase 项目的 Project URL，例如 `https://PROJECT_REF.supabase.co`。在 Supabase Project Settings -> API 里复制。"
       },
       "SUPABASE_SECRET_KEY": {
-        "description": "Supabase Secret key\uff0c\u901a\u5e38\u4ee5 sb_secret_ \u5f00\u5934\u3002\u4e0d\u8981\u586b Publishable key \u6216 anon key\u3002"
+        "description": "Supabase Secret key，通常以 sb_secret_ 开头。不要填 Publishable key 或 anon key。"
       },
       "JWT_SECRET": {
-        "description": "\u540e\u53f0\u767b\u5f55\u4f1a\u8bdd\u7b7e\u540d\u5bc6\u94a5\u3002\u5efa\u8bae\u4f7f\u7528\u81f3\u5c11 32 \u4e2a\u5b57\u7b26\u7684\u968f\u673a\u5b57\u7b26\u4e32\u3002"
+        "description": "后台登录会话签名密钥。建议使用至少 32 个字符的随机字符串。"
       },
       "SETTINGS_ENCRYPTION_KEY": {
-        "description": "\u8bbe\u7f6e\u51ed\u636e\u52a0\u5bc6\u5bc6\u94a5\u3002\u72ec\u7acb\u751f\u6210\u81f3\u5c11 32 \u4e2a\u5b57\u7b26\u7684\u968f\u673a\u5b57\u7b26\u4e32\uff0c\u957f\u671f\u4fdd\u7559\uff0c\u4e0d\u8981\u968f JWT_SECRET \u8f6e\u6362\u3002"
+        "description": "设置凭据加密密钥。独立生成至少 32 个字符的随机字符串，长期保留，不要随 JWT_SECRET 轮换。"
       }
     }
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.5.8",
     "@eslint/js": "^10.0.1",
     "esbuild": "0.28.1",
     "eslint": "^10.15.0",
@@ -51,5 +52,12 @@
     "miniflare": "4.20260730.0",
     "prettier": "^3.10.1",
     "typescript-eslint": "^8.74.0"
+  },
+  "overrides": {
+    "miniflare": {
+      "sharp": "0.35.5",
+      "undici": "7.30.1"
+    },
+    "ws": "8.23.1"
   }
 }

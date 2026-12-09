@@ -141,6 +141,9 @@ const loader = createWorkerLoader({
     getTrafficTotals: async (_database, clients) => Object.fromEntries(
       clients.map(uuid => [uuid, totalsByClient[uuid] ?? { day_rx: 0, day_tx: 0, total_rx: 0, total_tx: 0 }]),
     ),
+    getTrafficMonth: async (_database, clients) => Object.fromEntries(
+      clients.map(uuid => [uuid, { rx: 0, tx: 0 }]),
+    ),
     getRecordsByTimeRangeAggregated: async (_database, client) => {
       recordCalls.push(client);
       return [recordRow];
@@ -561,6 +564,7 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
   const adminLoader = createWorkerLoader({
     db: {
       getTrafficTotals: async () => ({}),
+      getTrafficMonth: async () => ({}),
     },
     overrides: {
       'worker/src/routes/public.ts': {

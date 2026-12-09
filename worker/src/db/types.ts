@@ -119,6 +119,12 @@ export interface MonitorTrafficTotals {
   total_tx: number;
 }
 
+/** `cfm_traffic_month` 给单个节点的自然月流量（字节）。 */
+export interface MonitorTrafficMonth {
+  rx: number;
+  tx: number;
+}
+
 export interface PagedResult<T> {
   data: T[];
   total: number;

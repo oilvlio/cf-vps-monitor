@@ -15,6 +15,7 @@ import { sortPublicClients } from '../../services/read/nodes';
 import { ReadUnavailableError } from '../../services/read/failure';
 import {
   buildMonitorNode,
+  monitorNaturalMonthWindow,
   monitorTrafficWithTotals,
   type MonitorNode,
 } from '../contract';
@@ -64,30 +65,56 @@ export async function loadNodes(deps: LoadNodesDeps): Promise<LoadNodesResult> {
   const admin = adminResult.value;
   const [snapshotResult, liveResult] = await Promise.all([
     timed(() => deps.snapshot(admin)),
-    timed(() => loadLiveSnapshot(deps.env, admin)),
+    timed(() => loadLiveSnapshot(deps.env, admin).catch((err) => {
+      console.error(`[nodes] loadLiveSnapshot failed: ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`);
+      throw err;
+    })),
   ]);
   const snapshot = snapshotResult.value;
   const live = liveResult.value;
 
   const onlineSet = new Set(live.online);
   const nowMs = Date.now();
-  // day_* / total_* 一次批量取；失败必须报错，不能发布虚假的零流量。
+  // day_* / total_* 与自然月流量并行批量取；失败必须报错，不能发布虚假的零流量。
+  const uuids = snapshot.clients.map(client => client.uuid);
+  const monthWindow = monitorNaturalMonthWindow(nowMs);
   const totalsLookup: db.TrafficTotalsLookup = {};
-  const totalsResult = await timed(() => db.getTrafficTotals(
-    deps.database,
-    snapshot.clients.map(client => client.uuid),
-    totalsLookup,
-  ).catch(() => { throw new ReadUnavailableError(); }));
+  const [totalsResult, monthResult] = await Promise.all([
+    timed(() => db.getTrafficTotals(
+      deps.database,
+      uuids,
+      totalsLookup,
+    ).catch((err) => {
+      console.error(`[nodes] getTrafficTotals failed: ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`);
+      throw new ReadUnavailableError();
+    })),
+    timed(() => db.getTrafficMonth(
+      deps.database,
+      uuids,
+      monthWindow.start,
+      monthWindow.end,
+    ).catch((err) => {
+      console.error(`[nodes] getTrafficMonth failed: ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`);
+      throw new ReadUnavailableError();
+    })),
+  ]);
   const totals = totalsResult.value;
+  const monthTotals = monthResult.value;
   const origin = deps.siteUrl;
   const nodes = sortPublicClients(snapshot.clients).map((client: PublicClient) => {
     const entry = liveEntryFor(live, client.uuid);
+    const monthEntry = monthTotals[client.uuid];
     return buildMonitorNode({
       client,
       live: entry,
       online: onlineSet.has(client.uuid),
       lastReportMs: liveNumber(entry, 'lastReportTime'),
       traffic: monitorTrafficWithTotals(entry, totals[client.uuid]),
+      naturalMonth: {
+        rx: monthEntry?.rx ?? 0,
+        tx: monthEntry?.tx ?? 0,
+        start: monthWindow.start,
+      },
       nowMs,
       siteUrl: origin,
     });

@@ -31,7 +31,7 @@ import { toPublicReport } from '../utils/public-report';
 import { projectAgentClientMetadata, projectClientMetadata } from '../utils/client-metadata';
 import { notifyReportedIpChange } from '../utils/ip-change';
 import { compactLiveReport, serializedBytes } from '../utils/live-report-state';
-import { buildMonitorNodeFromStatic, buildMonitorStaticNodesFromClients, monitorTrafficWithTotals, type MonitorNodeStatic } from '../monitor/contract';
+import { buildMonitorNodeFromStatic, buildMonitorStaticNodesFromClients, monitorNaturalMonthWindow, monitorTrafficWithTotals, type MonitorNodeStatic } from '../monitor/contract';
 import { gzipSync, strToU8 } from 'fflate';
 import { agentPingTasksForClient, pingPolicyVersion } from '../utils/agent-ping-policy';
 import { verifyAdminToken } from '../auth/jwt';
@@ -374,6 +374,8 @@ export class LiveDataDO {
   // 管理员连接用的投影：多出 hidden 节点（public: false）。没有隐藏节点时与上面同一个数组。
   private monitorStaticNodesAdmin: MonitorNodeStatic[] | null = null;
   private monitorTrafficTotals: Record<string, db.MonitorTrafficTotals> = {};
+  private monitorTrafficMonth: Record<string, db.MonitorTrafficMonth> = {};
+  private monitorNaturalMonthStart = monitorNaturalMonthWindow().start;
   private monitorDataRefreshedAt = 0;
   private monitorDataPending: Promise<void> | null = null;
   private monitorRefreshBroadcastPending = false;
@@ -776,7 +778,7 @@ export class LiveDataDO {
    * /api/nodes 一致的排序。
    */
   private buildMonitorStaticNodes(): { visible: MonitorNodeStatic[]; admin: MonitorNodeStatic[] } {
-    const admin = buildMonitorStaticNodesFromClients(this.adminClientMetadata.values(), this.monitorTrafficTotals, true);
+    const admin = buildMonitorStaticNodesFromClients(this.adminClientMetadata.values(), this.monitorTrafficTotals, true, this.monitorTrafficMonth, this.monitorNaturalMonthStart);
     const visible = admin.every(node => node.public) ? admin : admin.filter(node => node.public);
     return { visible, admin };
   }
@@ -808,9 +810,16 @@ export class LiveDataDO {
           }
         }
         const uuids = [...this.adminClientMetadata.keys()];
+        const monthWindow = monitorNaturalMonthWindow(now);
+        this.monitorNaturalMonthStart = monthWindow.start;
         if (database && uuids.length > 0) {
-          // getTrafficTotals 自带 10s 缓存，这里再按 60s 节流，热路径上不会每帧查库。
-          this.monitorTrafficTotals = await db.getTrafficTotals(database, uuids);
+          // getTrafficTotals / getTrafficMonth 自带 10s 缓存，这里再按 60s 节流，热路径上不会每帧查库。
+          const [totals, monthTotals] = await Promise.all([
+            db.getTrafficTotals(database, uuids),
+            db.getTrafficMonth(database, uuids, monthWindow.start, monthWindow.end),
+          ]);
+          this.monitorTrafficTotals = totals;
+          this.monitorTrafficMonth = monthTotals;
         }
         const projections = this.buildMonitorStaticNodes();
         this.monitorStaticNodes = projections.visible;
@@ -1916,6 +1925,7 @@ export class LiveDataDO {
       this.trafficResetDays.delete(meta.uuid);
       this.trafficErrorAt.delete(meta.uuid);
       delete this.monitorTrafficTotals[meta.uuid];
+      delete this.monitorTrafficMonth[meta.uuid];
       this.recordLastPersistAt.delete(meta.uuid);
       this.recordPersistBackoffUntil.delete(meta.uuid);
       this.recordPersistFailures.delete(meta.uuid);

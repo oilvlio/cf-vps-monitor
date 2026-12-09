@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -479,6 +480,9 @@ func init() {
 }
 
 func main() {
+	if os.Getenv("GOMAXPROCS") == "" && runtime.GOMAXPROCS(0) > 1 {
+		runtime.GOMAXPROCS(1)
+	}
 	flag.Parse()
 	applyEnvDefaults()
 	applyPublicIPProbeURLs()
@@ -1256,8 +1260,7 @@ func executeHTTPPingWithContext(parent context.Context, target string, timeoutMS
 	}
 	request = request.WithContext(httptrace.WithClientTrace(ctx, trace))
 	started := time.Now()
-	client := &http.Client{Timeout: timeout, Transport: publicHTTPTransport(timeout)}
-	defer client.CloseIdleConnections()
+	client := &http.Client{Timeout: timeout, Transport: sharedPublicHTTPTransport()}
 	response, err := client.Do(request)
 	if err != nil {
 		return -1
@@ -1279,17 +1282,36 @@ func executeHTTPPingWithContext(parent context.Context, target string, timeoutMS
 	return float64(elapsed) / float64(time.Millisecond)
 }
 
-func publicHTTPTransport(timeout time.Duration) *http.Transport {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
+var (
+	publicHTTPTransportOnce   sync.Once
+	publicHTTPTransportShared *http.Transport
+)
+
+func sharedPublicHTTPTransport() *http.Transport {
+	publicHTTPTransportOnce.Do(func() {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
+		transport.DisableKeepAlives = true
+		transport.MaxIdleConns = 0
+		transport.TLSClientConfig = &tls.Config{
+			ClientSessionCache: tls.NewLRUClientSessionCache(64),
 		}
-		return dialPublicTCP(ctx, network, host, port, timeout)
-	}
-	return transport
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			timeout := defaultPingTimeoutMS * time.Millisecond
+			if deadline, ok := ctx.Deadline(); ok {
+				if remaining := time.Until(deadline); remaining > 0 {
+					timeout = remaining
+				}
+			}
+			return dialPublicTCP(ctx, network, host, port, timeout)
+		}
+		publicHTTPTransportShared = transport
+	})
+	return publicHTTPTransportShared
 }
 
 // ==================== Original Functions (Enhanced) ====================
@@ -1608,11 +1630,11 @@ func runWebSocketSession(
 		pending = nil
 		uploadReady = false
 		for len(reports) > 0 {
-			batch, count, err := reportBatch(reports)
+			batch, rawItems, count, err := reportBatchWithRaw(reports)
 			if err != nil {
 				return err
 			}
-			if err := sendWebSocketReports(conn, batch); err != nil {
+			if err := sendWebSocketReportsWithRaw(conn, batch, rawItems); err != nil {
 				return err
 			}
 			reports = reports[count:]
@@ -1997,8 +2019,8 @@ func detectVirtualization(current string) string {
 	if runtime.GOOS != "linux" {
 		return current
 	}
-	if out, err := runBoundedCommand(context.Background(), auxiliaryCommandTimeout, "systemd-detect-virt"); err == nil {
-		if virt := strings.TrimSpace(string(out)); virt != "" {
+	if data, err := os.ReadFile("/run/systemd/container"); err == nil {
+		if virt := strings.TrimSpace(string(data)); virt != "" && virt != "none" {
 			return virt
 		}
 	}
@@ -2889,14 +2911,31 @@ func processCount() int {
 	return 0
 }
 
+func isASCIIDigits(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func processCountFromProc(root string) int {
-	entries, err := os.ReadDir(root)
+	f, err := os.Open(root)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(0)
 	if err != nil {
 		return 0
 	}
 	count := 0
-	for _, entry := range entries {
-		if _, err := strconv.ParseInt(entry.Name(), 10, 64); err == nil {
+	for _, name := range names {
+		if isASCIIDigits(name) {
 			count++
 		}
 	}
@@ -2949,23 +2988,63 @@ func countProcNetFiles(root string, names ...string) (int, error) {
 	return total, nil
 }
 
+var procNetReadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 func countProcNetFile(path string) (int, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
 	}
-	count := 0
-	header := true
-	for _, line := range strings.Split(string(data), "\n") {
-		if header {
-			header = false
-			continue
+	defer f.Close()
+
+	bufPtr := procNetReadBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer procNetReadBufPool.Put(bufPtr)
+
+	newlines := 0
+	hasTrailingNonSpace := false
+	for {
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			newlines += bytes.Count(chunk, []byte{'\n'})
+			lastNL := bytes.LastIndexByte(chunk, '\n')
+			var tail []byte
+			if lastNL >= 0 {
+				tail = chunk[lastNL+1:]
+				hasTrailingNonSpace = false
+			} else {
+				tail = chunk
+			}
+			if !hasTrailingNonSpace {
+				for _, b := range tail {
+					if b != ' ' && b != '\t' && b != '\r' {
+						hasTrailingNonSpace = true
+						break
+					}
+				}
+			}
 		}
-		if strings.TrimSpace(line) != "" {
-			count++
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return 0, readErr
 		}
 	}
-	return count, nil
+	totalLines := newlines
+	if hasTrailingNonSpace {
+		totalLines++
+	}
+	if totalLines <= 1 {
+		return 0, nil
+	}
+	return totalLines - 1, nil
 }
 
 var (
@@ -3038,13 +3117,45 @@ func stopCPUSampler() {
 	cpuSampleAt.Store(0)
 }
 
+var (
+	cpuDeltaMu   sync.Mutex
+	cpuDeltaPrev cpu.TimesStat
+	cpuDeltaInit bool
+)
+
+func cpuTimesTotal(t cpu.TimesStat) float64 {
+	return t.User + t.System + t.Idle + t.Nice + t.Iowait + t.Irq + t.Softirq + t.Steal
+}
+
+func cpuTimesBusy(t cpu.TimesStat) float64 {
+	return t.User + t.System + t.Nice + t.Irq + t.Softirq + t.Steal
+}
+
+// sampledCPUPercent 通过前后两次上报的 /proc/stat 累计时间片差值计算周期平均 CPU 利用率，
+// 避免常驻后台协程在空闲模式（如 120 秒上报）下每 1.25 秒唤醒读两次 /proc/stat。
 func sampledCPUPercent() float64 {
-	startCPUSampler()
-	if value, ok := cachedCPUPercent(time.Now()); ok {
-		return value
+	times, err := cpu.Times(false)
+	if err == nil && len(times) > 0 {
+		cur := times[0]
+		cpuDeltaMu.Lock()
+		prev := cpuDeltaPrev
+		hadPrev := cpuDeltaInit
+		cpuDeltaPrev = cur
+		cpuDeltaInit = true
+		cpuDeltaMu.Unlock()
+
+		if hadPrev {
+			deltaTotal := cpuTimesTotal(cur) - cpuTimesTotal(prev)
+			deltaBusy := cpuTimesBusy(cur) - cpuTimesBusy(prev)
+			if deltaTotal > 0 && deltaBusy >= 0 {
+				pct := (deltaBusy / deltaTotal) * 100
+				if pct > 100 {
+					pct = 100
+				}
+				return pct
+			}
+		}
 	}
-	// 启动后的第一份报告，或后台采样连续失败/卡住导致样本过期：
-	// 用不阻塞的窗口读一次，拿不到就报 0，避免为了一个采样点阻塞整条上报链路。
 	if percent, err := cpu.Percent(0, false); err == nil && len(percent) > 0 {
 		return percent[0]
 	}
@@ -3247,6 +3358,30 @@ func (p *reportPreparer) attachBasicInfoIfDue(report *Report, now time.Time) {
 }
 
 func sendHTTPReports(ctx context.Context, reports []Report) error {
+	return sendHTTPReportsWithRaw(ctx, reports, nil)
+}
+
+func buildJSONArrayEnvelope(prefix string, rawItems [][]byte, suffix string) []byte {
+	total := len(prefix) + len(suffix)
+	for i, item := range rawItems {
+		if i > 0 {
+			total++
+		}
+		total += len(item)
+	}
+	buf := make([]byte, 0, total)
+	buf = append(buf, prefix...)
+	for i, item := range rawItems {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, item...)
+	}
+	buf = append(buf, suffix...)
+	return buf
+}
+
+func sendHTTPReportsWithRaw(ctx context.Context, reports []Report, rawItems [][]byte) error {
 	if len(reports) == 0 {
 		return nil
 	}
@@ -3254,13 +3389,27 @@ func sendHTTPReports(ctx context.Context, reports []Report) error {
 		return fmt.Errorf("report envelope exceeds %d reports", maxReportsPerEnvelope)
 	}
 	endpoint := serverURL + "/api/clients/report"
-	payload := any(reports[0])
-	if len(reports) > 1 {
-		payload = map[string]any{"reports": reports}
+	var body []byte
+	var err error
+	if len(rawItems) == len(reports) {
+		if len(rawItems) == 1 {
+			body = rawItems[0]
+		} else {
+			body = buildJSONArrayEnvelope(`{"reports":[`, rawItems, `]}`)
+		}
+	} else {
+		payload := any(reports[0])
+		if len(reports) > 1 {
+			payload = map[string]any{"reports": reports}
+		}
+		body, err = json.Marshal(payload)
+		if err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, agentServerRequestTimeout)
 	defer cancel()
-	resp, err := postJSONResponse(ctx, endpoint, payload, token)
+	resp, err := postRawJSONResponse(ctx, endpoint, body, token)
 	if err != nil {
 		return err
 	}
@@ -3323,17 +3472,31 @@ func fetchAgentPolicy(ctx context.Context) (agentPolicy, error) {
 }
 
 func sendWebSocketReports(conn *safeWebSocketConn, reports []Report) error {
+	return sendWebSocketReportsWithRaw(conn, reports, nil)
+}
+
+func sendWebSocketReportsWithRaw(conn *safeWebSocketConn, reports []Report, rawItems [][]byte) error {
 	if len(reports) == 0 {
 		return nil
 	}
 	if len(reports) == 1 {
-		if err := conn.WriteJSON(reportEnvelope{Type: "report", Data: reports[0]}); err != nil {
+		if len(rawItems) == 1 {
+			payload := buildJSONArrayEnvelope(`{"type":"report","data":`, rawItems, `}`)
+			if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+				return err
+			}
+		} else if err := conn.WriteJSON(reportEnvelope{Type: "report", Data: reports[0]}); err != nil {
 			return err
 		}
 		logReport("WebSocket report sent", reports[0])
 		return nil
 	}
-	if err := conn.WriteJSON(reportsEnvelope{Type: "reports", Reports: reports}); err != nil {
+	if len(rawItems) == len(reports) {
+		payload := buildJSONArrayEnvelope(`{"type":"reports","reports":[`, rawItems, `]}`)
+		if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+			return err
+		}
+	} else if err := conn.WriteJSON(reportsEnvelope{Type: "reports", Reports: reports}); err != nil {
 		return err
 	}
 	logDebugf("[transport] WebSocket report batch sent: %d reports", len(reports))
@@ -3381,7 +3544,11 @@ func postJSONResponse(ctx context.Context, endpoint string, data interface{}, be
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewBuffer(body))
+	return postRawJSONResponse(ctx, endpoint, body, bearerToken)
+}
+
+func postRawJSONResponse(ctx context.Context, endpoint string, body []byte, bearerToken string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

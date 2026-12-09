@@ -394,6 +394,9 @@ export type MonitorNodeStatic = {
   day_tx: number;
   total_rx: number;
   total_tx: number;
+  natural_month_rx: number;
+  natural_month_tx: number;
+  natural_month_start: string;
 };
 
 /**
@@ -419,9 +422,31 @@ export function monitorCountryCode(region: unknown): string {
   return /^[A-Z]{2}$/.test(code) && code !== 'ZZ' && code !== 'XX' ? code : '';
 }
 
+export function monitorNaturalMonthWindow(nowMs = Date.now(), utcOffsetSec = 0): {
+  start: string;
+  end: string;
+} {
+  const shifted = new Date(nowMs + utcOffsetSec * 1000);
+  const year = shifted.getUTCFullYear();
+  const month = shifted.getUTCMonth();
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const mm = String(month + 1).padStart(2, '0');
+  return {
+    start: `${year}-${mm}-01`,
+    end: `${year}-${mm}-${String(lastDay).padStart(2, '0')}`,
+  };
+}
+
+export type MonitorNaturalMonth = {
+  rx?: number;
+  tx?: number;
+  start?: string;
+};
+
 export function monitorNodeStatic(
   client: PublicClient,
   traffic?: Pick<MonitorTraffic, 'day_rx' | 'day_tx' | 'total_rx' | 'total_tx'> | null,
+  naturalMonth?: MonitorNaturalMonth | null,
 ): MonitorNodeStatic {
   const price = Number.isFinite(client.price) ? client.price : Number(client.price) || 0;
   return {
@@ -454,6 +479,9 @@ export function monitorNodeStatic(
     day_tx: traffic?.day_tx ?? 0,
     total_rx: traffic?.total_rx ?? 0,
     total_tx: traffic?.total_tx ?? 0,
+    natural_month_rx: naturalMonth?.rx ?? 0,
+    natural_month_tx: naturalMonth?.tx ?? 0,
+    natural_month_start: naturalMonth?.start ?? monitorNaturalMonthWindow().start,
   };
 }
 
@@ -535,6 +563,7 @@ export type BuildMonitorNodeArgs = {
   /** 最近一次上报的 DO 接收时间（毫秒），0 表示从未上报。 */
   lastReportMs?: number;
   traffic?: MonitorTraffic;
+  naturalMonth?: MonitorNaturalMonth | null;
   nowMs: number;
   siteUrl: string;
 };
@@ -578,6 +607,9 @@ export type MonitorNode = {
   day_tx: number;
   total_rx: number;
   total_tx: number;
+  natural_month_rx: number;
+  natural_month_tx: number;
+  natural_month_start: string;
 };
 
 function stringValue(source: Record<string, unknown> | null | undefined, key: string): string {
@@ -668,7 +700,7 @@ export function buildMonitorNodeFromStatic(args: BuildMonitorNodeFromStaticArgs)
  */
 export function buildMonitorNode(args: BuildMonitorNodeArgs): MonitorNode {
   return buildMonitorNodeFromStatic({
-    node: monitorNodeStatic(args.client, args.traffic),
+    node: monitorNodeStatic(args.client, args.traffic, args.naturalMonth),
     live: args.live,
     online: args.online,
     lastReportMs: args.lastReportMs,
@@ -692,13 +724,20 @@ export function buildMonitorStaticNodesFromClients(
   rawClients: Iterable<unknown>,
   totals?: Record<string, Pick<MonitorTraffic, 'day_rx' | 'day_tx' | 'total_rx' | 'total_tx'>> | null,
   includeHidden = false,
+  naturalMonthByClient?: Record<string, { rx: number; tx: number }> | null,
+  naturalMonthStart?: string,
 ): MonitorNodeStatic[] {
   const nodes: MonitorNodeStatic[] = [];
   for (const raw of rawClients) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
     const client = toPublicClient(raw as Parameters<typeof toPublicClient>[0]);
     if (!client.uuid || (client.hidden && !includeHidden)) continue;
-    nodes.push(monitorNodeStatic(client, totals?.[client.uuid]));
+    const month = naturalMonthByClient?.[client.uuid];
+    nodes.push(monitorNodeStatic(
+      client,
+      totals?.[client.uuid],
+      month || naturalMonthStart ? { rx: month?.rx ?? 0, tx: month?.tx ?? 0, start: naturalMonthStart } : undefined,
+    ));
   }
   // 与 /api/nodes 的排序一致：sort_order 升序，同序按名字。
   nodes.sort((left, right) => left.sort - right.sort || left.name.localeCompare(right.name));

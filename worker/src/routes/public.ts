@@ -1400,7 +1400,7 @@ publicRoutes.post('/logout', async (c) => {
     await deleteAdminSessionEdgeCache(c, payload.userId, payload.sessionVersion);
     // 退出登录只撤销当前设备：清除本机 Cookie，并尽快让当前机房的会话缓存失效。
     // 不轮换 session_version，否则会把这个账号其他设备上的登录状态一起踢掉；
-    // 改密码/改用户名时仍会轮换 session_version（见 docs/security-boundaries.md）。
+    // 改密码/改用户名时仍会轮换 session_version（见 docs/operations.md）。
     invalidateAdminSessionCache(payload.userId);
   }
   clearAdminSessionCookie(c);

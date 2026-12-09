@@ -1,10 +1,9 @@
 import type { AuditLogsFilter, AuditLogsPage, Client, ClientCapacityCounts, ClientIdentity, ClientReferenceCleanupResult, ClientTokenMeta, DeleteClientsResult, DeleteOldRowsOptions, ExpiryNotification, ExpiryNotificationUpdate, HistoryMaintenanceResult, HistoryMaintenanceStatus,
-  IpChangeNotification, LoadMetricWindowStats, LoadNotification, LoadNotificationInput, LoadNotificationMetric, LoginRateLimit, MonitorMetricsBucket, MonitorRecord, MonitorTrafficTotals, OfflineNotification, OfflineNotificationUpdate, OfflineTransition, OrphanClientDataCleanupResult, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskClientTimeout, PingTaskEstimateRow, PingTaskHistoryRequest, PingTaskStats, PublicClientRow, ScheduledClientRow, Theme, ThemeAsset, ThemeAssetUpsertInput, ThemeUpsertInput, User } from '../types.ts';
+  IpChangeNotification, LoadMetricWindowStats, LoadNotification, LoadNotificationInput, LoadNotificationMetric, LoginRateLimit, MonitorMetricsBucket, MonitorRecord, MonitorTrafficMonth, MonitorTrafficTotals, OfflineNotification, OfflineNotificationUpdate, OfflineTransition, OrphanClientDataCleanupResult, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskClientTimeout, PingTaskEstimateRow, PingTaskHistoryRequest, PingTaskStats, PublicClientRow, ScheduledClientRow, Theme, ThemeAsset, ThemeAssetUpsertInput, ThemeUpsertInput, User } from '../types.ts';
 import type { ClientPingAssignmentResult } from '../types.ts';
 import { redactDatabaseSecrets } from '../../utils/setup-diagnostics.ts';
 import { generateAgentToken, hashAgentToken } from '../../utils/client.ts';
 import { encryptSetting, readSecretSettings } from '../../settings/secrets.ts';
-import { ScheduledBudgetExceeded, scheduledFetch, type ScheduledBudget } from '../../utils/scheduled-budget.ts';
 import {
   DEFAULT_SUPABASE_RPC_TIMEOUT_MS,
   LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS,
@@ -16,7 +15,6 @@ import {
 } from './rpc-policy.ts';
 
 export type SupabaseApiEnv = {
-  scheduledBudget?: ScheduledBudget;
   SETTINGS_ENCRYPTION_KEY?: string;
   SUPABASE_URL?: string;
   SUPABASE_SECRET_KEY?: string;
@@ -115,14 +113,11 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 function isRetryableReadFailure(error: unknown): boolean {
   if (error instanceof SupabaseRpcTimeoutError) return true;
   if (error instanceof SupabaseApiError) return isRetryableReadStatus(error.status);
-  // 进入下一次调度前预算已耗尽：重试只会立刻再失败。
-  if (error instanceof ScheduledBudgetExceeded) return false;
   // fetch 的连接/DNS/TLS 失败统一抛 TypeError；读请求可安全重试。
   return error instanceof TypeError;
 }
 
 interface SupabaseRpcAttempt {
-  budget?: ScheduledBudget;
   url: string;
   functionName: string;
   body: Record<string, unknown>;
@@ -137,7 +132,7 @@ interface SupabaseRpcAttempt {
  * 不依赖底层 fetch 是否响应 AbortSignal。
  */
 async function fetchSupabaseRpcAttempt(attempt: SupabaseRpcAttempt): Promise<Response> {
-  const { url, functionName, body, headers, fetcher, signal, timeoutMs, budget } = attempt;
+  const { url, functionName, body, headers, fetcher, signal, timeoutMs } = attempt;
   const controller = new AbortController();
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -166,12 +161,12 @@ async function fetchSupabaseRpcAttempt(attempt: SupabaseRpcAttempt): Promise<Res
 
   try {
     return await Promise.race([
-      scheduledFetch(url, {
+      fetcher(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
         signal: controller.signal,
-      }, fetcher, budget),
+      }),
       timeoutPromise,
       callerAbortPromise,
     ]);
@@ -206,7 +201,6 @@ export async function callSupabaseRpc<T>(
   for (let attempt = 1; ; attempt += 1) {
     try {
       const response = await fetchSupabaseRpcAttempt({
-        budget: env.scheduledBudget,
         url: rpcUrl,
         functionName,
         body,
@@ -795,6 +789,20 @@ export function getSupabaseTrafficTotals(
 ): Promise<Record<string, MonitorTrafficTotals>> {
   return callSupabaseRpc<Record<string, MonitorTrafficTotals>>(env, 'cfm_traffic_totals', {
     input_clients: [...clients],
+  });
+}
+
+/** monitor 主题契约的自然月流量：批量取 rx / tx。 */
+export function getSupabaseTrafficMonth(
+  env: SupabaseApiEnv,
+  clients: readonly string[],
+  from: string,
+  to: string,
+): Promise<Record<string, MonitorTrafficMonth>> {
+  return callSupabaseRpc<Record<string, MonitorTrafficMonth>>(env, 'cfm_traffic_month', {
+    input_clients: [...clients],
+    input_from: from,
+    input_to: to,
   });
 }
 

@@ -27,7 +27,6 @@ import { getAdminSessionToken, getMfaStepUpToken, verifyAdminWriteRequest } from
 import { buildAdminSettings } from './settings/schema';
 import { bestEffortRecordHealthEvent, errorDetail, type StoredHealthComponent } from './utils/observability';
 import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification } from './utils/notification-dispatch';
-import { rotateScheduledItems, scheduledItems, ScheduledBudget, ScheduledBudgetExceeded, withScheduledBudget, type ScheduledBudgetContext } from './utils/scheduled-budget';
 import { clearScheduledDatabaseStartupFailure, recordScheduledDatabaseStartupFailure } from './utils/scheduled-observability';
 import { sanitizeSetupDiagnosticDetail } from './utils/setup-diagnostics';
 import { getCloudflareClientIp } from './utils/request-ip';
@@ -471,7 +470,7 @@ const SCHEDULED_SETTING_KEYS = [
   RECORD_CLEANUP_LAST_RUN_KEY,
 ];
 
-interface ScheduledRunContext extends ScheduledBudgetContext {
+interface ScheduledRunContext {
   database: db.QueryDatabase;
   env: Bindings;
   getSettings(): Promise<ScheduledSettings>;
@@ -489,9 +488,8 @@ function normalizeScheduledClientIds(clientIds: string[] | undefined): string[] 
   )].sort();
 }
 
-export function createScheduledRunContext(env: Bindings, budget?: ScheduledBudget): ScheduledRunContext {
-  const baseDatabase = getDatabase(env);
-  const database = budget ? { ...baseDatabase, env: { ...baseDatabase.env, scheduledBudget: budget } } : baseDatabase;
+export function createScheduledRunContext(env: Bindings): ScheduledRunContext {
+  const database = getDatabase(env);
   let settingsPromise: Promise<ScheduledSettings> | null = null;
   let adminSettingsPromise: Promise<ScheduledAdminSettings> | null = null;
   let clientsPromise: Promise<ScheduledMonitorClient[]> | null = null;
@@ -499,7 +497,6 @@ export function createScheduledRunContext(env: Bindings, budget?: ScheduledBudge
   return {
     database,
     env,
-    budget,
     getSettings() {
       settingsPromise ||= db.getSettingsByKeys(database, SCHEDULED_SETTING_KEYS, true);
       return settingsPromise;
@@ -539,21 +536,19 @@ async function sendNotification(
 ): Promise<boolean> {
   const settings = await context.getAdminSettings();
   const sent = await dispatchNotification(context.database, settings, notification, {
-    budget: context.budget,
     deps: { recordHealth: bestEffortRecordHealthEvent },
   });
   return sent && await onDelivered();
 }
 
 async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promise<void> {
-  context.budget?.ensureCanStart(8);
   const settings = await context.getSettings();
   // One history prune per scheduled pass, independent of the daily audit gate.
   // The RPC skips DELETEs and its status write when no eligible rows exist.
   const maintenance = await db.maintainHistory(context.database, now.toISOString());
   const lastCleanupAt = Date.parse(settings[RECORD_CLEANUP_LAST_RUN_KEY] || '');
   const cleanupIdle = Number.isFinite(lastCleanupAt) && now.getTime() - lastCleanupAt < RECORD_CLEANUP_INTERVAL_MS;
-  const auditHours = Math.max(24, Number(settings['audit_log_preserve_time'] || 2160));
+  const auditHours = Math.min(750, Math.max(24, Number(settings['audit_log_preserve_time'] || 750)));
 
   const auditBefore = new Date(now.getTime() - auditHours * 60 * 60 * 1000).toISOString();
 
@@ -593,12 +588,10 @@ async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promis
 async function fetchOfflineLiveness(
   env: Bindings,
   items: Array<{ uuid: string; graceMs: number; fallbackLastSeen: number }>,
-  budget?: ScheduledBudget,
 ): Promise<Record<string, { lastSeen: number | null; offline: boolean; streak: number }> | null> {
   if (items.length === 0) return {};
   try {
     const stub = liveDataStub(env.LIVE_DATA);
-    budget?.consume();
     const response = await stub.fetch('https://do/offline-evaluate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -641,7 +634,6 @@ async function runOfflineCheck(context: ScheduledRunContext, now: Date): Promise
         fallbackLastSeen: Number.isFinite(recordTime) ? recordTime : 0,
       };
     }),
-    context.budget,
   );
 
   if (!liveness) {
@@ -657,8 +649,7 @@ async function runOfflineCheck(context: ScheduledRunContext, now: Date): Promise
 
   const streakThreshold = Math.max(1, Number(settings.offline_confirm_rounds || DEFAULT_OFFLINE_CONFIRM_ROUNDS));
 
-  const rotation = Math.floor(now.getTime() / 120_000);
-  for await (const item of scheduledItems(context, rotateScheduledItems(enabled, rotation))) {
+  for (const item of enabled) {
     const client = clientMap.get(item.client);
     if (!client) continue;
 
@@ -784,8 +775,7 @@ async function runExpiryCheck(context: ScheduledRunContext, now: Date): Promise<
   const clients = await context.getClients(enabled.map(item => item.client));
   const clientMap = new Map(clients.map(client => [client.uuid, client]));
 
-  const rotation = Math.floor(now.getTime() / 120_000);
-  for await (const item of scheduledItems(context, rotateScheduledItems(enabled, rotation))) {
+  for (const item of enabled) {
     const client = clientMap.get(item.client);
     if (!client) continue;
 
@@ -875,14 +865,10 @@ async function runLoadCheck(context: ScheduledRunContext, now: Date): Promise<vo
   // Rotate load work on a ten-minute cadence. The cron itself runs every two
   // minutes, so using the cron slot as the seed would repeat the same ordering
   // when a fixture (or a delayed invocation) advances by five slots at once.
-  const rotation = Math.floor(now.getTime() / 600_000);
-  const orderedGroups = rotateScheduledItems([...groups.values()], rotation);
-  for (let groupIndex = 0; groupIndex < orderedGroups.length; groupIndex += 1) {
-    const group = orderedGroups[groupIndex];
-    const orderedPlans = rotateScheduledItems(group.plans, rotation).filter(({ rule }) =>
+  for (const group of groups.values()) {
+    const orderedPlans = group.plans.filter(({ rule }) =>
       !(now.getTime() - Date.parse(rule.last_notified ?? '') < Math.max(1, Number(rule.interval_min || 15)) * 60_000));
     if (orderedPlans.length === 0) continue;
-    context.budget?.ensureCanStart(15);
     const statsByClient = await db.getLoadMetricWindowStatsForClients(
       context.database,
       [...group.clientIds],
@@ -893,11 +879,7 @@ async function runLoadCheck(context: ScheduledRunContext, now: Date): Promise<vo
     );
 
     for (const plan of orderedPlans) {
-      for await (const clientUuid of scheduledItems(
-        context,
-        rotateScheduledItems(plan.targetClients, rotation + groupIndex),
-        14,
-      )) {
+      for (const clientUuid of plan.targetClients) {
         const client = clientMap.get(clientUuid);
         if (!client) continue;
 
@@ -939,7 +921,6 @@ async function runScheduledStep(
 ): Promise<void> {
   try {
     const result = await step();
-    if (context.budget && !context.budget.canStart(4)) return;
     const detail = result && typeof result === 'object' && 'lag_seconds' in result
       ? `${label} completed; watermark lag ${String(result.lag_seconds)} seconds`
       : `${label} completed`;
@@ -947,10 +928,8 @@ async function runScheduledStep(
       successThrottleMs: 60 * 60 * 1000,
     });
   } catch (error) {
-    if (error instanceof ScheduledBudgetExceeded || context.budget?.remainingMs() === 0) return;
     const message = errorDetail(error);
     console.error(`[scheduled] ${label} failed:`, message);
-    if (context.budget && !context.budget.canStart(4)) return;
     await bestEffortRecordHealthEvent(
       context.database,
       component,
@@ -962,56 +941,49 @@ async function runScheduledStep(
 }
 
 async function runScheduled(env: Bindings): Promise<void> {
-  const budget = new ScheduledBudget();
-  await withScheduledBudget(budget, async () => {
-    const now = new Date();
-    const context = createScheduledRunContext(env, budget);
-    const steps = [
-      ['cron_rollup', 'cron_rollup_error', '历史分桶', async () => {
-        // Both families use one fixed-grain forward watermark. Late samples
-        // after the watermark are accepted as raw data but not re-aggregated.
-        const results: Partial<Record<db.RollupFamily, Record<string, unknown>>> = {};
-        const failures: string[] = [];
-        for (const family of ['host', 'ping'] as const) {
-
-          if (!budget.canStart(4)) throw new ScheduledBudgetExceeded();
-          try {
-            results[family] = await db.buildRollup(
-              context.database, family, new Date(now.getTime() - 2 * 60 * 1000).toISOString(), 48,
-            );
-          } catch (error) {
-            if (error instanceof ScheduledBudgetExceeded || budget.remainingMs() === 0) throw new ScheduledBudgetExceeded();
-            failures.push(`${family}: ${errorDetail(error)}`);
-          }
-        }
-        if (failures.length > 0) throw new Error(failures.join('; '));
-        // A failed pass leaves the fixed watermark unchanged and is retried by
-        // a later pass; late samples after the watermark are not re-aggregated.
-        const failedBuckets = Object.values(results).reduce(
-          (sum, value) => sum + (Number((value as { failed_buckets?: unknown })?.failed_buckets) || 0),
-          0,
-        );
-        if (failedBuckets > 0) {
-          await db.insertAuditLog(
-            context.database,
-            'system',
-            'cron_rollup_degraded',
-            `历史分桶本轮失败 ${failedBuckets} 个批次，固定水位将在后续任务重试`,
-            'warning',
+  const now = new Date();
+  const context = createScheduledRunContext(env);
+  const steps = [
+    ['cron_rollup', 'cron_rollup_error', '历史分桶', async () => {
+      // Both families use one fixed-grain forward watermark. Late samples
+      // after the watermark are accepted as raw data but not re-aggregated.
+      const results: Partial<Record<db.RollupFamily, Record<string, unknown>>> = {};
+      const failures: string[] = [];
+      for (const family of ['host', 'ping'] as const) {
+        try {
+          results[family] = await db.buildRollup(
+            context.database, family, new Date(now.getTime() - 2 * 60 * 1000).toISOString(), 48,
           );
+        } catch (error) {
+          failures.push(`${family}: ${errorDetail(error)}`);
         }
-        return results;
-      }],
-      ['cron_cleanup', 'cron_cleanup_error', '记录清理', () => runRecordCleanup(context, now)],
-      ['cron_load', 'cron_load_error', '负载告警检查', () => runLoadCheck(context, now)],
-      ['cron_offline', 'cron_offline_error', '离线告警检查', () => runOfflineCheck(context, now)],
-      ['cron_expiry', 'cron_expiry_error', '到期提醒检查', () => runExpiryCheck(context, now)],
-    ] as const;
-    for (const [component, action, label, step] of rotateScheduledItems(steps, Math.floor(now.getTime() / 120_000))) {
-      if (!budget.canStart(5)) break;
-      await runScheduledStep(context, component, action, label, step);
-    }
-  });
+      }
+      if (failures.length > 0) throw new Error(failures.join('; '));
+      // A failed pass leaves the fixed watermark unchanged and is retried by
+      // a later pass; late samples after the watermark are not re-aggregated.
+      const failedBuckets = Object.values(results).reduce(
+        (sum, value) => sum + (Number((value as { failed_buckets?: unknown })?.failed_buckets) || 0),
+        0,
+      );
+      if (failedBuckets > 0) {
+        await db.insertAuditLog(
+          context.database,
+          'system',
+          'cron_rollup_degraded',
+          `历史分桶本轮失败 ${failedBuckets} 个批次，固定水位将在后续任务重试`,
+          'warning',
+        );
+      }
+      return results;
+    }],
+    ['cron_cleanup', 'cron_cleanup_error', '记录清理', () => runRecordCleanup(context, now)],
+    ['cron_load', 'cron_load_error', '负载告警检查', () => runLoadCheck(context, now)],
+    ['cron_offline', 'cron_offline_error', '离线告警检查', () => runOfflineCheck(context, now)],
+    ['cron_expiry', 'cron_expiry_error', '到期提醒检查', () => runExpiryCheck(context, now)],
+  ] as const;
+  for (const [component, action, label, step] of steps) {
+    await runScheduledStep(context, component, action, label, step);
+  }
 }
 
 export default {

@@ -16,6 +16,7 @@ const {
   monitorExpiresIn,
   monitorDate,
   monitorMonthStart,
+  monitorNaturalMonthWindow,
   monitorTrafficMode,
   monitorMonthUsed,
   monitorNumericId,
@@ -138,6 +139,20 @@ assert.equal(
   monitorMonthStart(Date.parse('2026-03-01T00:00:00.000Z'), 31),
   '2026-02-28',
   '3 月 1 日还没到 31 日，周期开始于 2 月末而不是 1 月 31 日',
+);
+
+// 自然月窗口 [当月1日, 当月最后一天]（UTC 口径，支持闰年与跨月）。
+eq(
+  monitorNaturalMonthWindow(Date.parse('2026-02-15T12:00:00.000Z')),
+  { start: '2026-02-01', end: '2026-02-28' },
+);
+eq(
+  monitorNaturalMonthWindow(Date.parse('2028-02-15T12:00:00.000Z')),
+  { start: '2028-02-01', end: '2028-02-29' },
+);
+eq(
+  monitorNaturalMonthWindow(Date.parse('2026-12-31T23:59:59.000Z')),
+  { start: '2026-12-01', end: '2026-12-31' },
 );
 
 // --- traffic_mode 映射与 month_used 按模式取值 ---

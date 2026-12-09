@@ -1,5 +1,4 @@
 import type { NotificationMessage } from './notification-templates.ts';
-import { scheduledFetch, ScheduledBudgetExceeded, type ScheduledBudget } from './scheduled-budget.ts';
 import blockedTargetCIDRs from '../../../agent/blocked-target-cidrs.json' with { type: 'json' };
 
 export const WEBHOOK_MESSAGE_MAX_CHARS = 4000;
@@ -38,7 +37,6 @@ type WebhookRequest = {
 
 type WebhookIo = {
   fetch?: typeof fetch;
-  budget?: ScheduledBudget;
 };
 
 function errorDetail(error: unknown): string {
@@ -437,7 +435,7 @@ export async function sendWebhookMessage(
         signal: controller.signal,
       };
       if (request.body !== undefined) init.body = request.body;
-      const response = await scheduledFetch(request.url, init, io.fetch || fetch, io.budget);
+      const response = await (io.fetch || fetch)(request.url, { ...init, signal: init.signal ?? AbortSignal.timeout(8_000) });
       if (response.status >= 200 && response.status < 300) {
         if (isBusinessWebhookFormat(config.format)) {
           const business = await readBusinessResponse(response, config.format);
@@ -461,7 +459,6 @@ export async function sendWebhookMessage(
       };
       if (response.status < 500 && response.status !== 429 && response.status !== 408) return lastResult;
     } catch (error) {
-      if (error instanceof ScheduledBudgetExceeded || io.budget?.remainingMs() === 0) throw new ScheduledBudgetExceeded();
       lastResult = {
         ok: false, host: request.host,
         error: isBusinessWebhookFormat(config.format) ? `${config.format}: request failed` : errorDetail(error),

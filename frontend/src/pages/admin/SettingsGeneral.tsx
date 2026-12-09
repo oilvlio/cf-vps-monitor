@@ -23,8 +23,8 @@ const DEFAULT_RETENTION_HOURS = 168;
 const MAX_RETENTION_HOURS = 720;
 const DEFAULT_PING_RAW_RETENTION_HOURS = 168;
 const MAX_PING_RAW_RETENTION_HOURS = 720;
-const DEFAULT_PING_ROLLUP_RETENTION_HOURS = 2160;
-const MAX_PING_ROLLUP_RETENTION_HOURS = 8760;
+const DEFAULT_PING_ROLLUP_RETENTION_HOURS = 750;
+const MAX_PING_ROLLUP_RETENTION_HOURS = 750;
 const DEFAULT_ACTIVE_SAMPLE_SEC = 3;
 const DEFAULT_IDLE_UPLOAD_SEC = 120;
 const MIN_IDLE_UPLOAD_SEC = 60;
@@ -236,7 +236,7 @@ export default function SettingsGeneral() {
             placeholder={String(DEFAULT_PING_ROLLUP_RETENTION_HOURS)}
             value={field('rollup_preserve_time', DEFAULT_PING_ROLLUP_RETENTION_HOURS)}
             onChange={(value) => updateSetting('rollup_preserve_time', value)}
-             hint="汇总数据默认保留 2160 小时，范围 168–8760 小时。"
+             hint="汇总数据默认保留 750 小时，范围 168–750 小时。"
           />
         </Rows>
       </Card>

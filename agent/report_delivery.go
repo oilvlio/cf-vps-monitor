@@ -14,28 +14,35 @@ const maxReportsPerEnvelope = 300
 const maxReportEnvelopeBytes = 480 * 1024
 
 func reportBatch(reports []Report) ([]Report, int, error) {
+	batch, _, count, err := reportBatchWithRaw(reports)
+	return batch, count, err
+}
+
+func reportBatchWithRaw(reports []Report) ([]Report, [][]byte, int, error) {
 	prepared := append([]Report(nil), reports[:min(len(reports), maxReportsPerEnvelope)]...)
 	// Count UTF-8 JSON bytes once per sample, including envelope and commas.
-	bytes := len(`{"type":"reports","reports":[]}`)
+	size := len(`{"type":"reports","reports":[]}`)
+	raw := make([][]byte, 0, len(prepared))
 	count := 0
 	for _, report := range prepared {
 		encoded, err := json.Marshal(report)
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
-		nextBytes := bytes + len(encoded)
+		nextBytes := size + len(encoded)
 		if count > 0 {
 			nextBytes++
 		}
 		if nextBytes > maxReportEnvelopeBytes {
 			if count == 0 {
-				return nil, 0, fmt.Errorf("single report exceeds %d bytes", maxReportEnvelopeBytes)
+				return nil, nil, 0, fmt.Errorf("single report exceeds %d bytes", maxReportEnvelopeBytes)
 			}
 			break
 		}
-		bytes, count = nextBytes, count+1
+		raw = append(raw, encoded)
+		size, count = nextBytes, count+1
 	}
-	return prepared[:count], count, nil
+	return prepared[:count], raw, count, nil
 }
 
 // appendBounded keeps only the newest max items. Both transports deliberately
@@ -130,12 +137,12 @@ func deliverHTTPReports(reports []Report) error {
 func deliverHTTPReportsContext(ctx context.Context, reports []Report) error {
 	delivered := false
 	for len(reports) > 0 {
-		batch, count, err := reportBatch(reports)
+		batch, rawItems, count, err := reportBatchWithRaw(reports)
 		if err != nil {
 			logFailure("http-report-delivery", "[transport] HTTP report delivery", err)
 			return err
 		}
-		if err := sendHTTPReports(ctx, batch); err != nil {
+		if err := sendHTTPReportsWithRaw(ctx, batch, rawItems); err != nil {
 			logFailure("http-report-delivery", "[transport] HTTP report delivery", err)
 			return err
 		}

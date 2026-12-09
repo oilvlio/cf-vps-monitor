@@ -374,7 +374,10 @@ const TRAFFIC_TOTALS_CACHE_MAX_ENTRIES = 4;
 type TrafficTotals = Record<string, t.MonitorTrafficTotals>;
 type TrafficTotalsCacheEntry = { at: number; value: TrafficTotals };
 const trafficTotalsCache = new WeakMap<object, Map<string, TrafficTotalsCacheEntry>>();
-const trafficTotalsInflight = new WeakMap<object, Map<string, Promise<TrafficTotals>>>();
+
+type TrafficMonth = Record<string, t.MonitorTrafficMonth>;
+type TrafficMonthCacheEntry = { at: number; value: TrafficMonth };
+const trafficMonthCache = new WeakMap<object, Map<string, TrafficMonthCacheEntry>>();
 
 function cacheFor<T>(bucket: WeakMap<object, Map<string, T>>, env: object): Map<string, T> {
   let map = bucket.get(env);
@@ -406,28 +409,46 @@ export async function getTrafficTotals(
     return cached.value;
   }
 
-  const inflight = cacheFor(trafficTotalsInflight, env);
-  const pending = inflight.get(key);
-  if (pending) {
+  // 不跨请求共享在途 fetch Promise（Workers 运行时禁止跨请求 await I/O）；仅缓存纯 JSON 结果。
+  const value = await sba.getSupabaseTrafficTotals(database.env, clients);
+  cache.delete(key);
+  cache.set(key, { at: Date.now(), value });
+  if (cache.size > TRAFFIC_TOTALS_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return value;
+}
+
+export async function getTrafficMonth(
+  database: QueryDatabase,
+  clients: readonly string[],
+  from: string,
+  to: string,
+  lookup?: TrafficTotalsLookup,
+): Promise<TrafficMonth> {
+  const env = database.env as unknown as object;
+  // 缓存 key 带上 from / to，跨月时自动失效。
+  const key = `${from}:${to}\n${[...clients].sort().join('\n')}`;
+
+  const cache = cacheFor(trafficMonthCache, env);
+  const cached = cache.get(key);
+  if (cached && Date.now() - cached.at < TRAFFIC_TOTALS_TTL_MS) {
     if (lookup) lookup.cached = true;
-    return pending;
+    cache.delete(key);
+    cache.set(key, cached);
+    return cached.value;
   }
 
-  const promise = sba.getSupabaseTrafficTotals(database.env, clients)
-    .then(value => {
-      cache.delete(key);
-      cache.set(key, { at: Date.now(), value });
-      if (cache.size > TRAFFIC_TOTALS_CACHE_MAX_ENTRIES) {
-        const oldest = cache.keys().next().value;
-        if (oldest !== undefined) cache.delete(oldest);
-      }
-      return value;
-    })
-    .finally(() => {
-      if (inflight.get(key) === promise) inflight.delete(key);
-    });
-  inflight.set(key, promise);
-  return promise;
+  // 不跨请求共享在途 fetch Promise（Workers 运行时禁止跨请求 await I/O）；仅缓存纯 JSON 结果。
+  const value = await sba.getSupabaseTrafficMonth(database.env, clients, from, to);
+  cache.delete(key);
+  cache.set(key, { at: Date.now(), value });
+  if (cache.size > TRAFFIC_TOTALS_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return value;
 }
 
 export async function getRecordsByTimeRangePaged(

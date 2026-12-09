@@ -829,7 +829,7 @@ function parseUniqueStringList(value: unknown, maxItems = 100): { ok: true; valu
 
 async function runMaintenanceCleanup(database: db.QueryDatabase, username: string, now = new Date()) {
   const settings = buildAdminSettings(await db.getSettingsByKeys(database, MAINTENANCE_CLEANUP_SETTING_KEYS));
-  const auditHours = Math.max(24, Number(settings.audit_log_preserve_time || 2160));
+  const auditHours = Math.min(750, Math.max(24, Number(settings.audit_log_preserve_time || 750)));
   const before = {
     audit_logs: new Date(now.getTime() - auditHours * 60 * 60 * 1000).toISOString(),
   };

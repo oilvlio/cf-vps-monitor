@@ -45,4 +45,4 @@ npm --prefix frontend run test:browser
 
 浏览器回归需要 Playwright Chromium，可用 `npx playwright install chromium` 安装。Worker 测试位于 `worker/test/`，目录与 `worker/src/` 对应；Go 测试可单独运行 `npm run test:go`。真实 Postgres 用例需要 `DATABASE_URL`，执行 `npm run test:postgres`，具体用例清单以根目录 `package.json` 为准。
 
-代码或 SQL 改变行为时同步更新相应文档。历史默认值只在 [docs/history-heaps.md](docs/history-heaps.md) 维护并注明代码来源；协议限制集中在 [docs/agent-protocol.md](docs/agent-protocol.md)，限流集中在 [docs/rate-limits.md](docs/rate-limits.md)。README 保持为部署者入口。
+代码或 SQL 改变用户可见的行为时，同步更新文档。文档只写用户可见的行为和对外契约，不写函数名、常量和内部实现。README 只保留部署者需要的内容，进阶说明放在 `docs/`。

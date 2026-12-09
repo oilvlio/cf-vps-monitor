@@ -81,6 +81,23 @@ const totalsByClient = {
   'node-2': { day_rx: 0, day_tx: 0, total_rx: 2e9, total_tx: 1e9 },
 };
 
+const monthByClient = {
+  'node-1': { rx: 300, tx: 150 },
+  'node-2': { rx: 0, tx: 0 },
+};
+
+// cf-vps-monitor 相对上游 hub 的扩展键白名单（不修改 hub-golden.json 基线）。
+const NODE_EXTENSION_KEYS = ['natural_month_rx', 'natural_month_tx', 'natural_month_start'];
+const NODE_EXTENSION_SPEC = {
+  types: {
+    ...golden.endpoints.node.types,
+    natural_month_rx: 'number',
+    natural_month_tx: 'number',
+    natural_month_start: 'string',
+  },
+};
+const NODE_EXPECTED_KEYS = [...golden.endpoints.node.keys, ...NODE_EXTENSION_KEYS];
+
 const recordRow = {
   ts: Math.floor((NOW - 60_000) / 60_000) * 60,
   samples: 2,
@@ -114,6 +131,9 @@ const loader = createWorkerLoader({
     getSettingsByKeys: async () => ({ record_persist_interval_sec: '120' }),
     getTrafficTotals: async (_database, uuids) => Object.fromEntries(
       uuids.map(uuid => [uuid, totalsByClient[uuid] ?? { day_rx: 0, day_tx: 0, total_rx: 0, total_tx: 0 }]),
+    ),
+    getTrafficMonth: async (_database, uuids) => Object.fromEntries(
+      uuids.map(uuid => [uuid, monthByClient[uuid] ?? { rx: 0, tx: 0 }]),
     ),
     getRecordsByTimeRangeAggregated: async () => [recordRow],
     getPingStatsForTasksRange: async () => ({}),
@@ -207,12 +227,13 @@ const onlineNode = contract.buildMonitorNode({
   online: true,
   lastReportMs: onlineLive.lastReportTime,
   traffic: contract.monitorTrafficWithTotals(onlineLive, totalsByClient['node-1']),
+  naturalMonth: monthByClient['node-1'],
   nowMs: NOW,
   siteUrl: 'https://example.com',
 });
 {
-  assertExactKeys(onlineNode, golden.endpoints.node.keys, 'node(online)');
-  assertTypes(onlineNode, golden.endpoints.node, 'node(online)');
+  assertExactKeys(onlineNode, NODE_EXPECTED_KEYS, 'node(online)');
+  assertTypes(onlineNode, NODE_EXTENSION_SPEC, 'node(online)');
 
   assert.ok(onlineNode.metrics, '在线节点必须有 metrics 对象');
   const requiredMetrics = golden.endpoints.nodeMetrics.keys.filter(
@@ -239,11 +260,12 @@ const onlineNode = contract.buildMonitorNode({
     online: false,
     lastReportMs: offlineLive.lastReportTime,
     traffic: contract.monitorTrafficWithTotals(offlineLive, totalsByClient['node-2']),
+    naturalMonth: monthByClient['node-2'],
     nowMs: NOW,
     siteUrl: 'https://example.com',
   });
-  assertExactKeys(offlineNode, golden.endpoints.node.keys, 'node(offline)');
-  assertTypes(offlineNode, golden.endpoints.node, 'node(offline)');
+  assertExactKeys(offlineNode, NODE_EXPECTED_KEYS, 'node(offline)');
+  assertTypes(offlineNode, NODE_EXTENSION_SPEC, 'node(offline)');
   assert.equal(offlineNode.metrics, null);
   assert.equal(offlineNode.id, ID2, '离线节点的整数 id 必须与路由映射一致');
   assert.notEqual(ID1, ID2, '不同 UUID 的整数 id 不应冲突');
@@ -453,6 +475,8 @@ const onlineNode = contract.buildMonitorNode({
 
 // --- 4. WS 与 HTTP 对等 ---
 {
+  const naturalMonth1 = { ...monthByClient['node-1'], start: contract.monitorNaturalMonthWindow(NOW).start };
+  const naturalMonth2 = { ...monthByClient['node-2'], start: contract.monitorNaturalMonthWindow(NOW).start };
   // /nodes 路径：buildMonitorNode(PublicClient)。
   const httpNode = contract.buildMonitorNode({
     client: onlineClient,
@@ -460,12 +484,13 @@ const onlineNode = contract.buildMonitorNode({
     online: true,
     lastReportMs: onlineLive.lastReportTime,
     traffic: contract.monitorTrafficWithTotals(onlineLive, totalsByClient['node-1']),
+    naturalMonth: naturalMonth1,
     nowMs: NOW,
     siteUrl: 'https://example.com',
   });
   // DO 帧路径：静态投影 + 实时条目（与 live-data.ts 的 buildMonitorFrameText 相同）。
   const wsNode = contract.buildMonitorNodeFromStatic({
-    node: contract.monitorNodeStatic(onlineClient, contract.monitorTrafficWithTotals(onlineLive, totalsByClient['node-1'])),
+    node: contract.monitorNodeStatic(onlineClient, contract.monitorTrafficWithTotals(onlineLive, totalsByClient['node-1']), naturalMonth1),
     live: onlineLive,
     online: true,
     lastReportMs: onlineLive.lastReportTime,
@@ -482,11 +507,12 @@ const onlineNode = contract.buildMonitorNode({
     online: false,
     lastReportMs: offlineLive.lastReportTime,
     traffic: contract.monitorTrafficWithTotals(offlineLive, totalsByClient['node-2']),
+    naturalMonth: naturalMonth2,
     nowMs: NOW,
     siteUrl: 'https://example.com',
   });
   const wsOffline = contract.buildMonitorNodeFromStatic({
-    node: contract.monitorNodeStatic(clients[1], contract.monitorTrafficWithTotals(offlineLive, totalsByClient['node-2'])),
+    node: contract.monitorNodeStatic(clients[1], contract.monitorTrafficWithTotals(offlineLive, totalsByClient['node-2']), naturalMonth2),
     live: offlineLive,
     online: false,
     lastReportMs: offlineLive.lastReportTime,
@@ -495,9 +521,9 @@ const onlineNode = contract.buildMonitorNode({
   });
   assert.deepEqual(wsOffline, httpOffline, '离线节点的 WS 帧与 HTTP 输出必须一致');
 
-  // 对等输出的键集合也在 golden 里。
-  assertExactKeys(wsNode, golden.endpoints.node.keys, 'node(ws)');
-  assertExactKeys(wsOffline, golden.endpoints.node.keys, 'node(ws,offline)');
+  // 对等输出的键集合符合 golden + 扩展白名单。
+  assertExactKeys(wsNode, NODE_EXPECTED_KEYS, 'node(ws)');
+  assertExactKeys(wsOffline, NODE_EXPECTED_KEYS, 'node(ws,offline)');
 }
 
 console.log('monitor contract golden tests passed');

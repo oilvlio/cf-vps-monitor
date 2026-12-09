@@ -4,7 +4,6 @@ import { formatTelegramHtmlText, isValidTelegramBotToken, sendTelegramMessage } 
 import { sendWebhookMessage, type WebhookFormat, type WebhookSendResult } from './webhook.ts';
 import { isMaskedSecretPreview } from './secret-preview.ts';
 import type { StoredHealthComponent } from './observability.ts';
-import { ScheduledBudgetExceeded, type ScheduledBudget } from './scheduled-budget.ts';
 
 export const NOTIFICATION_DISPATCH_SETTING_KEYS = [
   'notification_method',
@@ -96,7 +95,6 @@ type DispatchDependencies = {
 };
 
 type DispatchOptions = {
-  budget?: ScheduledBudget;
   channel?: string;
   auditUser?: string;
   deps?: DispatchDependencies;
@@ -137,7 +135,6 @@ async function dispatchTelegram(
   notification: NotificationMessage,
   deps: DispatchDependencies,
   auditUser?: string,
-  budget?: ScheduledBudget,
 ): Promise<boolean> {
   const botToken = settings.telegram_bot_token || '';
   const chatId = settings.telegram_chat_id || '';
@@ -155,7 +152,7 @@ async function dispatchTelegram(
       text: formatTelegramHtmlText(notification.body),
       parse_mode: 'HTML',
       disable_web_page_preview: true,
-    }, budget);
+    });
     if (response.body) await response.body.cancel().catch(() => undefined);
     if (!response.ok) {
       await record(deps, database, 'telegram', 'error', `Telegram HTTP ${response.status}`, {
@@ -167,7 +164,6 @@ async function dispatchTelegram(
     await record(deps, database, 'telegram', 'ok', 'Telegram message sent', { successThrottleMs: 60 * 60 * 1000 });
     return true;
   } catch (error) {
-    if (error instanceof ScheduledBudgetExceeded) throw error;
     await record(deps, database, 'telegram', 'error', `Telegram send failed: ${errorDetail(error)}`, {
       auditAction: 'telegram_error',
       auditUser,
@@ -182,7 +178,6 @@ async function dispatchWebhook(
   notification: NotificationMessage,
   deps: DispatchDependencies,
   auditUser?: string,
-  budget?: ScheduledBudget,
 ): Promise<boolean> {
   const url = settings.webhook_url || '';
   if (!url) {
@@ -200,7 +195,7 @@ async function dispatchWebhook(
     username: settings.webhook_username || undefined,
     password: settings.webhook_password || undefined,
     retryCount: Number(settings.webhook_retry_count || 1),
-  }, notification, { budget });
+  }, notification);
   if (result.ok) {
     await record(deps, database, 'webhook', 'ok', `Webhook notification sent: host=${result.host}; status=${result.status}`, {
       successThrottleMs: 60 * 60 * 1000,
@@ -231,9 +226,9 @@ export async function dispatchNotification(
       await record(deps, database, 'notification', 'disabled', 'notification_method is none');
       return false;
     case 'webhook':
-      return dispatchWebhook(database, settings, notification, deps, options.auditUser, options.budget);
+      return dispatchWebhook(database, settings, notification, deps, options.auditUser);
     case 'telegram':
     default:
-      return dispatchTelegram(database, settings, notification, deps, options.auditUser, options.budget);
+      return dispatchTelegram(database, settings, notification, deps, options.auditUser);
   }
 }

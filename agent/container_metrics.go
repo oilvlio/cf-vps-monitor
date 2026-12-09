@@ -27,10 +27,45 @@ type nodeMetricSource struct {
 	hostUptime func() (uint64, error)
 }
 
+var (
+	hostContainerizedOnce sync.Once
+	hostContainerizedVal  bool
+
+	partitionCacheMu      sync.Mutex
+	partitionCacheEntries []disk.PartitionStat
+	partitionCacheAt      time.Time
+)
+
+const partitionCacheTTL = 60 * time.Second
+
+func cachedHostPartitions(all bool) ([]disk.PartitionStat, error) {
+	if !all {
+		return disk.Partitions(false)
+	}
+	now := time.Now()
+	partitionCacheMu.Lock()
+	if len(partitionCacheEntries) > 0 && now.Sub(partitionCacheAt) < partitionCacheTTL {
+		cached := append([]disk.PartitionStat(nil), partitionCacheEntries...)
+		partitionCacheMu.Unlock()
+		return cached, nil
+	}
+	partitionCacheMu.Unlock()
+
+	partitions, err := disk.Partitions(true)
+	if err != nil {
+		return nil, err
+	}
+	partitionCacheMu.Lock()
+	partitionCacheEntries = append([]disk.PartitionStat(nil), partitions...)
+	partitionCacheAt = time.Now()
+	partitionCacheMu.Unlock()
+	return partitions, nil
+}
+
 var nodeMetrics = nodeMetricSource{
 	platform:   runtime.GOOS,
 	root:       "/",
-	partitions: disk.Partitions,
+	partitions: cachedHostPartitions,
 	diskUsage:  boundedDiskUsage,
 	hostUptime: func() (uint64, error) {
 		info, err := host.Info()
@@ -93,6 +128,16 @@ func (s nodeMetricSource) containerized() bool {
 	if s.platform != "linux" {
 		return false
 	}
+	if s.root == "/" && s.platform == runtime.GOOS {
+		hostContainerizedOnce.Do(func() {
+			hostContainerizedVal = s.detectContainerized()
+		})
+		return hostContainerizedVal
+	}
+	return s.detectContainerized()
+}
+
+func (s nodeMetricSource) detectContainerized() bool {
 	if data, err := os.ReadFile(filepath.Join(s.root, "run", "systemd", "container")); err == nil {
 		if name := strings.TrimSpace(string(data)); name != "" && name != "none" {
 			return true

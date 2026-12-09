@@ -59,6 +59,7 @@ const READ_RPC_NAMES = new Set([
   'cfm_theme',
   'cfm_theme_asset',
   'cfm_themes',
+  'cfm_traffic_month',
   'cfm_traffic_totals',
   'cfm_user_by_uuid',
   'cfm_users_count',

@@ -1550,6 +1550,8 @@ func runWebSocketReporter(ctx context.Context) {
 
 	logInfof("[transport] WebSocket reporter started: %s", endpoint)
 	preparer := &reportPreparer{}
+	pingState := newPingReportState()
+	defer pingState.close()
 	connectAttempt := 0
 	failureStreak := 0
 
@@ -1581,7 +1583,6 @@ func runWebSocketReporter(ctx context.Context) {
 		logRecovered("ws-connect", "[transport] WebSocket connect")
 		logInfof("[transport] WebSocket connected")
 		connectedAt := time.Now()
-		pingState := newPingReportState()
 		err = runWebSocketSession(
 			ctx,
 			conn,
@@ -1590,7 +1591,6 @@ func runWebSocketReporter(ctx context.Context) {
 			time.Duration(reportInterval)*time.Second,
 			30*time.Second,
 		)
-		pingState.close()
 		// 稳定连接过一段时间才清零退避；反复握手后立刻断开也应继续退避。
 		sessionAge := time.Since(connectedAt)
 		if sessionAge >= webSocketShortSession {

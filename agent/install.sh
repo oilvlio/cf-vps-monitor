@@ -1007,7 +1007,8 @@ install_systemd() {
     run mkdir -p "$INSTALL_DIR"
   ) || return 1
   copy_binary_to "$WORK_BIN" "$INSTALL_DIR/cf-vps-monitor-agent"
-  write_file "$ENV_FILE" "600" "$(env_content)"
+  write_file "$ENV_FILE" "640" "$(env_content)"
+  run chown "root:${AGENT_USER}" "$ENV_FILE"
   UNIT_CONTENT=$(cat <<EOF
 [Unit]
 Description=CF VPS Monitor Agent
@@ -1058,7 +1059,8 @@ install_openrc() {
     run mkdir -p "$INSTALL_DIR" /etc/conf.d /etc/init.d
   ) || return 1
   copy_binary_to "$WORK_BIN" "$INSTALL_DIR/cf-vps-monitor-agent"
-  write_file "$ENV_FILE" "600" "$(env_content)"
+  write_file "$ENV_FILE" "640" "$(env_content)"
+  run chown "root:${AGENT_USER}" "$ENV_FILE"
   INIT_CONTENT=$(cat <<EOF
 #!/sbin/openrc-run
 name="CF VPS Monitor Agent"

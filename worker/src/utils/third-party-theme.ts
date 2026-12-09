@@ -453,7 +453,7 @@ function rememberMissingThemeFile(cacheKey: string): void {
  * 保存/刷新主题时是否需要丢弃已解析的 Release 缓存。
  *
  * tag 一旦发布，归档字节不再变化；配置没变就不该清缓存，否则一次 GitHub 限流
- * 会把正在服务的版本连同 30 天兜底一起清掉，首页随即回落成内置主题。
+ * 会把正在服务的版本连同 30 天兜底一起清掉，首页随即回落成默认首页。
  * `latest` 每次都按保存/刷新重新解析。
  */
 export function shouldClearPublishedThemeCache(theme: ParsedTheme | null, targetChanged: boolean): boolean {

@@ -174,7 +174,7 @@ export default function Instance() {
     setClient(null);
     try {
       setError(null);
-      // 与首页同源：/clients 是内置主题的公开节点列表。/nodes 现在属于 Monitor 主题契约（{ admin, nodes }），
+      // 与首页同源：/clients 是公开节点列表。/nodes 属于第三方 Monitor 主题契约（{ admin, nodes }），
       // 形状不同，这里读它会得到空列表，表现为「服务器不存在」。
       const data = await publicFetch(`/clients${isAuthenticated ? '?include_hidden=1' : ''}`, { signal });
       if (signal?.aborted || requestId !== clientRequestRef.current) return;

@@ -16,7 +16,7 @@ export const THEME_CONFIG_SETTING_PREFIX = 'monitor_theme_config:';
 
 /** Uploaded styles and the enabled hosted Monitor page have separate registries. */
 export async function isConfigurableTheme(database: db.QueryDatabase, short: string): Promise<boolean> {
-  if (short === 'monitor' || short === 'aurora') return true;
+  if (short === 'monitor') return true;
   if (await db.getTheme(database, short)) return true;
   const settings = parseThirdPartyThemeSettings(await db.getSetting(database, THIRD_PARTY_THEME_SETTING_KEY));
   const theme = settings.enabled ? parseThemeUrl(settings.theme_url, settings.sha256) : null;
@@ -33,7 +33,7 @@ export async function isConfigurableTheme(database: db.QueryDatabase, short: str
 /**
  * 读取主题配置。数据库错误必须向上抛：调用方要把它和“没有配置”区分开，
  * 否则一次读失败会被当成空配置返回，管理页再保存就会覆盖掉已存的值。
- * 只有“确实没有存过”与“存的内容不是合法对象”才回退到主题包里的默认配置。
+ * 只有“确实没有存过”与“存的内容不是合法对象”才回退到默认配置。
  */
 export async function loadThemeConfig(
   database: db.QueryDatabase,

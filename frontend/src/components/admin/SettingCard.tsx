@@ -1,6 +1,6 @@
 /**
  * 后台表单的通用卡片 / 行 / 输入组件（极简风）。
- * API 与旧版保持一致，站点设置、通知管理等页面无需改动调用处即可换肤：
+ * API 与旧版保持一致，站点设置、通知管理等页面无需改动调用处：
  * 长说明（description）收进标签旁的 ⓘ 悬浮提示，同时以隐藏文本挂到 aria-describedby。
  */
 import React, { useId, useState } from 'react';

@@ -237,18 +237,6 @@ export interface Theme {
   updated_at: string;
 }
 
-export interface ThemeAsset {
-  theme_short: string;
-  path: string;
-  content_type: string;
-  content_base64: string;
-  size_bytes: number;
-  created_at: string;
-}
-
-export type ThemeUpsertInput = Omit<Theme, 'created_at' | 'updated_at'>;
-export type ThemeAssetUpsertInput = Omit<ThemeAsset, 'theme_short' | 'created_at'>;
-
 export interface PingTask {
   id?: number;
   name: string;

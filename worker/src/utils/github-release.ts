@@ -29,7 +29,7 @@ const LATEST_CACHE_MS = 60_000;
 // 反复消耗 GitHub 未认证 API 的 60 次/小时额度。只有改地址或 latest 刷新才清掉它。
 const TAG_CACHE_MS = 24 * 60 * 60_000;
 // Cache API 里的条目要保留得比新鲜期更久：GitHub 返回 403/429/5xx 时还能用
-// 上一次成功解析的 tag + SHA-256 继续服务，而不是把首页回落成内置主题。
+// 上一次成功解析的 tag + SHA-256 继续服务，而不是把首页回落成默认首页。
 const RELEASE_CACHE_RETENTION_SECONDS = 30 * 24 * 60 * 60;
 // 限流/故障期间用旧元数据继续服务，但每个 isolate 最多每 5 分钟再试一次 GitHub，
 // 避免请求越限流越多、把共享的未认证额度彻底打满。
@@ -107,7 +107,7 @@ export async function resolveGitHubReleaseAsset(
   if (memory && memory.expiresAt > now) return { ok: true, asset: memory.asset };
 
   // 保留过期缓存作为“最后一次成功解析”的兜底；tag 不可变，latest 也总比
-  // 把整个首页换成内置主题更接近用户预期。
+  // 把整个首页换成默认首页更接近用户预期。
   let stale: CachedRelease | null = memory ?? null;
   const cacheKey = new Request(releaseCacheUrl(owner, repo, ref));
   const cached = await cache?.match(cacheKey).catch(() => undefined);

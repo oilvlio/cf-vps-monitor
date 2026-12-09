@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Outlet, Link, useNavigate, useLocation } from "react-router-dom";
 import { Flex, Text, Theme } from "@radix-ui/themes";
-import { Activity, LogOut, Menu, X, Home, Github, Palette, Sun, Moon, Laptop } from "lucide-react";
+import { Activity, LogOut, Menu, X, Home, Github, Sun, Moon, Laptop } from "lucide-react";
 import { Button } from "../../components/ui/minimal";
 import { useAuth } from "../../contexts/AuthContext";
 import { useTheme } from "../../contexts/ThemeContext";
-import { useDisplayTheme } from "../../contexts/DisplayThemeContext";
-import { displayThemeLabels, getNextDisplayTheme, normalizeDisplayTheme } from "../../utils/displayTheme";
 import { CF_MONITOR_GITHUB_URL } from "../../utils/projectLinks";
 import { formatAppVersion } from "../../utils/version";
 import {
@@ -17,7 +15,6 @@ import {
 export default function AdminLayout() {
   const { isAuthenticated, authLoading, logout } = useAuth();
   const { theme, setTheme } = useTheme();
-  const { displayTheme, setDisplayTheme, toggleDisplayTheme } = useDisplayTheme();
   const navigate = useNavigate();
   const location = useLocation();
   const githubUrl = CF_MONITOR_GITHUB_URL;
@@ -34,10 +31,6 @@ export default function AdminLayout() {
     setSidebarOpen(false);
     requestAnimationFrame(() => sidebarToggleRef.current?.focus());
   }, [isMobile]);
-
-  useEffect(() => {
-    document.getElementById('cf-monitor-active-theme-css')?.remove();
-  }, []);
 
   useEffect(() => {
     if (!authLoading && !isAuthenticated) {
@@ -131,8 +124,6 @@ export default function AdminLayout() {
     logoutPendingRef.current = true;
     setLoggingOut(true);
     setLogoutError(null);
-    const currentDisplayTheme = normalizeDisplayTheme(document.documentElement.getAttribute("data-monitor-theme") || displayTheme);
-    setDisplayTheme(currentDisplayTheme);
     try {
       await logout();
       void navigate("/login", { replace: true });
@@ -162,7 +153,6 @@ export default function AdminLayout() {
 
   const themeIcon =
     theme === "dark" ? <Moon size={18} /> : theme === "light" ? <Sun size={18} /> : <Laptop size={18} />;
-  const nextDisplayTheme = displayThemeLabels[getNextDisplayTheme(displayTheme)];
   const nextThemeLabel =
     theme === "light" ? "切换成深色模式" : theme === "dark" ? "切换成跟随系统" : "切换成浅色模式";
 
@@ -271,15 +261,6 @@ export default function AdminLayout() {
               title={githubUrl ? "打开 GitHub" : "GitHub 链接待添加"}
             >
               <Github size={18} />
-            </button>
-            <button
-              type="button"
-              className="admin-icon-button admin-top-action-button"
-              onClick={toggleDisplayTheme}
-              aria-label={`切换成 ${nextDisplayTheme} 主题`}
-              title={`切换成 ${nextDisplayTheme} 主题`}
-            >
-              <Palette size={18} />
             </button>
             <button
               type="button"

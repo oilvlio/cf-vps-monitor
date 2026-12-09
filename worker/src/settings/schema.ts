@@ -309,12 +309,6 @@ export const SETTING_SCHEMA = {
     min: 60,
     max: 100,
   },
-  active_theme: {
-    type: 'string',
-    defaultValue: 'monitor',
-    public: true,
-    maxLength: 64,
-  },
 } as const satisfies Record<string, SettingDefinition>;
 
 export type SettingKey = keyof typeof SETTING_SCHEMA;
@@ -470,11 +464,7 @@ export function normalizeSettingValue(
       }
       else if (key === 'webhook_content_type') normalized = normalizeWebhookContentType(value);
       else if (key === 'webhook_headers_json') normalized = normalizeWebhookHeadersJson(value);
-      else if (key === 'active_theme') {
-        const text = settingToString(value)?.trim() || SETTING_SCHEMA.active_theme.defaultValue;
-        const activeTheme = text === 'default' ? 'monitor' : text;
-        normalized = /^[A-Za-z0-9_-]+$/.test(activeTheme) ? activeTheme : null;
-      } else normalized = settingToString(value);
+      else normalized = settingToString(value);
       break;
   }
 

@@ -3,7 +3,6 @@ import { Navigate, Routes, Route, useParams } from 'react-router-dom';
 import { Toaster } from 'sonner';
 import { AuthProvider } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
-import { DisplayThemeProvider } from './contexts/DisplayThemeContext';
 import { LiveDataProvider } from './contexts/LiveDataContext';
 import Loading from './components/Loading';
 import ErrorBoundary from './components/ErrorBoundary';
@@ -142,7 +141,6 @@ export default function App() {
 
   return (
     <ThemeProvider>
-      <DisplayThemeProvider>
         <AuthProvider>
           <ErrorBoundary>
             <Suspense fallback={<Loading fullScreen />}>
@@ -189,7 +187,6 @@ export default function App() {
             style={{ fontFamily: 'inherit' }}
           />
         </AuthProvider>
-      </DisplayThemeProvider>
     </ThemeProvider>
   );
 }

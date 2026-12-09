@@ -43,7 +43,7 @@ const THEME_SETTINGS_CACHE_MS = 20_000;
  * 内置站点自己的路径：这些永远走 cf-vps-monitor 的 React 应用，不能被第三方主题接管。
  * 其余路径（含主题自己的任意静态文件名与其客户端路由）由主题处理，取不到时再回落内置。
  */
-const BUILTIN_PATH_PREFIXES = ['/admin', '/login', '/db-init', '/theme-previews', '/agent', '/assets', '/ping'];
+const BUILTIN_PATH_PREFIXES = ['/admin', '/login', '/db-init', '/agent', '/assets', '/ping'];
 
 function isBuiltinPath(path: string): boolean {
   if (path === '/api' || path.startsWith('/api/')) return true;

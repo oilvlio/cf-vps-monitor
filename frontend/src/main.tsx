@@ -10,19 +10,6 @@ import MfaStepUpDialog from './components/MfaStepUpDialog';
 import { getLocalStorageItem } from './utils/browserStorage';
 import { getExplicitThemeAppearance, normalizeThemeMode } from './utils/themeAppearance';
 import type { ThemeMode } from './utils/themeAppearance';
-import { DisplayTheme, normalizeDisplayTheme } from './utils/displayTheme';
-
-type MonitorAccentColor = 'cyan' | 'violet' | 'purple';
-
-const ACCENT_BY_DISPLAY_THEME: Record<DisplayTheme, MonitorAccentColor> = {
-  monitor: 'violet',
-  aurora: 'purple',
-};
-
-function accentColorForDisplayTheme(theme: DisplayTheme): MonitorAccentColor {
-  return ACCENT_BY_DISPLAY_THEME[normalizeDisplayTheme(theme)];
-}
-
 // 初始化主题：在 React 渲染前从 localStorage 读取
 const savedTheme = normalizeThemeMode(getLocalStorageItem('cf-monitor-theme'));
 const initialAppearance = getExplicitThemeAppearance(savedTheme);
@@ -32,18 +19,9 @@ if (initialAppearance) {
   document.documentElement.removeAttribute('data-theme-appearance');
 }
 
-const savedDisplayTheme = getLocalStorageItem('cf-monitor-display-theme');
-document.documentElement.setAttribute(
-  'data-monitor-theme',
-  normalizeDisplayTheme(savedDisplayTheme),
-);
-
 const Root = () => {
   const [appearance, setAppearance] = React.useState<'light' | 'dark' | undefined>(
     () => initialAppearance,
-  );
-  const [accentColor, setAccentColor] = React.useState<MonitorAccentColor>(
-    () => accentColorForDisplayTheme(normalizeDisplayTheme(savedDisplayTheme)),
   );
 
   // 暴露 setter 给全局
@@ -57,16 +35,13 @@ const Root = () => {
       }
       setAppearance(explicitAppearance);
     };
-    window.__setRadixAccentColor = (theme: DisplayTheme) => {
-      setAccentColor(accentColorForDisplayTheme(theme));
-    };
   }, []);
 
   return (
     <React.StrictMode>
       <BrowserRouter>
         <Theme
-          accentColor={accentColor}
+          accentColor="violet"
           grayColor="slate"
           scaling="100%"
           radius="medium"

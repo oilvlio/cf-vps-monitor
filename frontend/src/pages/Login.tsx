@@ -3,12 +3,9 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { Flex, Card, Text, TextField, Button, Heading, Box, Separator, SegmentedControl } from '@radix-ui/themes';
 import { ArrowLeft, LogIn, Eye, EyeOff, KeyRound, ShieldCheck, UserPlus } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { hasLocalDisplayThemePreference, useDisplayTheme } from '../contexts/DisplayThemeContext';
 import { toast } from 'sonner';
 import Loading from '../components/Loading';
 import Turnstile from '../components/Turnstile';
-import { removeActiveThemeStylesheet } from '../utils/activeThemeStylesheet';
-import { normalizeDisplayTheme } from '../utils/displayTheme';
 import { fetchPublicSettings } from '../utils/publicSettings';
 import { formatAppVersion } from '../utils/version';
 import { normalizeMfaCode, type MfaMethod } from '../utils/mfa';
@@ -34,7 +31,6 @@ function safeLogoUrl(value: unknown) {
 
 export default function Login() {
   const { login, completeMfaLogin, isAuthenticated, authLoading } = useAuth();
-  const { setDisplayThemeFromSettings } = useDisplayTheme();
   const navigate = useNavigate();
   const location = useLocation();
   const from = (location.state as { from?: string } | null)?.from;
@@ -73,17 +69,13 @@ export default function Login() {
   }, []);
 
   React.useEffect(() => {
-    removeActiveThemeStylesheet();
     fetchPublicSettings({ force: true })
       .then((data) => {
-        if (!hasLocalDisplayThemePreference()) {
-          setDisplayThemeFromSettings(normalizeDisplayTheme(data.active_theme));
-        }
         setSiteLogoUrl(safeLogoUrl(data.site_logo_url));
         setTurnstileSiteKey(data.turnstile_enabled === 'true' ? data.turnstile_site_key : '');
       })
       .catch(() => {});
-  }, [setDisplayThemeFromSettings]);
+  }, []);
 
   React.useEffect(() => {
     fetch('/api/admin/recovery/status')

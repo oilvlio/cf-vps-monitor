@@ -1,5 +1,5 @@
 import type { AuditLogsFilter, AuditLogsPage, Client, ClientCapacityCounts, ClientIdentity, ClientReferenceCleanupResult, ClientTokenMeta, DeleteClientsResult, DeleteOldRowsOptions, ExpiryNotification, ExpiryNotificationUpdate, HistoryMaintenanceResult, HistoryMaintenanceStatus,
-  IpChangeNotification, LoadMetricWindowStats, LoadNotification, LoadNotificationInput, LoadNotificationMetric, LoginRateLimit, MonitorMetricsBucket, MonitorRecord, MonitorTrafficMonth, MonitorTrafficTotals, OfflineNotification, OfflineNotificationUpdate, OfflineTransition, OrphanClientDataCleanupResult, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskClientTimeout, PingTaskEstimateRow, PingTaskHistoryRequest, PingTaskStats, PublicClientRow, ScheduledClientRow, Theme, ThemeAsset, ThemeAssetUpsertInput, ThemeUpsertInput, User } from '../types.ts';
+  IpChangeNotification, LoadMetricWindowStats, LoadNotification, LoadNotificationInput, LoadNotificationMetric, LoginRateLimit, MonitorMetricsBucket, MonitorRecord, MonitorTrafficMonth, MonitorTrafficTotals, OfflineNotification, OfflineNotificationUpdate, OfflineTransition, OrphanClientDataCleanupResult, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskClientTimeout, PingTaskEstimateRow, PingTaskHistoryRequest, PingTaskStats, PublicClientRow, ScheduledClientRow, Theme, User } from '../types.ts';
 import type { ClientPingAssignmentResult } from '../types.ts';
 import { redactDatabaseSecrets } from '../../utils/setup-diagnostics.ts';
 import { generateAgentToken, hashAgentToken } from '../../utils/client.ts';
@@ -634,48 +634,10 @@ export function listSupabaseAuditLogsPaged(
   });
 }
 
-export function listSupabaseThemes(env: SupabaseApiEnv): Promise<Theme[]> {
-  return callSupabaseRpc<Theme[]>(env, 'cfm_themes');
-}
-
 export function getSupabaseTheme(env: SupabaseApiEnv, short: string): Promise<Theme | null> {
   return callSupabaseRpc<Theme | null>(env, 'cfm_theme', { input_short: short });
 }
 
-export function upsertSupabaseTheme(
-  env: SupabaseApiEnv,
-  theme: ThemeUpsertInput,
-  assets: ThemeAssetUpsertInput[],
-): Promise<void> {
-  return callSupabaseRpc<void>(env, 'cfm_upsert_theme', {
-    input_theme: theme,
-    input_assets: assets,
-  });
-}
-
-export function updateSupabaseThemeSettings(
-  env: SupabaseApiEnv,
-  short: string,
-  configJson: string,
-  customCss: string,
-): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_update_theme_settings', {
-    input_short: short,
-    input_config_json: configJson,
-    input_custom_css: customCss,
-  });
-}
-
-export function deleteSupabaseTheme(env: SupabaseApiEnv, short: string): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_delete_theme', { input_short: short });
-}
-
-export function getSupabaseThemeAsset(env: SupabaseApiEnv, short: string, path: string): Promise<ThemeAsset | null> {
-  return callSupabaseRpc<ThemeAsset | null>(env, 'cfm_theme_asset', {
-    input_short: short,
-    input_path: path,
-  });
-}
 
 export function insertSupabaseMonitorRecord(env: SupabaseApiEnv, record: MonitorRecord): Promise<void> {
   return callSupabaseRpc<void>(env, 'cfm_insert_monitor_record', { input_record: record });

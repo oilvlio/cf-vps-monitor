@@ -316,38 +316,10 @@ export async function getAllSettings(database: QueryDatabase, _fresh = false): P
   return sba.getSupabaseAllSettings(database.env);
 }
 
-export async function listThemes(database: QueryDatabase): Promise<t.Theme[]> {
-  return sba.listSupabaseThemes(database.env);
-}
-
 export async function getTheme(database: QueryDatabase, short: string): Promise<t.Theme | null> {
   return sba.getSupabaseTheme(database.env, short);
 }
 
-export async function upsertTheme(
-  database: QueryDatabase,
-  theme: t.ThemeUpsertInput,
-  assets: t.ThemeAssetUpsertInput[],
-): Promise<void> {
-  return sba.upsertSupabaseTheme(database.env, theme, assets);
-}
-
-export async function updateThemeSettings(
-  database: QueryDatabase,
-  short: string,
-  configJson: string,
-  customCss: string,
-): Promise<boolean> {
-  return sba.updateSupabaseThemeSettings(database.env, short, configJson, customCss);
-}
-
-export async function deleteTheme(database: QueryDatabase, short: string): Promise<boolean> {
-  return sba.deleteSupabaseTheme(database.env, short);
-}
-
-export async function getThemeAsset(database: QueryDatabase, short: string, path: string): Promise<t.ThemeAsset | null> {
-  return sba.getSupabaseThemeAsset(database.env, short, path);
-}
 
 
 export async function listPingTasks(database: QueryDatabase, _fresh = false): Promise<t.PingTask[]> {

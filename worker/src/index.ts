@@ -11,7 +11,6 @@ import { shortGitSha } from './utils/git-sha';
 // 路由模块
 import { publicRoutes } from './routes/public';
 import { adminRoutes } from './routes/admin';
-import { adminThemeRoutes, publicThemeRoutes } from './routes/theme';
 import { clientRoutes } from './routes/client';
 import { wsRoutes } from './routes/websocket';
 import { setupRoutes } from './routes/setup';
@@ -166,8 +165,6 @@ function canServeWithoutDatabaseStartup(pathname: string): boolean {
     pathname === '/api/site-logo' ||
     pathname === '/api/task/ping' ||
     pathname.startsWith('/api/records/') ||
-    pathname === '/api/theme/active.css' ||
-    pathname.startsWith('/api/theme/assets/') ||
     pathname === '/api/live' ||
     pathname === '/api/live/clients' ||
     pathname === '/api/ws/live' ||
@@ -343,7 +340,6 @@ app.use('/api/themes/:short/config', async (c, next) => {
   });
 });
 app.route('/api/setup', setupRoutes);
-app.route('/api/theme', publicThemeRoutes);
 // monitor 主题契约（/api/nodes、/api/nodes/:id/metrics、/api/themes/:short/config）
 // 必须在 publicRoutes 之前挂载，才能拿到 /api/nodes 这条路径。
 app.route('/api', monitorCompatRoutes);
@@ -423,7 +419,6 @@ app.use('/api/admin/*', async (c, next): Promise<Response | undefined> => {
   });
 });
 
-app.route('/api/admin/themes', adminThemeRoutes);
 app.route('/api/admin', adminRoutes);
 
 // 健康检查

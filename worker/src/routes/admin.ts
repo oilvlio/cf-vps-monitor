@@ -33,7 +33,7 @@ import { readLiveSnapshot } from '../utils/do-response';
 import { readJsonWithLimit, readRequestBytesWithLimit } from '../utils/request-body';
 import { liveDataStub as liveDataObjectStub } from '../utils/live-data-object';
 import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
-import { bytesToBase64 } from '../utils/theme-package';
+import { bytesToBase64 } from '../utils/base64';
 import {
   auditLoginFailure,
   clearLoginFailures,

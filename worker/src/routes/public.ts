@@ -40,7 +40,7 @@ import { readJsonWithLimit } from '../utils/request-body';
 import { liveDataStub } from '../utils/live-data-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
 import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
-import { base64ToBytes } from '../utils/theme-package';
+import { base64ToBytes } from '../utils/base64';
 import { historyBucketSec, resolveHistoryWindow } from '../utils/history-bucket';
 import { buildMonitorMe, monitorHours, monitorStep } from '../monitor/contract';
 import { loadLiveSnapshot } from '../services/read/live';

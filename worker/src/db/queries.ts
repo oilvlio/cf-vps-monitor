@@ -401,12 +401,20 @@ export async function insertRecord(database: QueryDatabase, record: t.MonitorRec
 export type PersistClientReportPingRound = sba.PersistClientReportPingRound;
 export type PersistClientReportInput = sba.PersistClientReportInput;
 export type PersistClientReportResult = sba.PersistClientReportResult;
+export type PersistClientReportsBatchItemResult = sba.PersistClientReportsBatchItemResult;
 
 export async function persistClientReport(
   database: QueryDatabase,
   input: PersistClientReportInput,
 ): Promise<PersistClientReportResult> {
   return sba.persistSupabaseClientReport(database.env, input);
+}
+
+export async function persistClientReportsBatch(
+  database: QueryDatabase,
+  inputs: PersistClientReportInput[],
+): Promise<PersistClientReportsBatchItemResult[]> {
+  return sba.persistSupabaseClientReportsBatch(database.env, inputs);
 }
 
 export async function getRecentRecords(database: QueryDatabase, client: string, limit: number = 30): Promise<t.MonitorRecord[]> {

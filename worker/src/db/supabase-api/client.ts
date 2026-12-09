@@ -697,6 +697,7 @@ export interface PersistClientReportPingRound {
 export interface PersistClientReportInput {
   client: string;
   record?: MonitorRecord | null;
+  records?: MonitorRecord[];
   pingRounds?: PersistClientReportPingRound[];
   trafficSamples?: TrafficSamplePayload[];
   trafficFrom?: string | null;
@@ -707,6 +708,28 @@ export interface PersistClientReportResult {
   record_persisted: boolean;
   ping_rounds: number;
   traffic: { up: number; down: number; applied: number } | null;
+}
+
+export interface PersistClientReportsBatchItemResult extends PersistClientReportResult {
+  client: string;
+  ok: boolean;
+  error?: string | null;
+}
+
+function normalizePersistClientReportResult(raw: {
+  record_persisted?: unknown;
+  ping_rounds?: unknown;
+  traffic?: { up?: unknown; down?: unknown; applied?: unknown } | null;
+} | null | undefined): PersistClientReportResult {
+  const toCount = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0);
+  const traffic = raw?.traffic && typeof raw.traffic === 'object'
+    ? { up: toCount(raw.traffic.up), down: toCount(raw.traffic.down), applied: toCount(raw.traffic.applied) }
+    : null;
+  return {
+    record_persisted: raw?.record_persisted === true,
+    ping_rounds: toCount(raw?.ping_rounds),
+    traffic,
+  };
 }
 
 export async function persistSupabaseClientReport(
@@ -725,15 +748,78 @@ export async function persistSupabaseClientReport(
     input_traffic_from: input.trafficFrom ?? null,
     input_traffic_to: input.trafficTo ?? null,
   });
-  const toCount = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0);
-  const traffic = result?.traffic && typeof result.traffic === 'object'
-    ? { up: toCount(result.traffic.up), down: toCount(result.traffic.down), applied: toCount(result.traffic.applied) }
-    : null;
-  return {
-    record_persisted: result?.record_persisted === true,
-    ping_rounds: toCount(result?.ping_rounds),
-    traffic,
-  };
+  return normalizePersistClientReportResult(result);
+}
+
+function isMissingBatchPersistRpcError(error: unknown): boolean {
+  if (!(error instanceof SupabaseApiError)) return false;
+  return error.status === 404 || error.message.includes('PGRST202') || error.message.includes('42883');
+}
+
+export async function persistSupabaseClientReportsBatch(
+  env: SupabaseApiEnv,
+  inputs: PersistClientReportInput[],
+): Promise<PersistClientReportsBatchItemResult[]> {
+  if (inputs.length === 0) return [];
+  const payload = inputs.map(input => ({
+    client: input.client,
+    record: input.record ?? null,
+    ...(input.records && input.records.length > 0 ? { records: input.records } : {}),
+    ping_rounds: input.pingRounds ?? [],
+    traffic_samples: input.trafficSamples ?? [],
+    traffic_from: input.trafficFrom ?? null,
+    traffic_to: input.trafficTo ?? null,
+  }));
+
+  try {
+    const rawResults = await callSupabaseRpc<Array<{
+      client?: unknown;
+      ok?: unknown;
+      error?: unknown;
+      record_persisted?: unknown;
+      ping_rounds?: unknown;
+      traffic?: { up?: unknown; down?: unknown; applied?: unknown } | null;
+    }> | null>(
+      env,
+      'cfm_persist_client_reports_batch',
+      { input_reports: payload },
+      fetch,
+      { timeoutMs: LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS },
+    );
+    if (!Array.isArray(rawResults)) return [];
+    return rawResults
+      .filter((row): row is NonNullable<typeof row> => Boolean(row && typeof row.client === 'string' && row.client.trim() !== ''))
+      .map(row => ({
+        client: String(row.client),
+        ok: row.ok !== false,
+        error: typeof row.error === 'string' ? row.error : null,
+        ...normalizePersistClientReportResult(row),
+      }));
+  } catch (error) {
+    if (!isMissingBatchPersistRpcError(error)) {
+      throw error;
+    }
+    const fallbackResults: PersistClientReportsBatchItemResult[] = [];
+    for (const input of inputs) {
+      const records = input.records && input.records.length > 0 ? input.records : [];
+      const primaryRecord = input.record ?? (records.length > 0 ? records[records.length - 1] : null);
+      const extraRecords = input.record ? records : records.slice(0, -1);
+      for (const extra of extraRecords) {
+        await insertSupabaseMonitorRecord(env, extra);
+      }
+      const single = await persistSupabaseClientReport(env, {
+        ...input,
+        record: primaryRecord,
+      });
+      fallbackResults.push({
+        client: input.client,
+        ok: true,
+        error: null,
+        ...single,
+      });
+    }
+    return fallbackResults;
+  }
 }
 
 export function getSupabaseRecentRecords(env: SupabaseApiEnv, client: string, limit: number): Promise<MonitorRecord[]> {

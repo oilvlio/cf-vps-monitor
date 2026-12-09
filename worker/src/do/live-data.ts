@@ -53,6 +53,16 @@ interface ReportLifecycle {
   removalVersion: number;
 }
 
+interface PendingClientPersist {
+  client: string;
+  records: db.MonitorRecord[];
+  recordTimesMs: number[];
+  pingRounds: db.PersistClientReportPingRound[];
+  trafficSamples: db.TrafficSamplePayload[];
+  trafficFrom: string | null;
+  trafficTo: string | null;
+}
+
 const RECORD_PERSIST_INTERVAL_MS = 120_000;
 const MIN_RECORD_PERSIST_INTERVAL_MS = 3_000;
 const MAX_RECORD_PERSIST_INTERVAL_MS = 3_600_000;
@@ -89,9 +99,16 @@ const MAX_OFFLINE_STREAK = 100;
 const CLIENT_LAST_SEEN_KEY = 'client-last-seen';
 const CLIENT_LAST_SEEN_FLUSH_MS = 60_000;
 const CLIENT_LAST_SEEN_RETAIN_MS = 7 * 24 * 60 * 60 * 1000;
-// 单节点写库失败后的指数退避，避免数据库故障时每个上报都重试。
+// 批量落库失败后的指数退避，避免数据库故障时持续打满连接。
 const RECORD_PERSIST_BACKOFF_BASE_MS = 5_000;
 const RECORD_PERSIST_BACKOFF_MAX_MS = 5 * 60_000;
+// DO 缓存多节点待落库数据，按窗口合并为单次批量 RPC，并持久化到 DO storage 以支持可靠交付。
+const DO_PENDING_PERSIST_PREFIX = 'persist:pending:';
+const PERSIST_BATCH_COALESCE_MS = 10_000;
+const PERSIST_BATCH_MAX_CLIENTS = 50;
+const PERSIST_BATCH_MAX_RECORDS_PER_CLIENT = 60;
+const PERSIST_BATCH_MAX_PING_ROUNDS_PER_CLIENT = 120;
+const PERSIST_BATCH_MAX_TRAFFIC_SAMPLES_PER_CLIENT = 200;
 const HTTP_ADMIN_CLIENTS_SNAPSHOT_MAX_BODY_BYTES = 256 * 1024;
 const AGENT_WS_MAX_MESSAGE_BYTES = 512 * 1024;
 // Cloudflare permits 16,384 rows; leave room for structured-clone overhead.
@@ -358,9 +375,11 @@ export class LiveDataDO {
   private healthOkLastWriteAt: Map<string, number> = new Map();
   private recordLastPersistAt: Map<string, number> = new Map();
   private privateViewerValidatedAt: Map<string, number> = new Map();
-  private recordWritesInFlight = new Set<string>();
-  private recordPersistBackoffUntil: Map<string, number> = new Map();
-  private recordPersistFailures: Map<string, number> = new Map();
+  private pendingPersist = new Map<string, PendingClientPersist>();
+  private recordQueuedAt = new Map<string, number>();
+  private pendingPersistNextFlushAt = 0;
+  private batchPersistFailures = 0;
+  private persistBatchFlushInFlight: Promise<void> | null = null;
   private policySettings: AgentPolicySettings = {
     activeIntervalSec: 3,
     idleIntervalSec: 120,
@@ -411,7 +430,7 @@ export class LiveDataDO {
   private basicInfoSignatures = new Map<string, string>();
   private networkMetadataLifecycles = new Map<string, object>();
   private metadataSyncQueues = new Map<string, Promise<void>>();
-  private pingWriteQueues = new Map<string, Promise<unknown>>();
+
   private geoRegionCache = new Map<string, { region: string; expiresAt: number }>();
 
   constructor(state: DurableObjectState, env: LiveDataEnv) {
@@ -485,7 +504,8 @@ export class LiveDataDO {
     }
     await this.readAdminClientsSnapshot();
     await this.loadLastSeen();
-    if (this.lastViewerLeftAt || this.viewerExpiresAt.size) {
+    await this.loadPendingPersistence();
+    if (this.lastViewerLeftAt || this.viewerExpiresAt.size || this.pendingPersist.size) {
       await this.scheduleExpiryAlarm(Date.now());
     }
   }
@@ -1484,14 +1504,18 @@ export class LiveDataDO {
         this.trafficTotals.set(clientId, state);
       }
       const current = state;
-      const due = selectDueSamples(samples, current.lastAppliedTs, TRAFFIC_APPLY_MIN_GAP_MS);
+      const bufferedTrafficTs = this.maxBufferedTrafficTs(clientId);
+      const lastKnownTs = bufferedTrafficTs !== undefined && (current.lastAppliedTs === undefined || bufferedTrafficTs > current.lastAppliedTs)
+        ? bufferedTrafficTs
+        : current.lastAppliedTs;
+      const due = selectDueSamples(samples, lastKnownTs, TRAFFIC_APPLY_MIN_GAP_MS);
       // 重置日被修改 / 跨过周期边界：即使没有到期的样本也要立刻刷新合计（空样本只读不写）。
       const periodChanged = current.periodStart !== periodStart;
       if (!current.inFlight && (due.length > 0 || periodChanged)) {
-        current.inFlight = true;
         if (!periodChanged && deferBackgroundWrite) {
           pendingTraffic = { samples: due, periodStart, dateKey };
         } else {
+          current.inFlight = true;
           const task = db.applyTrafficSamples(database, clientId, due, periodStart, dateKey)
             .then(totals => {
               current.up = totals.up;
@@ -1694,6 +1718,9 @@ export class LiveDataDO {
         this.monitorFramePendingAt = 0;
       }
       for (const expiresAt of this.viewerExpiresAt.values()) expiries.push(expiresAt);
+      if (this.pendingPersist.size > 0 && this.pendingPersistNextFlushAt > 0) {
+        expiries.push(this.pendingPersistNextFlushAt);
+      }
       const holdUntil = this.viewerHoldDeadline();
       if (this.activeViewerCount(now) === 0 && holdUntil > now) expiries.push(holdUntil);
       const nextExpiry = expiries.sort((a, b) => a - b)[0];
@@ -2020,11 +2047,11 @@ export class LiveDataDO {
       delete this.monitorTrafficTotals[meta.uuid];
       delete this.monitorTrafficMonth[meta.uuid];
       this.recordLastPersistAt.delete(meta.uuid);
-      this.recordPersistBackoffUntil.delete(meta.uuid);
-      this.recordPersistFailures.delete(meta.uuid);
+      this.recordQueuedAt.delete(meta.uuid);
+      this.pendingPersist.delete(meta.uuid);
       // Delete pre-upgrade Ping state when the node is removed; never read it on reports or alarms.
       const legacyPingState = await this.state.storage.list({ prefix: `ping-result:${meta.uuid}:` });
-      const keys = [`record:persist:${meta.uuid}`, `offline:streak:${meta.uuid}`, `ping-retry:${meta.uuid}`, ...legacyPingState.keys()];
+      const keys = [`record:persist:${meta.uuid}`, `${DO_PENDING_PERSIST_PREFIX}${meta.uuid}`, `offline:streak:${meta.uuid}`, `ping-retry:${meta.uuid}`, ...legacyPingState.keys()];
       for (let offset = 0; offset < keys.length; offset += 128) {
         await this.state.storage.delete(keys.slice(offset, offset + 128));
       }
@@ -2232,13 +2259,13 @@ export class LiveDataDO {
         reportsToPersist.push({ report, reportTime: finalReport.reportTime });
       }
 
+      await this.enqueueClientPersistence(clientId, reportsToPersist, pingRounds, traffic.pendingTraffic, now, lifecycle);
       await this.scheduleExpiryAlarm(now);
       this.assertReportCurrent(lifecycle);
       const basicInfoReport = this.latestBasicInfoReport(reports);
       if (basicInfoReport && payload.metadata_external !== true) {
         this.runReportBackground(clientId, () => this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle));
       }
-      this.runReportBackground(clientId, () => this.flushClientPersistence(clientId, reportsToPersist, pingRounds, traffic.pendingTraffic, now, lifecycle));
 
       return Response.json({
         success: true,
@@ -2571,6 +2598,7 @@ export class LiveDataDO {
 
       const basicInfoReport = this.latestBasicInfoReport(reports);
       if (basicInfoReport) await this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle);
+      await this.enqueueClientPersistence(clientId, reportsToPersist, pingRounds, traffic.pendingTraffic, now, lifecycle);
       this.assertReportCurrent(lifecycle);
       if (this.sessions.get(clientId) === ws && ws.readyState === WebSocket.READY_STATE_OPEN) {
         try {
@@ -2583,7 +2611,6 @@ export class LiveDataDO {
         }
       }
       this.runBackground('do_agent_policy', this.sendCurrentPolicyToAgent(ws, now, false, false, clientId));
-      this.runReportBackground(clientId, () => this.flushClientPersistence(clientId, reportsToPersist, pingRounds, traffic.pendingTraffic, now, lifecycle));
     });
   }
 
@@ -2691,6 +2718,9 @@ export class LiveDataDO {
     await this.stateReady;
     if (this.hasOpenMonitorSubscriber()) await this.getAgentPolicySettings(Date.now());
     const now = Date.now();
+    if (this.pendingPersist.size > 0 && (this.pendingPersistNextFlushAt === 0 || now >= this.pendingPersistNextFlushAt)) {
+      await this.flushPendingPersistenceBatch(now);
+    }
     await this.removeExpiredClients(now);
     this.removeExpiredViewers(now);
     if (this.hasOpenMonitorSubscriber()) {
@@ -2781,30 +2811,68 @@ export class LiveDataDO {
     return Response.json({ ok: true, now, clients: results });
   }
 
-  private async isPersistDue(clientId: string, now: number): Promise<boolean> {
+  private async loadPendingPersistence(): Promise<void> {
+    const stored = await this.state.storage.list<PendingClientPersist>({ prefix: DO_PENDING_PERSIST_PREFIX });
+    if (!stored || stored.size === 0) return;
+    let restored = 0;
+    for (const [key, entry] of stored) {
+      if (!entry || typeof entry !== 'object' || typeof entry.client !== 'string' || entry.client.trim() === '') {
+        continue;
+      }
+      const clientId = entry.client;
+      const records = Array.isArray(entry.records) ? entry.records : [];
+      const recordTimesMs = Array.isArray(entry.recordTimesMs) ? entry.recordTimesMs.filter(n => typeof n === 'number' && Number.isFinite(n)) : [];
+      const pingRounds = Array.isArray(entry.pingRounds) ? entry.pingRounds : [];
+      const trafficSamples = Array.isArray(entry.trafficSamples) ? entry.trafficSamples : [];
+      const trafficFrom = typeof entry.trafficFrom === 'string' ? entry.trafficFrom : null;
+      const trafficTo = typeof entry.trafficTo === 'string' ? entry.trafficTo : null;
+      if (records.length === 0 && pingRounds.length === 0 && trafficSamples.length === 0) {
+        await this.state.storage.delete(key);
+        continue;
+      }
+      this.pendingPersist.set(clientId, {
+        client: clientId,
+        records,
+        recordTimesMs,
+        pingRounds,
+        trafficSamples,
+        trafficFrom,
+        trafficTo,
+      });
+      if (recordTimesMs.length > 0) {
+        this.recordQueuedAt.set(clientId, Math.max(...recordTimesMs));
+      }
+      restored += 1;
+    }
+    if (restored > 0) {
+      this.pendingPersistNextFlushAt = Date.now() + 1000;
+    }
+  }
+
+  private maxBufferedTrafficTs(clientId: string): number | undefined {
+    const entry = this.pendingPersist.get(clientId);
+    if (!entry || entry.trafficSamples.length === 0) return undefined;
+    return entry.trafficSamples[entry.trafficSamples.length - 1].ts;
+  }
+
+  private async lastPersistedAt(clientId: string): Promise<number> {
     const storageKey = `record:persist:${clientId}`;
     let lastPersist = this.recordLastPersistAt.get(clientId);
     if (lastPersist === undefined) {
       lastPersist = Number(await this.state.storage.get<number>(storageKey) || 0);
       this.recordLastPersistAt.set(clientId, lastPersist);
     }
-    // 用带提前量的判定：上报间隔与落库间隔相等时，抖动导致的「早到几毫秒」
-    // 不应跳过本轮落库，否则 last_time 会拉开到两倍间隔并误报离线。
-    return isRecordPersistDue(now - lastPersist, this.recordPersistIntervalMs);
+    return Math.max(lastPersist, this.recordQueuedAt.get(clientId) || 0);
   }
 
   private async markPersistSuccess(clientId: string, now: number): Promise<void> {
+    const previous = this.recordLastPersistAt.get(clientId) || 0;
+    if (now <= previous) return;
     const storageKey = `record:persist:${clientId}`;
     await this.state.storage.put(storageKey, now);
     this.recordLastPersistAt.set(clientId, now);
-  }
-
-  private async persistReportsSequential(
-    clientId: string,
-    reports: Array<{ report: JsonObject; reportTime: number }>,
-  ): Promise<void> {
-    for (const item of reports) {
-      await this.persistReport(clientId, item.report, item.reportTime);
+    if ((this.recordQueuedAt.get(clientId) || 0) <= now) {
+      this.recordQueuedAt.delete(clientId);
     }
   }
 
@@ -2843,250 +2911,432 @@ export class LiveDataDO {
     });
   }
 
-  private async persistReport(clientId: string, report: JsonObject, nowMs: number, force = false): Promise<boolean> {
-    if (!force && nowMs < (this.recordPersistBackoffUntil.get(clientId) || 0)) return false;
-    if (this.recordWritesInFlight.has(clientId)) return false;
-    this.recordWritesInFlight.add(clientId);
-    try {
-      return await this.persistReservedReport(clientId, report, nowMs, force);
-    } finally {
-      this.recordWritesInFlight.delete(clientId);
-    }
-  }
-
-  private async persistReservedReport(clientId: string, report: JsonObject, nowMs: number, force: boolean): Promise<boolean> {
-    const database = this.getQueryDatabase();
-    if (!database || !report || report.type === 'ping' || report.type === 'pong' || report.type === 'ping_result') {
-      return false;
-    }
-
-    if (!(await this.isRecordPersistenceEnabled(nowMs))) {
-      return false;
-    }
-
-    if (!force && !(await this.isPersistDue(clientId, nowMs))) {
-      return false;
-    }
-
-    const time = new Date(nowMs).toISOString();
-    try {
-      const normalizedReport = normalizeMonitorReport(report);
-      const record = toMonitorRecord(clientId, time, normalizedReport);
-      await db.insertRecord(database, record);
-      if (!force) await this.markPersistSuccess(clientId, nowMs);
-      this.recordPersistFailures.delete(clientId);
-      this.recordPersistBackoffUntil.delete(clientId);
-
-      await this.recordHotPathHealthOk(
-        'do_record_persistence',
-        `record persisted for ${clientId}`,
-        nowMs,
-      );
-      return true;
-    } catch (error) {
-      const failures = (this.recordPersistFailures.get(clientId) || 0) + 1;
-      this.recordPersistFailures.set(clientId, failures);
-      // 第一次失败保留立即重试的机会（多为瞬时抖动）；连续失败后才启用
-      // 指数退避，避免数据库故障期间每个上报都打一次写库。
-      if (failures >= 2) {
-        const backoff = Math.min(
-          RECORD_PERSIST_BACKOFF_BASE_MS * (2 ** Math.min(failures - 2, 6)),
-          RECORD_PERSIST_BACKOFF_MAX_MS,
-        );
-        this.recordPersistBackoffUntil.set(clientId, nowMs + backoff);
+  private mergePingRounds(
+    existing: db.PersistClientReportPingRound[],
+    incoming: db.PersistClientReportPingRound[],
+  ): db.PersistClientReportPingRound[] {
+    if (incoming.length === 0) return existing;
+    const byTime = new Map<string, Map<number, db.PingSnapshotInput>>();
+    for (const round of existing) {
+      let byTask = byTime.get(round.time);
+      if (!byTask) {
+        byTask = new Map();
+        byTime.set(round.time, byTask);
       }
-      console.error('[live-data] record persistence failed:', clientId, errorDetail(error));
-      await bestEffortRecordHealthEvent(
-        database,
-        'do_record_persistence',
-        'error',
-        `record persist failed for ${clientId}: ${errorDetail(error)}`,
-        { auditAction: 'do_record_persistence_error' },
-      );
-      // DO 内部写库失败不应中断实时广播
-      return false;
+      for (const item of round.results) {
+        byTask.set(item.taskId, item);
+      }
     }
+    for (const round of incoming) {
+      let byTask = byTime.get(round.time);
+      if (!byTask) {
+        byTask = new Map();
+        byTime.set(round.time, byTask);
+      }
+      for (const item of round.results) {
+        byTask.set(item.taskId, item);
+      }
+    }
+    const merged: db.PersistClientReportPingRound[] = [];
+    for (const [time, byTask] of byTime) {
+      merged.push({ time, results: [...byTask.values()] });
+    }
+    merged.sort((a, b) => a.time.localeCompare(b.time));
+    return merged.length > PERSIST_BATCH_MAX_PING_ROUNDS_PER_CLIENT
+      ? merged.slice(-PERSIST_BATCH_MAX_PING_ROUNDS_PER_CLIENT)
+      : merged;
   }
 
-  private async flushClientPersistence(
+  private mergeTrafficSamples(
+    existing: db.TrafficSamplePayload[],
+    incoming: db.TrafficSamplePayload[],
+  ): db.TrafficSamplePayload[] {
+    if (incoming.length === 0) return existing;
+    const byTs = new Map<number, db.TrafficSamplePayload>();
+    for (const sample of existing) byTs.set(sample.ts, sample);
+    for (const sample of incoming) byTs.set(sample.ts, sample);
+    const merged = [...byTs.values()].sort((a, b) => a.ts - b.ts);
+    return merged.length > PERSIST_BATCH_MAX_TRAFFIC_SAMPLES_PER_CLIENT
+      ? merged.slice(-PERSIST_BATCH_MAX_TRAFFIC_SAMPLES_PER_CLIENT)
+      : merged;
+  }
+
+  private async enqueueClientPersistence(
     clientId: string,
     reportsToPersist: Array<{ report: JsonObject; reportTime: number }>,
     pingReports: Array<{ report: JsonObject; reportTime: number }>,
     pendingTraffic: PendingTrafficWrite | undefined,
     nowMs: number,
     lifecycle?: ReportLifecycle,
-  ): Promise<void> {
-    try {
-      await this.runPingWrite(clientId, async () => {
-        const database = this.getQueryDatabase();
-        if (!database) return;
-        if (lifecycle) this.assertReportCurrent(lifecycle);
+  ): Promise<boolean> {
+    const database = this.getQueryDatabase();
+    if (!database) return false;
+    if (lifecycle) this.assertReportCurrent(lifecycle);
 
-        // If a batch has multiple historical reports, flush older ones sequentially first.
-        if (reportsToPersist.length > 1) {
-          await this.persistReportsSequential(clientId, reportsToPersist.slice(0, -1));
-        }
+    const hasPingCandidates = pingReports.some(({ report }) => this.pingResultsFromReport(report).length > 0);
+    const persistenceEnabled = (reportsToPersist.length > 0 || hasPingCandidates)
+      ? await this.isRecordPersistenceEnabled(nowMs)
+      : false;
 
-        const latestItem = reportsToPersist.length > 0 ? reportsToPersist[reportsToPersist.length - 1] : null;
-        let recordToPersist: db.MonitorRecord | null = null;
-        let recordTimeMs = nowMs;
-        let reservedRecordWrite = false;
-        const persistenceEnabled = (latestItem !== null || pingReports.some(({ report }) => this.pingResultsFromReport(report).length > 0))
-          ? await this.isRecordPersistenceEnabled(nowMs)
-          : false;
-
+    const newRecords: db.MonitorRecord[] = [];
+    const newRecordTimes: number[] = [];
+    if (persistenceEnabled && reportsToPersist.length > 0) {
+      let lastPersist = await this.lastPersistedAt(clientId);
+      for (const item of reportsToPersist) {
         if (
-          latestItem &&
-          persistenceEnabled &&
-          latestItem.report &&
-          latestItem.report.type !== 'ping' &&
-          latestItem.report.type !== 'pong' &&
-          latestItem.report.type !== 'ping_result' &&
-          latestItem.reportTime >= (this.recordPersistBackoffUntil.get(clientId) || 0) &&
-          !this.recordWritesInFlight.has(clientId) &&
-          await this.isPersistDue(clientId, latestItem.reportTime)
+          !item.report ||
+          item.report.type === 'ping' ||
+          item.report.type === 'pong' ||
+          item.report.type === 'ping_result'
         ) {
-          this.recordWritesInFlight.add(clientId);
-          reservedRecordWrite = true;
-          recordTimeMs = latestItem.reportTime;
-          const normalizedReport = normalizeMonitorReport(latestItem.report);
-          recordToPersist = toMonitorRecord(clientId, new Date(recordTimeMs).toISOString(), normalizedReport);
+          continue;
         }
+        if (!isRecordPersistDue(item.reportTime - lastPersist, this.recordPersistIntervalMs)) {
+          continue;
+        }
+        const normalizedReport = normalizeMonitorReport(item.report);
+        newRecords.push(toMonitorRecord(clientId, new Date(item.reportTime).toISOString(), normalizedReport));
+        newRecordTimes.push(item.reportTime);
+        lastPersist = item.reportTime;
+      }
+    }
 
-        const pingRoundsPayload: db.PersistClientReportPingRound[] = [];
-        try {
-          if (persistenceEnabled && pingReports.some(({ report }) => this.pingResultsFromReport(report).length > 0)) {
-            if (lifecycle) this.assertReportCurrent(lifecycle);
-            const tasks = await this.getPingTasks(nowMs);
-            const rounds = new Map<number, Map<number, PingPersistenceResult>>();
-            for (const { report, reportTime } of pingReports) {
-              const rawResults = this.pingResultsFromReport(report);
-              if (rawResults.length === 0) continue;
-              const validated = validatePingResults({ results: rawResults }, tasks, clientId);
-              if (!validated.ok) continue;
-              const accepted = this.normalizePingObservedAt(validated.results, reportTime);
-              if (accepted.length === 0) continue;
-              for (const result of accepted) {
-                const roundTime = result.observedAtMs ?? reportTime;
-                let byTask = rounds.get(roundTime);
-                if (!byTask) {
-                  byTask = new Map();
-                  rounds.set(roundTime, byTask);
-                }
-                byTask.set(result.taskId, result);
-              }
-            }
-            for (const [roundTime, byTask] of rounds) {
-              pingRoundsPayload.push({
-                time: new Date(roundTime).toISOString(),
-                results: [...byTask.values()],
-              });
-            }
+    const newPingRounds: db.PersistClientReportPingRound[] = [];
+    if (persistenceEnabled && hasPingCandidates) {
+      if (lifecycle) this.assertReportCurrent(lifecycle);
+      const tasks = await this.getPingTasks(nowMs);
+      const rounds = new Map<number, Map<number, PingPersistenceResult>>();
+      for (const { report, reportTime } of pingReports) {
+        const rawResults = this.pingResultsFromReport(report);
+        if (rawResults.length === 0) continue;
+        const validated = validatePingResults({ results: rawResults }, tasks, clientId);
+        if (!validated.ok) continue;
+        const accepted = this.normalizePingObservedAt(validated.results, reportTime);
+        if (accepted.length === 0) continue;
+        for (const result of accepted) {
+          const roundTime = result.observedAtMs ?? reportTime;
+          let byTask = rounds.get(roundTime);
+          if (!byTask) {
+            byTask = new Map();
+            rounds.set(roundTime, byTask);
+          }
+          byTask.set(result.taskId, result);
+        }
+      }
+      for (const [roundTime, byTask] of rounds) {
+        newPingRounds.push({
+          time: new Date(roundTime).toISOString(),
+          results: [...byTask.values()],
+        });
+      }
+    }
+
+    if (newRecords.length === 0 && newPingRounds.length === 0 && !pendingTraffic) {
+      return false;
+    }
+
+    if (lifecycle) this.assertReportCurrent(lifecycle);
+
+    const existing = this.pendingPersist.get(clientId) || {
+      client: clientId,
+      records: [],
+      recordTimesMs: [],
+      pingRounds: [],
+      trafficSamples: [],
+      trafficFrom: null,
+      trafficTo: null,
+    };
+
+    if (newRecords.length > 0) {
+      const combinedRecords = [...existing.records, ...newRecords];
+      const combinedTimes = [...existing.recordTimesMs, ...newRecordTimes];
+      if (combinedRecords.length > PERSIST_BATCH_MAX_RECORDS_PER_CLIENT) {
+        existing.records = combinedRecords.slice(-PERSIST_BATCH_MAX_RECORDS_PER_CLIENT);
+        existing.recordTimesMs = combinedTimes.slice(-PERSIST_BATCH_MAX_RECORDS_PER_CLIENT);
+      } else {
+        existing.records = combinedRecords;
+        existing.recordTimesMs = combinedTimes;
+      }
+      this.recordQueuedAt.set(clientId, Math.max(...existing.recordTimesMs));
+    }
+
+    if (newPingRounds.length > 0) {
+      existing.pingRounds = this.mergePingRounds(existing.pingRounds, newPingRounds);
+    }
+
+    if (pendingTraffic) {
+      existing.trafficSamples = this.mergeTrafficSamples(existing.trafficSamples, pendingTraffic.samples);
+      existing.trafficFrom = pendingTraffic.periodStart;
+      existing.trafficTo = pendingTraffic.dateKey;
+    }
+
+    this.pendingPersist.set(clientId, existing);
+    await this.state.storage.put(`${DO_PENDING_PERSIST_PREFIX}${clientId}`, existing);
+
+    if (this.pendingPersistNextFlushAt === 0) {
+      this.pendingPersistNextFlushAt = nowMs + PERSIST_BATCH_COALESCE_MS;
+    }
+    if (this.pendingPersist.size >= PERSIST_BATCH_MAX_CLIENTS) {
+      this.runBackground('do_record_persistence', this.flushPendingPersistenceBatch(nowMs));
+    } else {
+      await this.scheduleExpiryAlarm(nowMs);
+    }
+    return true;
+  }
+
+  private consumeSentPendingItems(
+    clientId: string,
+    sent: {
+      records: db.MonitorRecord[];
+      recordTimesMs: number[];
+      pingRounds: db.PersistClientReportPingRound[];
+      trafficSamples: db.TrafficSamplePayload[];
+    },
+  ): PendingClientPersist | null {
+    const current = this.pendingPersist.get(clientId);
+    if (!current) return null;
+
+    if (sent.recordTimesMs.length > 0 && current.recordTimesMs.length > 0) {
+      const maxSentRecordTime = Math.max(...sent.recordTimesMs);
+      const nextRecords: db.MonitorRecord[] = [];
+      const nextTimes: number[] = [];
+      for (let i = 0; i < current.recordTimesMs.length; i += 1) {
+        if (current.recordTimesMs[i] > maxSentRecordTime) {
+          nextRecords.push(current.records[i]);
+          nextTimes.push(current.recordTimesMs[i]);
+        }
+      }
+      current.records = nextRecords;
+      current.recordTimesMs = nextTimes;
+    }
+
+    if (sent.pingRounds.length > 0 && current.pingRounds.length > 0) {
+      const sentKeys = new Map<string, Set<number>>();
+      for (const round of sent.pingRounds) {
+        let taskSet = sentKeys.get(round.time);
+        if (!taskSet) {
+          taskSet = new Set();
+          sentKeys.set(round.time, taskSet);
+        }
+        for (const res of round.results) taskSet.add(res.taskId);
+      }
+      const remainingRounds: db.PersistClientReportPingRound[] = [];
+      for (const round of current.pingRounds) {
+        const taskSet = sentKeys.get(round.time);
+        if (!taskSet) {
+          remainingRounds.push(round);
+          continue;
+        }
+        const remainingResults = round.results.filter(item => !taskSet.has(item.taskId));
+        if (remainingResults.length > 0) {
+          remainingRounds.push({ time: round.time, results: remainingResults });
+        }
+      }
+      current.pingRounds = remainingRounds;
+    }
+
+    if (sent.trafficSamples.length > 0 && current.trafficSamples.length > 0) {
+      const maxSentTs = sent.trafficSamples[sent.trafficSamples.length - 1].ts;
+      current.trafficSamples = current.trafficSamples.filter(sample => sample.ts > maxSentTs);
+      if (current.trafficSamples.length === 0) {
+        current.trafficFrom = null;
+        current.trafficTo = null;
+      }
+    }
+
+    if (current.records.length === 0 && current.pingRounds.length === 0 && current.trafficSamples.length === 0) {
+      this.pendingPersist.delete(clientId);
+      return null;
+    }
+    return current;
+  }
+
+  private async flushPendingPersistenceBatch(nowMs: number): Promise<void> {
+    if (this.persistBatchFlushInFlight) {
+      return this.persistBatchFlushInFlight;
+    }
+    const task = (async () => {
+      const database = this.getQueryDatabase();
+      if (!database || this.pendingPersist.size === 0) {
+        if (this.pendingPersist.size === 0) this.pendingPersistNextFlushAt = 0;
+        return;
+      }
+
+      const batchEntries: Array<{
+        client: string;
+        removalVersion: number;
+        records: db.MonitorRecord[];
+        recordTimesMs: number[];
+        pingRounds: db.PersistClientReportPingRound[];
+        trafficSamples: db.TrafficSamplePayload[];
+        trafficFrom: string | null;
+        trafficTo: string | null;
+      }> = [];
+
+      for (const entry of this.pendingPersist.values()) {
+        if (batchEntries.length >= PERSIST_BATCH_MAX_CLIENTS) break;
+        if (entry.records.length === 0 && entry.pingRounds.length === 0 && entry.trafficSamples.length === 0) {
+          continue;
+        }
+        batchEntries.push({
+          client: entry.client,
+          removalVersion: this.clientRemovalVersions.get(entry.client) || 0,
+          records: [...entry.records],
+          recordTimesMs: [...entry.recordTimesMs],
+          pingRounds: entry.pingRounds.map(round => ({ time: round.time, results: [...round.results] })),
+          trafficSamples: [...entry.trafficSamples],
+          trafficFrom: entry.trafficFrom,
+          trafficTo: entry.trafficTo,
+        });
+      }
+
+      if (batchEntries.length === 0) {
+        this.pendingPersist.clear();
+        this.pendingPersistNextFlushAt = 0;
+        return;
+      }
+
+      const rpcInputs: db.PersistClientReportInput[] = batchEntries.map(entry => ({
+        client: entry.client,
+        record: entry.records.length === 1 ? entry.records[0] : null,
+        records: entry.records.length > 1 ? entry.records : undefined,
+        pingRounds: entry.pingRounds,
+        trafficSamples: entry.trafficSamples,
+        trafficFrom: entry.trafficFrom,
+        trafficTo: entry.trafficTo,
+      }));
+
+      try {
+        const results = await db.persistClientReportsBatch(database, rpcInputs);
+        this.batchPersistFailures = 0;
+        const resultByClient = new Map(results.map(item => [item.client, item]));
+        const storageDeletes: string[] = [];
+        const storageUpdates: Array<Promise<void>> = [];
+        let anyRecordPersisted = false;
+        let anyPingPersisted = false;
+        let lastPersistedRecordClient = '';
+
+        for (const entry of batchEntries) {
+          const result = resultByClient.get(entry.client);
+          if (!result) continue;
+          if (!result.ok && result.error === 'foreign_key_violation') {
+            this.pendingPersist.delete(entry.client);
+            this.recordQueuedAt.delete(entry.client);
+            storageDeletes.push(`${DO_PENDING_PERSIST_PREFIX}${entry.client}`);
+            continue;
+          }
+          if ((this.clientRemovalVersions.get(entry.client) || 0) !== entry.removalVersion) {
+            this.pendingPersist.delete(entry.client);
+            storageDeletes.push(`${DO_PENDING_PERSIST_PREFIX}${entry.client}`);
+            continue;
           }
 
-          if (!recordToPersist && pingRoundsPayload.length === 0 && !pendingTraffic) {
-            return;
+          const remaining = this.consumeSentPendingItems(entry.client, entry);
+          if (remaining === null) {
+            storageDeletes.push(`${DO_PENDING_PERSIST_PREFIX}${entry.client}`);
+          } else {
+            storageUpdates.push(this.state.storage.put(`${DO_PENDING_PERSIST_PREFIX}${entry.client}`, remaining));
           }
 
-          if (lifecycle) this.assertReportCurrent(lifecycle);
-          const result = await db.persistClientReport(database, {
-            client: clientId,
-            record: recordToPersist,
-            pingRounds: pingRoundsPayload,
-            trafficSamples: pendingTraffic?.samples ?? [],
-            trafficFrom: pendingTraffic?.periodStart ?? null,
-            trafficTo: pendingTraffic?.dateKey ?? null,
-          });
-
-          if (recordToPersist && result.record_persisted) {
-            await this.markPersistSuccess(clientId, recordTimeMs);
-            this.recordPersistFailures.delete(clientId);
-            this.recordPersistBackoffUntil.delete(clientId);
-            await this.recordHotPathHealthOk(
-              'do_record_persistence',
-              `record persisted for ${clientId}`,
-              recordTimeMs,
-            );
+          if (entry.recordTimesMs.length > 0 && result.record_persisted) {
+            await this.markPersistSuccess(entry.client, Math.max(...entry.recordTimesMs));
+            anyRecordPersisted = true;
+            lastPersistedRecordClient = entry.client;
           }
-
-          if (pingRoundsPayload.length > 0) {
-            await this.recordHotPathHealthOk(
-              'ping_persistence',
-              `ping batch persisted for ${clientId}`,
-              nowMs,
-            );
+          if (entry.pingRounds.length > 0 && result.ping_rounds > 0) {
+            anyPingPersisted = true;
           }
-
-          if (pendingTraffic && result.traffic) {
-            const trafficState = this.trafficTotals.get(clientId);
+          if (entry.trafficSamples.length > 0 && result.traffic) {
+            const trafficState = this.trafficTotals.get(entry.client);
             if (trafficState) {
               trafficState.up = result.traffic.up;
               trafficState.down = result.traffic.down;
-              trafficState.periodStart = pendingTraffic.periodStart;
-              if (pendingTraffic.samples.length > 0) {
-                const lastSample = pendingTraffic.samples[pendingTraffic.samples.length - 1];
-                trafficState.lastAppliedTs = lastSample.ts;
-                trafficState.base = nextTrafficBase(trafficState.base, lastSample);
-              }
+              if (entry.trafficFrom) trafficState.periodStart = entry.trafficFrom;
+              const lastSample = entry.trafficSamples[entry.trafficSamples.length - 1];
+              trafficState.lastAppliedTs = lastSample.ts;
+              trafficState.base = nextTrafficBase(trafficState.base, lastSample);
             }
-          }
-        } catch (error) {
-          if (pendingTraffic) {
-            this.noteTrafficError(database, clientId, error);
-          }
-          if (recordToPersist) {
-            const failures = (this.recordPersistFailures.get(clientId) || 0) + 1;
-            this.recordPersistFailures.set(clientId, failures);
-            if (failures >= 2) {
-              const backoff = Math.min(
-                RECORD_PERSIST_BACKOFF_BASE_MS * (2 ** Math.min(failures - 2, 6)),
-                RECORD_PERSIST_BACKOFF_MAX_MS,
-              );
-              this.recordPersistBackoffUntil.set(clientId, recordTimeMs + backoff);
-            }
-            console.error('[live-data] record persistence failed:', clientId, errorDetail(error));
-            await bestEffortRecordHealthEvent(
-              database,
-              'do_record_persistence',
-              'error',
-              `record persist failed for ${clientId}: ${errorDetail(error)}`,
-              { auditAction: 'do_record_persistence_error' },
-            );
-          }
-          if (pingRoundsPayload.length > 0) {
-            console.error('[live-data] Ping persistence failed:', clientId, errorDetail(error));
-            await bestEffortRecordHealthEvent(
-              database,
-              'ping_persistence',
-              'error',
-              `ping batch persist failed for ${clientId}: ${errorDetail(error)}`,
-              { auditAction: 'ping_persistence_error' },
-            );
-            throw error;
-          }
-        } finally {
-          if (reservedRecordWrite) {
-            this.recordWritesInFlight.delete(clientId);
           }
         }
-      });
-    } finally {
-      if (pendingTraffic) {
-        const trafficState = this.trafficTotals.get(clientId);
-        if (trafficState) trafficState.inFlight = false;
-      }
-    }
-  }
 
-  private async runPingWrite<T>(clientId: string, write: () => Promise<T>): Promise<T> {
-    const previous = this.pingWriteQueues.get(clientId);
-    const pending = (previous || Promise.resolve()).catch(() => {}).then(write);
-    this.pingWriteQueues.set(clientId, pending);
-    try {
-      return await pending;
-    } finally {
-      if (this.pingWriteQueues.get(clientId) === pending) this.pingWriteQueues.delete(clientId);
-    }
+        for (let offset = 0; offset < storageDeletes.length; offset += 128) {
+          await this.state.storage.delete(storageDeletes.slice(offset, offset + 128));
+        }
+        if (storageUpdates.length > 0) {
+          await Promise.all(storageUpdates);
+        }
+
+        if (anyRecordPersisted) {
+          await this.recordHotPathHealthOk(
+            'do_record_persistence',
+            `batch persisted ${batchEntries.length} client(s) (last: ${lastPersistedRecordClient})`,
+            nowMs,
+          );
+        }
+        if (anyPingPersisted) {
+          await this.recordHotPathHealthOk(
+            'ping_persistence',
+            `ping batch persisted for ${batchEntries.length} client(s)`,
+            nowMs,
+          );
+        }
+
+        const now = Date.now();
+        if (this.pendingPersist.size > 0) {
+          this.pendingPersistNextFlushAt = this.pendingPersist.size >= PERSIST_BATCH_MAX_CLIENTS
+            ? now + 1000
+            : now + PERSIST_BATCH_COALESCE_MS;
+        } else {
+          this.pendingPersistNextFlushAt = 0;
+        }
+        await this.scheduleExpiryAlarm(now);
+      } catch (error) {
+        this.batchPersistFailures += 1;
+        const backoffMs = Math.min(
+          RECORD_PERSIST_BACKOFF_BASE_MS * (2 ** Math.min(this.batchPersistFailures - 1, 6)),
+          RECORD_PERSIST_BACKOFF_MAX_MS,
+        );
+        const retryAt = Date.now() + backoffMs;
+        this.pendingPersistNextFlushAt = retryAt;
+        console.error('[live-data] batch persistence failed:', batchEntries.length, errorDetail(error));
+
+        const hasRecords = batchEntries.some(entry => entry.records.length > 0);
+        const hasPings = batchEntries.some(entry => entry.pingRounds.length > 0);
+        const hasTraffic = batchEntries.some(entry => entry.trafficSamples.length > 0);
+        if (hasTraffic) {
+          for (const entry of batchEntries) {
+            if (entry.trafficSamples.length > 0) {
+              this.noteTrafficError(database, entry.client, error);
+            }
+          }
+        }
+        if (hasRecords) {
+          await bestEffortRecordHealthEvent(
+            database,
+            'do_record_persistence',
+            'error',
+            `batch persist failed for ${batchEntries.length} client(s): ${errorDetail(error)}`,
+            { auditAction: 'do_record_persistence_error' },
+          );
+        }
+        if (hasPings) {
+          await bestEffortRecordHealthEvent(
+            database,
+            'ping_persistence',
+            'error',
+            `ping batch persist failed for ${batchEntries.length} client(s): ${errorDetail(error)}`,
+            { auditAction: 'ping_persistence_error' },
+          );
+        }
+        await this.scheduleExpiryAlarm(Date.now());
+      }
+    })().finally(() => {
+      if (this.persistBatchFlushInFlight === task) {
+        this.persistBatchFlushInFlight = null;
+      }
+    });
+    this.persistBatchFlushInFlight = task;
+    return task;
   }
 
   /**

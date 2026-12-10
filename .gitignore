@@ -34,7 +34,6 @@ test-results/
 design-previews/
 .superpowers/
 .worktrees/
-cf-monitor-encrypted-backup-*.json
 
 # Logs
 *.log
@@ -55,10 +54,17 @@ Thumbs.db
 agent/cf-monitor-agent.exe
 agent/agent.exe
 
-# 文档仅本地保留；README 是仓库的部署/安装入口
+# 发布部署、协议和开发文档，其余本地 Markdown 保持忽略
 *.md
 !/README.md
-docs/
+!/CONTRIBUTING.md
+!docs/
+docs/*
+!docs/agent-installation.md
+!docs/agent-protocol.md
+!docs/deployment.md
+!docs/fork-notes.md
+!docs/operations.md
 
 # Trellis 工作流脚手架仅本地保留，不提交、不推送
 # 配套 .trellis/config.yaml 里的 session_auto_commit: false

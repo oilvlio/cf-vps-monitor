@@ -3,14 +3,13 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { Flex, Card, Text, TextField, Button, Heading, Box, Separator, SegmentedControl } from '@radix-ui/themes';
 import { ArrowLeft, LogIn, Eye, EyeOff, KeyRound, ShieldCheck, UserPlus } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { hasLocalDisplayThemePreference, useDisplayTheme } from '../contexts/DisplayThemeContext';
 import { toast } from 'sonner';
 import Loading from '../components/Loading';
-import { removeActiveThemeStylesheet } from '../utils/activeThemeStylesheet';
-import { normalizeDisplayTheme } from '../utils/displayTheme';
+import Turnstile from '../components/Turnstile';
 import { fetchPublicSettings } from '../utils/publicSettings';
 import { formatAppVersion } from '../utils/version';
 import { normalizeMfaCode, type MfaMethod } from '../utils/mfa';
+import { MIN_ADMIN_PASSWORD_LENGTH, validateAdminPasswordLength } from '../utils/passwordPolicy';
 
 type RecoveryStatus = {
   admin_present: boolean;
@@ -32,13 +31,15 @@ function safeLogoUrl(value: unknown) {
 
 export default function Login() {
   const { login, completeMfaLogin, isAuthenticated, authLoading } = useAuth();
-  const { setDisplayThemeFromSettings } = useDisplayTheme();
   const navigate = useNavigate();
   const location = useLocation();
   const from = (location.state as { from?: string } | null)?.from;
   const redirectTo = from?.startsWith('/admin') ? from : '/admin';
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileAttempt, setTurnstileAttempt] = useState(0);
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [mfaChallenge, setMfaChallenge] = useState('');
@@ -55,7 +56,7 @@ export default function Login() {
   const [recoveryLoading, setRecoveryLoading] = useState(false);
 
   React.useEffect(() => {
-    if (isAuthenticated) navigate(redirectTo, { replace: true });
+    if (isAuthenticated) void navigate(redirectTo, { replace: true });
   }, [isAuthenticated, navigate, redirectTo]);
 
   React.useEffect(() => {
@@ -68,16 +69,13 @@ export default function Login() {
   }, []);
 
   React.useEffect(() => {
-    removeActiveThemeStylesheet();
     fetchPublicSettings({ force: true })
       .then((data) => {
-        if (!hasLocalDisplayThemePreference()) {
-          setDisplayThemeFromSettings(normalizeDisplayTheme(data.active_theme));
-        }
         setSiteLogoUrl(safeLogoUrl(data.site_logo_url));
+        setTurnstileSiteKey(data.turnstile_enabled === 'true' ? data.turnstile_site_key : '');
       })
       .catch(() => {});
-  }, [setDisplayThemeFromSettings]);
+  }, []);
 
   React.useEffect(() => {
     fetch('/api/admin/recovery/status')
@@ -100,7 +98,9 @@ export default function Login() {
     }
 
     setLoading(true);
-    const result = await login(username, password);
+    const result = await login(username, password, turnstileToken);
+    setTurnstileToken('');
+    setTurnstileAttempt(value => value + 1);
     setLoading(false);
 
     if (result.kind === 'error') {
@@ -115,7 +115,7 @@ export default function Login() {
       return;
     }
     toast.success('登录成功');
-    navigate(redirectTo, { replace: true });
+    void navigate(redirectTo, { replace: true });
   };
 
   const handleMfaSubmit = async (e: React.FormEvent) => {
@@ -142,13 +142,18 @@ export default function Login() {
       return;
     }
     toast.success('登录成功');
-    navigate(redirectTo, { replace: true });
+    void navigate(redirectTo, { replace: true });
   };
 
   const handleRecoverySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!recoveryKey || !recoveryUsername || !recoveryPassword) {
       toast.error('请填写 Supabase Secret key、用户名和新密码');
+      return;
+    }
+    const recoveryPasswordError = validateAdminPasswordLength(recoveryPassword);
+    if (recoveryPasswordError) {
+      toast.error(recoveryPasswordError);
       return;
     }
 
@@ -190,7 +195,7 @@ export default function Login() {
       <Card className="login-card" style={{ padding: '36px 32px' }}>
         <Flex direction="column" align="center" gap="2" mb="5">
           <Box className="login-logo">
-            <img src={siteLogoUrl || '/app-icon.png'} alt="" />
+            <img src={siteLogoUrl || '/app-icon.webp'} alt="" />
           </Box>
           <Heading size="6" style={{ fontSize: '1.5rem', letterSpacing: '-0.02em', fontWeight: 700 }}>
             CF VPS Monitor
@@ -252,10 +257,11 @@ export default function Login() {
               </div>
             </label>
 
+            {turnstileSiteKey && <Turnstile key={turnstileAttempt} siteKey={turnstileSiteKey} onToken={setTurnstileToken} />}
             <Button
               type="submit"
               size="3"
-              disabled={loading}
+              disabled={loading || Boolean(turnstileSiteKey && !turnstileToken)}
               style={{
                 marginTop: 8,
                 fontWeight: 600,
@@ -365,7 +371,7 @@ export default function Login() {
                     id="recovery-password"
                     size="3"
                     type={showRecoveryPassword ? 'text' : 'password'}
-                    placeholder="请输入新密码"
+                    placeholder={`请输入新密码（至少 ${MIN_ADMIN_PASSWORD_LENGTH} 位）`}
                     value={recoveryPassword}
                     onChange={(e) => setRecoveryPassword(e.target.value)}
                     autoComplete="new-password"

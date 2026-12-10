@@ -3,10 +3,11 @@ set -eu
 
 SERVER=""
 TOKEN=""
+ENROLLMENT=""
 NODE_NAME="$(hostname 2>/dev/null || echo node)"
 INTERVAL="3"
 PING_INTERVAL="120"
-TRAFFIC_RESET_DAY="1"
+RECONNECT_INTERVAL="5"
 MODE="websocket"
 INSTALL_MODE="auto"
 INSTALL_DIR=""
@@ -26,19 +27,20 @@ YES="0"
 KEEP_FILES="0"
 INSTALL_GHPROXY=""
 PROXY=""
-CF_MONITOR_REPOSITORY="kadidalax/cf-vps-monitor"
+CF_MONITOR_REPOSITORY="${CF_MONITOR_REPOSITORY:-oilvlio/cf-vps-monitor}"
 CF_MONITOR_BRANCH="main"
 CF_MONITOR_RELEASE_TAG=""
 CF_MONITOR_RELEASE_BASE="https://github.com/${CF_MONITOR_REPOSITORY}/releases/latest/download"
 MOUNT_INCLUDE=""
 MOUNT_EXCLUDE=""
-CONTAINER_DISK_TOTAL_BYTES="0"
-CONTAINER_DISK_TOTAL_SET="0"
-DISK_USAGE_FILE=""
-DISK_USAGE_FILE_SET="0"
-DISK_USAGE_FILE_PRESENT="0"
 NIC_INCLUDE=""
 NIC_EXCLUDE=""
+ALLOW_HOST_LOAD="1"
+HOST_CPU_CORES="0"
+ENABLE_GPU="0"
+LOG_LEVEL="info"
+PUBLIC_IPV4_URLS=""
+PUBLIC_IPV6_URLS=""
 AGENT_USER="cf-vps-monitor-agent"
 OS_NAME="$(uname -s | tr '[:upper:]' '[:lower:]')"
 
@@ -54,21 +56,24 @@ has() {
 usage() {
   cat <<'EOF'
 Usage:
-  ./install.sh --server https://worker.example.com --token TOKEN [options]
+  ./install.sh --server https://worker.example.com --enrollment CODE [options]
   ./install.sh --uninstall [options]
 
 Options:
   --server URL              Worker URL, required.
-  --token TOKEN             Agent token from admin panel. Required.
+  --enrollment CODE         One-time code (10 minutes); optional when upgrading with local credentials.
+  --token TOKEN             Legacy runtime credential (optional).
   --name NAME               Node name, default: hostname.
   --interval SECONDS        Report interval, default: 3.
   --ping-interval SECONDS   Ping task poll interval, default: 120.
-  --traffic-reset-day DAY   Monthly traffic reset day, default: 1.
+  --reconnect-interval SEC  WebSocket reconnect interval, default: 5.
+  --public-ipv4-urls URLS   Comma-separated public IPv4 probe URLs.
+  --public-ipv6-urls URLS   Comma-separated public IPv6 probe URLs.
   --mode MODE               websocket or http, default: websocket.
   --instance-id ID          Instance id used for default names and paths.
   --install-mode MODE       auto, system, or user. Default: auto.
   --install-dir DIR         Install directory. Default depends on mode.
-  --service-name NAME       system service name, default: cf-vps-monitor-agent-<instance-id>.
+  --service-name NAME       system service name, default: cf-vps-monitor-agent.
   --install-service-name NAME
                             Legacy alias for --service-name.
   --binary PATH             Existing agent binary.
@@ -76,19 +81,19 @@ Options:
   --binary-base-url URL     Base URL containing architecture-specific prebuilt binaries.
   --checksum-url URL        SHA256SUMS URL for --binary-url verification.
   --release-tag TAG         GitHub release tag used for default binary downloads.
+  --repository OWNER/REPO  GitHub repository used for Agent downloads.
   --build-from-source       Build from GitHub source archive. Requires Go.
   --source-url URL          Source archive used with --build-from-source.
   --proxy URL               Proxy used for binary downloads, for example http://127.0.0.1:10808.
   --mount-include LIST      Comma-separated mountpoint/device patterns included in disk totals.
   --mount-exclude LIST      Comma-separated mountpoint/device patterns excluded from disk totals.
-  --container-disk-total-bytes BYTES
-                            Container root allocation, 0 for automatic detection.
-  --disk-usage-file PATH    Administrator disk cache; empty disables the companion.
   --nic-include LIST        Comma-separated network interface patterns included in traffic totals.
   --nic-exclude LIST        Comma-separated network interface patterns excluded from traffic totals.
-  --disable-web-ssh         Accepted as a legacy no-op option.
-  --disable-auto-update     Accepted as a legacy no-op option.
-  --ignore-unsafe-cert      Accepted as a legacy no-op option.
+  --allow-host-load         In containers, report the host load average (default).
+  --no-host-load            Leave load unavailable in containers whose /proc/loadavg is the host's.
+  --host-cpu-cores N        Host CPU core count; scales host load to this container's cores (0 = no scaling).
+  --enable-gpu              Probe and report GPUs via nvidia-smi / rocm-smi (off by default).
+  --log-level LEVEL         Agent log level: debug, info, warn or error. Default: info.
   --install-ghproxy URL     GitHub proxy used for default GitHub downloads.
   --dry-run                 Print actions without changing the system.
   --uninstall               Stop and remove this agent.
@@ -406,43 +411,6 @@ agent_reject_links() (
   done
 )
 
-agent_legacy_owned() (
-  [ -f "$INSTALL_DIR/cf-vps-monitor-agent" ] || exit 1
-  case "$SERVICE_MODE" in
-    user)
-      [ -f "$INSTALL_DIR/.cf-vps-monitor-instance" ] && [ ! -L "$INSTALL_DIR/.cf-vps-monitor-instance" ] || exit 1
-      [ "$(sed -n '1p' "$INSTALL_DIR/.cf-vps-monitor-instance")" = "$BASE_ID" ] &&
-        [ "$(sed -n '2p' "$INSTALL_DIR/.cf-vps-monitor-instance")" = "$ENV_FILE" ] &&
-        [ "$(sed -n '3p' "$INSTALL_DIR/.cf-vps-monitor-instance")" = "$STATE_DIR" ] || exit 1
-      [ -f "$STATE_DIR/install-dir" ] && [ "$(cat "$STATE_DIR/install-dir")" = "$INSTALL_DIR" ] || exit 1
-      [ -f "$ENV_FILE" ] && [ -f "$INSTALL_DIR/run-agent.sh" ] && [ -f "$INSTALL_DIR/stop.sh" ] || exit 1
-      grep -Fqx -- ". $(shell_quote "$ENV_FILE")" "$INSTALL_DIR/run-agent.sh" || exit 1
-      ;;
-    systemd)
-      [ -f "$UNIT_FILE" ] && [ ! -L "$UNIT_FILE" ] && [ -f "$ENV_FILE" ] || exit 1
-      grep -Fqx 'Description=CF VPS Monitor Agent' "$UNIT_FILE" &&
-        agent_config_line "$UNIT_FILE" "WorkingDirectory=$INSTALL_DIR" "WorkingDirectory=$(systemd_path "$INSTALL_DIR/")" &&
-        agent_config_line "$UNIT_FILE" "EnvironmentFile=$ENV_FILE" "EnvironmentFile=$(systemd_path "$ENV_FILE")" || exit 1
-      [ "$(grep -c '^ExecStart=' "$UNIT_FILE")" = 1 ] || exit 1
-      grep -Fq -- "ExecStart=$INSTALL_DIR/cf-vps-monitor-agent --interval " "$UNIT_FILE" ||
-        grep -Fq -- "ExecStart=$(systemd_exec "$INSTALL_DIR/cf-vps-monitor-agent") --interval " "$UNIT_FILE" || exit 1
-      ;;
-    openrc)
-      [ -f "$INIT_FILE" ] && [ ! -L "$INIT_FILE" ] && [ -f "$ENV_FILE" ] || exit 1
-      grep -Fqx 'name="CF VPS Monitor Agent"' "$INIT_FILE" &&
-        agent_config_line "$INIT_FILE" "command=\"$INSTALL_DIR/cf-vps-monitor-agent\"" "command=$(shell_quote "$INSTALL_DIR/cf-vps-monitor-agent")" &&
-        agent_config_line "$INIT_FILE" "directory=\"$INSTALL_DIR\"" "directory=$(shell_quote "$INSTALL_DIR")" || exit 1
-      ;;
-    launchctl)
-      [ -f "$PLIST_FILE" ] && [ ! -L "$PLIST_FILE" ] && [ -f "$RUNNER_FILE" ] || exit 1
-      agent_config_line "$PLIST_FILE" "  <string>$SERVICE_NAME</string>" "  <string>$(xml_escape "$SERVICE_NAME")</string>" &&
-        agent_config_line "$PLIST_FILE" "    <string>$RUNNER_FILE</string>" "    <string>$(xml_escape "$RUNNER_FILE")</string>" &&
-        agent_config_line "$PLIST_FILE" "  <string>$INSTALL_DIR</string>" "  <string>$(xml_escape "$INSTALL_DIR")</string>" || exit 1
-      ;;
-    *) exit 1 ;;
-  esac
-)
-
 agent_marker_owned() (
   owned_marker="$INSTALL_DIR/.cf-vps-monitor-owned"
   [ -f "$owned_marker" ] && [ ! -L "$owned_marker" ] || exit 1
@@ -484,11 +452,7 @@ agent_assert_instance() {
   else entries=''; fi
   owns_existing=0
   if [ "$1" = 1 ] || [ -n "$entries" ]; then
-    if [ -e "$INSTALL_DIR/.cf-vps-monitor-owned" ]; then
-      agent_marker_owned || { agent_safety_error 'instance marker does not match'; return 1; }
-    else
-      agent_legacy_owned || { agent_safety_error 'existing directory has no matching instance ownership'; return 1; }
-    fi
+    agent_marker_owned || { agent_safety_error 'existing directory has no matching instance ownership'; return 1; }
     owns_existing=1
   fi
   if [ "$owns_existing" = 0 ]; then
@@ -503,74 +467,12 @@ agent_assert_instance() {
   case "$SERVICE_MODE" in systemd) resource_file="$UNIT_FILE" ;; openrc) resource_file="$INIT_FILE" ;; launchctl) resource_file="$PLIST_FILE" ;; esac
   if [ -n "$resource_file" ] && { [ -e "$resource_file" ] || [ -L "$resource_file" ]; }; then
     agent_reject_links "$resource_file" || return 1
-    agent_legacy_owned || { agent_safety_error 'service configuration belongs to another instance'; return 1; }
+    agent_marker_owned || { agent_safety_error 'service configuration belongs to another instance'; return 1; }
   fi
 }
 
 agent_write_marker() {
   write_file "$INSTALL_DIR/.cf-vps-monitor-owned" 600 "$(printf '%s\n' 'cf-vps-monitor-agent:1' "$BASE_ID" "$SERVICE_MODE" "$SERVICE_NAME" "$INSTALL_DIR" "$ENV_FILE" "$STATE_DIR")"
-}
-
-agent_disk_total_valid() {
-  case "$1" in ''|*[!0-9]*) return 1 ;; esac
-  [ "${#1}" -le 16 ] && awk -v value="$1" 'BEGIN { exit !(value + 0 <= 1000000000000000) }'
-}
-
-agent_disk_file_valid() {
-  [ "${#1}" -le 4096 ] || return 1
-  case "$1" in
-    *'
-'*|*"$(printf '\r')"*) return 1 ;;
-    ''|/*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-agent_disk_config_value() (
-  # Read only these nonsecret assignments as data. Never execute the old file.
-  encoded="$(awk -v key="$2" '
-    { line = $0; sub(/^[ \t]*export[ \t]+/, "", line);
-      if (index(line, key "=") == 1) { value = substr(line, length(key) + 2); found = 1; }
-    }
-    END { if (!found || length(value) > 8192) exit 1; print value }' "$1")" || exit 1
-  case "$encoded" in
-    \'*) agent_shell_unquote "$encoded" ;;
-    \"*) printf '%s\n' "$encoded" | awk '
-      { if (length($0) < 2 || substr($0, length($0), 1) != "\"") exit 1;
-        value = "";
-        for (i = 2; i < length($0); i++) {
-          c = substr($0, i, 1);
-          if (c == "\\") {
-            c = substr($0, ++i, 1);
-            if (i >= length($0) || (c != "\\" && c != "\"" && c != "$" && c != "`")) exit 1;
-          } else if (c == "\"" || c == "$" || c == "`") exit 1;
-          value = value c;
-        }
-        print value;
-      }' ;;
-    *)
-      printf '%s\n' "$encoded" | LC_ALL=C grep -Eq '^([0-9]+|/[A-Za-z0-9_./@%+,=-]*)$' || exit 1
-      printf '%s\n' "$encoded" ;;
-  esac
-)
-
-agent_load_disk_options() {
-  disk_old_config="${ENV_FILE:-$RUNNER_FILE}"
-  if [ -f "$disk_old_config" ] && [ ! -L "$disk_old_config" ]; then
-    if [ "${CONTAINER_DISK_TOTAL_SET:-0}" = 0 ]; then
-      if disk_old_value="$(agent_disk_config_value "$disk_old_config" CF_MONITOR_CONTAINER_DISK_TOTAL_BYTES)" && agent_disk_total_valid "$disk_old_value"; then
-        CONTAINER_DISK_TOTAL_BYTES="$disk_old_value"
-      fi
-    fi
-    if [ "${DISK_USAGE_FILE_SET:-0}" = 0 ]; then
-      if disk_old_value="$(agent_disk_config_value "$disk_old_config" CF_MONITOR_DISK_USAGE_FILE)" && agent_disk_file_valid "$disk_old_value"; then
-        DISK_USAGE_FILE="$disk_old_value"
-        DISK_USAGE_FILE_PRESENT=1
-      fi
-    fi
-  fi
-  agent_disk_total_valid "${CONTAINER_DISK_TOTAL_BYTES:-0}" || { printf '%s\n' '--container-disk-total-bytes must be an integer from 0 to 1000000000000000.' >&2; return 1; }
-  agent_disk_file_valid "${DISK_USAGE_FILE:-}" || { printf '%s\n' '--disk-usage-file must be empty or an absolute path without line breaks.' >&2; return 1; }
 }
 
 agent_root_path_safe() (
@@ -625,119 +527,6 @@ agent_stop_disk_collector() {
         fi ;;
     esac
   fi
-}
-
-agent_disk_openrc_content() {
-  cat <<EOF
-#!/sbin/openrc-run
-# cf-vps-monitor-disk-usage:1
-# service: $SERVICE_NAME
-# install: $INSTALL_DIR
-name="CF VPS Monitor Disk Usage"
-description="Local container file allocation collector"
-command=$(shell_quote "$INSTALL_DIR/cf-vps-monitor-agent")
-command_args=$(shell_quote "--disk-usage-collector $(shell_quote "$SERVICE_NAME") --mount-include $(shell_quote "$MOUNT_INCLUDE") --mount-exclude $(shell_quote "$MOUNT_EXCLUDE") --container-disk-total-bytes $CONTAINER_DISK_TOTAL_BYTES")
-command_user="root:root"
-command_background=true
-start_stop_daemon_args="--wait 1000"
-pidfile="/run/\${RC_SVCNAME}.pid"
-directory="/"
-output_log="/var/log/\${RC_SVCNAME}.log"
-error_log="/var/log/\${RC_SVCNAME}.log"
-
-start_pre() {
-  _cf_disk_log="\$output_log"
-  while :; do
-    [ ! -L "\$_cf_disk_log" ] || { eerror "Refusing linked disk collector log"; return 1; }
-    _cf_disk_parent="\$(dirname "\$_cf_disk_log")" || return 1
-    [ "\$_cf_disk_parent" != "\$_cf_disk_log" ] || break
-    _cf_disk_log="\$_cf_disk_parent"
-  done
-  if [ -e "\$output_log" ] && { [ ! -f "\$output_log" ] || [ "\$(stat -c %h "\$output_log")" != 1 ]; }; then
-    eerror "Refusing non-regular disk collector log"
-    return 1
-  fi
-  checkpath -f -m 0600 -o root:root "\$output_log" || return 1
-}
-EOF
-}
-
-agent_prepare_disk_collector() {
-  DISK_COLLECTOR_ENABLED=0
-  agent_disk_service_paths
-  [ -n "$DISK_SERVICE_FILE" ] && [ "${OS_NAME:-${PLATFORM_OS:-}}" = linux ] && [ "$(id -u)" = 0 ] || return 0
-  [ "${DISK_COLLECTOR_BLOCKED:-0}" = 0 ] || return 0
-  if [ "$DRY_RUN" = 1 ]; then
-    printf '%s\n' '[dry-run] check whether a protected container disk collector is needed'
-    return 0
-  fi
-  case "$SERVICE_MODE" in
-    systemd) [ -d /run/systemd/system ] && [ "$(cat /proc/1/comm 2>/dev/null)" = systemd ] || return 0 ;;
-    openrc) [ -x /sbin/openrc-run ] && [ -f /run/openrc/softlevel ] || return 0 ;;
-  esac
-  if [ "${DISK_USAGE_FILE_SET:-0}" = 1 ] || [ "${DISK_USAGE_FILE_PRESENT:-0}" = 1 ]; then
-    [ "$DISK_USAGE_FILE" = "$DISK_CACHE_DIR/usage.json" ] || return 0
-  fi
-  if ! agent_root_path_safe "$INSTALL_DIR/cf-vps-monitor-agent" ||
-    [ ! -f "$INSTALL_DIR/cf-vps-monitor-agent" ] || [ "$(stat -c %h "$INSTALL_DIR/cf-vps-monitor-agent")" != 1 ]; then
-    printf '%s\n' 'Disk collector disabled: binary and every parent directory must be root-owned and not writable by ordinary users.' >&2
-    return 0
-  fi
-  if ! agent_root_path_safe "$(dirname "$DISK_SERVICE_FILE")"; then
-    printf '%s\n' 'Disk collector disabled: unsafe service directory.' >&2
-    return 0
-  fi
-  if env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin "$INSTALL_DIR/cf-vps-monitor-agent" --disk-usage-check --mount-include "$MOUNT_INCLUDE" --mount-exclude "$MOUNT_EXCLUDE" --container-disk-total-bytes "$CONTAINER_DISK_TOTAL_BYTES"; then
-    :
-  else
-    disk_check_status=$?
-    [ "$disk_check_status" = 3 ] || printf '%s\n' "Disk collector unavailable: scope check failed (exit $disk_check_status)." >&2
-    return 0
-  fi
-  case "$SERVICE_MODE" in
-    systemd)
-      write_file "$DISK_SERVICE_FILE" 644 "$(cat <<EOF
-# cf-vps-monitor-disk-usage:1
-# service: $SERVICE_NAME
-# install: $INSTALL_DIR
-[Unit]
-Description=CF VPS Monitor Disk Usage
-
-[Service]
-Type=exec
-User=root
-Group=root
-ExecStart=$(systemd_exec "$INSTALL_DIR/cf-vps-monitor-agent") --disk-usage-collector $(systemd_word "$SERVICE_NAME") --mount-include $(systemd_word "$MOUNT_INCLUDE") --mount-exclude $(systemd_word "$MOUNT_EXCLUDE") --container-disk-total-bytes $CONTAINER_DISK_TOTAL_BYTES
-Restart=on-failure
-RestartSec=30
-Nice=19
-IOSchedulingClass=best-effort
-IOSchedulingPriority=7
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
-)" || return 1 ;;
-    openrc) write_file "$DISK_SERVICE_FILE" 755 "$(agent_disk_openrc_content)" || return 1 ;;
-  esac
-  # The needed probe selected only root. The main systemd namespace can add
-  # state bind mounts, so make its otherwise-default selection explicit.
-  [ -n "$MOUNT_INCLUDE" ] || MOUNT_INCLUDE='/'
-  DISK_USAGE_FILE="$DISK_CACHE_DIR/usage.json"
-  DISK_COLLECTOR_ENABLED=1
-}
-
-agent_start_disk_collector() {
-  [ "${DISK_COLLECTOR_ENABLED:-0}" = 1 ] || return 0
-  case "$SERVICE_MODE" in
-    systemd)
-      if run systemctl enable "$DISK_SERVICE_NAME" && run systemctl restart "$DISK_SERVICE_NAME" && run systemctl is-active --quiet "$DISK_SERVICE_NAME"; then return 0; fi ;;
-    openrc)
-      if run rc-update add "$DISK_SERVICE_NAME" default && run rc-service "$DISK_SERVICE_NAME" restart; then return 0; fi ;;
-  esac
-  printf '%s\n' "Disk collector failed to start: $DISK_SERVICE_NAME. The Agent remains installed; disk usage is unavailable without a valid cache." >&2
-  agent_stop_disk_collector || return 1
 }
 
 agent_remove_disk_collector() {
@@ -1010,7 +799,7 @@ resolve_build_dir() {
 
 apply_defaults() {
   BASE_ID="$(sanitize_instance_id "${INSTANCE_ID:-default}")"
-  [ -n "$SERVICE_NAME" ] || SERVICE_NAME="cf-vps-monitor-agent-${BASE_ID}"
+  [ -n "$SERVICE_NAME" ] || SERVICE_NAME="cf-vps-monitor-agent"
   if ! agent_service_name_is_safe "$SERVICE_NAME"; then
     die "--service-name must be a safe name using A-Z, a-z, 0-9, dot, underscore, dash, or @; it cannot be a dot segment or start with a dash."
   fi
@@ -1030,6 +819,8 @@ apply_defaults() {
       ;;
     launchctl)
       [ -n "$INSTALL_DIR" ] || INSTALL_DIR="/usr/local/cf-vps-monitor/${BASE_ID}"
+      # System modes no longer create or use STATE_DIR; the path is kept only so the ownership
+      # marker of existing installs still matches and uninstall still cleans a leftover directory.
       STATE_DIR="${INSTALL_DIR}/state"
       ENV_FILE=""
       PLIST_FILE="/Library/LaunchDaemons/${SERVICE_NAME}.plist"
@@ -1062,27 +853,32 @@ CF_MONITOR_NAME=$($env_quote "$NODE_NAME")
 CF_MONITOR_MODE=$($env_quote "$MODE")
 CF_MONITOR_MOUNT_INCLUDE=$($env_quote "$MOUNT_INCLUDE")
 CF_MONITOR_MOUNT_EXCLUDE=$($env_quote "$MOUNT_EXCLUDE")
-CF_MONITOR_CONTAINER_DISK_TOTAL_BYTES=$($env_quote "$CONTAINER_DISK_TOTAL_BYTES")
-CF_MONITOR_DISK_USAGE_FILE=$($env_quote "$DISK_USAGE_FILE")
 CF_MONITOR_NIC_INCLUDE=$($env_quote "$NIC_INCLUDE")
 CF_MONITOR_NIC_EXCLUDE=$($env_quote "$NIC_EXCLUDE")
-CF_MONITOR_TRAFFIC_RESET_DAY=$($env_quote "$TRAFFIC_RESET_DAY")
-CF_MONITOR_TRAFFIC_STATE_FILE=$($env_quote "${STATE_DIR}/traffic-state.json")
+CF_MONITOR_ALLOW_HOST_LOAD=$($env_quote "$ALLOW_HOST_LOAD")
+CF_MONITOR_ENABLE_GPU=$($env_quote "$ENABLE_GPU")
+CF_MONITOR_HOST_CPU_CORES=$($env_quote "$HOST_CPU_CORES")
+CF_MONITOR_INTERVAL=$($env_quote "$INTERVAL")
+CF_MONITOR_PING_INTERVAL=$($env_quote "$PING_INTERVAL")
+CF_MONITOR_RECONNECT_INTERVAL=$($env_quote "$RECONNECT_INTERVAL")
+CF_MONITOR_LOG_LEVEL=$($env_quote "$LOG_LEVEL")
+CF_MONITOR_PUBLIC_IPV4_URLS=$($env_quote "$PUBLIC_IPV4_URLS")
+CF_MONITOR_PUBLIC_IPV6_URLS=$($env_quote "$PUBLIC_IPV6_URLS")
 EOF
 }
 
 validate_common() {
-  agent_load_disk_options || return 1
   [ -n "$SERVICE_NAME" ] || die "--service-name cannot be empty."
   [ "$MODE" = "websocket" ] || [ "$MODE" = "http" ] || die "--mode must be websocket or http."
-  if ! printf '%s' "$TRAFFIC_RESET_DAY" | grep -Eq '^[0-9]+$' || [ "$TRAFFIC_RESET_DAY" -lt 1 ] || [ "$TRAFFIC_RESET_DAY" -gt 31 ]; then
-    die "--traffic-reset-day must be a number from 1 to 31."
+  case "$LOG_LEVEL" in debug|info|warn|error) ;; *) die "--log-level must be debug, info, warn or error." ;; esac
+  if ! printf '%s' "$HOST_CPU_CORES" | grep -Eq '^[0-9]+$' || [ "$HOST_CPU_CORES" -gt 65535 ]; then
+    die "--host-cpu-cores must be a number from 0 to 65535."
   fi
   for pair in \
     "server:$SERVER" "token:$TOKEN" "name:$NODE_NAME" "mode:$MODE" \
     "mount-include:$MOUNT_INCLUDE" "mount-exclude:$MOUNT_EXCLUDE" \
     "nic-include:$NIC_INCLUDE" "nic-exclude:$NIC_EXCLUDE" \
-    "traffic-reset-day:$TRAFFIC_RESET_DAY"
+    "public-ipv4-urls:$PUBLIC_IPV4_URLS" "public-ipv6-urls:$PUBLIC_IPV6_URLS"
   do
     reject_newline "${pair%%:*}" "${pair#*:}"
   done
@@ -1158,17 +954,15 @@ prepare_binary() {
 
 install_systemd() {
   agent_assert_instance 0 || return 1
-  agent_load_disk_options || return 1
-  agent_stop_disk_collector || return 1
+  agent_remove_disk_collector || return 1
   ensure_agent_user
   (
     umask 022
-    run mkdir -p "$INSTALL_DIR" "$STATE_DIR"
+    run mkdir -p "$INSTALL_DIR"
   ) || return 1
   copy_binary_to "$WORK_BIN" "$INSTALL_DIR/cf-vps-monitor-agent"
-  agent_prepare_disk_collector || return 1
-  run chown -R "$AGENT_USER:$AGENT_USER" "$STATE_DIR"
-  write_file "$ENV_FILE" "600" "$(env_content)"
+  write_file "$ENV_FILE" "640" "$(env_content)"
+  run chown "root:${AGENT_USER}" "$ENV_FILE"
   UNIT_CONTENT=$(cat <<EOF
 [Unit]
 Description=CF VPS Monitor Agent
@@ -1181,7 +975,7 @@ User=${AGENT_USER}
 Group=${AGENT_USER}
 EnvironmentFile=$(systemd_path "$ENV_FILE")
 WorkingDirectory=$(systemd_path "$INSTALL_DIR/")
-ExecStart=$(systemd_exec "$INSTALL_DIR/cf-vps-monitor-agent") --interval ${INTERVAL} --ping-interval ${PING_INTERVAL} --traffic-reset-day ${TRAFFIC_RESET_DAY}
+ExecStart=$(systemd_exec "$INSTALL_DIR/cf-vps-monitor-agent") --config $(systemd_exec "$ENV_FILE")
 Restart=always
 RestartSec=5
 AmbientCapabilities=CAP_NET_RAW
@@ -1195,7 +989,6 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=$(systemd_word "$STATE_DIR")
 
 [Install]
 WantedBy=multi-user.target
@@ -1206,7 +999,6 @@ EOF
   run systemctl daemon-reload
   run systemctl enable "$SERVICE_NAME"
   run systemctl restart "$SERVICE_NAME"
-  agent_start_disk_collector || return 1
   echo "Installed ${SERVICE_NAME}."
   echo "Status: systemctl status ${SERVICE_NAME}"
   echo "Logs:   journalctl -u ${SERVICE_NAME} -f"
@@ -1214,27 +1006,25 @@ EOF
 
 install_openrc() {
   agent_assert_instance 0 || return 1
-  agent_load_disk_options || return 1
-  agent_stop_disk_collector || return 1
+  agent_remove_disk_collector || return 1
   ensure_agent_user
   (
     umask 022
-    run mkdir -p "$INSTALL_DIR" "$STATE_DIR" /etc/conf.d /etc/init.d
+    run mkdir -p "$INSTALL_DIR" /etc/conf.d /etc/init.d
   ) || return 1
   copy_binary_to "$WORK_BIN" "$INSTALL_DIR/cf-vps-monitor-agent"
-  agent_prepare_disk_collector || return 1
-  run chown -R "$AGENT_USER:$AGENT_USER" "$STATE_DIR"
-  write_file "$ENV_FILE" "600" "$(env_content)"
+  write_file "$ENV_FILE" "640" "$(env_content)"
+  run chown "root:${AGENT_USER}" "$ENV_FILE"
   INIT_CONTENT=$(cat <<EOF
 #!/sbin/openrc-run
 name="CF VPS Monitor Agent"
 description="CF VPS Monitor Agent"
 command=$(shell_quote "$INSTALL_DIR/cf-vps-monitor-agent")
-command_args="--interval ${INTERVAL} --ping-interval ${PING_INTERVAL} --traffic-reset-day ${TRAFFIC_RESET_DAY}"
+command_args="--config $(shell_quote "$ENV_FILE")"
 command_user="${AGENT_USER}:${AGENT_USER}"
-command_background=true
-start_stop_daemon_args="--wait 1000"
-pidfile="/run/\${RC_SVCNAME}.pid"
+supervisor=supervise-daemon
+respawn_delay=5
+respawn_max=0
 directory=$(shell_quote "$INSTALL_DIR")
 output_log="/var/log/\${RC_SVCNAME}.log"
 error_log="/var/log/\${RC_SVCNAME}.log"
@@ -1246,9 +1036,9 @@ depend() {
 start_pre() {
   export CF_MONITOR_SERVER CF_MONITOR_TOKEN CF_MONITOR_NAME CF_MONITOR_MODE
   export CF_MONITOR_MOUNT_INCLUDE CF_MONITOR_MOUNT_EXCLUDE CF_MONITOR_NIC_INCLUDE CF_MONITOR_NIC_EXCLUDE
-  export CF_MONITOR_TRAFFIC_RESET_DAY CF_MONITOR_TRAFFIC_STATE_FILE
-  export CF_MONITOR_CONTAINER_DISK_TOTAL_BYTES CF_MONITOR_DISK_USAGE_FILE
-  checkpath -d -m 0755 -o ${AGENT_USER}:${AGENT_USER} $(shell_quote "$STATE_DIR") || return 1
+  export CF_MONITOR_INTERVAL CF_MONITOR_PING_INTERVAL CF_MONITOR_RECONNECT_INTERVAL
+  export CF_MONITOR_ALLOW_HOST_LOAD CF_MONITOR_ENABLE_GPU CF_MONITOR_HOST_CPU_CORES CF_MONITOR_LOG_LEVEL
+  export CF_MONITOR_PUBLIC_IPV4_URLS CF_MONITOR_PUBLIC_IPV6_URLS
   _cf_log_path="\$output_log"
   while [ -n "\$_cf_log_path" ]; do
     if [ -L "\$_cf_log_path" ]; then
@@ -1271,7 +1061,9 @@ EOF
   agent_write_marker
   run rc-update add "$SERVICE_NAME" default || die "Failed to enable ${SERVICE_NAME}."
   run rc-service "$SERVICE_NAME" restart || die "Failed to start ${SERVICE_NAME}; inspect /var/log/${SERVICE_NAME}.log and rc-service ${SERVICE_NAME} status."
-  agent_start_disk_collector || return 1
+  # supervise-daemon respawns a crashing Agent, so a successful start does not prove it stays up.
+  sleep 1
+  run rc-service "$SERVICE_NAME" status >/dev/null 2>&1 || die "${SERVICE_NAME} exited right after starting; inspect /var/log/${SERVICE_NAME}.log and rc-service ${SERVICE_NAME} status."
   echo "Installed ${SERVICE_NAME}."
   echo "Status: rc-service ${SERVICE_NAME} status"
   echo "Logs:   tail -f /var/log/${SERVICE_NAME}.log"
@@ -1280,14 +1072,14 @@ EOF
 
 install_launchctl() {
   agent_assert_instance 0 || return 1
-  agent_load_disk_options || return 1
-  run mkdir -p "$INSTALL_DIR" "$STATE_DIR"
+  run mkdir -p "$INSTALL_DIR"
   copy_binary_to "$WORK_BIN" "$INSTALL_DIR/cf-vps-monitor-agent"
+  LAUNCHD_ENV_FILE="${INSTALL_DIR}/agent.env"
+  write_file "$LAUNCHD_ENV_FILE" "600" "$(env_content)"
   RUNNER_CONTENT=$(cat <<EOF
 #!/bin/sh
 set -eu
-$(env_content | sed 's/^/export /')
-exec $(shell_quote "${INSTALL_DIR}/cf-vps-monitor-agent") --interval ${INTERVAL} --ping-interval ${PING_INTERVAL} --traffic-reset-day ${TRAFFIC_RESET_DAY}
+exec $(shell_quote "${INSTALL_DIR}/cf-vps-monitor-agent") --config $(shell_quote "$LAUNCHD_ENV_FILE")
 EOF
 )
   write_file "$RUNNER_FILE" "700" "$RUNNER_CONTENT"
@@ -1408,7 +1200,6 @@ install_user_mode() {
  (
   set -eu
   agent_assert_instance 0 || exit 1
-  agent_load_disk_options || exit 1
   run mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$STATE_DIR"
   eval "$(user_process_helpers)"
   _cf_user_backup=''
@@ -1475,9 +1266,10 @@ set -eu
 . $(shell_quote "$ENV_FILE")
 export CF_MONITOR_SERVER CF_MONITOR_TOKEN CF_MONITOR_NAME CF_MONITOR_MODE
 export CF_MONITOR_MOUNT_INCLUDE CF_MONITOR_MOUNT_EXCLUDE CF_MONITOR_NIC_INCLUDE CF_MONITOR_NIC_EXCLUDE
-export CF_MONITOR_TRAFFIC_RESET_DAY CF_MONITOR_TRAFFIC_STATE_FILE
-export CF_MONITOR_CONTAINER_DISK_TOTAL_BYTES CF_MONITOR_DISK_USAGE_FILE
-exec $(shell_quote "${INSTALL_DIR}/cf-vps-monitor-agent") --interval ${INTERVAL} --ping-interval ${PING_INTERVAL} --traffic-reset-day ${TRAFFIC_RESET_DAY}
+export CF_MONITOR_INTERVAL CF_MONITOR_PING_INTERVAL CF_MONITOR_RECONNECT_INTERVAL
+export CF_MONITOR_ALLOW_HOST_LOAD CF_MONITOR_ENABLE_GPU CF_MONITOR_HOST_CPU_CORES CF_MONITOR_LOG_LEVEL
+export CF_MONITOR_PUBLIC_IPV4_URLS CF_MONITOR_PUBLIC_IPV6_URLS
+exec $(shell_quote "${INSTALL_DIR}/cf-vps-monitor-agent") --config $(shell_quote "$ENV_FILE")
 EOF
 )
   write_file "$RUNNER_FILE" "700" "$RUNNER_CONTENT"
@@ -1652,10 +1444,13 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     -s|--server) SERVER="${2:-}"; shift 2 ;;
     -t|--token) TOKEN="${2:-}"; shift 2 ;;
+    --enrollment) ENROLLMENT="${2:-}"; shift 2 ;;
     -n|--name) NODE_NAME="${2:-}"; shift 2 ;;
     --interval) INTERVAL="${2:-}"; shift 2 ;;
     --ping-interval) PING_INTERVAL="${2:-}"; shift 2 ;;
-    -r|--traffic-reset-day) TRAFFIC_RESET_DAY="${2:-}"; shift 2 ;;
+    --reconnect-interval) RECONNECT_INTERVAL="${2:-}"; shift 2 ;;
+    --public-ipv4-urls) PUBLIC_IPV4_URLS="${2:-}"; shift 2 ;;
+    --public-ipv6-urls) PUBLIC_IPV6_URLS="${2:-}"; shift 2 ;;
     --mode) MODE="${2:-}"; shift 2 ;;
     -i|--instance-id) INSTANCE_ID="${2:-}"; shift 2 ;;
     --install-mode) INSTALL_MODE="${2:-}"; shift 2 ;;
@@ -1668,14 +1463,17 @@ while [ "$#" -gt 0 ]; do
     --binary-base-url) BINARY_BASE_URL="${2:-}"; shift 2 ;;
     --checksum-url) CHECKSUM_URL="${2:-}"; shift 2 ;;
     --release-tag) CF_MONITOR_RELEASE_TAG="${2:-}"; shift 2 ;;
+    --repository) CF_MONITOR_REPOSITORY="${2:-}"; shift 2 ;;
     --proxy) PROXY="${2:-}"; shift 2 ;;
     --mount-include) MOUNT_INCLUDE="${2:-}"; shift 2 ;;
     --mount-exclude) MOUNT_EXCLUDE="${2:-}"; shift 2 ;;
-    --container-disk-total-bytes) CONTAINER_DISK_TOTAL_BYTES="${2:-}"; CONTAINER_DISK_TOTAL_SET=1; shift 2 ;;
-    --disk-usage-file) DISK_USAGE_FILE="${2:-}"; DISK_USAGE_FILE_SET=1; shift 2 ;;
     --nic-include) NIC_INCLUDE="${2:-}"; shift 2 ;;
     --nic-exclude) NIC_EXCLUDE="${2:-}"; shift 2 ;;
-    --disable-web-ssh|--disable-auto-update|--ignore-unsafe-cert) shift ;;
+    --allow-host-load) ALLOW_HOST_LOAD="1"; shift ;;
+    --no-host-load) ALLOW_HOST_LOAD="0"; shift ;;
+    --enable-gpu) ENABLE_GPU="1"; shift ;;
+    --log-level) LOG_LEVEL="${2:-}"; shift 2 ;;
+    --host-cpu-cores) HOST_CPU_CORES="${2:-}"; shift 2 ;;
     --install-ghproxy) INSTALL_GHPROXY="${2:-}"; shift 2 ;;
     --dry-run) DRY_RUN="1"; shift ;;
     --uninstall) UNINSTALL="1"; shift ;;
@@ -1690,6 +1488,7 @@ done
 set_release_base
 PROXY="$(normalize_proxy_url "--proxy" "$PROXY")"
 INSTALL_GHPROXY="$(normalize_proxy_url "--install-ghproxy" "$INSTALL_GHPROXY")"
+printf '%s\n' "$CF_MONITOR_REPOSITORY" | grep -Eq '^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$' || die "--repository must be owner/repo"
 SERVICE_MODE="$(detect_service_mode)"
 apply_defaults
 
@@ -1703,8 +1502,23 @@ if [ "$UNINSTALL" = "1" ]; then
   exit 0
 fi
 
-[ -n "$SERVER" ] && [ -n "$TOKEN" ] || {
-  echo "--server and --token are required for install or upgrade." >&2
+# Read only the credential assignment, never execute the existing configuration.
+if [ -z "$TOKEN" ]; then
+  credential_source="$ENV_FILE"
+  case "$SERVICE_MODE" in
+    launchctl) credential_source="$RUNNER_FILE" ;;
+    systemd) credential_source="/etc/${SERVICE_NAME}.env" ;;
+    openrc) credential_source="/etc/conf.d/${SERVICE_NAME}" ;;
+  esac
+  if [ -f "$credential_source" ]; then
+    TOKEN="$(sed -n 's/^CF_MONITOR_TOKEN=//p' "$credential_source" | head -n 1 | tr -d "'\"")"
+  fi
+fi
+if [ -f "$INSTALL_DIR/runtime-token" ]; then
+  TOKEN="$(cat "$INSTALL_DIR/runtime-token")"
+fi
+[ -n "$SERVER" ] && { [ -n "$TOKEN" ] || [ -n "$ENROLLMENT" ]; } || {
+  echo "--server and --enrollment are required for a new install; upgrades reuse local credentials." >&2
   usage
   exit 1
 }
@@ -1715,6 +1529,17 @@ case "$SERVICE_MODE" in
 esac
 
 prepare_binary
+
+if [ -n "$ENROLLMENT" ]; then
+  if [ "$DRY_RUN" = 1 ]; then
+    TOKEN="<local-runtime-token>"
+  else
+    mkdir -p "$INSTALL_DIR"
+    if [ "$SERVICE_MODE" = user ]; then chmod 700 "$INSTALL_DIR"; else chmod 755 "$INSTALL_DIR"; fi
+    agent_write_marker
+    TOKEN="$(CF_MONITOR_TOKEN="$TOKEN" "$WORK_BIN" --server "$SERVER" --enrollment "$ENROLLMENT" --credential-file "$INSTALL_DIR/runtime-token" --enroll-only)" || die 'Enrollment failed; generate a new installation command and retry.'
+  fi
+fi
 
 case "$SERVICE_MODE" in
   systemd) install_systemd ;;

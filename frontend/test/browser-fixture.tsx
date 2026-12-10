@@ -6,9 +6,9 @@ import '@radix-ui/themes/styles.css';
 import '../src/index.css';
 import NodeTable from '../src/components/NodeTable';
 import { SettingCard, SettingInput, SettingTextarea, SettingToggle } from '../src/components/admin/SettingCard';
-import { requestPassword } from '../src/utils/reauth';
 import { normalizePublicClients } from '../src/utils/publicClients';
 import { AuthProvider, useAuth } from '../src/contexts/AuthContext';
+import { AUTH_USER_STORAGE_KEY } from '../src/contexts/auth-state';
 import { LiveDataProvider, useLiveData } from '../src/contexts/LiveDataContext';
 
 function LiveProbe() {
@@ -32,13 +32,23 @@ function Controls() {
   const [checked, setChecked] = useState(false);
   return <>
     <SettingCard title="测试分组"><SettingInput label="测试地址" value={value} onChange={setValue} /><SettingTextarea label="测试备注" value={value} onChange={setValue} /><SettingToggle label="测试开关" checked={checked} onCheckedChange={setChecked} /></SettingCard>
-    <button id="password-trigger" onClick={() => void requestPassword('输入测试密码').then(value => { (window as any).auditPasswordResult = value; })}>打开密码框</button>
     <button id="outside-button">模态外部按钮</button>
   </>;
 }
 
 const root = createRoot(document.getElementById('fixture-root')!);
-(window as any).mountAuditFixture = (kind: string) => {
+(window as any).mountAuditFixture = (kind: string, options: { authenticated?: boolean } = {}) => {
+  // 公共与 fixture 路由为了节省额度，加载时不再请求 /api/me，
+  // 所以需要管理员范围的用例必须在 AuthProvider 读取前写入缓存会话。
+  try {
+    if (options.authenticated) {
+      sessionStorage.setItem(AUTH_USER_STORAGE_KEY, JSON.stringify({ uuid: 'synthetic-admin', username: 'synthetic-owner' }));
+    } else {
+      sessionStorage.removeItem(AUTH_USER_STORAGE_KEY);
+    }
+  } catch {
+    // sessionStorage 不可用时按未登录处理。
+  }
   const nodes = normalizePublicClients([{ uuid: 'node-b', name: 'Zulu', sort_order: 0 }, { uuid: 'node-a', name: 'Alpha', sort_order: 1 }]);
   root.render(<MemoryRouter><Theme><div style={{ padding: 24 }}>{kind === 'live' ? <AuthProvider><LiveControls /></AuthProvider> : kind === 'table' ? <NodeTable nodes={nodes} liveData={{ online: [], data: {} }} /> : <Controls />}</div></Theme></MemoryRouter>);
 };

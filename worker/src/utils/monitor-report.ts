@@ -4,21 +4,24 @@ type JsonObject = Record<string, unknown>;
 
 export type MonitorReportPayload = JsonObject & {
   cpu: number;
-  gpu: number;
+  // null = 探针检测到 GPU 但一张卡都读不到利用率；缺字段（旧探针、没有 GPU）仍按 0。
+  gpu: number | null;
   ram: number;
   ram_total: number;
   swap: number;
   swap_total: number;
   load: number | null;
+  load5: number | null;
+  load15: number | null;
   temp: number | null;
   disk: number | null;
   disk_total: number | null;
-  disk_source?: 'directory';
-  disk_sampled_at?: number;
   net_in: number;
   net_out: number;
   net_total_up: number;
   net_total_down: number;
+  /** Server-computed billing period for net_total_*; never accepted from an Agent. */
+  traffic_period_start?: string;
   process_count: number;
   connections: number;
   connections_udp: number;
@@ -84,105 +87,84 @@ function measuredTemperature(value: unknown): number | null {
     : null;
 }
 
+function measuredNumber(min: number, max: number, primary: unknown, ...fallbacks: unknown[]): number | null {
+  if (primary === null) return null;
+  const value = [primary, ...fallbacks].map(numberFrom).find(value => value !== undefined);
+  return value === undefined ? null : Math.min(max, Math.max(min, value));
+}
+
 function boundedString(value: unknown, maxLength: number): string {
   return String(value || '').trim().slice(0, maxLength);
 }
 
-function normalizeGpuList(rawGpu: JsonObject, rawGpus: unknown): GPUInfo[] {
-  const explicit = Array.isArray(rawGpus) ? rawGpus : undefined;
-  const detailed = Array.isArray(rawGpu.detailed_info) ? rawGpu.detailed_info : undefined;
-  const list = (explicit || detailed || []).slice(0, MAX_GPU_RECORDS_PER_REPORT);
+function normalizeGpuList(rawGpus: unknown): GPUInfo[] {
+  const list = (Array.isArray(rawGpus) ? rawGpus : []).slice(0, MAX_GPU_RECORDS_PER_REPORT);
 
   return list.map((item, index) => {
     const gpu = asObject(item);
-    const memTotal = boundedNumber(0, MAX_COUNTER_VALUE, gpu.mem_total, gpu.memory_total);
-    const memUsedMax = memTotal > 0 ? memTotal : MAX_COUNTER_VALUE;
+    // 探针显式送 null（或缺字段）表示读不到：保持 null，不能折成 0，
+    // 否则第三方主题会把「不可用」显示成 0% 利用率或 0°C。
+    const memTotal = measuredNumber(0, MAX_COUNTER_VALUE, gpu.mem_total);
+    const memUsedMax = memTotal !== null && memTotal > 0 ? memTotal : MAX_COUNTER_VALUE;
     return {
-      device_index: boundedInteger(0, MAX_DEVICE_INDEX, gpu.device_index, gpu.index, index),
-      device_name: boundedString(gpu.device_name || gpu.name || '', MAX_GPU_DEVICE_NAME_LENGTH),
+      device_index: boundedInteger(0, MAX_DEVICE_INDEX, gpu.device_index, index),
+      device_name: boundedString(gpu.device_name || '', MAX_GPU_DEVICE_NAME_LENGTH),
       mem_total: memTotal,
-      mem_used: boundedNumber(0, memUsedMax, gpu.mem_used, gpu.memory_used),
-      utilization: boundedNumber(0, MAX_PERCENT, gpu.utilization),
-      temperature: boundedNumber(0, MAX_TEMPERATURE_C, gpu.temperature),
+      mem_used: measuredNumber(0, memUsedMax, gpu.mem_used),
+      utilization: measuredNumber(0, MAX_PERCENT, gpu.utilization),
+      temperature: measuredNumber(0, MAX_TEMPERATURE_C, gpu.temperature),
     };
   });
 }
 
 export function normalizeMonitorReport(input: unknown): MonitorReportPayload {
-  const inputObject = asObject(input);
-  const raw = inputObject.type === 'report' && inputObject.data ? inputObject.data : input;
-  const report = asObject(raw);
-  const cpu = asObject(report.cpu);
-  const ram = asObject(report.ram);
-  const swap = asObject(report.swap);
-  const load = asObject(report.load);
-  const disk = asObject(report.disk);
-  const network = asObject(report.network);
-  const connections = asObject(report.connections);
-  const gpuData = asObject(report.gpu);
-  const gpus = normalizeGpuList(gpuData, report.gpus);
+  const report = asObject(input);
+  const gpus = normalizeGpuList(report.gpus);
 
-  const normalized: MonitorReportPayload = {
+  return {
     ...report,
-    cpu: boundedNumber(0, MAX_PERCENT, report.cpu, cpu.usage),
-    gpu: boundedNumber(0, MAX_PERCENT, report.gpu, gpuData.average_usage),
-    ram: boundedNumber(0, MAX_COUNTER_VALUE, report.ram, ram.used),
-    ram_total: boundedNumber(0, MAX_COUNTER_VALUE, report.ram_total, ram.total),
-    swap: boundedNumber(0, MAX_COUNTER_VALUE, report.swap, swap.used),
-    swap_total: boundedNumber(0, MAX_COUNTER_VALUE, report.swap_total, swap.total),
-    load: boundedNullableNumber(0, MAX_LOAD_VALUE, report.load, load.load1),
+    cpu: boundedNumber(0, MAX_PERCENT, report.cpu),
+    gpu: boundedNullableNumber(0, MAX_PERCENT, report.gpu),
+    ram: boundedNumber(0, MAX_COUNTER_VALUE, report.ram),
+    ram_total: boundedNumber(0, MAX_COUNTER_VALUE, report.ram_total),
+    swap: boundedNumber(0, MAX_COUNTER_VALUE, report.swap),
+    swap_total: boundedNumber(0, MAX_COUNTER_VALUE, report.swap_total),
+    load: boundedNullableNumber(0, MAX_LOAD_VALUE, report.load),
+    load5: measuredNumber(0, MAX_LOAD_VALUE, report.load5),
+    load15: measuredNumber(0, MAX_LOAD_VALUE, report.load15),
     temp: measuredTemperature(report.temp),
-    disk: boundedNullableNumber(0, MAX_COUNTER_VALUE, report.disk, disk.used),
-    disk_total: boundedNullableNumber(0, MAX_COUNTER_VALUE, report.disk_total, disk.total),
-    net_in: boundedNumber(0, MAX_COUNTER_VALUE, report.net_in, network.down),
-    net_out: boundedNumber(0, MAX_COUNTER_VALUE, report.net_out, network.up),
-    net_total_up: boundedNumber(0, MAX_COUNTER_VALUE, report.net_total_up, network.totalUp),
-    net_total_down: boundedNumber(0, MAX_COUNTER_VALUE, report.net_total_down, network.totalDown),
-    process_count: boundedInteger(0, MAX_COUNT_VALUE, report.process_count, report.process),
-    connections: boundedInteger(0, MAX_COUNT_VALUE, report.connections, connections.tcp),
-    connections_udp: boundedInteger(0, MAX_COUNT_VALUE, report.connections_udp, connections.udp),
+    disk: measuredNumber(0, MAX_COUNTER_VALUE, report.disk),
+    disk_total: measuredNumber(0, MAX_COUNTER_VALUE, report.disk_total),
+    net_in: boundedNumber(0, MAX_COUNTER_VALUE, report.net_in),
+    net_out: boundedNumber(0, MAX_COUNTER_VALUE, report.net_out),
+    net_total_up: boundedNumber(0, MAX_COUNTER_VALUE, report.net_total_up),
+    net_total_down: boundedNumber(0, MAX_COUNTER_VALUE, report.net_total_down),
+    process_count: boundedInteger(0, MAX_COUNT_VALUE, report.process_count),
+    connections: boundedInteger(0, MAX_COUNT_VALUE, report.connections),
+    connections_udp: boundedInteger(0, MAX_COUNT_VALUE, report.connections_udp),
     uptime: boundedNullableNumber(0, MAX_UPTIME_SECONDS, report.uptime),
     version: boundedString(report.version, 64),
     gpus,
   };
-  // Cached measurements carry their own sampling clock, independent of the
-  // Agent report/Worker receipt clocks. An invalid pair must not look native.
-  delete normalized.disk_source;
-  delete normalized.disk_sampled_at;
-  if (report.disk_source !== undefined || report.disk_sampled_at !== undefined) {
-    const sampledAt = report.disk_sampled_at;
-    const measuredUsed = numberFrom(report.disk) ?? numberFrom(disk.used);
-    if (report.disk_source === 'directory' && normalized.disk !== null && measuredUsed !== undefined
-        && measuredUsed >= 0 && measuredUsed <= MAX_COUNTER_VALUE && typeof sampledAt === 'number'
-        && Number.isSafeInteger(sampledAt) && sampledAt > 0 && sampledAt <= 8_640_000_000_000_000) {
-      normalized.disk_source = 'directory';
-      normalized.disk_sampled_at = sampledAt;
-    } else {
-      normalized.disk = null;
-    }
-  }
-  return normalized;
 }
 
 export function toMonitorRecord(client: string, time: string, input: unknown): MonitorRecord {
   const report = normalizeMonitorReport(input);
-  // Keep measured bytes independently. The numeric schema uses a zero total
-  // to leave the percentage unavailable when either input is unknown.
-  const diskAvailable = report.disk !== null && report.disk_total !== null;
-
   return {
     client,
     time,
     cpu: report.cpu || 0,
-    gpu: report.gpu || 0,
+    gpu: report.gpu ?? null,
     ram: report.ram || 0,
     ram_total: report.ram_total || 0,
     swap: report.swap || 0,
     swap_total: report.swap_total || 0,
     load: report.load ?? null,
+    load5: report.load5 ?? null,
+    load15: report.load15 ?? null,
     temp: report.temp,
-    disk: report.disk ?? 0,
-    disk_total: diskAvailable ? report.disk_total || 0 : 0,
+    disk: report.disk,
+    disk_total: report.disk_total,
     net_in: report.net_in || 0,
     net_out: report.net_out || 0,
     net_total_up: report.net_total_up || 0,
@@ -190,6 +172,6 @@ export function toMonitorRecord(client: string, time: string, input: unknown): M
     process_count: report.process_count || 0,
     connections: report.connections || 0,
     connections_udp: report.connections_udp || 0,
-    uptime: report.uptime || 0,
+    uptime: report.uptime,
   };
 }

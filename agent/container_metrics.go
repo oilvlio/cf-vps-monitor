@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"math"
 	"os"
 	"path"
@@ -10,34 +10,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/shirou/gopsutil/v3/disk"
-	"github.com/shirou/gopsutil/v3/host"
+	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/shirou/gopsutil/v4/host"
 )
-
-// Match the Worker's counter limit so an accepted configuration is not
-// silently truncated when its JSON report reaches the server.
-const maxConfiguredContainerDiskTotalBytes = int64(1_000_000_000_000_000)
-
-type containerDiskTotalValue int64
-
-func (v *containerDiskTotalValue) String() string {
-	if v == nil {
-		return "0"
-	}
-	return strconv.FormatInt(int64(*v), 10)
-}
-
-func (v *containerDiskTotalValue) Set(raw string) error {
-	value := strings.TrimSpace(raw)
-	parsed, err := strconv.ParseInt(value, 10, 64)
-	if value == "" || strings.Trim(value, "0123456789") != "" || err != nil || parsed < 0 || parsed > maxConfiguredContainerDiskTotalBytes {
-		return fmt.Errorf("container disk total must be a decimal integer from 0 to %d bytes", maxConfiguredContainerDiskTotalBytes)
-	}
-	*v = containerDiskTotalValue(parsed)
-	return nil
-}
 
 // Keep OS reads at this boundary so metric scope can be checked before a
 // filesystem or a physical sensor is sampled.
@@ -46,16 +24,49 @@ type nodeMetricSource struct {
 	root       string
 	partitions func(bool) ([]disk.PartitionStat, error)
 	diskUsage  func(string) (*disk.UsageStat, error)
-	diskCache  func(string, string, time.Time) (diskUsageSnapshot, error)
 	hostUptime func() (uint64, error)
+}
+
+var (
+	hostContainerizedOnce sync.Once
+	hostContainerizedVal  bool
+
+	partitionCacheMu      sync.Mutex
+	partitionCacheEntries []disk.PartitionStat
+	partitionCacheAt      time.Time
+)
+
+const partitionCacheTTL = 60 * time.Second
+
+func cachedHostPartitions(all bool) ([]disk.PartitionStat, error) {
+	if !all {
+		return disk.Partitions(false)
+	}
+	now := time.Now()
+	partitionCacheMu.Lock()
+	if len(partitionCacheEntries) > 0 && now.Sub(partitionCacheAt) < partitionCacheTTL {
+		cached := append([]disk.PartitionStat(nil), partitionCacheEntries...)
+		partitionCacheMu.Unlock()
+		return cached, nil
+	}
+	partitionCacheMu.Unlock()
+
+	partitions, err := disk.Partitions(true)
+	if err != nil {
+		return nil, err
+	}
+	partitionCacheMu.Lock()
+	partitionCacheEntries = append([]disk.PartitionStat(nil), partitions...)
+	partitionCacheAt = time.Now()
+	partitionCacheMu.Unlock()
+	return partitions, nil
 }
 
 var nodeMetrics = nodeMetricSource{
 	platform:   runtime.GOOS,
 	root:       "/",
-	partitions: disk.Partitions,
-	diskUsage:  disk.Usage,
-	diskCache:  readDirectoryDiskCache,
+	partitions: cachedHostPartitions,
+	diskUsage:  boundedDiskUsage,
 	hostUptime: func() (uint64, error) {
 		info, err := host.Info()
 		if err != nil {
@@ -65,10 +76,68 @@ var nodeMetrics = nodeMetricSource{
 	},
 }
 
+// A stuck statfs cannot be cancelled by context on every platform. Keep one
+// worker per mount point occupied until it actually returns, so a hung statfs
+// only times out its own mount instead of poisoning every later reading.
+var diskUsageSlots = struct {
+	sync.Mutex
+	byMount map[string]chan struct{}
+}{byMount: make(map[string]chan struct{})}
+
+var readDiskUsage = disk.UsageWithContext
+
+func diskUsageSlot(name string) chan struct{} {
+	diskUsageSlots.Lock()
+	defer diskUsageSlots.Unlock()
+	slot, ok := diskUsageSlots.byMount[name]
+	if !ok {
+		slot = make(chan struct{}, 1)
+		diskUsageSlots.byMount[name] = slot
+	}
+	return slot
+}
+
+func boundedDiskUsage(name string) (*disk.UsageStat, error) {
+	slot := diskUsageSlot(name)
+	select {
+	case slot <- struct{}{}:
+	default:
+		return nil, context.DeadlineExceeded
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	type result struct {
+		usage *disk.UsageStat
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-slot }()
+		usage, err := readDiskUsage(ctx, name)
+		done <- result{usage, err}
+	}()
+	select {
+	case value := <-done:
+		return value.usage, value.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (s nodeMetricSource) containerized() bool {
 	if s.platform != "linux" {
 		return false
 	}
+	if s.root == "/" && s.platform == runtime.GOOS {
+		hostContainerizedOnce.Do(func() {
+			hostContainerizedVal = s.detectContainerized()
+		})
+		return hostContainerizedVal
+	}
+	return s.detectContainerized()
+}
+
+func (s nodeMetricSource) detectContainerized() bool {
 	if data, err := os.ReadFile(filepath.Join(s.root, "run", "systemd", "container")); err == nil {
 		if name := strings.TrimSpace(string(data)); name != "" && name != "none" {
 			return true
@@ -153,90 +222,37 @@ func (s nodeMetricSource) mounts() ([]nodeMetricMount, bool) {
 	return mounts, len(mounts) > 0
 }
 
-// statfs describes a filesystem, not a container's configured storage quota.
-// A full, supported block filesystem can be measured. A directory bind,
-// overlay, or unverified subvolume can expose its host backing filesystem.
-func containerDiskMountReportable(partition disk.PartitionStat, mounts []nodeMetricMount) bool {
-	found := false
-	for _, mount := range mounts {
-		if mount.point != partition.Mountpoint {
-			continue
-		}
-		// Conflicting stacked mounts do not prove which filesystem statfs
-		// will observe. Require every matching entry to satisfy the scope.
-		if mount.root != "/" || mount.fstype != partition.Fstype || !strings.HasPrefix(mount.source, "/dev/") {
-			return false
-		}
-		switch mount.fstype {
-		case "ext2", "ext3", "ext4", "xfs":
-			found = true
-		default:
-			return false
-		}
-	}
-	return found
-}
-
+// Report the selected filesystems exactly as statfs sees them. Virtualized
+// roots often show the host filesystem; that is the same value ordinary
+// probes report, and it is intentionally not replaced by a directory scan.
 func (s nodeMetricSource) diskUsageTotals(include, exclude string) (*int64, *int64) {
-	snapshot := s.diskSnapshot(include, exclude)
-	return snapshot.used, snapshot.total
-}
-
-func (s nodeMetricSource) diskSnapshot(include, exclude string) diskUsageSnapshot {
-	container := s.containerized()
 	partitions, err := s.partitions(true)
 	if err != nil {
-		if container {
-			return diskUsageSnapshot{}
-		}
-		used, total := int64(0), int64(0)
-		return diskUsageSnapshot{used: &used, total: &total}
+		return nil, nil
 	}
 	selected := selectDiskPartitions(partitions, include, exclude)
-	unavailable := func() diskUsageSnapshot {
-		// The optional allocation belongs to the container root disk. It
-		// cannot replace another selected mount, a partial multi-disk total,
-		// or real filesystem usage. Never combine it with host statfs Used.
-		if container && containerDiskTotalBytes > 0 && len(selected) == 1 && selected[0].Mountpoint == "/" {
-			total := int64(containerDiskTotalBytes)
-			return diskUsageSnapshot{total: &total}
-		}
-		return diskUsageSnapshot{}
-	}
-	if container {
-		mounts, ok := s.mounts()
-		if !ok || len(selected) == 0 {
-			return unavailable()
-		}
-		for _, partition := range selected {
-			if !containerDiskMountReportable(partition, mounts) {
-				if rootDiskNeedsDirectoryCache(selected, mounts) && diskUsageFile != "" && s.diskCache != nil {
-					if cached, err := s.diskCache(s.root, diskUsageFile, time.Now()); err == nil && cached.used != nil {
-						if containerDiskTotalBytes > 0 {
-							total := int64(containerDiskTotalBytes)
-							cached.total = &total
-						}
-						return cached
-					}
-				}
-				return unavailable()
-			}
-		}
-	}
 
 	explicitInclude := strings.TrimSpace(include) != ""
 	var samples []*disk.UsageStat
 	deviceMap := map[string]*disk.UsageStat{}
+	type failedMount struct {
+		deviceID   string
+		mountpoint string
+		err        error
+	}
+	var failed []failedMount
 	for _, partition := range selected {
 		usage, err := s.diskUsage(partition.Mountpoint)
 		if err != nil || usage == nil {
-			if container {
-				return unavailable()
+			if err == nil {
+				err = errors.New("empty statfs result")
 			}
+			failed = append(failed, failedMount{deviceID: diskDeviceID(partition), mountpoint: partition.Mountpoint, err: err})
 			continue
 		}
-		if container && (usage.Total == 0 || usage.Total > math.MaxInt64 || usage.Used > usage.Total) {
-			return unavailable()
+		if usage.Used > math.MaxInt64 || usage.Total > math.MaxInt64 {
+			used, total := int64(0), int64(0)
+			return &used, &total
 		}
 		if explicitInclude {
 			samples = append(samples, usage)
@@ -251,28 +267,32 @@ func (s nodeMetricSource) diskSnapshot(include, exclude string) diskUsageSnapsho
 	for _, usage := range deviceMap {
 		samples = append(samples, usage)
 	}
+	// 读不到的挂载点不能悄悄从总量里消失：剩下的挂载点加起来会得到一个偏小的
+	// 容量，看起来像真实数据。默认模式下同一块设备的绑定挂载只要有一个读成功，
+	// 就不算丢；其余情况整体按「不可用」上报，并记一条节流的告警说明是哪个挂载点。
+	var lost []string
+	for _, mount := range failed {
+		if _, covered := deviceMap[mount.deviceID]; covered && !explicitInclude {
+			continue
+		}
+		lost = append(lost, mount.mountpoint)
+		logWarnThrottled("disk-incomplete-"+mount.mountpoint,
+			"[disk] disk usage for %s could not be read (%v); reporting disk totals as unavailable instead of a partial sum", mount.mountpoint, mount.err)
+	}
+	if len(lost) > 0 || (len(samples) == 0 && len(selected) > 0) {
+		return nil, nil
+	}
 
 	var usedDisk, totalDisk int64
 	for _, usage := range samples {
-		if container && (int64(usage.Used) > math.MaxInt64-usedDisk || int64(usage.Total) > math.MaxInt64-totalDisk) {
-			return unavailable()
+		if int64(usage.Used) > math.MaxInt64-usedDisk || int64(usage.Total) > math.MaxInt64-totalDisk {
+			used, total := int64(0), int64(0)
+			return &used, &total
 		}
 		usedDisk += int64(usage.Used)
 		totalDisk += int64(usage.Total)
 	}
-	return diskUsageSnapshot{used: &usedDisk, total: &totalDisk}
-}
-
-func rootDiskNeedsDirectoryCache(selected []disk.PartitionStat, mounts []nodeMetricMount) bool {
-	if len(selected) != 1 || selected[0].Mountpoint != "/" || containerDiskMountReportable(selected[0], mounts) {
-		return false
-	}
-	for _, mount := range mounts {
-		if mount.point == "/" {
-			return true
-		}
-	}
-	return false
+	return &usedDisk, &totalDisk
 }
 
 func (s nodeMetricSource) uptime() *int64 {
@@ -294,7 +314,7 @@ func (s nodeMetricSource) uptime() *int64 {
 		if !trusted {
 			return nil
 		}
-		// gopsutil v3.23.2 uses sysinfo on Linux, which bypasses LXCFS.
+		// gopsutil v4 uses sysinfo on Linux, which bypasses LXCFS.
 		// Missing or invalid LXCFS data must not fall back to host uptime.
 		data, err := os.ReadFile(filepath.Join(s.root, "proc", "uptime"))
 		if err != nil {

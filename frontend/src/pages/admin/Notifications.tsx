@@ -1,20 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Flex, Text, Button, TextField,
-  Dialog, Badge, Switch, Table, Tabs, Select,
-  Box, Checkbox, TextArea,
-} from '@radix-ui/themes';
-import { Plus, Pencil, Trash2, Search, Send, Save, Unplug, TrendingUp, Bell, CalendarClock } from 'lucide-react';
+  Bell, Pencil, Plus, Save, Search, Send, Trash2, TrendingUp,
+} from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import Loading from '../../components/Loading';
 import { useApi } from '../../contexts/AuthContext';
 import { useAdminAction } from '../../hooks/useAdminAction';
-import { SettingCard, SettingInput, SettingTextarea } from '../../components/admin/SettingCard';
+import { SettingRow, SettingTextarea } from '../../components/admin/SettingCard';
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  Checkbox,
+  CollapsibleCard,
+  Dialog,
+  Field,
+  FormInput,
+  FormSelect,
+  FormSwitch,
+  Notice,
+  Rows,
+  Segmented,
+  SelectField,
+  Switch,
+} from '../../components/ui/minimal';
 import { summarizeSelectionValue } from '../../utils/batchPrefill';
 import { getChangedSettings, type SettingsMap } from '../../utils/settingsDiff';
 
-const notificationTabValues = ['settings', 'offline', 'expiry', 'load'] as const;
+const notificationTabValues = ['settings', 'offline', 'expiry', 'load', 'ipchange'] as const;
 
 /**
  * 默认离线通知宽限期（秒）。
@@ -47,6 +62,10 @@ type ExpiryNotification = {
   advance_days?: number;
   last_notified?: string | null;
 };
+type IpChangeNotification = {
+  client: string;
+  enable?: boolean;
+};
 type LoadNotification = {
   id: number;
   name?: string;
@@ -66,19 +85,27 @@ const emptyTabState: Record<NotificationTab, boolean> = {
   offline: false,
   expiry: false,
   load: false,
+  ipchange: false,
 };
+
+const loadMetricLabels: Record<string, string> = {
+  cpu: 'CPU',
+  ram: '内存',
+  load: '负载',
+  disk: '磁盘',
+  temp: '温度',
+};
+
+const loadMetricOptions = [
+  { value: 'cpu', label: 'CPU 使用率' },
+  { value: 'ram', label: '内存使用率' },
+  { value: 'load', label: '系统负载' },
+  { value: 'disk', label: '磁盘使用率' },
+  { value: 'temp', label: '温度' },
+];
 
 function toNotificationTab(value?: string): NotificationTab {
   return notificationTabValues.includes(value as NotificationTab) ? value as NotificationTab : 'settings';
-}
-
-function NotificationTableHeader({ label, unit }: { label: string; unit?: string }) {
-  return (
-    <span className="notification-table-header">
-      <span className="notification-table-header-label">{label}</span>
-      {unit && <span className="notification-table-header-unit">{unit}</span>}
-    </span>
-  );
 }
 
 function clientDisplayIp(client: NotificationClient) {
@@ -89,6 +116,13 @@ function loadMetricUnit(metric?: string): string {
   if (metric === 'temp') return '°C';
   if (metric === 'load') return '';
   return '%';
+}
+
+function formatLastNotified(value?: string | null) {
+  if (!value) return '-';
+  const date = new Date(value);
+  if (date.getFullYear() < 2000) return '从未触发';
+  return date.toLocaleString('zh-CN');
 }
 
 export default function AdminNotifications() {
@@ -105,42 +139,30 @@ export default function AdminNotifications() {
   const [loadedTabs, setLoadedTabs] = useState<Record<NotificationTab, boolean>>(emptyTabState);
   const [offlineNotifications, setOfflineNotifications] = useState<OfflineNotification[]>([]);
   const [expiryNotifications, setExpiryNotifications] = useState<ExpiryNotification[]>([]);
+  const [ipChangeNotifications, setIpChangeNotifications] = useState<IpChangeNotification[]>([]);
   const [clients, setClients] = useState<NotificationClient[]>([]);
   const [loadNotifications, setLoadNotifications] = useState<LoadNotification[]>([]);
   const [settings, setSettings] = useState<SettingsMap>({});
   const [originalSettings, setOriginalSettings] = useState<SettingsMap>({});
   const [settingsSaving, setSettingsSaving] = useState(false);
-  const [testRecipient, setTestRecipient] = useState('');
-  const [testEmailSending, setTestEmailSending] = useState(false);
+  // 渠道卡片默认收起（对齐 Monitor 默认主题）；展开状态放在页面级，切换页签不会丢。
+  const [channelOpen, setChannelOpen] = useState<Record<'telegram' | 'webhook', boolean>>({ telegram: false, webhook: false });
   const [testWebhookSending, setTestWebhookSending] = useState(false);
-  const [smtpOpen, setSmtpOpen] = useState(false);
-  const [telegramOpen, setTelegramOpen] = useState(false);
-  const [webhookOpen, setWebhookOpen] = useState(false);
   const clientsRef = useRef<NotificationClient[]>([]);
   const clientsLoadedRef = useRef(false);
   const clientsLoadPromiseRef = useRef<Promise<NotificationClient[]> | null>(null);
 
-  const syncChannelCards = useCallback((method: string) => {
-    setSmtpOpen(method === 'email');
-    setTelegramOpen(method === 'telegram');
-    setWebhookOpen(method === 'webhook');
-  }, []);
-
-  // Offline tab state
+  // Client rule tabs (offline / expiry / ipchange) state
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedClients, setSelectedClients] = useState<string[]>([]);
-  const [batchDialogOpen, setBatchDialogOpen] = useState(false);
-  const [batchForm, setBatchForm] = useState({ enable: true, grace_period: DEFAULT_GRACE_PERIOD_SEC });
-  const [batchGraceMixed, setBatchGraceMixed] = useState(false);
-  const [editDialogOpen, setEditDialogOpen] = useState(false);
-  const [editingOffline, setEditingOffline] = useState<string | null>(null);
-  const [editForm, setEditForm] = useState({ enable: false, grace_period: DEFAULT_GRACE_PERIOD_SEC });
-  const [expiryBatchDialogOpen, setExpiryBatchDialogOpen] = useState(false);
-  const [expiryBatchForm, setExpiryBatchForm] = useState({ enable: true, advance_days: DEFAULT_EXPIRY_ADVANCE_DAYS });
-  const [expiryBatchDaysMixed, setExpiryBatchDaysMixed] = useState(false);
-  const [expiryEditDialogOpen, setExpiryEditDialogOpen] = useState(false);
-  const [editingExpiry, setEditingExpiry] = useState<string | null>(null);
-  const [expiryEditForm, setExpiryEditForm] = useState({ enable: false, advance_days: DEFAULT_EXPIRY_ADVANCE_DAYS });
+  const [ruleDialog, setRuleDialog] = useState<{
+    kind: 'offline' | 'expiry';
+    mode: 'single' | 'batch';
+    clientUuid?: string;
+    enable: boolean;
+    value: number;
+    mixed?: boolean;
+  } | null>(null);
 
   // Load tab state
   const [loadDialogOpen, setLoadDialogOpen] = useState(false);
@@ -155,7 +177,7 @@ export default function AdminNotifications() {
     const nextTab = toNotificationTab(value);
     setActiveTab(nextTab);
     setSelectedClients([]);
-    navigate(`/admin/notifications/${nextTab}`);
+    void navigate(`/admin/notifications/${nextTab}`);
   };
 
   const setTabBusy = useCallback((tab: NotificationTab, busy: boolean) => {
@@ -194,7 +216,6 @@ export default function AdminNotifications() {
         const nextSettings = settingsData as SettingsMap;
         setSettings(nextSettings);
         setOriginalSettings(nextSettings);
-        syncChannelCards(nextSettings.notification_method || 'telegram');
       }
       markTabLoaded('settings');
     } catch (error) {
@@ -202,70 +223,85 @@ export default function AdminNotifications() {
     } finally {
       setTabBusy('settings', false);
     }
-  }, [apiFetch, loadedTabs.settings, markTabLoaded, setTabBusy, syncChannelCards]);
+  }, [apiFetch, loadedTabs.settings, markTabLoaded, setTabBusy]);
 
-  const loadOfflineTab = useCallback(async (force = false) => {
-    if (!force && loadedTabs.offline) return;
-    setTabBusy('offline', true);
-    const results = await Promise.allSettled([
-      apiFetch('/admin/notification/offline'),
-      ensureClientsLoaded(),
-    ]);
-    const [offData] = results.map((result) => result.status === 'fulfilled' ? result.value : null);
-    if (Array.isArray(offData)) setOfflineNotifications(offData as OfflineNotification[]);
+  const loadClientScopedTab = useCallback(async (
+    tab: 'offline' | 'expiry' | 'load',
+    endpoint: string,
+    errorMessage: string,
+    onData: (data: unknown) => void,
+    force = false,
+  ) => {
+    if (!force && loadedTabs[tab]) return;
+    setTabBusy(tab, true);
+    const results = await Promise.allSettled([apiFetch(endpoint), ensureClientsLoaded()]);
+    const data = results[0].status === 'fulfilled' ? results[0].value : null;
+    if (Array.isArray(data)) onData(data);
     if (results.some((result) => result.status === 'rejected')) {
-      toast.error('离线通知数据加载失败，请稍后刷新');
+      toast.error(errorMessage);
     } else {
-      markTabLoaded('offline');
+      markTabLoaded(tab);
     }
-    setTabBusy('offline', false);
-  }, [apiFetch, ensureClientsLoaded, loadedTabs.offline, markTabLoaded, setTabBusy]);
+    setTabBusy(tab, false);
+  }, [apiFetch, ensureClientsLoaded, loadedTabs, markTabLoaded, setTabBusy]);
 
-  const loadExpiryTab = useCallback(async (force = false) => {
-    if (!force && loadedTabs.expiry) return;
-    setTabBusy('expiry', true);
-    const results = await Promise.allSettled([
-      apiFetch('/admin/notification/expiry'),
-      ensureClientsLoaded(),
-    ]);
-    const [expiryData] = results.map((result) => result.status === 'fulfilled' ? result.value : null);
-    if (Array.isArray(expiryData)) setExpiryNotifications(expiryData as ExpiryNotification[]);
-    if (results.some((result) => result.status === 'rejected')) {
-      toast.error('到期通知数据加载失败，请稍后刷新');
-    } else {
-      markTabLoaded('expiry');
-    }
-    setTabBusy('expiry', false);
-  }, [apiFetch, ensureClientsLoaded, loadedTabs.expiry, markTabLoaded, setTabBusy]);
+  const loadOfflineTab = useCallback((force = false) => loadClientScopedTab(
+    'offline',
+    '/admin/notification/offline',
+    '离线通知数据加载失败，请稍后刷新',
+    (data) => setOfflineNotifications(data as OfflineNotification[]),
+    force,
+  ), [loadClientScopedTab]);
 
-  const loadLoadTab = useCallback(async (force = false) => {
-    if (!force && loadedTabs.load) return;
-    setTabBusy('load', true);
+  const loadExpiryTab = useCallback((force = false) => loadClientScopedTab(
+    'expiry',
+    '/admin/notification/expiry',
+    '到期通知数据加载失败，请稍后刷新',
+    (data) => setExpiryNotifications(data as ExpiryNotification[]),
+    force,
+  ), [loadClientScopedTab]);
+
+  const loadLoadTab = useCallback((force = false) => loadClientScopedTab(
+    'load',
+    '/admin/notification/load',
+    '负载通知数据加载失败，请稍后刷新',
+    (data) => setLoadNotifications((data as LoadNotification[]).map((item) => ({
+      ...item,
+      clients: Array.isArray(item.clients) ? item.clients : [],
+    }))),
+    force,
+  ), [loadClientScopedTab]);
+
+  const loadIpChangeTab = useCallback(async (force = false) => {
+    if (!force && loadedTabs.ipchange) return;
+    setTabBusy('ipchange', true);
     const results = await Promise.allSettled([
-      apiFetch('/admin/notification/load'),
+      apiFetch('/admin/notification/ipchange'),
       ensureClientsLoaded(),
+      loadedTabs.settings ? Promise.resolve(null) : apiFetch('/admin/settings?scope=notification'),
     ]);
-    const [loadRulesData] = results.map((result) => result.status === 'fulfilled' ? result.value : null);
-    if (Array.isArray(loadRulesData)) {
-      setLoadNotifications((loadRulesData as LoadNotification[]).map((item) => ({
-        ...item,
-        clients: Array.isArray(item.clients) ? item.clients : [],
-      })));
+    const [ipChangeData, , settingsData] = results.map((result) => result.status === 'fulfilled' ? result.value : null);
+    if (Array.isArray(ipChangeData)) setIpChangeNotifications(ipChangeData as IpChangeNotification[]);
+    if (settingsData && typeof settingsData === 'object') {
+      const nextSettings = settingsData as SettingsMap;
+      setSettings(nextSettings);
+      setOriginalSettings(nextSettings);
     }
     if (results.some((result) => result.status === 'rejected')) {
-      toast.error('负载通知数据加载失败，请稍后刷新');
+      toast.error('来源 IP 通知数据加载失败，请稍后刷新');
     } else {
-      markTabLoaded('load');
+      markTabLoaded('ipchange');
     }
-    setTabBusy('load', false);
-  }, [apiFetch, ensureClientsLoaded, loadedTabs.load, markTabLoaded, setTabBusy]);
+    setTabBusy('ipchange', false);
+  }, [apiFetch, ensureClientsLoaded, loadedTabs.settings, loadedTabs.ipchange, markTabLoaded, setTabBusy]);
 
   const loadActiveTab = useCallback((tab: NotificationTab, force = false) => {
     if (tab === 'settings') return loadSettingsTab(force);
     if (tab === 'offline') return loadOfflineTab(force);
     if (tab === 'expiry') return loadExpiryTab(force);
+    if (tab === 'ipchange') return loadIpChangeTab(force);
     return loadLoadTab(force);
-  }, [loadExpiryTab, loadLoadTab, loadOfflineTab, loadSettingsTab]);
+  }, [loadExpiryTab, loadLoadTab, loadOfflineTab, loadSettingsTab, loadIpChangeTab]);
 
   useEffect(() => {
     void loadActiveTab(activeTab);
@@ -284,6 +320,12 @@ export default function AdminNotifications() {
     return map;
   }, [expiryNotifications]);
 
+  const ipChangeNotificationMap = useMemo(() => {
+    const map = new Map<string, IpChangeNotification>();
+    ipChangeNotifications.forEach((n) => map.set(n.client, n));
+    return map;
+  }, [ipChangeNotifications]);
+
   const filteredClients = useMemo(() => {
     if (!searchTerm.trim()) return clients;
     const term = searchTerm.toLowerCase();
@@ -294,175 +336,121 @@ export default function AdminNotifications() {
     );
   }, [clients, searchTerm]);
 
-  // ─── Offline: toggle ───
-  const toggleOffline = (clientUuid: string, enable: boolean) => runAction('offline:' + clientUuid, async () => {
-    const result = await apiFetch('/admin/notification/offline/edit', {
+  // ─── Source IP: toggle ───
+  const toggleIpChange = (clientUuid: string, enable: boolean) => runAction('ipchange:' + clientUuid, async () => {
+    const result = await apiFetch('/admin/notification/ipchange/edit', {
       method: 'POST',
-      body: JSON.stringify({ client: clientUuid, enable, grace_period: notificationMap.get(clientUuid)?.grace_period ?? DEFAULT_GRACE_PERIOD_SEC }),
+      body: JSON.stringify({ client: clientUuid, enable }),
     });
     if (result.success) {
-      toast.success(enable ? '已开启离线通知' : '已关闭离线通知');
-      await loadOfflineTab(true);
+      toast.success(enable ? '已开启来源 IP 通知' : '已关闭来源 IP 通知');
+      await loadIpChangeTab(true);
     } else {
       toast.error(result.error || '操作失败');
     }
   });
 
-  // ─── Offline: single edit ───
-  const openEditDialog = (clientUuid: string) => {
-    const existing = notificationMap.get(clientUuid);
-    setEditingOffline(clientUuid);
-    setEditForm({
-      enable: existing?.enable || false,
-      grace_period: existing?.grace_period || DEFAULT_GRACE_PERIOD_SEC,
-    });
-    setEditDialogOpen(true);
-  };
-
-  const saveSingleEdit = () => runAction('offline:edit', async () => {
-    if (!editingOffline) return;
-    const result = await apiFetch('/admin/notification/offline/edit', {
-      method: 'POST',
-      body: JSON.stringify({
-        client: editingOffline,
-        enable: editForm.enable,
-        grace_period: editForm.grace_period,
-      }),
-    });
-    if (result.success) {
-      toast.success('已更新');
-      setEditDialogOpen(false);
-      await loadOfflineTab(true);
-    } else {
-      toast.error(result.error || '更新失败');
-    }
-  });
-
-  // ─── Offline: batch edit ───
-  const openBatchDialog = () => {
-    if (selectedClients.length === 0) {
-      toast.error('请先选择服务器');
-      return;
-    }
-    // 预填选中节点的当前值而非固定数字：全部相同取该值，不一致取众数并提示。
-    // 未配置过通知的节点按默认值计入，使统计覆盖全部选中项。
-    const summary = summarizeSelectionValue(
-      selectedClients.map(
-        (uuid) => notificationMap.get(uuid)?.grace_period || DEFAULT_GRACE_PERIOD_SEC,
-      ),
-      DEFAULT_GRACE_PERIOD_SEC,
-    );
-    setBatchForm({ enable: true, grace_period: summary.value });
-    setBatchGraceMixed(!summary.consistent);
-    setBatchDialogOpen(true);
-  };
-
-  const saveBatchEdit = () => runAction('offline:batch', async () => {
-    const payload = selectedClients.map((uuid) => ({
-      client: uuid,
-      enable: batchForm.enable,
-      grace_period: batchForm.grace_period,
-    }));
-    const result = await apiFetch('/admin/notification/offline/edit', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    if (result.success) {
-      toast.success(`已批量更新 ${selectedClients.length} 个节点`);
-      setBatchDialogOpen(false);
-      setSelectedClients([]);
-      await loadOfflineTab(true);
-    } else {
-      toast.error('批量更新失败');
-    }
-  });
-
   const toggleSelectAll = () => {
-    if (selectedClients.length === filteredClients.length) {
+    if (selectedClients.length === filteredClients.length && filteredClients.length > 0) {
       setSelectedClients([]);
     } else {
       setSelectedClients(filteredClients.map((c) => c.uuid));
     }
   };
 
-  const toggleExpiry = (clientUuid: string, enable: boolean) => runAction('expiry:' + clientUuid, async () => {
-    const existing = expiryNotificationMap.get(clientUuid);
-    const result = await apiFetch('/admin/notification/expiry/edit', {
-      method: 'POST',
-      body: JSON.stringify({ client: clientUuid, enable, advance_days: existing?.advance_days || 7 }),
-    });
-    if (result.success) {
-      toast.success(enable ? '已开启到期通知' : '已关闭到期通知');
-      await loadExpiryTab(true);
-    } else {
-      toast.error(result.error || '操作失败');
-    }
-  });
-
-  const openExpiryEditDialog = (clientUuid: string) => {
-    const existing = expiryNotificationMap.get(clientUuid);
-    setEditingExpiry(clientUuid);
-    setExpiryEditForm({
-      enable: existing?.enable || false,
-      advance_days: existing?.advance_days || DEFAULT_EXPIRY_ADVANCE_DAYS,
-    });
-    setExpiryEditDialogOpen(true);
+  const setClientSelected = (uuid: string, checked: boolean) => {
+    setSelectedClients((current) => checked
+      ? (current.includes(uuid) ? current : [...current, uuid])
+      : current.filter((id) => id !== uuid));
   };
 
-  const saveExpirySingleEdit = () => runAction('expiry:edit', async () => {
-    if (!editingExpiry) return;
-    const result = await apiFetch('/admin/notification/expiry/edit', {
-      method: 'POST',
-      body: JSON.stringify({
-        client: editingExpiry,
-        enable: expiryEditForm.enable,
-        advance_days: expiryEditForm.advance_days,
-      }),
+  const toggleClientRule = (kind: 'offline' | 'expiry', clientUuid: string, enable: boolean) =>
+    runAction(`${kind}:${clientUuid}`, async () => {
+      const body = kind === 'offline'
+        ? { client: clientUuid, enable, grace_period: notificationMap.get(clientUuid)?.grace_period ?? DEFAULT_GRACE_PERIOD_SEC }
+        : { client: clientUuid, enable, advance_days: expiryNotificationMap.get(clientUuid)?.advance_days || DEFAULT_EXPIRY_ADVANCE_DAYS };
+      const result = await apiFetch(`/admin/notification/${kind}/edit`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      if (result.success) {
+        toast.success(`${enable ? '已开启' : '已关闭'}${kind === 'offline' ? '离线通知' : '到期通知'}`);
+        await (kind === 'offline' ? loadOfflineTab(true) : loadExpiryTab(true));
+      } else {
+        toast.error(result.error || '操作失败');
+      }
     });
-    if (result.success) {
-      toast.success('已更新');
-      setExpiryEditDialogOpen(false);
-      await loadExpiryTab(true);
-    } else {
-      toast.error(result.error || '更新失败');
-    }
-  });
 
-  const openExpiryBatchDialog = () => {
+  const openRuleDialog = (kind: 'offline' | 'expiry', mode: 'single' | 'batch', clientUuid?: string) => {
+    const defaultValue = kind === 'offline' ? DEFAULT_GRACE_PERIOD_SEC : DEFAULT_EXPIRY_ADVANCE_DAYS;
+    const readValue = (uuid: string) => kind === 'offline'
+      ? (notificationMap.get(uuid)?.grace_period || defaultValue)
+      : (expiryNotificationMap.get(uuid)?.advance_days || defaultValue);
+
+    if (mode === 'single') {
+      if (!clientUuid) return;
+      const existing = kind === 'offline' ? notificationMap.get(clientUuid) : expiryNotificationMap.get(clientUuid);
+      setRuleDialog({
+        kind,
+        mode,
+        clientUuid,
+        enable: existing?.enable || false,
+        value: readValue(clientUuid),
+      });
+      return;
+    }
+
     if (selectedClients.length === 0) {
       toast.error('请先选择服务器');
       return;
     }
-    const summary = summarizeSelectionValue(
-      selectedClients.map(
-        (uuid) => expiryNotificationMap.get(uuid)?.advance_days || DEFAULT_EXPIRY_ADVANCE_DAYS,
-      ),
-      DEFAULT_EXPIRY_ADVANCE_DAYS,
-    );
-    setExpiryBatchForm({ enable: true, advance_days: summary.value });
-    setExpiryBatchDaysMixed(!summary.consistent);
-    setExpiryBatchDialogOpen(true);
+    // 预填选中节点的当前值而非固定数字：全部相同取该值，不一致取众数并提示。
+    const summary = summarizeSelectionValue(selectedClients.map(readValue), defaultValue);
+    setRuleDialog({
+      kind,
+      mode,
+      enable: true,
+      value: summary.value,
+      mixed: !summary.consistent,
+    });
   };
 
-  const saveExpiryBatchEdit = () => runAction('expiry:batch', async () => {
-    const payload = selectedClients.map((uuid) => ({
-      client: uuid,
-      enable: expiryBatchForm.enable,
-      advance_days: expiryBatchForm.advance_days,
-    }));
-    const result = await apiFetch('/admin/notification/expiry/edit', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+  const saveRuleDialog = () => {
+    if (!ruleDialog) return;
+    const { kind, mode, clientUuid, enable, value } = ruleDialog;
+    const fieldName = kind === 'offline' ? 'grace_period' : 'advance_days';
+    return runAction(`${kind}:${mode === 'single' ? 'edit' : 'batch'}`, async () => {
+      if (mode === 'single') {
+        if (!clientUuid) return;
+        const result = await apiFetch(`/admin/notification/${kind}/edit`, {
+          method: 'POST',
+          body: JSON.stringify({ client: clientUuid, enable, [fieldName]: value }),
+        });
+        if (result.success) {
+          toast.success('已更新');
+          setRuleDialog(null);
+          await (kind === 'offline' ? loadOfflineTab(true) : loadExpiryTab(true));
+        } else {
+          toast.error(result.error || '更新失败');
+        }
+        return;
+      }
+
+      const payload = selectedClients.map((uuid) => ({ client: uuid, enable, [fieldName]: value }));
+      const result = await apiFetch(`/admin/notification/${kind}/edit`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (result.success) {
+        toast.success(`已批量更新 ${selectedClients.length} 个节点`);
+        setRuleDialog(null);
+        setSelectedClients([]);
+        await (kind === 'offline' ? loadOfflineTab(true) : loadExpiryTab(true));
+      } else {
+        toast.error('批量更新失败');
+      }
     });
-    if (result.success) {
-      toast.success(`已批量更新 ${selectedClients.length} 个节点`);
-      setExpiryBatchDialogOpen(false);
-      setSelectedClients([]);
-      await loadExpiryTab(true);
-    } else {
-      toast.error('批量更新失败');
-    }
-  });
+  };
 
   // ─── Settings: global notification channel ───
   const updateSetting = (key: string, value: string) => {
@@ -487,20 +475,17 @@ export default function AdminNotifications() {
 
   const handleNotificationMethodChange = (value: string) => {
     updateSetting('notification_method', value);
-    syncChannelCards(value);
+    const channel = value === 'telegram' ? 'telegram' : value === 'webhook' ? 'webhook' : null;
+    if (channel) setChannelOpen((prev) => ({ ...prev, [channel]: true }));
   };
 
   const saveNotificationSettings = async () => {
     const payload = { ...settings };
-    delete payload.email_smtp_password_set;
     delete payload.webhook_url_set;
     delete payload.webhook_secret_set;
     delete payload.webhook_headers_set;
     delete payload.webhook_password_set;
     delete payload.webhook_url_host;
-    if (!payload.email_smtp_password) {
-      delete payload.email_smtp_password;
-    }
     if (payload.webhook_url_clear !== 'true') {
       delete payload.webhook_url_clear;
     }
@@ -569,6 +554,12 @@ export default function AdminNotifications() {
   };
 
   const saveLoadNotification = () => runAction('load:save', async () => {
+    const maxThreshold = ['cpu', 'ram', 'disk'].includes(loadForm.metric || 'cpu') ? 100 : 100000;
+    const threshold = loadForm.threshold ?? 80;
+    if (!Number.isFinite(threshold) || threshold < 0 || threshold > maxThreshold) {
+      toast.error(`阈值必须是 0 到 ${maxThreshold} 之间的数字`);
+      return;
+    }
     if (!loadForm.all_clients && !loadForm.clients?.length) {
       toast.error('请至少选择一台服务器');
       return;
@@ -640,30 +631,6 @@ export default function AdminNotifications() {
     }
   });
 
-  const sendTestEmail = async () => {
-    setTestEmailSending(true);
-    try {
-      const result = await apiFetch('/admin/test/sendMessage', {
-        method: 'POST',
-        body: JSON.stringify({
-          channel: 'email',
-          message: 'CF VPS Monitor 测试消息 - 邮件通知配置成功!',
-          test_recipient: testRecipient.trim(),
-          settings,
-        }),
-      });
-      if (result.success) {
-        toast.success('测试邮件已发送');
-      } else {
-        toast.error(result.error || '发送失败');
-      }
-    } catch {
-      toast.error('发送失败');
-    } finally {
-      setTestEmailSending(false);
-    }
-  };
-
   const sendTestWebhook = async () => {
     setTestWebhookSending(true);
     try {
@@ -689,8 +656,24 @@ export default function AdminNotifications() {
 
   const offlineStatsCount = offlineNotifications.filter((n) => n.enable).length;
   const expiryStatsCount = expiryNotifications.filter((n) => n.enable).length;
+  const ipChangeStatsCount = ipChangeNotifications.filter((n) => n.enable).length;
   const notificationMethod = settings.notification_method || 'telegram';
   const webhookFormat = settings.webhook_format || 'generic';
+  // 「已配置」只看必填项是否齐全：已保存的密钥不会回显，所以同时认 *_set 标记和本次输入。
+  const channelConfigured = {
+    telegram: (settings.telegram_bot_token_set === 'true' || Boolean(settings.telegram_bot_token?.trim()))
+      && (settings.telegram_chat_id_set === 'true' || Boolean(settings.telegram_chat_id?.trim())),
+    webhook: settings.webhook_url_set === 'true' || Boolean(settings.webhook_url?.trim()),
+  };
+  const selectedChannel = notificationMethod === 'telegram' || notificationMethod === 'webhook'
+    ? notificationMethod
+    : null;
+  const channelBadges = (channel: 'telegram' | 'webhook') => (
+    <>
+      {selectedChannel === channel && <Badge variant="success">当前通道</Badge>}
+      <Badge variant={channelConfigured[channel] ? 'secondary' : 'outline'}>{channelConfigured[channel] ? '已配置' : '未配置'}</Badge>
+    </>
+  );
   const webhookSecretHint = webhookFormat === 'feishu' || webhookFormat === 'dingtalk'
     ? '用于平台签名校验'
     : webhookFormat === 'generic'
@@ -698,958 +681,664 @@ export default function AdminNotifications() {
       : webhookFormat === 'custom'
         ? '自定义模式可留空'
         : '当前平台通常不需要 Secret';
-  const notificationMethodLabel = notificationMethod === 'email'
-    ? 'SMTP 邮件'
-    : notificationMethod === 'webhook'
-      ? 'Webhook'
-      : notificationMethod === 'none'
-        ? '关闭'
-        : 'Telegram';
-  const notificationMethodBadgeColor = notificationMethod === 'email'
-    ? 'blue'
-    : notificationMethod === 'webhook'
-      ? 'amber'
-      : notificationMethod === 'none'
-        ? 'gray'
-        : 'green';
-  const showClientSearch = activeTab === 'offline' || activeTab === 'expiry';
-  const headerAction = activeTab === 'settings' ? (
-    <Button onClick={saveNotificationSettings} disabled={settingsSaving || tabLoading.settings}>
-      <Save size={14} /> {settingsSaving ? '保存中…' : '保存设置'}
+  const notificationMethodLabel = notificationMethod === 'webhook'
+    ? 'Webhook'
+    : notificationMethod === 'none'
+      ? '关闭'
+      : 'Telegram';
+
+  const tabOptions: Array<{ value: NotificationTab; label: string }> = [
+    { value: 'settings', label: '通知设置' },
+    { value: 'offline', label: loadedTabs.offline ? `离线通知 (${offlineStatsCount} 开启)` : '离线通知' },
+    { value: 'expiry', label: loadedTabs.expiry ? `到期通知 (${expiryStatsCount} 开启)` : '到期通知' },
+    { value: 'load', label: loadedTabs.load ? `负载通知 (${loadNotifications.length} 条)` : '负载通知' },
+    { value: 'ipchange', label: loadedTabs.ipchange ? `IP 变更通知 (${ipChangeStatsCount} 开启)` : 'IP 变更通知' },
+  ];
+
+  const formWidthTab = activeTab === 'settings' || activeTab === 'ipchange';
+
+  const headerAction = activeTab === 'settings' || activeTab === 'ipchange' ? (
+    <Button onClick={() => void saveNotificationSettings()} disabled={settingsSaving || tabLoading[activeTab]}>
+      <Save size={16} /> {settingsSaving ? '保存中…' : '保存设置'}
     </Button>
-  ) : activeTab === 'offline' ? (
-    <Button
-      variant="soft"
-      onClick={openBatchDialog}
-      disabled={tabLoading.offline || selectedClients.length === 0}
-    >
-      <Pencil size={14} /> 批量编辑 ({selectedClients.length})
-    </Button>
-  ) : activeTab === 'expiry' ? (
-    <Button
-      variant="soft"
-      onClick={openExpiryBatchDialog}
-      disabled={tabLoading.expiry || selectedClients.length === 0}
-    >
-      <Pencil size={14} /> 批量编辑 ({selectedClients.length})
-    </Button>
-  ) : (
-    <Button onClick={openLoadAdd} disabled={tabLoading.load}><Plus size={14} /> 新建规则</Button>
-  );
+  ) : activeTab === 'load' ? (
+    <Button onClick={openLoadAdd} disabled={tabLoading.load}><Plus size={16} /> 新建规则</Button>
+  ) : null;
+
+  const activeClientName = (uuid: string | null) => {
+    if (!uuid) return '';
+    return clients.find((client) => client.uuid === uuid)?.name || uuid;
+  };
+
+  const selectedAll = filteredClients.length > 0 && selectedClients.length === filteredClients.length;
 
   return (
-    <div className="admin-notifications-page">
-      <Flex className="admin-parent-title-row" justify="between" align="center" mb="3">
-        <Flex align="center" gap="2">
+    <div className="sa-scope sa-page admin-notifications-page">
+      <div className="admin-parent-title-row">
+        <div className="sa-page-title">
           <Bell size={20} />
-          <Text size="5" weight="bold">通知管理</Text>
-        </Flex>
-      </Flex>
+          <span>通知管理</span>
+        </div>
+      </div>
 
-      <Tabs.Root value={activeTab} onValueChange={handleTabChange}>
-        <Flex className="admin-subnav-action-row" justify="between" align="center" wrap="wrap" gap="3" mb={showClientSearch ? '2' : '3'}>
-          <Tabs.List className="admin-subnav-row">
-            <Tabs.Trigger value="settings">
-              <Bell size={14} /> 通知设置
-            </Tabs.Trigger>
-            <Tabs.Trigger value="offline">
-              <Unplug size={14} /> {loadedTabs.offline ? `离线通知 (${offlineStatsCount} 开启)` : '离线通知'}
-            </Tabs.Trigger>
-            <Tabs.Trigger value="expiry">
-              <CalendarClock size={14} /> {loadedTabs.expiry ? `到期通知 (${expiryStatsCount} 开启)` : '到期通知'}
-            </Tabs.Trigger>
-            <Tabs.Trigger value="load">
-              <TrendingUp size={14} /> {loadedTabs.load ? `负载通知 (${loadNotifications.length} 条)` : '负载通知'}
-            </Tabs.Trigger>
-          </Tabs.List>
-          {!showClientSearch && (
-            <Flex className="admin-subnav-actions" align="center" gap="2">{headerAction}</Flex>
-          )}
-        </Flex>
+      <div className={`sa-page-actions${formWidthTab ? ' sa-page-narrow' : ''}`}>
+        <Segmented label="通知类型" value={activeTab} onChange={handleTabChange} options={tabOptions} />
+        {headerAction && <div className="sa-toolbar-group">{headerAction}</div>}
+      </div>
 
-        {showClientSearch && (
-          <Flex className="notification-client-toolbar" align="center" justify="between" gap="2" mb="3">
-            <TextField.Root
-              className="notification-inline-search"
-              placeholder="搜索服务器"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+      {/* ─── 通知设置 ─── */}
+      {activeTab === 'settings' && (
+        tabLoading.settings ? <Loading /> : (
+          <div className="sa-page sa-page-narrow">
+            <Card>
+              <CardHeader title="通知通道" description="选择全局通知发送方式" />
+              <Rows>
+                <SettingRow
+                  label="发送方式"
+                  description="离线、到期、负载与 IP 变更通知都通过这个通道发送；选择「关闭」后不再发送任何通知。"
+                >
+                  <select
+                    className="sa-input sa-select"
+                    style={{ width: 180 }}
+                    aria-label="通知发送方式"
+                    value={notificationMethod}
+                    onChange={(event) => handleNotificationMethodChange(event.target.value)}
+                  >
+                    <option value="none">关闭</option>
+                    <option value="telegram">Telegram</option>
+                    <option value="webhook">Webhook</option>
+                  </select>
+                </SettingRow>
+              </Rows>
+              {selectedChannel && !channelConfigured[selectedChannel] && (
+                <Notice tone="warning" title={`${notificationMethodLabel} 尚未配置完整`}>
+                  当前发送方式是 {notificationMethodLabel}，但必填项还没填全，通知暂时不会发出。展开下方对应渠道补全后再保存。
+                </Notice>
+              )}
+            </Card>
+
+            <CollapsibleCard
+              title="Telegram 通知"
+              description="Bot 与辅助告警策略"
+              badges={channelBadges('telegram')}
+              open={channelOpen.telegram}
+              onOpenChange={(open) => setChannelOpen((prev) => ({ ...prev, telegram: open }))}
             >
-              <TextField.Slot><Search size={14} /></TextField.Slot>
-            </TextField.Root>
-            <Flex className="notification-client-toolbar-actions" align="center" gap="2">{headerAction}</Flex>
-          </Flex>
-        )}
+              <Rows>
+                <Field
+                  label="Bot Token"
+                  placeholder={settings.telegram_bot_token_preview
+                    ? `${settings.telegram_bot_token_preview}（留空则不修改）`
+                    : '123456789:ABCdefGHIjklMNOpqrsTUVwxyz'}
+                  value={settings.telegram_bot_token || ''}
+                  onChange={(value) => updateSetting('telegram_bot_token', value)}
+                  hint={settings.telegram_bot_token_set === 'true'
+                    ? '已配置，留空则保持不变；填写新值才会覆盖。'
+                    : '从 @BotFather 获取。'}
+                />
+                <Field
+                  label="Chat ID"
+                  placeholder={settings.telegram_chat_id_preview
+                    ? `${settings.telegram_chat_id_preview}（留空则不修改）`
+                    : '-1001234567890'}
+                  value={settings.telegram_chat_id || ''}
+                  onChange={(value) => updateSetting('telegram_chat_id', value)}
+                  hint={settings.telegram_chat_id_set === 'true'
+                    ? '已配置，留空则保持不变；填写新值才会覆盖。'
+                    : '群组或用户的 Chat ID。'}
+                />
+                <SettingRow label="发送测试消息" description="用当前表单里的 Bot 配置发送一条测试消息，无需先保存。">
+                  <Button variant="outline" size="sm" onClick={() => void sendTestMessage()} disabled={pendingActions.has('test:telegram')}>
+                    <Send size={14} /> Telegram 测试
+                  </Button>
+                </SettingRow>
+              </Rows>
+            </CollapsibleCard>
 
-        <Box>
-          {/* ─── Settings Tab ─── */}
-          <Tabs.Content value="settings">
-            {tabLoading.settings ? (
-              <Loading />
-            ) : (
-              <Flex direction="column" gap="4">
-                <SettingCard title="通知通道" description="选择全局通知发送方式" defaultOpen>
-                  <div className="notification-channel-row">
-                    <Box>
-                      <Text size="1" color="gray">选择全局通知发送方式</Text>
-                    </Box>
-                    <div className="notification-channel-controls">
-                      <Select.Root
-                        value={notificationMethod}
-                        onValueChange={handleNotificationMethodChange}
-                      >
-                        <Select.Trigger className="notification-method-select" />
-                        <Select.Content>
-                          <Select.Item value="none">关闭</Select.Item>
-                          <Select.Item value="telegram">Telegram</Select.Item>
-                          <Select.Item value="email">SMTP 邮件</Select.Item>
-                          <Select.Item value="webhook">Webhook</Select.Item>
-                        </Select.Content>
-                      </Select.Root>
-                      <Badge color={notificationMethodBadgeColor} variant="soft">{notificationMethodLabel}</Badge>
-                    </div>
-                  </div>
-                </SettingCard>
+            <CollapsibleCard
+              title="Webhook 通知"
+              description="HTTPS 回调地址和消息格式"
+              badges={channelBadges('webhook')}
+              open={channelOpen.webhook}
+              onOpenChange={(open) => setChannelOpen((prev) => ({ ...prev, webhook: open }))}
+            >
+              <Rows>
+                <Field
+                  label="Webhook URL"
+                  placeholder={settings.webhook_url_set === 'true' ? '已保存 URL，留空则不修改' : 'https://hooks.example.com/...'}
+                  value={settings.webhook_url || ''}
+                  onChange={(value) => updateSensitiveWebhookSetting('webhook_url', value)}
+                  hint={settings.webhook_url_host
+                    ? `当前 Host：${settings.webhook_url_host}。仅支持 HTTPS URL。`
+                    : settings.webhook_url_set === 'true'
+                      ? '已配置 URL，留空则不修改。仅支持 HTTPS URL。'
+                      : '仅支持 HTTPS URL。'}
+                />
+                <SelectField
+                  label="消息格式"
+                  value={webhookFormat}
+                  onChange={(value) => updateSetting('webhook_format', value)}
+                  options={[
+                    { value: 'generic', label: '通用 JSON' },
+                    { value: 'slack', label: 'Slack' },
+                    { value: 'discord', label: 'Discord' },
+                    { value: 'feishu', label: '飞书' },
+                    { value: 'dingtalk', label: '钉钉' },
+                    { value: 'wecom', label: '企业微信' },
+                    { value: 'custom', label: 'Custom' },
+                  ]}
+                  hint="选择目标平台的消息格式；Custom 可自定义请求方法、Headers 与 Body 模板。"
+                />
+                <Field
+                  label="Secret"
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder={settings.webhook_secret_preview
+                    ? `${settings.webhook_secret_preview}（留空则不修改）`
+                    : (settings.webhook_secret_set === 'true' ? '已保存 Secret，留空则不修改' : '可选')}
+                  value={settings.webhook_secret || ''}
+                  onChange={(value) => updateSensitiveWebhookSetting('webhook_secret', value)}
+                  hint={webhookSecretHint}
+                />
+                {webhookFormat === 'custom' && (
+                  <>
+                    <SelectField
+                      label="请求方法"
+                      value={settings.webhook_method || 'POST'}
+                      onChange={(value) => updateSetting('webhook_method', value)}
+                      options={[{ value: 'POST', label: 'POST' }, { value: 'GET', label: 'GET' }]}
+                      hint="GET 适合 URL 参数类接口，POST 适合请求体模板。"
+                    />
+                    <Field
+                      label="Content-Type"
+                      placeholder="application/json"
+                      value={settings.webhook_content_type || 'application/json'}
+                      onChange={(value) => updateSetting('webhook_content_type', value)}
+                      hint="POST custom 请求使用。"
+                    />
+                    <SelectField
+                      label="重试次数"
+                      value={settings.webhook_retry_count || '1'}
+                      onChange={(value) => updateSetting('webhook_retry_count', value)}
+                      options={[
+                        { value: '1', label: '1' },
+                        { value: '2', label: '2' },
+                        { value: '3', label: '3' },
+                      ]}
+                      hint="失败时最多重试 3 次。"
+                    />
+                    <Field
+                      label="Basic Auth 用户名"
+                      placeholder="username"
+                      value={settings.webhook_username || ''}
+                      onChange={(value) => updateSetting('webhook_username', value)}
+                      hint="不需要认证可留空。"
+                    />
+                    <SettingTextarea
+                      label="Headers JSON"
+                      description={settings.webhook_headers_set === 'true'
+                        ? '已保存 Headers，留空则不修改；键和值都必须是字符串，不要同时配置 Authorization 与 Basic Auth'
+                        : '键和值都必须是字符串，不要同时配置 Authorization 与 Basic Auth'}
+                      value={settings.webhook_headers_json || ''}
+                      onChange={(value) => updateSensitiveWebhookSetting('webhook_headers_json', value)}
+                      rows={3}
+                      placeholder='{"X-Token":"token"}'
+                    />
+                    <SettingTextarea
+                      label="Body 模板"
+                      description="可用变量：{{title}} {{message}} {{event}} {{client}} {{time}} {{emoji}} {{source}}"
+                      value={settings.webhook_body_template || '{"message":"{{message}}","title":"{{title}}"}'}
+                      onChange={(value) => updateSetting('webhook_body_template', value)}
+                      rows={4}
+                    />
+                    <Field
+                      label="Basic Auth 密码"
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={settings.webhook_password_preview
+                        ? `${settings.webhook_password_preview}（留空则不修改）`
+                        : (settings.webhook_password_set === 'true' ? '已保存密码，留空则不修改' : 'password')}
+                      value={settings.webhook_password || ''}
+                      onChange={(value) => updateSensitiveWebhookSetting('webhook_password', value)}
+                    />
+                  </>
+                )}
+                <SettingRow label="发送测试消息" description="用当前表单里的 Webhook 配置发送一条测试消息，无需先保存。">
+                  <Button variant="outline" size="sm" onClick={() => void sendTestWebhook()} disabled={testWebhookSending}>
+                    <Send size={14} /> {testWebhookSending ? '发送中…' : 'Webhook 测试'}
+                  </Button>
+                </SettingRow>
+              </Rows>
+            </CollapsibleCard>
+          </div>
+        )
+      )}
 
-                <SettingCard
-                  title="SMTP 邮件通知"
-                  description="发件服务器、账号和默认收件人"
-                  open={smtpOpen}
-                  onOpenChange={setSmtpOpen}
+      {/* ─── 离线通知 / 到期通知 ─── */}
+      {(activeTab === 'offline' || activeTab === 'expiry') && (() => {
+        const kind = activeTab;
+        if (tabLoading[kind]) return <Loading />;
+        const isExpiry = kind === 'expiry';
+        return (
+          <Card>
+            <div className="sa-toolbar">
+              <div className="sa-toolbar-group">
+                <div className="sa-search">
+                  <Search size={14} aria-hidden="true" />
+                  <input
+                    className="sa-input"
+                    style={{ width: 220 }}
+                    placeholder="搜索服务器"
+                    aria-label="搜索服务器"
+                    value={searchTerm}
+                    onChange={(event) => setSearchTerm(event.target.value)}
+                  />
+                </div>
+                <span className="sa-muted">已选 {selectedClients.length}</span>
+              </div>
+              <div className="sa-toolbar-group">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => openRuleDialog(kind, 'batch')}
+                  disabled={selectedClients.length === 0}
                 >
-                    <div className="notification-email-form-grid">
-                      <div className="notification-email-connection-grid">
-                        <div className="notification-email-host">
-                          <SettingInput
-                            label="SMTP Host"
-                            value={settings.email_smtp_host || ''}
-                            onChange={(value) => updateSetting('email_smtp_host', value)}
-                            placeholder="smtp.example.com"
-                            width="24ch"
-                          />
-                        </div>
-                        <div className="notification-email-port">
-                          <SettingInput
-                            label="Port"
-                            value={settings.email_smtp_port || '587'}
-                            onChange={(value) => updateSetting('email_smtp_port', value)}
-                            type="number"
-                            width="8ch"
-                          />
-                        </div>
-                        <label className="notification-email-field notification-email-security">
-                          <Text className="notification-email-label" size="2" weight="medium">安全模式</Text>
-                          <Select.Root
-                            value={settings.email_smtp_security || 'starttls'}
-                            onValueChange={(value) => updateSetting('email_smtp_security', value)}
-                          >
-                            <Select.Trigger />
-                            <Select.Content>
-                              <Select.Item value="starttls">STARTTLS (587)</Select.Item>
-                              <Select.Item value="tls">隐式 TLS (465)</Select.Item>
-                            </Select.Content>
-                          </Select.Root>
-                        </label>
-                        <label className="notification-email-field notification-email-auth">
-                          <Text className="notification-email-label" size="2" weight="medium">认证方式</Text>
-                          <Select.Root
-                            value={settings.email_smtp_auth_method || 'plain'}
-                            onValueChange={(value) => updateSetting('email_smtp_auth_method', value)}
-                          >
-                            <Select.Trigger />
-                            <Select.Content>
-                              <Select.Item value="plain">PLAIN</Select.Item>
-                              <Select.Item value="login">LOGIN</Select.Item>
-                            </Select.Content>
-                          </Select.Root>
-                        </label>
-                      </div>
-                      <div className="notification-email-identity-grid">
-                        <div>
-                          <SettingInput
-                            label="用户名"
-                            value={settings.email_smtp_username || ''}
-                            onChange={(value) => updateSetting('email_smtp_username', value)}
-                            placeholder="user@example.com"
-                            width="32ch"
-                          />
-                        </div>
-                        <div>
-                          <SettingInput
-                            label="密码"
-                            type="password"
-                            value={settings.email_smtp_password || ''}
-                            onChange={(value) => updateSetting('email_smtp_password', value)}
-                            placeholder={settings.email_smtp_password_preview
-                              ? `${settings.email_smtp_password_preview}（留空则不修改）`
-                              : (settings.email_smtp_password_set === 'true' ? '已保存密码，留空则不修改' : 'SMTP 密码或授权码')}
-                            width="34ch"
-                          />
-                        </div>
-                        <div>
-                          <SettingInput
-                            label="发件人邮箱"
-                            value={settings.email_smtp_from_address || ''}
-                            onChange={(value) => updateSetting('email_smtp_from_address', value)}
-                            placeholder="monitor@example.com"
-                            width="32ch"
-                          />
-                        </div>
-                        <div>
-                          <SettingInput
-                            label="发件人名称"
-                            value={settings.email_smtp_from_name || 'CF VPS Monitor'}
-                            onChange={(value) => updateSetting('email_smtp_from_name', value)}
-                            width="18ch"
-                          />
-                        </div>
-                      </div>
-                      <div className="notification-email-recipients">
-                        <SettingTextarea
-                          label="收件地址"
-                          description="支持逗号、分号或换行分隔，最多 20 个"
-                          value={settings.email_smtp_recipients || ''}
-                          onChange={(value) => updateSetting('email_smtp_recipients', value)}
-                          rows={3}
-                          placeholder={'admin@example.com\nops@example.com'}
-                        />
-                      </div>
-                      <div className="notification-email-test-row" aria-label="SMTP 测试">
-                        <TextField.Root
-                          className="notification-email-test-input"
-                          size="1"
-                          placeholder="测试收件人，留空使用默认收件地址"
-                          value={testRecipient}
-                          onChange={(event) => setTestRecipient(event.target.value)}
-                        />
-                        <Button size="1" className="notification-email-test-button" variant="soft" onClick={sendTestEmail} disabled={testEmailSending}>
-                          <Send size={13} /> {testEmailSending ? '发送中…' : 'SMTP 测试'}
-                        </Button>
-                      </div>
-                    </div>
-                </SettingCard>
+                  <Pencil size={14} /> 批量编辑
+                </Button>
+              </div>
+            </div>
 
-                <SettingCard
-                  title="Telegram 通知"
-                  description="Bot 与辅助告警策略"
-                  open={telegramOpen}
-                  onOpenChange={setTelegramOpen}
-                >
-                    <div className="notification-telegram-grid">
-                      <div>
-                        <SettingInput
-                          label="Bot Token"
-                          description={settings.telegram_bot_token_set === 'true'
-                            ? '已配置，留空则保持不变；填写新值才会覆盖'
-                            : '从 @BotFather 获取'}
-                          value={settings.telegram_bot_token || ''}
-                          onChange={(value) => updateSetting('telegram_bot_token', value)}
-                          placeholder={settings.telegram_bot_token_preview
-                            ? `${settings.telegram_bot_token_preview}（留空则不修改）`
-                            : '123456789:ABCdefGHIjklMNOpqrsTUVwxyz'}
-                          width="52ch"
-                        />
-                      </div>
-                      <div>
-                        <SettingInput
-                          label="Chat ID"
-                          description={settings.telegram_chat_id_set === 'true'
-                            ? '已配置，留空则保持不变；填写新值才会覆盖'
-                            : '群组或用户 Chat ID'}
-                          value={settings.telegram_chat_id || ''}
-                          onChange={(value) => updateSetting('telegram_chat_id', value)}
-                          placeholder={settings.telegram_chat_id_preview
-                            ? `${settings.telegram_chat_id_preview}（留空则不修改）`
-                            : '-1001234567890'}
-                          width="18ch"
-                        />
-                      </div>
-                    </div>
-                    <div className="notification-telegram-test-row" aria-label="Telegram 测试">
-                      <Button size="1" className="notification-telegram-test-button" variant="soft" onClick={sendTestMessage} disabled={pendingActions.has('test:telegram')}>
-                        <Send size={13} /> Telegram 测试
-                      </Button>
-                    </div>
-                </SettingCard>
-
-                <SettingCard
-                  title="Webhook 通知"
-                  description="HTTPS 回调地址和消息格式"
-                  open={webhookOpen}
-                  onOpenChange={setWebhookOpen}
-                >
-                    <div className="notification-webhook-form-grid">
-                      <div className="notification-webhook-url-row">
-                        <label className="notification-webhook-field">
-                          <Text className="notification-webhook-field-label" size="2" weight="medium">Webhook URL</Text>
-                          <Text className="notification-webhook-field-description" size="1" color="gray">
-                            {settings.webhook_url_host
-                              ? `当前 Host：${settings.webhook_url_host}`
-                              : settings.webhook_url_set === 'true'
-                                ? '已配置 URL，留空则不修改'
-                                : '仅支持 HTTPS URL'}
-                          </Text>
-                          <TextField.Root
-                            size="2"
-                            value={settings.webhook_url || ''}
-                            onChange={(event) => updateSensitiveWebhookSetting('webhook_url', event.target.value)}
-                            placeholder={settings.webhook_url_set === 'true' ? '已保存 URL，留空则不修改' : 'https://hooks.example.com/...'}
+            <div className="sa-table-scroll">
+              <table className="sa-table">
+                <thead>
+                  <tr>
+                    <th className="sa-td-narrow">
+                      <Checkbox
+                        checked={selectedAll}
+                        indeterminate={selectedClients.length > 0 && !selectedAll}
+                        onCheckedChange={toggleSelectAll}
+                        aria-label="全选服务器"
+                      />
+                    </th>
+                    <th>服务器</th>
+                    <th>状态</th>
+                    <th className="sa-col-md">{isExpiry ? '提前提醒' : '宽限期'}</th>
+                    {isExpiry && <th className="sa-col-md">到期时间</th>}
+                    <th className="sa-col-lg">最后通知</th>
+                    <th className="sa-td-actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredClients.length === 0 ? (
+                    <tr>
+                      <td colSpan={isExpiry ? 7 : 6} className="sa-empty">
+                        {searchTerm ? '没有匹配的服务器' : '暂无服务器'}
+                      </td>
+                    </tr>
+                  ) : filteredClients.map((client) => {
+                    const offlineRule = notificationMap.get(client.uuid);
+                    const expiryRule = expiryNotificationMap.get(client.uuid);
+                    const displayIp = clientDisplayIp(client);
+                    const enabled = isExpiry ? (expiryRule?.enable || false) : (offlineRule?.enable || false);
+                    const thresholdText = isExpiry
+                      ? `${expiryRule?.advance_days || DEFAULT_EXPIRY_ADVANCE_DAYS} 天`
+                      : `${offlineRule?.grace_period || DEFAULT_GRACE_PERIOD_SEC} 秒`;
+                    const expiredAtText = client.expired_at ? new Date(client.expired_at).toLocaleDateString('zh-CN') : '';
+                    const lastNotified = isExpiry ? expiryRule?.last_notified : offlineRule?.last_notified;
+                    return (
+                      <tr key={client.uuid} className={`sa-tr${selectedClients.includes(client.uuid) ? ' is-selected' : ''}`}>
+                        <td className="sa-td-narrow">
+                          <Checkbox
+                            checked={selectedClients.includes(client.uuid)}
+                            onCheckedChange={(checked) => setClientSelected(client.uuid, checked)}
+                            aria-label={`选择 ${client.name || '未命名'}`}
                           />
-                        </label>
-                      </div>
-                      <div className="notification-webhook-options-grid">
-                        <label className="notification-webhook-field">
-                          <Text className="notification-webhook-field-label" size="2" weight="medium">消息格式</Text>
-                          <Text className="notification-webhook-field-description" size="1" color="gray">选择回调消息格式</Text>
-                          <Select.Root
-                            value={webhookFormat}
-                            onValueChange={(value) => updateSetting('webhook_format', value)}
-                          >
-                            <Select.Trigger style={{ width: '100%' }} />
-                            <Select.Content>
-                              <Select.Item value="generic">通用 JSON</Select.Item>
-                              <Select.Item value="slack">Slack</Select.Item>
-                              <Select.Item value="discord">Discord</Select.Item>
-                              <Select.Item value="feishu">飞书</Select.Item>
-                              <Select.Item value="dingtalk">钉钉</Select.Item>
-                              <Select.Item value="wecom">企业微信</Select.Item>
-                              <Select.Item value="custom">Custom</Select.Item>
-                            </Select.Content>
-                          </Select.Root>
-                        </label>
-                        <div className="notification-webhook-secret">
-                          <label className="notification-webhook-field">
-                            <Text className="notification-webhook-field-label" size="2" weight="medium">Secret</Text>
-                            <Text className="notification-webhook-field-description" size="1" color="gray">{webhookSecretHint}</Text>
-                            <TextField.Root
-                              size="2"
-                              type="password"
-                              value={settings.webhook_secret || ''}
-                              onChange={(event) => updateSensitiveWebhookSetting('webhook_secret', event.target.value)}
-                              placeholder={settings.webhook_secret_preview
-                                ? `${settings.webhook_secret_preview}（留空则不修改）`
-                                : (settings.webhook_secret_set === 'true' ? '已保存 Secret，留空则不修改' : '可选')}
-                            />
-                          </label>
-                        </div>
-                      </div>
-                      <div className="notification-webhook-actions" aria-label="Webhook 操作">
-                        {webhookFormat === 'custom' && (
-                          <div className="notification-webhook-custom-grid">
-                            <label className="notification-webhook-field">
-                              <Text className="notification-webhook-field-label" size="2" weight="medium">请求方法</Text>
-                              <Text className="notification-webhook-field-description" size="1" color="gray">GET 适合 URL 参数类接口，POST 适合请求体模板</Text>
-                              <Select.Root
-                                value={settings.webhook_method || 'POST'}
-                                onValueChange={(value) => updateSetting('webhook_method', value)}
-                              >
-                                <Select.Trigger style={{ width: '100%' }} />
-                                <Select.Content>
-                                  <Select.Item value="POST">POST</Select.Item>
-                                  <Select.Item value="GET">GET</Select.Item>
-                                </Select.Content>
-                              </Select.Root>
-                            </label>
-                            <label className="notification-webhook-field">
-                              <Text className="notification-webhook-field-label" size="2" weight="medium">Content-Type</Text>
-                              <Text className="notification-webhook-field-description" size="1" color="gray">POST custom 请求使用</Text>
-                              <TextField.Root
-                                size="2"
-                                value={settings.webhook_content_type || 'application/json'}
-                                onChange={(event) => updateSetting('webhook_content_type', event.target.value)}
-                                placeholder="application/json"
-                              />
-                            </label>
-                            <label className="notification-webhook-field">
-                              <Text className="notification-webhook-field-label" size="2" weight="medium">重试次数</Text>
-                              <Text className="notification-webhook-field-description" size="1" color="gray">失败时最多重试 3 次</Text>
-                              <Select.Root
-                                value={settings.webhook_retry_count || '1'}
-                                onValueChange={(value) => updateSetting('webhook_retry_count', value)}
-                              >
-                                <Select.Trigger style={{ width: '100%' }} />
-                                <Select.Content>
-                                  <Select.Item value="1">1</Select.Item>
-                                  <Select.Item value="2">2</Select.Item>
-                                  <Select.Item value="3">3</Select.Item>
-                                </Select.Content>
-                              </Select.Root>
-                            </label>
-                            <label className="notification-webhook-field">
-                              <Text className="notification-webhook-field-label" size="2" weight="medium">Basic Auth 用户名</Text>
-                              <Text className="notification-webhook-field-description" size="1" color="gray">不需要认证可留空</Text>
-                              <TextField.Root
-                                size="2"
-                                value={settings.webhook_username || ''}
-                                onChange={(event) => updateSetting('webhook_username', event.target.value)}
-                                placeholder="username"
-                              />
-                            </label>
-                            <label className="notification-webhook-field notification-webhook-wide">
-                              <Text className="notification-webhook-field-label" size="2" weight="medium">Headers JSON</Text>
-                              <Text className="notification-webhook-field-description" size="1" color="gray">
-                                {settings.webhook_headers_set === 'true' ? '已保存 Headers，留空则不修改' : '键和值都必须是字符串，不要同时配置 Authorization 与 Basic Auth'}
-                              </Text>
-                              <TextArea
-                                size="2"
-                                rows={3}
-                                value={settings.webhook_headers_json || ''}
-                                onChange={(event) => updateSensitiveWebhookSetting('webhook_headers_json', event.target.value)}
-                                placeholder='{"X-Token":"token"}'
-                              />
-                            </label>
-                            <label className="notification-webhook-field notification-webhook-wide">
-                              <Text className="notification-webhook-field-label" size="2" weight="medium">Body 模板</Text>
-                              <Text className="notification-webhook-field-description" size="1" color="gray">
-                                {'可用变量：{{title}} {{message}} {{event}} {{client}} {{time}} {{emoji}} {{source}}'}
-                              </Text>
-                              <TextArea
-                                size="2"
-                                rows={4}
-                                value={settings.webhook_body_template || '{"message":"{{message}}","title":"{{title}}"}'}
-                                onChange={(event) => updateSetting('webhook_body_template', event.target.value)}
-                              />
-                            </label>
-                            <label className="notification-webhook-field">
-                              <Text className="notification-webhook-field-label" size="2" weight="medium">Basic Auth 密码</Text>
-                              <Text className="notification-webhook-field-description" size="1" color="gray">
-                                {settings.webhook_password_set === 'true' ? '已保存密码，留空则不修改' : '可选'}
-                              </Text>
-                              <TextField.Root
-                                size="2"
-                                type="password"
-                                value={settings.webhook_password || ''}
-                                onChange={(event) => updateSensitiveWebhookSetting('webhook_password', event.target.value)}
-                                placeholder={settings.webhook_password_preview
-                                  ? `${settings.webhook_password_preview}（留空则不修改）`
-                                  : (settings.webhook_password_set === 'true' ? '已保存密码，留空则不修改' : 'password')}
-                              />
-                            </label>
-                          </div>
+                        </td>
+                        <td className="sa-td-name">
+                          <span className="sa-name-cell">
+                            <span className="sa-ellipsis sa-cell-name" title={client.name || '未命名'}>{client.name || '未命名'}</span>
+                            {displayIp && <span className="sa-mono sa-muted sa-cell-ip sa-ellipsis" title={displayIp}>{displayIp}</span>}
+                          </span>
+                        </td>
+                        <td>
+                          <Switch
+                            checked={enabled}
+                            onCheckedChange={(value) => toggleClientRule(kind, client.uuid, value)}
+                            disabled={pendingActions.has(`${kind}:${client.uuid}`)}
+                            aria-label={`${client.name || '未命名'} ${isExpiry ? '到期通知' : '离线通知'}`}
+                          />
+                        </td>
+                        <td className="sa-col-md">{thresholdText}</td>
+                        {isExpiry && (
+                          <td className="sa-col-md">
+                            {expiredAtText ? <span className="sa-muted">{expiredAtText}</span> : <Badge variant="warning">未设置</Badge>}
+                          </td>
                         )}
-                        <Button
-                          size="1"
-                          className="notification-webhook-test-button"
-                          variant="soft"
-                          onClick={sendTestWebhook}
-                          disabled={testWebhookSending}
-                        >
-                          <Send size={13} /> {testWebhookSending ? '发送中…' : 'Webhook 测试'}
-                        </Button>
-                      </div>
-                    </div>
-                </SettingCard>
-              </Flex>
-            )}
-          </Tabs.Content>
-
-          {/* ─── Offline Tab ─── */}
-          <Tabs.Content value="offline">
-            {tabLoading.offline ? (
-              <Loading />
-            ) : (
-              <>
-            {filteredClients.length === 0 ? (
-              <Flex justify="center" py="6">
-                <Text color="gray">暂无匹配的服务器</Text>
-              </Flex>
-            ) : (
-              <div style={{ maxHeight: 'calc(100vh - 320px)', overflow: 'auto' }}>
-              <Table.Root className="notification-config-table" variant="surface">
-                <Table.Header>
-                  <Table.Row>
-                    <Table.ColumnHeaderCell width="40px">
-                      <Checkbox
-                        checked={selectedClients.length === filteredClients.length && filteredClients.length > 0}
-                        onCheckedChange={toggleSelectAll}
-                      />
-                    </Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell>服务器</Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="76px"><NotificationTableHeader label="状态" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="112px"><NotificationTableHeader label="宽限期" unit="秒" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="170px"><NotificationTableHeader label="最后通知" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="132px"><NotificationTableHeader label="操作" /></Table.ColumnHeaderCell>
-                  </Table.Row>
-                </Table.Header>
-                <Table.Body>
-                  {filteredClients.map((client) => {
-                    const notification = notificationMap.get(client.uuid);
-                    const displayIp = clientDisplayIp(client);
-                    const enabled = notification?.enable || false;
-                    const gracePeriod = notification?.grace_period || DEFAULT_GRACE_PERIOD_SEC;
-                    const lastNotified = notification?.last_notified;
-                    const lastNotifiedText = lastNotified
-                      ? new Date(lastNotified).getFullYear() < 2000
-                        ? '从未触发'
-                        : new Date(lastNotified).toLocaleString('zh-CN')
-                      : '-';
-
-                    return (
-                      <Table.Row key={client.uuid}>
-                        <Table.Cell>
-                          <Checkbox
-                            checked={selectedClients.includes(client.uuid)}
-                            onCheckedChange={(checked) => {
-                              if (checked) {
-                                setSelectedClients([...selectedClients, client.uuid]);
-                              } else {
-                                setSelectedClients(selectedClients.filter((id) => id !== client.uuid));
-                              }
-                            }}
-                          />
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Text size="2" weight="medium">{client.name || '未命名'}</Text>
-                          {displayIp && <Text size="1" color="gray" ml="2">{displayIp}</Text>}
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Switch
-                            size="1"
-                            checked={enabled}
-                            onCheckedChange={(v) => toggleOffline(client.uuid, v)}
-                            disabled={pendingActions.has(`offline:${client.uuid}`)}
-                          />
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Text size="2">{gracePeriod}</Text>
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Text size="1" color="gray">{lastNotifiedText}</Text>
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Button size="1" variant="soft" onClick={() => openEditDialog(client.uuid)}>
-                            <Pencil size={13} /> 编辑
-                          </Button>
-                        </Table.Cell>
-                      </Table.Row>
+                        <td className="sa-col-lg sa-muted">{formatLastNotified(lastNotified)}</td>
+                        <td className="sa-td-actions">
+                          <span className="admin-row-actions">
+                            <button
+                              type="button"
+                              className="admin-icon-button admin-row-action"
+                              aria-label={`编辑 ${client.name || '未命名'}`}
+                              title="编辑"
+                              onClick={() => openRuleDialog(kind, 'single', client.uuid)}
+                            >
+                              <Pencil size={14} />
+                            </button>
+                          </span>
+                        </td>
+                      </tr>
                     );
                   })}
-                </Table.Body>
-              </Table.Root>
-              </div>
-            )}
-              </>
-            )}
-          </Tabs.Content>
+                </tbody>
+              </table>
+            </div>
+            <div className="sa-table-footer">共 {filteredClients.length} 台服务器</div>
+          </Card>
+        );
+      })()}
 
-          {/* ─── Expiry Tab ─── */}
-          <Tabs.Content value="expiry">
-            {tabLoading.expiry ? (
-              <Loading />
+      {/* ─── 负载通知 ─── */}
+      {activeTab === 'load' && (
+        tabLoading.load ? <Loading /> : (
+          <Card>
+            {loadNotifications.length === 0 ? (
+              <div className="sa-empty-block">
+                <TrendingUp size={28} aria-hidden="true" />
+                <span>暂无负载通知规则</span>
+                <Button size="sm" onClick={openLoadAdd}><Plus size={14} /> 新建规则</Button>
+              </div>
             ) : (
               <>
-            {filteredClients.length === 0 ? (
-              <Flex justify="center" py="6">
-                <Text color="gray">暂无匹配的服务器</Text>
-              </Flex>
-            ) : (
-              <div style={{ maxHeight: 'calc(100vh - 320px)', overflow: 'auto' }}>
-              <Table.Root className="notification-config-table" variant="surface">
-                <Table.Header>
-                  <Table.Row>
-                    <Table.ColumnHeaderCell width="40px">
-                      <Checkbox
-                        checked={selectedClients.length === filteredClients.length && filteredClients.length > 0}
-                        onCheckedChange={toggleSelectAll}
-                      />
-                    </Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell>服务器</Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="76px"><NotificationTableHeader label="状态" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="112px"><NotificationTableHeader label="提前提醒" unit="天" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="150px"><NotificationTableHeader label="到期时间" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="170px"><NotificationTableHeader label="最后通知" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="132px"><NotificationTableHeader label="操作" /></Table.ColumnHeaderCell>
-                  </Table.Row>
-                </Table.Header>
-                <Table.Body>
-                  {filteredClients.map((client) => {
-                    const notification = expiryNotificationMap.get(client.uuid);
-                    const displayIp = clientDisplayIp(client);
-                    const enabled = notification?.enable || false;
-                    const advanceDays = notification?.advance_days || 7;
-                    const lastNotified = notification?.last_notified;
-                    const lastNotifiedText = lastNotified
-                      ? new Date(lastNotified).getFullYear() < 2000
-                        ? '从未触发'
-                        : new Date(lastNotified).toLocaleString('zh-CN')
-                      : '-';
-                    const expiredAtText = client.expired_at
-                      ? new Date(client.expired_at).toLocaleDateString('zh-CN')
-                      : '未设置';
-
-                    return (
-                      <Table.Row key={client.uuid}>
-                        <Table.Cell>
-                          <Checkbox
-                            checked={selectedClients.includes(client.uuid)}
-                            onCheckedChange={(checked) => {
-                              if (checked) {
-                                setSelectedClients([...selectedClients, client.uuid]);
-                              } else {
-                                setSelectedClients(selectedClients.filter((id) => id !== client.uuid));
-                              }
-                            }}
-                          />
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Text size="2" weight="medium">{client.name || '未命名'}</Text>
-                          {displayIp && <Text size="1" color="gray" ml="2">{displayIp}</Text>}
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Switch
-                            size="1"
-                            checked={enabled}
-                            onCheckedChange={(v) => toggleExpiry(client.uuid, v)}
-                            disabled={pendingActions.has(`expiry:${client.uuid}`)}
-                          />
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Text size="2">{advanceDays} 天</Text>
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Text size="1" color={client.expired_at ? 'gray' : 'amber'}>{expiredAtText}</Text>
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Text size="1" color="gray">{lastNotifiedText}</Text>
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Button size="1" variant="soft" onClick={() => openExpiryEditDialog(client.uuid)}>
-                            <Pencil size={13} /> 编辑
-                          </Button>
-                        </Table.Cell>
-                      </Table.Row>
-                    );
-                  })}
-                </Table.Body>
-              </Table.Root>
-              </div>
-            )}
+                <div className="sa-table-scroll">
+                  <table className="sa-table">
+                    <thead>
+                      <tr>
+                        <th className="sa-td-name">名称</th>
+                        <th>指标</th>
+                        <th className="sa-col-md">阈值</th>
+                        <th className="sa-col-md">达标率</th>
+                        <th className="sa-col-lg">监测间隔</th>
+                        <th>范围</th>
+                        <th className="sa-td-actions">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {loadNotifications.map((item) => (
+                        <tr key={item.id} className="sa-tr">
+                          <td className="sa-td-name">
+                            <span className="sa-ellipsis sa-cell-name" title={item.name || '未命名规则'}>{item.name || '未命名规则'}</span>
+                          </td>
+                          <td><Badge variant="outline">{loadMetricLabels[item.metric || 'cpu'] || item.metric || 'cpu'}</Badge></td>
+                          <td className="sa-col-md">{item.threshold ?? 80}{loadMetricUnit(item.metric)}</td>
+                          <td className="sa-col-md">{((item.ratio ?? 0.8) * 100).toFixed(0)}%</td>
+                          <td className="sa-col-lg">{item.interval_min || 15} 分钟</td>
+                          <td>
+                            {item.all_clients || !item.clients || item.clients.length === 0
+                              ? <Badge variant="info">全节点</Badge>
+                              : <Badge variant="warning">{item.clients?.length || 0} 节点</Badge>}
+                          </td>
+                          <td className="sa-td-actions">
+                            <span className="admin-row-actions">
+                              <button
+                                type="button"
+                                className="admin-icon-button admin-row-action"
+                                aria-label={`编辑 ${item.name || '未命名规则'}`}
+                                title="编辑"
+                                onClick={() => openLoadEdit(item)}
+                              >
+                                <Pencil size={14} />
+                              </button>
+                              <button
+                                type="button"
+                                className="admin-icon-button admin-row-action admin-row-action-danger"
+                                aria-label={`删除 ${item.name || '未命名规则'}`}
+                                title="删除"
+                                onClick={() => void deleteLoadNotification(item.id)}
+                                disabled={pendingActions.has(`load:delete:${item.id}`)}
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="sa-table-footer">共 {loadNotifications.length} 条规则</div>
               </>
             )}
-          </Tabs.Content>
+          </Card>
+        )
+      )}
 
-          {/* ─── Load Tab ─── */}
-          <Tabs.Content value="load">
-            {tabLoading.load ? (
-              <Loading />
-            ) : loadNotifications.length === 0 ? (
-              <Flex justify="center" py="6" direction="column" align="center" gap="2">
-                <TrendingUp size={32} color="var(--gray-6)" />
-                <Text color="gray">暂无负载通知规则</Text>
-                <Button variant="soft" size="1" onClick={openLoadAdd}><Plus size={14} /> 新建规则</Button>
-              </Flex>
-            ) : (
-              <div style={{ maxHeight: 'calc(100vh - 320px)', overflow: 'auto' }}>
-              <Table.Root className="notification-config-table notification-load-table" variant="surface">
-                <Table.Header>
-                  <Table.Row>
-                    <Table.ColumnHeaderCell width="280px">名称</Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="88px"><NotificationTableHeader label="指标" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="88px"><NotificationTableHeader label="阈值" unit="%" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="88px"><NotificationTableHeader label="达标率" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="112px"><NotificationTableHeader label="监测间隔" unit="分钟" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="100px"><NotificationTableHeader label="范围" /></Table.ColumnHeaderCell>
-                    <Table.ColumnHeaderCell width="132px"><NotificationTableHeader label="操作" /></Table.ColumnHeaderCell>
-                  </Table.Row>
-                </Table.Header>
-                <Table.Body>
-                  {loadNotifications.map((item) => (
-                    <Table.Row key={item.id}>
-                      <Table.Cell style={{ maxWidth: 280 }}>
-                        <Text
-                          size="2"
-                          weight="medium"
-                          style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                        >
-                          {item.name || '未命名规则'}
-                        </Text>
-                      </Table.Cell>
-                      <Table.Cell><Badge variant="soft" size="1">{item.metric || 'cpu'}</Badge></Table.Cell>
-                      <Table.Cell><Text size="2">{item.threshold ?? 80}{loadMetricUnit(item.metric)}</Text></Table.Cell>
-                      <Table.Cell><Text size="2">{((item.ratio ?? 0.8) * 100).toFixed(0)}%</Text></Table.Cell>
-                      <Table.Cell><Text size="2">{item.interval_min || 15} min</Text></Table.Cell>
-                      <Table.Cell>
-                        <Badge variant="soft" size="1" color={item.all_clients || !item.clients || item.clients.length === 0 ? 'blue' : 'amber'}>
-                          {item.all_clients || !item.clients || item.clients.length === 0 ? '全节点' : `${item.clients?.length || 0} 节点`}
-                        </Badge>
-                      </Table.Cell>
-                      <Table.Cell>
-                        <Flex gap="1" wrap="nowrap" style={{ whiteSpace: 'nowrap' }}>
-                          <Button size="1" variant="soft" onClick={() => openLoadEdit(item)}>
-                            <Pencil size={13} /> 编辑
-                          </Button>
-                          <Button size="1" variant="soft" color="red" onClick={() => deleteLoadNotification(item.id)} disabled={pendingActions.has(`load:delete:${item.id}`)}>
-                            <Trash2 size={13} /> 删除
-                          </Button>
-                        </Flex>
-                      </Table.Cell>
-                    </Table.Row>
-                  ))}
-                </Table.Body>
-              </Table.Root>
+      {/* ─── 公网 IP 变更通知 ─── */}
+      {activeTab === 'ipchange' && (
+        tabLoading.ipchange ? <Loading /> : (
+          <div className="sa-page sa-page-narrow">
+            <Card>
+              <CardHeader title="公网 IP 变更通知" description="可选功能，默认关闭；通过「通知设置」中选择的全局渠道发送" />
+              <Rows>
+                <SettingRow
+                  label="启用公网 IP 变更通知（全局）"
+                  description="总闸开关：当节点上报的公网出口 IP 发生变化时发送通知（IPv4 / IPv6 分开比较）。检测依据是 Agent 通过 api.ipify.org 等公网接口探测到的出口 IP，即节点页面展示的 IP，不是连接 Worker 的源 IP，因此双栈机器在两个地址族之间切换不会误报。修改后需点击右上角「保存设置」。下方还必须开启对应服务器的开关，两处同时开启才会发送。"
+                >
+                  <Switch
+                    checked={settings.enable_ip_change_notification === 'true'}
+                    onCheckedChange={(checked) => updateSetting('enable_ip_change_notification', checked ? 'true' : 'false')}
+                    aria-label="启用公网 IP 变更通知"
+                  />
+                </SettingRow>
+              </Rows>
+            </Card>
+
+            <Card>
+              <CardHeader title="服务器开关" description="选择要监控公网 IP 变更的服务器，与上方全局开关同时开启才生效" />
+              <div className="sa-toolbar">
+                <div className="sa-toolbar-group">
+                  <div className="sa-search">
+                    <Search size={14} aria-hidden="true" />
+                    <input
+                      className="sa-input"
+                      style={{ width: 220 }}
+                      placeholder="搜索服务器"
+                      aria-label="搜索服务器"
+                      value={searchTerm}
+                      onChange={(event) => setSearchTerm(event.target.value)}
+                    />
+                  </div>
+                </div>
               </div>
+              <div className="sa-table-scroll">
+                <table className="sa-table">
+                  <thead>
+                    <tr>
+                      <th className="sa-td-name">服务器</th>
+                      <th>状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredClients.length === 0 ? (
+                      <tr>
+                        <td colSpan={2} className="sa-empty">
+                          {searchTerm ? '没有匹配的服务器' : '暂无服务器'}
+                        </td>
+                      </tr>
+                    ) : filteredClients.map((client) => {
+                      const enabled = ipChangeNotificationMap.get(client.uuid)?.enable || false;
+                      const displayIp = clientDisplayIp(client);
+                      return (
+                        <tr key={client.uuid} className="sa-tr">
+                          <td className="sa-td-name">
+                            <span className="sa-name-cell">
+                              <span className="sa-ellipsis sa-cell-name" title={client.name || '未命名'}>{client.name || '未命名'}</span>
+                              {displayIp && <span className="sa-mono sa-muted sa-cell-ip sa-ellipsis" title={displayIp}>{displayIp}</span>}
+                            </span>
+                          </td>
+                          <td>
+                            <Switch
+                              checked={enabled}
+                              onCheckedChange={(value) => toggleIpChange(client.uuid, value)}
+                              disabled={pendingActions.has(`ipchange:${client.uuid}`)}
+                              aria-label={`${client.name || '未命名'} IP 变更通知`}
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="sa-table-footer">共 {filteredClients.length} 台服务器</div>
+            </Card>
+          </div>
+        )
+      )}
+
+      {/* ─── 离线 / 到期通知：单个或批量编辑 ─── */}
+      <Dialog
+        open={Boolean(ruleDialog)}
+        onOpenChange={(open) => { if (!open) setRuleDialog(null); }}
+        size="sm"
+        title={ruleDialog
+          ? `${ruleDialog.mode === 'batch' ? '批量' : ''}编辑${ruleDialog.kind === 'offline' ? '离线通知' : '到期通知'}`
+          : ''}
+        description={ruleDialog
+          ? (ruleDialog.mode === 'single'
+            ? (ruleDialog.clientUuid ? activeClientName(ruleDialog.clientUuid) : undefined)
+            : `将为 ${selectedClients.length} 个选中节点统一设置${ruleDialog.kind === 'offline' ? '离线通知' : '到期提醒'}参数`)
+          : undefined}
+        footer={ruleDialog ? (
+          <>
+            <Button variant="outline" onClick={() => setRuleDialog(null)}>取消</Button>
+            <Button
+              onClick={() => void saveRuleDialog()}
+              disabled={pendingActions.has(`${ruleDialog.kind}:${ruleDialog.mode === 'single' ? 'edit' : 'batch'}`)}
+            >
+              {pendingActions.has(`${ruleDialog.kind}:${ruleDialog.mode === 'single' ? 'edit' : 'batch'}`)
+                ? '保存中…'
+                : (ruleDialog.mode === 'batch' ? `保存（${selectedClients.length} 节点）` : '保存')}
+            </Button>
+          </>
+        ) : undefined}
+      >
+        {ruleDialog && (
+          <>
+            <FormSwitch
+              label="状态"
+              checked={ruleDialog.enable}
+              onCheckedChange={(value) => setRuleDialog((prev) => prev ? { ...prev, enable: value } : null)}
+            />
+            <FormInput
+              label={ruleDialog.kind === 'offline' ? '宽限期（秒）' : '提前天数'}
+              type="number"
+              min={ruleDialog.kind === 'expiry' ? 1 : undefined}
+              max={ruleDialog.kind === 'expiry' ? 365 : undefined}
+              value={String(ruleDialog.value)}
+              onChange={(value) => setRuleDialog((prev) => prev ? { ...prev, value: value === '' ? 0 : Number(value) } : null)}
+              hint={ruleDialog.kind === 'offline'
+                ? '服务器离线超过该时间后才会发送通知，避免网络抖动误报。'
+                : '节点到期前进入该天数窗口时发送一次提醒。'}
+            />
+            {ruleDialog.mode === 'batch' && ruleDialog.mixed && (
+              <Notice tone="warning" title="选中节点当前值不一致">
+                已填入出现最多的值；保存后将统一为该值。
+              </Notice>
             )}
-          </Tabs.Content>
-        </Box>
-      </Tabs.Root>
+          </>
+        )}
+      </Dialog>
 
-      {/* ─── Offline Single Edit Dialog ─── */}
-      <Dialog.Root open={editDialogOpen} onOpenChange={setEditDialogOpen}>
-        <Dialog.Content style={{ maxWidth: 420 }}>
-          <Dialog.Title>编辑离线通知</Dialog.Title>
-          <Dialog.Description size="2" mb="3">
-            {editingOffline && (
-              <Text size="2">{clients.find((c) => c.uuid === editingOffline)?.name || editingOffline}</Text>
-            )}
-          </Dialog.Description>
-          <Flex direction="column" gap="3">
-            <label>
-              <Text size="2" weight="bold">状态</Text>
-              <Flex mt="1">
-                <Switch checked={editForm.enable} onCheckedChange={(v) => setEditForm({ ...editForm, enable: v })} />
-                <Text size="2" ml="2" color="gray">{editForm.enable ? '已开启' : '已关闭'}</Text>
-              </Flex>
-            </label>
-            <label>
-              <Text size="2" weight="bold">宽限期 (秒)</Text>
-              <TextField.Root
-                type="number"
-                value={editForm.grace_period}
-                onChange={(e) => setEditForm({ ...editForm, grace_period: Number(e.target.value) })}
-                mt="1"
-              />
-              <Text size="1" color="gray" mt="1">
-                服务器离线超过该时间后才会发送通知，避免网络抖动误报
-              </Text>
-            </label>
-          </Flex>
-          <Flex gap="2" justify="end" mt="4">
-            <Button variant="soft" color="gray" onClick={() => setEditDialogOpen(false)}>取消</Button>
-            <Button onClick={saveSingleEdit} disabled={pendingActions.has('offline:edit')}>保存</Button>
-          </Flex>
-        </Dialog.Content>
-      </Dialog.Root>
-
-      {/* ─── Batch Edit Dialog ─── */}
-      <Dialog.Root open={batchDialogOpen} onOpenChange={setBatchDialogOpen}>
-        <Dialog.Content style={{ maxWidth: 420 }}>
-          <Dialog.Title>批量编辑离线通知</Dialog.Title>
-          <Dialog.Description size="2" mb="3">
-            将为 {selectedClients.length} 个选中节点统一设置离线通知参数
-          </Dialog.Description>
-          <Flex direction="column" gap="3">
-            <label>
-              <Text size="2" weight="bold">状态</Text>
-              <Flex mt="1">
-                <Switch checked={batchForm.enable} onCheckedChange={(v) => setBatchForm({ ...batchForm, enable: v })} />
-                <Text size="2" ml="2" color="gray">{batchForm.enable ? '开启' : '关闭'}</Text>
-              </Flex>
-            </label>
-            <label>
-              <Text size="2" weight="bold">宽限期 (秒)</Text>
-              <TextField.Root
-                type="number"
-                value={batchForm.grace_period}
-                onChange={(e) => setBatchForm({ ...batchForm, grace_period: Number(e.target.value) })}
-                mt="1"
-              />
-              {batchGraceMixed && (
-                <Text as="p" size="1" color="orange" mt="1">
-                  选中节点当前值不一致，已填入出现最多的值；保存后将统一为该值
-                </Text>
-              )}
-            </label>
-          </Flex>
-          <Flex gap="2" justify="end" mt="4">
-            <Button variant="soft" color="gray" onClick={() => setBatchDialogOpen(false)}>取消</Button>
-            <Button onClick={saveBatchEdit} disabled={pendingActions.has('offline:batch')}>保存 ({selectedClients.length} 节点)</Button>
-          </Flex>
-        </Dialog.Content>
-      </Dialog.Root>
-
-      {/* ─── Expiry Single Edit Dialog ─── */}
-      <Dialog.Root open={expiryEditDialogOpen} onOpenChange={setExpiryEditDialogOpen}>
-        <Dialog.Content style={{ maxWidth: 420 }}>
-          <Dialog.Title>编辑到期通知</Dialog.Title>
-          <Dialog.Description size="2" mb="3">
-            {editingExpiry && (
-              <Text size="2">{clients.find((c) => c.uuid === editingExpiry)?.name || editingExpiry}</Text>
-            )}
-          </Dialog.Description>
-          <Flex direction="column" gap="3">
-            <label>
-              <Text size="2" weight="bold">状态</Text>
-              <Flex mt="1">
-                <Switch checked={expiryEditForm.enable} onCheckedChange={(v) => setExpiryEditForm({ ...expiryEditForm, enable: v })} />
-                <Text size="2" ml="2" color="gray">{expiryEditForm.enable ? '已开启' : '已关闭'}</Text>
-              </Flex>
-            </label>
-            <label>
-              <Text size="2" weight="bold">提前天数</Text>
-              <TextField.Root
-                type="number"
-                min="1"
-                max="365"
-                value={expiryEditForm.advance_days}
-                onChange={(e) => setExpiryEditForm({ ...expiryEditForm, advance_days: Number(e.target.value) })}
-                mt="1"
-              />
-              <Text size="1" color="gray" mt="1">
-                节点到期前进入该天数窗口时发送一次提醒
-              </Text>
-            </label>
-          </Flex>
-          <Flex gap="2" justify="end" mt="4">
-            <Button variant="soft" color="gray" onClick={() => setExpiryEditDialogOpen(false)}>取消</Button>
-            <Button onClick={saveExpirySingleEdit} disabled={pendingActions.has('expiry:edit')}>保存</Button>
-          </Flex>
-        </Dialog.Content>
-      </Dialog.Root>
-
-      {/* ─── Expiry Batch Edit Dialog ─── */}
-      <Dialog.Root open={expiryBatchDialogOpen} onOpenChange={setExpiryBatchDialogOpen}>
-        <Dialog.Content style={{ maxWidth: 420 }}>
-          <Dialog.Title>批量编辑到期通知</Dialog.Title>
-          <Dialog.Description size="2" mb="3">
-            将为 {selectedClients.length} 个选中节点统一设置到期提醒参数
-          </Dialog.Description>
-          <Flex direction="column" gap="3">
-            <label>
-              <Text size="2" weight="bold">状态</Text>
-              <Flex mt="1">
-                <Switch checked={expiryBatchForm.enable} onCheckedChange={(v) => setExpiryBatchForm({ ...expiryBatchForm, enable: v })} />
-                <Text size="2" ml="2" color="gray">{expiryBatchForm.enable ? '开启' : '关闭'}</Text>
-              </Flex>
-            </label>
-            <label>
-              <Text size="2" weight="bold">提前天数</Text>
-              <TextField.Root
-                type="number"
-                min="1"
-                max="365"
-                value={expiryBatchForm.advance_days}
-                onChange={(e) => setExpiryBatchForm({ ...expiryBatchForm, advance_days: Number(e.target.value) })}
-                mt="1"
-              />
-              {expiryBatchDaysMixed && (
-                <Text as="p" size="1" color="orange" mt="1">
-                  选中节点当前值不一致，已填入出现最多的值；保存后将统一为该值
-                </Text>
-              )}
-            </label>
-          </Flex>
-          <Flex gap="2" justify="end" mt="4">
-            <Button variant="soft" color="gray" onClick={() => setExpiryBatchDialogOpen(false)}>取消</Button>
-            <Button onClick={saveExpiryBatchEdit} disabled={pendingActions.has('expiry:batch')}>保存 ({selectedClients.length} 节点)</Button>
-          </Flex>
-        </Dialog.Content>
-      </Dialog.Root>
-
-      {/* ─── Load Add/Edit Dialog ─── */}
-      <Dialog.Root open={loadDialogOpen} onOpenChange={setLoadDialogOpen}>
-        <Dialog.Content aria-describedby={undefined} style={{ maxWidth: 480 }}>
-          <Dialog.Title>{editingLoad ? '编辑负载通知规则' : '新建负载通知规则'}</Dialog.Title>
-          <Flex direction="column" gap="3">
-            <label>
-              <Text size="2" weight="bold">规则名称</Text>
-              <TextField.Root
-                placeholder="CPU 高负载告警"
-                value={loadForm.name || ''}
-                onChange={(e) => setLoadForm({ ...loadForm, name: e.target.value })}
-                mt="1"
-              />
-            </label>
-            <label>
-              <Text size="2" weight="bold">监测指标</Text>
-              <Select.Root value={loadForm.metric || 'cpu'} onValueChange={(v) => setLoadForm({ ...loadForm, metric: v })}>
-                <Select.Trigger style={{ width: '100%', marginTop: 4 }} />
-                <Select.Content>
-                  <Select.Item value="cpu">CPU 使用率</Select.Item>
-                  <Select.Item value="ram">内存使用率</Select.Item>
-                  <Select.Item value="load">系统负载</Select.Item>
-                  <Select.Item value="disk">磁盘使用率</Select.Item>
-                  <Select.Item value="temp">温度</Select.Item>
-                </Select.Content>
-              </Select.Root>
-              {loadForm.metric === 'disk' && <Text as="p" size="1" color="gray" mt="1">阈值使用节点上报的磁盘占用；容器文件占用估算可能不含快照、隐藏文件等空间。</Text>}
-            </label>
-            <Flex gap="3">
-              <label style={{ flex: 1 }}>
-                <Text size="2" weight="bold">阈值{loadMetricUnit(loadForm.metric) ? ` (${loadMetricUnit(loadForm.metric)})` : ''}</Text>
-                <TextField.Root
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={loadForm.threshold ?? 80}
-                  onChange={(e) => setLoadForm({ ...loadForm, threshold: Number(e.target.value) })}
-                  mt="1"
-                />
-              </label>
-              <label style={{ flex: 1 }}>
-                <Text size="2" weight="bold">达标率</Text>
-                <TextField.Root
-                  type="number"
-                  min={0}
-                  max={1}
-                  step="any"
-                  value={loadForm.ratio ?? 0.8}
-                  onChange={(e) => setLoadForm({ ...loadForm, ratio: Number(e.target.value) })}
-                  mt="1"
-                />
-                <Text size="1" color="gray">
-                  监测窗口内超标采样比例，0.8 表示 80% 采样超标时触发
-                </Text>
-              </label>
-            </Flex>
-            <label>
-              <Text size="2" weight="bold">监测间隔 (分钟)</Text>
-              <TextField.Root
-                type="number"
-                min={1}
-                max={240}
-                value={loadForm.interval_min || 15}
-                onChange={(e) => setLoadForm({ ...loadForm, interval_min: Number(e.target.value) })}
-                mt="1"
-              />
-            </label>
-            <label>
-              <Flex align="center" gap="2">
-                <Switch
-                  checked={loadForm.all_clients === true}
-                  onCheckedChange={(v) => setLoadForm({ ...loadForm, all_clients: v })}
-                />
-                <Text size="2" weight="bold">应用到所有服务器</Text>
-              </Flex>
-            </label>
-            {!loadForm.all_clients && (
-              <fieldset style={{ margin: 0, padding: 12, border: '1px solid var(--gray-6)', borderRadius: 6 }}>
-                <legend>选择服务器（至少一台）</legend>
-                <Flex direction="column" gap="2" style={{ maxHeight: 200, overflowY: 'auto' }}>
-                  {clients.map((client) => (
-                    <label key={client.uuid} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <Checkbox
-                        checked={loadForm.clients?.includes(client.uuid) || false}
-                        onCheckedChange={(checked) => setLoadForm((current) => ({
-                          ...current,
-                          clients: checked === true
-                            ? [...new Set([...(current.clients || []), client.uuid])]
-                            : (current.clients || []).filter((uuid) => uuid !== client.uuid),
-                        }))}
-                      />
-                      <Text size="2">{client.name || client.uuid}</Text>
-                    </label>
-                  ))}
-                  {clients.length === 0 && <Text size="2" color="gray">暂无服务器，请先添加服务器</Text>}
-                </Flex>
-              </fieldset>
-            )}
-          </Flex>
-          <Flex gap="2" justify="end" mt="4">
-            <Button variant="soft" color="gray" onClick={() => setLoadDialogOpen(false)}>取消</Button>
-            <Button onClick={saveLoadNotification} disabled={pendingActions.has('load:save')}>{editingLoad ? '保存' : '创建'}</Button>
-          </Flex>
-        </Dialog.Content>
-      </Dialog.Root>
+      {/* ─── 负载通知：新建 / 编辑 ─── */}
+      <Dialog
+        open={loadDialogOpen}
+        onOpenChange={setLoadDialogOpen}
+        size="md"
+        title={editingLoad ? '编辑负载通知规则' : '新建负载通知规则'}
+        footer={(
+          <>
+            <Button variant="outline" onClick={() => setLoadDialogOpen(false)}>取消</Button>
+            <Button onClick={() => void saveLoadNotification()} disabled={pendingActions.has('load:save')}>
+              {pendingActions.has('load:save') ? '保存中…' : (editingLoad ? '保存' : '创建')}
+            </Button>
+          </>
+        )}
+      >
+        <FormInput
+          label="规则名称"
+          placeholder="CPU 高负载告警"
+          value={loadForm.name || ''}
+          onChange={(value) => setLoadForm({ ...loadForm, name: value })}
+        />
+        <FormSelect
+          label="监测指标"
+          value={loadForm.metric || 'cpu'}
+          onChange={(value) => setLoadForm({ ...loadForm, metric: value })}
+          options={loadMetricOptions}
+        />
+        <div className="sa-form-grid">
+          <FormInput
+            label={`阈值${loadMetricUnit(loadForm.metric) ? `（${loadMetricUnit(loadForm.metric)}）` : ''}`}
+            type="number"
+            min={0}
+            max={loadMetricUnit(loadForm.metric) === '%' ? 100 : 100000}
+            step="any"
+            value={String(loadForm.threshold ?? 80)}
+            onChange={(value) => setLoadForm({ ...loadForm, threshold: value === '' ? 0 : Number(value) })}
+          />
+          <FormInput
+            label="达标率（0–1）"
+            type="number"
+            min={0}
+            max={1}
+            step="any"
+            value={String(loadForm.ratio ?? 0.8)}
+            onChange={(value) => setLoadForm({ ...loadForm, ratio: value === '' ? 0 : Number(value) })}
+            hint="监测窗口内超标采样比例，0.8 表示 80% 采样超标时触发。"
+          />
+          <FormInput
+            label="监测间隔（分钟）"
+            type="number"
+            min={1}
+            max={240}
+            value={String(loadForm.interval_min || 15)}
+            onChange={(value) => setLoadForm({ ...loadForm, interval_min: value === '' ? 0 : Number(value) })}
+          />
+        </div>
+        <FormSwitch
+          label="应用到所有服务器"
+          checked={loadForm.all_clients === true}
+          onCheckedChange={(value) => setLoadForm({ ...loadForm, all_clients: value })}
+        />
+        {!loadForm.all_clients && (
+          <div className="sa-form-field">
+            <span className="sa-form-label">选择服务器（至少一台）</span>
+            <div className="sa-client-picker">
+              {clients.length === 0 && <span className="sa-muted">暂无服务器，请先添加服务器</span>}
+              {clients.map((client) => {
+                const selected = loadForm.clients?.includes(client.uuid) || false;
+                return (
+                  <label key={client.uuid} className={selected ? 'is-selected' : undefined}>
+                    <Checkbox
+                      checked={selected}
+                      onCheckedChange={(checked) => setLoadForm((current) => ({
+                        ...current,
+                        clients: checked
+                          ? [...new Set([...(current.clients || []), client.uuid])]
+                          : (current.clients || []).filter((uuid) => uuid !== client.uuid),
+                      }))}
+                      aria-label={client.name || client.uuid}
+                    />
+                    <span className="sa-ellipsis">{client.name || client.uuid}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </Dialog>
     </div>
   );
 }

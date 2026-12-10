@@ -3,9 +3,11 @@
  */
 
 import { Hono } from 'hono';
+import { verifyLoginTurnstile } from '../auth/turnstile.ts';
 import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
+import { HOME_PING_SAMPLE_COUNT, buildHomePingSummary, homePingQueryRange, type HomePingSource } from '../utils/home-ping';
 import { getDatabase } from '../db/provider';
 import { resolveSupabaseApiKey } from '../db/supabase-api/client';
 import { invalidateAdminSessionCache, validateAdminSession } from '../auth/admin-session';
@@ -21,17 +23,33 @@ import {
   setAdminSessionCookie,
   verifyAdminCsrfToken,
 } from '../auth/session';
-import { PUBLIC_SETTING_KEYS, buildPublicSettings } from '../settings/schema';
+import {
+  PUBLIC_SETTING_KEYS,
+  PING_RAW_RETENTION_DEFAULT_HOURS,
+  PING_RAW_RETENTION_MAX_HOURS,
+  RAW_RETENTION_MIN_HOURS,
+  buildPublicSettings,
+} from '../settings/schema';
 import type { PublicSettings } from '../settings/schema';
 import { toPublicClient } from '../utils/public-client';
 import type { PublicClient } from '../utils/public-client';
 import { sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
-import { getCloudflareClientIp } from '../utils/request-ip';
-import { readLiveSnapshot, readRateLimitResult } from '../utils/do-response';
+import { getCloudflareClientIp, getRateLimitClientIp, normalizeRateLimitIp } from '../utils/request-ip';
+import { readRateLimitResult } from '../utils/do-response';
 import { readJsonWithLimit } from '../utils/request-body';
-import { base64ToBytes } from '../utils/theme-package';
+import { liveDataStub } from '../utils/live-data-object';
+import { checkNativeRateLimit } from '../utils/native-rate-limit';
+import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
+import { base64ToBytes } from '../utils/base64';
+import { historyBucketSec, resolveHistoryWindow } from '../utils/history-bucket';
+import { buildMonitorMe, monitorHours, monitorStep } from '../monitor/contract';
+import { loadLiveSnapshot } from '../services/read/live';
+import { publicNodeList, type PublicNode } from '../services/read/nodes';
+import { loadHostHistory, loadPingHistory, loadPingWindowStats } from '../services/read/history';
+import { readFailureResponse } from '../services/read/failure';
 
 const publicRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
+publicRoutes.onError(readFailureResponse);
 type PublicContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 const LOGIN_RATE_LIMIT_CLEANUP_AGE_MS = 24 * 60 * 60 * 1000;
 const LOGIN_RATE_LIMIT_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
@@ -42,15 +60,16 @@ const MAX_LOGIN_PASSWORD_LENGTH = 4096;
 const MAX_MFA_CHALLENGE_LENGTH = 4096;
 const MAX_MFA_CODE_LENGTH = 128;
 const MAX_PUBLIC_JSON_BYTES = 8 * 1024;
-const MAX_PUBLIC_RECORD_RANGE_MS = 3 * 24 * 60 * 60 * 1000;
+const MAX_PUBLIC_RECORD_RANGE_MS = 30 * 24 * 60 * 60 * 1000;
 const PUBLIC_RECORD_RANGE_SLOP_MS = 60 * 1000;
 const PUBLIC_RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const PUBLIC_METADATA_RATE_LIMIT_MAX = 120;
-const PUBLIC_HISTORY_RATE_LIMIT_MAX = 60;
-const PUBLIC_LIVE_RATE_LIMIT_MAX = 180;
+
 const PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX = 5;
 const PUBLIC_METADATA_CACHE_SECONDS = 30;
 const PUBLIC_HISTORY_CACHE_SECONDS = 10;
+// 后台视角的客户端快照用更短的 TTL：同一 isolate 里的管理员改动立即失效，
+// 跨 isolate 最长也只有这么久的旧数据。
+const PUBLIC_ADMIN_SNAPSHOT_CACHE_SECONDS = 5;
 const PUBLIC_LIVE_CACHE_SECONDS = 2;
 const PUBLIC_HISTORY_MAX_PAGE = 1000;
 const PUBLIC_HISTORY_MAX_OFFSET_ROWS = 5000;
@@ -60,7 +79,9 @@ const PUBLIC_HISTORY_CACHE_MAX_ENTRIES = 256;
 const PUBLIC_METADATA_CACHE_MAX_ENTRIES = PUBLIC_HISTORY_CACHE_MAX_ENTRIES;
 const ADMIN_SESSION_EDGE_CACHE_SECONDS = 30;
 const LOGOUT_CLEAR_SITE_DATA_HEADER = '"cache"';
-const DUMMY_ADMIN_PASSWORD_HASH = 'pbkdf2_sha256$10000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+// 迭代次数必须与 auth/password.ts 的 PBKDF2_ITERATIONS 保持一致，
+// 否则未知用户与错误密码的校验耗时会不同，形成用户名枚举的旁路。
+const DUMMY_ADMIN_PASSWORD_HASH = 'pbkdf2_sha256$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
 const MAX_ADMIN_RECOVERY_KEY_LENGTH = 8192;
 const MAX_ADMIN_RECOVERY_USERNAME_BYTES = 64;
 const SITE_LOGO_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
@@ -70,7 +91,6 @@ type PublicRateLimitBucket = {
   resetAt: number;
   lastSeenAt: number;
 };
-type TimingMetric = { name: string; dur: number };
 
 const publicRateLimitBuckets = new Map<string, PublicRateLimitBucket>();
 let publicRateLimitSweepCounter = 0;
@@ -86,30 +106,20 @@ type AdminClientsSnapshotOverlay = {
   removed: string[];
 };
 
-type PublicNode = Omit<PublicClient, 'tags'> & { tags: string[] };
-
 let publicSettingsCache: { value: PublicSettings; expiresAt: number } | null = null;
+let siteLogoCache: { response: Response; expiresAt: number } | null = null;
 let publicClientsSnapshotCache: PublicClientsSnapshot | null = null;
+// 后台视角（include_hidden=1）的短缓存：同一 isolate 内连续的后台请求不再每次重拉
+// Supabase 客户端列表 + LIVE_DATA 覆盖层。后台改动数据时通过 invalidatePublicMetadataCache 清掉。
+let publicAdminClientsSnapshotCache: PublicClientsSnapshot | null = null;
 let publicPingTasksCache: { value: db.PingTask[]; expiresAt: number } | null = null;
+const publicRawRetentionCache = new Map<string, { value: number; expiresAt: number }>();
+const PUBLIC_RAW_RETENTION_CACHE_MS = 5_000;
 const publicMetadataResponseCache = new Map<string, { value: unknown; expiresAt: number }>();
 const publicHistoryCache = new Map<string, { value: unknown; expiresAt: number }>();
 const publicClientVisibilityCache = new Map<string, { value: boolean; expiresAt: number }>();
 let lastLoginRateLimitCleanupAt = 0;
 const loginFailureAuditThrottle = new Map<string, { expiresAt: number }>();
-
-async function timed<T>(metrics: TimingMetric[], name: string, fn: () => Promise<T>): Promise<T> {
-  const started = performance.now();
-  try {
-    return await fn();
-  } finally {
-    metrics.push({ name, dur: performance.now() - started });
-  }
-}
-
-function setServerTiming(c: PublicContext, metrics: TimingMetric[]): void {
-  if (metrics.length === 0) return;
-  c.header('Server-Timing', metrics.map(metric => `${metric.name};dur=${metric.dur.toFixed(1)}`).join(', '));
-}
 
 function adminSessionEdgeCacheRequest(userId: string, sessionVersion: number): Request {
   return new Request(
@@ -173,84 +183,43 @@ function cacheIsFresh(entry: { expiresAt: number } | null | undefined, now = Dat
   return Boolean(entry && entry.expiresAt > now);
 }
 
-function isFreshPublicMetadataRequest(c: PublicContext): boolean {
-  return Boolean(c.req.query('_fresh'));
+async function isFreshPublicMetadataRequest(c: PublicContext): Promise<boolean> {
+  return Boolean(c.req.query('_fresh')) && await hasAdminSession(c);
 }
 
 export function invalidatePublicMetadataCache(): void {
+  siteLogoCache = null;
   publicSettingsCache = null;
   publicClientsSnapshotCache = null;
+  publicAdminClientsSnapshotCache = null;
   publicPingTasksCache = null;
+  publicRawRetentionCache.clear();
   publicMetadataResponseCache.clear();
   publicHistoryCache.clear();
   publicClientVisibilityCache.clear();
 }
 
-function publicHistoryCacheKey(c: PublicContext, bucket: string): string {
+function canonicalizePublicHistoryQuery(url: URL): void {
+  const allowed = new Set(
+    url.pathname.endsWith('/ping/window')
+      ? ['uuid', 'hours', 'points', 'max_tasks']
+      : ['uuid', 'start', 'end', 'limit', 'page', 'paged', 'cursor'],
+  );
+  for (const name of [...url.searchParams.keys()]) {
+    if (!allowed.has(name)) url.searchParams.delete(name);
+  }
+  if (url.searchParams.has('hours')) url.searchParams.set('hours', String(monitorHours(url.searchParams.get('hours'))));
+}
+
+function publicHistoryCacheKey(c: PublicContext, bucket: string, cacheVariant = ''): string {
   const url = new URL(c.req.url);
-  url.searchParams.delete('_fresh');
+  canonicalizePublicHistoryQuery(url);
   url.searchParams.sort();
-  return `${bucket}:${url.pathname}?${url.searchParams.toString()}`;
-}
-
-function publicCacheRequest(c: PublicContext): Request {
-  const url = new URL(c.req.url);
-  url.searchParams.sort();
-  return new Request(url.toString(), { method: 'GET' });
-}
-
-function publicMetadataAllowedQueryParams(pathname: string): string[] {
-  if (pathname === '/api/websites') return ['hours'];
-  if (/^\/api\/websites\/\d+$/.test(pathname)) return ['limit'];
-  return [];
-}
-
-function publicMetadataCanonicalQueryValue(pathname: string, name: string, value: string | null): string | null {
-  if (pathname === '/api/websites' && name === 'hours') return String(readIntParam(value || undefined, 24, 72));
-  if (/^\/api\/websites\/\d+$/.test(pathname) && name === 'limit') return String(readIntParam(value || undefined, 120, 500));
-  return null;
+  return `${bucket}:${cacheVariant}:${url.pathname}?${url.searchParams.toString()}`;
 }
 
 function publicMetadataCacheKey(c: PublicContext): string {
-  const url = new URL(c.req.url);
-  const params = new URLSearchParams();
-  for (const name of publicMetadataAllowedQueryParams(url.pathname)) {
-    const value = publicMetadataCanonicalQueryValue(url.pathname, name, url.searchParams.get(name));
-    if (value) params.set(name, value);
-  }
-  params.sort();
-  return `metadata:${url.pathname}?${params.toString()}`;
-}
-
-function publicMetadataEdgeCacheRequest(c: PublicContext): Request {
-  const source = new URL(c.req.url);
-  const url = new URL(source.pathname, source.origin);
-  for (const name of publicMetadataAllowedQueryParams(url.pathname)) {
-    const value = publicMetadataCanonicalQueryValue(url.pathname, name, source.searchParams.get(name));
-    if (value) url.searchParams.set(name, value);
-  }
-  url.searchParams.sort();
-  return new Request(url.toString(), { method: 'GET' });
-}
-
-function publicMetadataPathCacheRequest(c: Context<{ Bindings: Bindings; Variables: Variables }>, pathname: string): Request {
-  return new Request(new URL(pathname, c.req.url).toString(), { method: 'GET' });
-}
-
-export function purgePublicMetadataEdgeCache(c: Context<{ Bindings: Bindings; Variables: Variables }>): Promise<unknown[]> {
-  if (typeof caches === 'undefined') return Promise.resolve([]);
-  const paths = [
-    '/api/public/bootstrap',
-    '/api/clients',
-    '/api/nodes',
-    '/api/public',
-    '/api/task/ping',
-    '/api/websites',
-  ];
-  const task = Promise.all(paths.map(path => caches.default.delete(publicMetadataPathCacheRequest(c, path)))).catch(() => []);
-  if (c.executionCtx?.waitUntil) c.executionCtx.waitUntil(task);
-  else void task;
-  return task;
+  return `metadata:${new URL(c.req.url).pathname}`;
 }
 
 function publicJsonResponse(c: PublicContext, value: unknown, maxAgeSeconds: number, cacheState: string): Response {
@@ -265,74 +234,13 @@ function publicJsonResponse(c: PublicContext, value: unknown, maxAgeSeconds: num
   });
 }
 
-function withPublicCacheHeader(c: PublicContext, response: Response, maxAgeSeconds: number, cacheState: string): Response {
-  setPublicCache(c, maxAgeSeconds);
-  c.header('X-CF-VPS-Monitor-Public-Cache', cacheState);
-  const headers = new Headers(response.headers);
-  headers.set('Cache-Control', `public, max-age=${maxAgeSeconds}, s-maxage=${maxAgeSeconds}, stale-while-revalidate=${maxAgeSeconds * 2}`);
-  headers.set('X-CF-VPS-Monitor-Public-Cache', cacheState);
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
-}
-
-async function getPublicEdgeCache(c: PublicContext, maxAgeSeconds: number): Promise<Response | null> {
-  if (c.req.method !== 'GET' || typeof caches === 'undefined') return null;
-  try {
-    const cached = await caches.default.match(publicCacheRequest(c));
-    return cached ? withPublicCacheHeader(c, cached, maxAgeSeconds, 'edge-hit') : null;
-  } catch {
-    return null;
-  }
-}
-
-function putPublicEdgeCache(c: PublicContext, response: Response): void {
-  if (c.req.method !== 'GET' || typeof caches === 'undefined') return;
-  try {
-    const put = caches.default.put(publicCacheRequest(c), response.clone());
-    if (c.executionCtx?.waitUntil) {
-      c.executionCtx.waitUntil(put.catch(() => undefined));
-    } else {
-      void put.catch(() => undefined);
-    }
-  } catch {
-    // Edge cache is only a quota optimization; correctness comes from the database/DO.
-  }
-}
-
-async function getPublicMetadataEdgeCache(c: PublicContext): Promise<Response | null> {
-  if (c.req.method !== 'GET' || typeof caches === 'undefined') return null;
-  try {
-    const cached = await caches.default.match(publicMetadataEdgeCacheRequest(c));
-    return cached ? withPublicCacheHeader(c, cached, PUBLIC_METADATA_CACHE_SECONDS, 'edge-hit') : null;
-  } catch {
-    return null;
-  }
-}
-
-function putPublicMetadataEdgeCache(c: PublicContext, response: Response): void {
-  if (c.req.method !== 'GET' || typeof caches === 'undefined') return;
-  try {
-    const put = caches.default.put(publicMetadataEdgeCacheRequest(c), response.clone());
-    if (c.executionCtx?.waitUntil) {
-      c.executionCtx.waitUntil(put.catch(() => undefined));
-    } else {
-      void put.catch(() => undefined);
-    }
-  } catch {
-    // Edge cache is only a quota optimization; correctness comes from the database/DO.
-  }
-}
-
-async function getPublicHistoryCache(c: PublicContext, key: string): Promise<Response | null> {
+function getPublicHistoryCache(c: PublicContext, key: string): Response | null {
   const entry = publicHistoryCache.get(key);
   if (entry && cacheIsFresh(entry)) {
     return publicJsonResponse(c, entry.value, PUBLIC_HISTORY_CACHE_SECONDS, 'memory-hit');
   }
   if (entry) publicHistoryCache.delete(key);
-  return getPublicEdgeCache(c, PUBLIC_HISTORY_CACHE_SECONDS);
+  return null;
 }
 
 function setPublicHistoryCache(c: PublicContext, key: string, value: unknown): Response {
@@ -344,28 +252,20 @@ function setPublicHistoryCache(c: PublicContext, key: string, value: unknown): R
     value,
     expiresAt: Date.now() + PUBLIC_HISTORY_CACHE_MS,
   });
-  const response = publicJsonResponse(c, value, PUBLIC_HISTORY_CACHE_SECONDS, 'miss');
-  putPublicEdgeCache(c, response);
-  return response;
+  return publicJsonResponse(c, value, PUBLIC_HISTORY_CACHE_SECONDS, 'miss');
 }
 
-async function getPublicMetadataResponse(c: PublicContext): Promise<Response | null> {
+function getCachedPublicMetadataResponse(c: PublicContext): Response | null {
   const key = publicMetadataCacheKey(c);
   const entry = publicMetadataResponseCache.get(key);
   if (entry && cacheIsFresh(entry)) {
     return publicJsonResponse(c, entry.value, PUBLIC_METADATA_CACHE_SECONDS, 'memory-hit');
   }
   if (entry) publicMetadataResponseCache.delete(key);
-  return getPublicMetadataEdgeCache(c);
+  return null;
 }
 
-async function getCachedPublicMetadataResponse(c: PublicContext, bucket: string): Promise<Response | null> {
-  const cached = await getPublicMetadataResponse(c);
-  if (!cached) return null;
-  return localPublicApiRateLimit(c, `metadata:${bucket}`, PUBLIC_METADATA_RATE_LIMIT_MAX) || cached;
-}
-
-function setPublicMetadataResponse(c: PublicContext, value: unknown, cacheEdge = true): Response {
+function setPublicMetadataResponse(c: PublicContext, value: unknown): Response {
   if (publicMetadataResponseCache.size >= PUBLIC_METADATA_CACHE_MAX_ENTRIES) {
     const oldestKey = publicMetadataResponseCache.keys().next().value;
     if (oldestKey) publicMetadataResponseCache.delete(oldestKey);
@@ -374,9 +274,7 @@ function setPublicMetadataResponse(c: PublicContext, value: unknown, cacheEdge =
     value,
     expiresAt: Date.now() + PUBLIC_METADATA_CACHE_MS,
   });
-  const response = publicJsonResponse(c, value, PUBLIC_METADATA_CACHE_SECONDS, 'miss');
-  if (cacheEdge) putPublicMetadataEdgeCache(c, response);
-  return response;
+  return publicJsonResponse(c, value, PUBLIC_METADATA_CACHE_SECONDS, 'miss');
 }
 
 function cleanupPublicRateLimitBuckets(nowMs: number): void {
@@ -419,35 +317,6 @@ function readPublicHistoryPageParams(
   return { page, limit };
 }
 
-function readIntListParam(value: string | undefined, maxItems: number): number[] {
-  if (!value) return [];
-  return [...new Set(
-    value
-      .split(',')
-      .map((item) => Number.parseInt(item.trim(), 10))
-      .filter((item) => Number.isInteger(item) && item > 0),
-  )].slice(0, maxItems);
-}
-
-function readPingTaskHistorySpecs(value: string | undefined, maxItems: number): db.PingTaskHistoryRequest[] {
-  if (!value) return [];
-  const specs: db.PingTaskHistoryRequest[] = [];
-  const seen = new Set<number>();
-  for (const rawSpec of value.split(',')) {
-    const [rawTaskId, rawLimit, rawInterval] = rawSpec.split(':');
-    const taskId = Number.parseInt(rawTaskId || '', 10);
-    if (!Number.isInteger(taskId) || taskId <= 0 || seen.has(taskId)) continue;
-    seen.add(taskId);
-    specs.push({
-      taskId,
-      limit: readIntParam(rawLimit, 120, 360),
-      intervalSec: readIntParam(rawInterval, 60, 86_400),
-    });
-    if (specs.length >= maxItems) break;
-  }
-  return specs;
-}
-
 function wantsPagedResponse(c: PublicContext): boolean {
   return c.req.query('paged') === 'true' || c.req.query('page') !== undefined || c.req.query('cursor') !== undefined;
 }
@@ -462,7 +331,7 @@ function emptyPagedResult<T>(page: number, limit: number) {
   };
 }
 
-function validatePublicTimeRange(start: string, end: string): string | null {
+function validatePublicTimeRange(start: string, end: string, maxRangeMs = MAX_PUBLIC_RECORD_RANGE_MS): string | null {
   const startMs = Date.parse(start);
   const endMs = Date.parse(end);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
@@ -471,13 +340,16 @@ function validatePublicTimeRange(start: string, end: string): string | null {
   if (endMs < startMs) {
     return '结束时间不能早于开始时间';
   }
-  if (endMs - startMs > MAX_PUBLIC_RECORD_RANGE_MS + PUBLIC_RECORD_RANGE_SLOP_MS) {
-    return '公开历史查询最多支持 3 天时间范围';
+  if (endMs - startMs > maxRangeMs + PUBLIC_RECORD_RANGE_SLOP_MS) {
+    return `公开历史查询最多支持 ${Math.round(maxRangeMs / 86_400_000)} 天时间范围`;
   }
   return null;
 }
 
-async function getPublicSettings(database: db.QueryDatabase, force = false): Promise<PublicSettings> {
+// 分桶口径统一放在 utils/history-bucket.ts，Monitor 契约也读同一份定义。
+export { historyBucketSec };
+
+export async function getPublicSettings(database: db.QueryDatabase, force = false): Promise<PublicSettings> {
   const now = Date.now();
   if (!force && cacheIsFresh(publicSettingsCache, now)) return publicSettingsCache!.value;
 
@@ -486,11 +358,13 @@ async function getPublicSettings(database: db.QueryDatabase, force = false): Pro
   return settings;
 }
 
-function privateJsonResponse(value: unknown): Response {
+export function privateJsonResponse(value: unknown, maxAgeSeconds = 0): Response {
+  // 后台视角的响应不能进共享缓存，但允许写入浏览器自己的私有缓存：
+  // 历史记录（旧数据不可变）短缓存可以让「来回切时间档 / 切页签」在浏览器层直接命中。
   return new Response(JSON.stringify(value), {
     headers: {
       'Content-Type': 'application/json; charset=UTF-8',
-      'Cache-Control': 'no-store',
+      'Cache-Control': maxAgeSeconds > 0 ? `private, max-age=${maxAgeSeconds}` : 'no-store',
     },
   });
 }
@@ -511,8 +385,7 @@ export async function hasAdminSession(c: PublicContext): Promise<boolean> {
 }
 
 async function readAdminClientsSnapshotOverlay(c: PublicContext): Promise<AdminClientsSnapshotOverlay | null> {
-  const response = await c.env.LIVE_DATA
-    .get(c.env.LIVE_DATA.idFromName('global'))
+  const response = await liveDataStub(c.env.LIVE_DATA)
     .fetch(new Request('https://do/admin-clients-snapshot'));
   if (!response.ok) return null;
   const body = await response.json().catch(() => null);
@@ -547,19 +420,19 @@ function applyPublicClientsOverlay(clients: PublicClient[], overlay: AdminClient
   return [...byUuid.values()].filter(client => includeHidden || !client.hidden);
 }
 
-async function getPublicClientsSnapshot(c: PublicContext, database: db.QueryDatabase, force = false, includeHidden = false): Promise<PublicClientsSnapshot> {
+export async function getPublicClientsSnapshot(c: PublicContext, database: db.QueryDatabase, force = false, includeHidden = false): Promise<PublicClientsSnapshot> {
   const now = Date.now();
   if (!includeHidden && !force && cacheIsFresh(publicClientsSnapshotCache, now)) return publicClientsSnapshotCache!;
+  if (includeHidden && !force && cacheIsFresh(publicAdminClientsSnapshotCache, now)) return publicAdminClientsSnapshotCache!;
 
   const clients = await db.listPublicClientRows(database, force);
   let publicClients = clients.map(toPublicClient);
   publicClients = applyPublicClientsOverlay(publicClients, await readAdminClientsSnapshotOverlay(c), includeHidden);
+  // 价格字段保持原值下发；各主题自行决定是否展示。
   const publicClientIds = new Set(publicClients.map(client => client.uuid));
-  const nodes = publicClients.map((client) => ({
-    ...client,
-    tags: client.tags ? client.tags.split(';').filter(Boolean) : [],
-  }));
+  const nodes = publicNodeList(publicClients);
   const expiresAt = now + PUBLIC_METADATA_CACHE_MS;
+  const snapshotExpiresAt = now + (includeHidden ? PUBLIC_ADMIN_SNAPSHOT_CACHE_SECONDS * 1000 : PUBLIC_METADATA_CACHE_MS);
   const visiblePublicClientIds = new Set(publicClients.filter(client => !client.hidden).map(client => client.uuid));
   for (const client of clients) {
     publicClientVisibilityCache.set(client.uuid, { value: visiblePublicClientIds.has(client.uuid), expiresAt });
@@ -568,9 +441,13 @@ async function getPublicClientsSnapshot(c: PublicContext, database: db.QueryData
     clients: publicClients,
     nodes,
     publicClientIds,
-    expiresAt,
+    // 快照自身的新鲜度：后台视角 5s，公开视角 30s；可见性缓存条目固定 30s。
+    expiresAt: snapshotExpiresAt,
   };
+  // 后台视角的快照有 5s 短缓存：可见性窗口极短，管理员改动数据时会立即被
+  // invalidatePublicMetadataCache（admin 路由都调用）清掉，所以不会长期占旧数据。
   if (!includeHidden) publicClientsSnapshotCache = snapshot;
+  else publicAdminClientsSnapshotCache = snapshot;
   return snapshot;
 }
 
@@ -579,6 +456,29 @@ function boundedPublicPingIntervalSec(settings: PublicSettings): number {
   return Number.isFinite(intervalSec)
     ? Math.min(Math.max(Math.floor(intervalSec), 60), 3600)
     : 300;
+}
+
+async function publicRawRetentionHours(
+  database: db.QueryDatabase,
+  key: 'record_preserve_time' | 'ping_record_preserve_time',
+  defaultHours: number,
+  maxHours: number,
+): Promise<number> {
+  const now = Date.now();
+  const cached = publicRawRetentionCache.get(key);
+  if (cached && cached.expiresAt > now) return cached.value;
+  let hours = defaultHours;
+  try {
+    const settings = await db.getSettingsByKeys(database, [key]);
+    const parsed = Number(settings[key]);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      hours = Math.max(RAW_RETENTION_MIN_HOURS, Math.min(maxHours, Math.floor(parsed)));
+    }
+  } catch {
+    // Fall back to the schema default; the reader RPC independently uses its DB setting.
+  }
+  publicRawRetentionCache.set(key, { value: hours, expiresAt: now + PUBLIC_RAW_RETENTION_CACHE_MS });
+  return hours;
 }
 
 async function getPublicPingTasks(
@@ -619,6 +519,11 @@ function getClientIp(c: PublicContext): string {
   return getCloudflareClientIp(c);
 }
 
+/** 公开接口限流桶的 key：IPv6 归一到 /64，避免靠轮换隐私地址绕过限流。 */
+function getRateLimitIp(c: PublicContext): string {
+  return getRateLimitClientIp(c);
+}
+
 function setPublicCache(c: PublicContext, maxAgeSeconds: number): void {
   c.header(
     'Cache-Control',
@@ -633,7 +538,7 @@ function localPublicApiRateLimit(c: PublicContext, bucket: string, maxRequests: 
     cleanupPublicRateLimitBuckets(nowMs);
   }
 
-  const clientIp = getClientIp(c);
+  const clientIp = getRateLimitIp(c);
   const key = `public:${bucket}:${clientIp}`;
   let state = publicRateLimitBuckets.get(key);
   if (!state || state.resetAt <= nowMs) {
@@ -663,29 +568,59 @@ function localPublicApiRateLimit(c: PublicContext, bucket: string, maxRequests: 
   return c.json({ error: `公开 API 请求过于频繁，请 ${retryAfter} 秒后再试` }, 429);
 }
 
-async function publicApiRateLimit(c: PublicContext, bucket: string, maxRequests: number): Promise<Response | null> {
-  const clientIp = getClientIp(c);
+/**
+ * 高频公开入口的限流：优先 Cloudflare 原生 Rate Limiting 绑定（按机房近似计数，
+ * 没有 DO 往返）；绑定未配置或调用失败时退回 isolate 本地计数。这类入口只需要
+ * 流量整形，不值得为每次请求付一次 DO 请求 + 持久化写入。
+ */
+async function publicNativeRateLimit(
+  c: PublicContext,
+  bucket: string,
+): Promise<Response | null> {
+  const clientIp = getRateLimitIp(c);
+  const check = await checkNativeRateLimit(c.env, bucket, clientIp);
+  if (check.outcome === 'allowed') return null;
+  if (check.outcome === 'limited') {
+    const retryAfter = Math.ceil(PUBLIC_RATE_LIMIT_WINDOW_MS / 1000);
+    c.header('X-RateLimit-Limit', '120');
+    c.header('X-RateLimit-Remaining', '0');
+    c.header('Retry-After', String(retryAfter));
+    c.header('Cache-Control', 'no-store');
+    return c.json({ error: `公开 API 请求过于频繁，请 ${retryAfter} 秒后再试` }, 429);
+  }
+  return localPublicApiRateLimit(c, bucket, 120);
+}
+
+/**
+ * 管理员恢复 POST 是低频但敏感的操作：保留 RateLimitDO 的跨机房强一致计数，
+ * 只有绑定缺失或异常时才退回本地计数。
+ */
+async function adminRecoverySubmitRateLimit(c: PublicContext): Promise<Response | null> {
+  const clientIp = getRateLimitIp(c);
   try {
     const namespace = c.env.RATE_LIMIT;
     if (!namespace) {
-      return localPublicApiRateLimit(c, bucket, maxRequests);
+      return localPublicApiRateLimit(c, 'admin-recovery', PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX);
     }
-    const doId = namespace.idFromName('public-api');
-    const stub = namespace.get(doId);
+    const stub = rateLimitStub(namespace, RATE_LIMIT_OBJECT_NAMES.publicApi);
     const response = await stub.fetch(new Request('https://do/rate-limit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        bucket,
+        bucket: 'admin-recovery',
         ip: clientIp,
-        max: maxRequests,
+        max: PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX,
         windowMs: PUBLIC_RATE_LIMIT_WINDOW_MS,
       }),
     }));
     if (!response.ok) throw new Error(`DO rate limit HTTP ${response.status}`);
-    const result = await readRateLimitResult(response, { limit: maxRequests, remaining: 0, retryAfter: 1 });
+    const result = await readRateLimitResult(response, {
+      limit: PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX,
+      remaining: 0,
+      retryAfter: 1,
+    });
     if (!result) throw new Error('DO rate limit returned an invalid response');
-    c.header('X-RateLimit-Limit', String(maxRequests));
+    c.header('X-RateLimit-Limit', String(result.limit));
     c.header('X-RateLimit-Remaining', String(result.remaining));
     c.header('X-RateLimit-Reset', String(result.reset));
     if (result.allowed) return null;
@@ -694,24 +629,32 @@ async function publicApiRateLimit(c: PublicContext, bucket: string, maxRequests:
     c.header('Cache-Control', 'no-store');
     return c.json({ error: `公开 API 请求过于频繁，请 ${result.retryAfter} 秒后再试` }, 429);
   } catch {
-    return localPublicApiRateLimit(c, bucket, maxRequests);
+    return localPublicApiRateLimit(c, 'admin-recovery', PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX);
   }
 }
 
-function guardPublicMetadata(c: PublicContext, bucket: string): Promise<Response | null> {
-  return publicApiRateLimit(c, `metadata:${bucket}`, PUBLIC_METADATA_RATE_LIMIT_MAX);
+export function guardPublicMetadata(c: PublicContext, bucket: string): Promise<Response | null> {
+  return publicNativeRateLimit(c, `metadata:${bucket}`);
 }
 
-function guardPublicHistory(c: PublicContext, bucket: string): Promise<Response | null> {
-  return publicApiRateLimit(c, `history:${bucket}`, PUBLIC_HISTORY_RATE_LIMIT_MAX);
+export function guardPublicHistory(c: PublicContext, bucket: string): Promise<Response | null> {
+  return publicNativeRateLimit(c, `history:${bucket}`);
 }
 
-function guardPublicLive(c: PublicContext): Promise<Response | null> {
-  return publicApiRateLimit(c, 'live', PUBLIC_LIVE_RATE_LIMIT_MAX);
+/** Themes fan out per-node requests; caching and a 16-query concurrency cap protect the database. */
+export async function guardMonitorMetrics(
+  c: PublicContext,
+  bucket: string,
+): Promise<Response | null> {
+  return publicNativeRateLimit(c, `history:${bucket}`);
 }
 
-function guardAdminRecovery(c: PublicContext): Promise<Response | null> {
-  return publicApiRateLimit(c, 'admin-recovery', PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX);
+export function guardPublicLive(c: PublicContext): Promise<Response | null> {
+  return publicNativeRateLimit(c, 'live');
+}
+
+export function guardAdminRecoveryStatus(c: PublicContext): Promise<Response | null> {
+  return publicNativeRateLimit(c, 'admin-recovery-status');
 }
 
 async function preparePublicHistoryRequest(
@@ -719,38 +662,43 @@ async function preparePublicHistoryRequest(
   database: db.QueryDatabase,
   uuid: string,
   bucket: string,
-): Promise<{ cacheKey: string; visible: boolean; includeHidden: boolean; response?: Response }> {
-  const cacheKey = publicHistoryCacheKey(c, bucket);
-  const limited = await guardPublicHistory(c, bucket);
+  cacheVariant = '',
+): Promise<{ cacheKey: string; cacheVariant: string; visible: boolean; includeHidden: boolean; response?: Response }> {
+  const cacheKey = publicHistoryCacheKey(c, bucket, cacheVariant);
+  // 先校验后台会话：已登录的请求不再经过公开限流 DO，也不再查可见性快照——
+  // 省掉限流 DO + LIVE_DATA 覆盖层 + Supabase 客户端列表三次往返。
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  if (limited) return { cacheKey, visible: true, includeHidden, response: limited };
+  if (includeHidden) return { cacheKey, cacheVariant, visible: true, includeHidden };
+  const limited = await guardPublicHistory(c, bucket);
+  if (limited) return { cacheKey, cacheVariant, visible: true, includeHidden: false, response: limited };
 
   const cachedVisibility = publicClientVisibilityCache.get(uuid);
 
-  if (!includeHidden && cacheIsFresh(cachedVisibility)) {
-    if (!cachedVisibility!.value) return { cacheKey, visible: false, includeHidden };
-    const cached = await getPublicHistoryCache(c, cacheKey);
-    if (cached) return { cacheKey, visible: true, includeHidden, response: cached };
-    return { cacheKey, visible: true, includeHidden };
+  if (cacheIsFresh(cachedVisibility)) {
+    if (!cachedVisibility!.value) return { cacheKey, cacheVariant, visible: false, includeHidden: false };
+    const cached = getPublicHistoryCache(c, cacheKey);
+    if (cached) return { cacheKey, cacheVariant, visible: true, includeHidden: false, response: cached };
+    return { cacheKey, cacheVariant, visible: true, includeHidden: false };
   }
 
-  const snapshot = await getPublicClientsSnapshot(c, database, false, includeHidden);
+  const snapshot = await getPublicClientsSnapshot(c, database, false, false);
   const visible = snapshot.publicClientIds.has(uuid);
-  if (!visible) return { cacheKey, visible: false, includeHidden };
+  if (!visible) return { cacheKey, cacheVariant, visible: false, includeHidden: false };
 
-  const cached = includeHidden ? null : await getPublicHistoryCache(c, cacheKey);
-  if (cached) return { cacheKey, visible: true, includeHidden, response: cached };
+  const cached = getPublicHistoryCache(c, cacheKey);
+  if (cached) return { cacheKey, cacheVariant, visible: true, includeHidden: false, response: cached };
 
-  return { cacheKey, visible: true, includeHidden };
+  return { cacheKey, cacheVariant, visible: true, includeHidden: false };
 }
 
 function publicHistoryResult(
   c: PublicContext,
-  prepared: { cacheKey: string; includeHidden: boolean },
+  prepared: { cacheKey: string; cacheVariant?: string; includeHidden: boolean },
   value: unknown,
 ): Response {
   return prepared.includeHidden
-    ? privateJsonResponse(value)
+    // 历史记录是不可变旧数据：允许浏览器私有缓存 10s，缓解后台会话反复翻页的往返次数。
+    ? privateJsonResponse(value, PUBLIC_HISTORY_CACHE_SECONDS)
     : setPublicHistoryCache(c, prepared.cacheKey, value);
 }
 
@@ -794,11 +742,10 @@ function validateRecoveryUsername(username: string): string | null {
   return null;
 }
 
-function loginRateLimitBuckets(ip: string, username: string): string[] {
-  const normalizedUsername = normalizeLoginUsername(username);
+function loginRateLimitBuckets(ip: string, _username: string): string[] {
+  ip = normalizeRateLimitIp(ip);
   return [
     `login:ip:${ip}`,
-    `login:ip-user:${ip}:${normalizedUsername}`,
   ];
 }
 
@@ -872,12 +819,10 @@ async function completeAdminLogin(
   database: db.QueryDatabase,
   user: db.User,
   observedStates: LoginRateLimitStateByBucket,
-  metrics: TimingMetric[],
 ) {
   let token: string;
   try {
-    token = await timed(metrics, 'sign_token', () =>
-      generateToken(user.uuid, user.username, user.session_version, c.env));
+    token = await generateToken(user.uuid, user.username, user.session_version, c.env);
   } catch (error) {
     if (error instanceof AuthConfigurationError) {
       console.error('[auth] JWT_SECRET is missing or shorter than 32 bytes');
@@ -894,7 +839,6 @@ async function completeAdminLogin(
   }
   runLoginBackground(c, db.insertAuditLog(database, user.username, 'login', '用户登录'));
 
-  setServerTiming(c, metrics);
   return c.json({
     csrf_token: csrfToken,
     user: {
@@ -905,7 +849,9 @@ async function completeAdminLogin(
 }
 
 export function mfaRateLimitBuckets(ip: string, userId: string): string[] {
+  ip = normalizeRateLimitIp(ip);
   return [
+    `mfa:user:${userId}`,
     `mfa:ip:${ip}`,
     `mfa:ip-user:${ip}:${userId}`,
   ];
@@ -974,7 +920,7 @@ export async function auditLoginFailure(
 }
 
 publicRoutes.get('/admin/recovery/status', async (c) => {
-  const limited = await guardAdminRecovery(c);
+  const limited = await guardAdminRecoveryStatus(c);
   if (limited) return limited;
   const userCount = await db.countUsers(getDatabase(c.env));
   return c.json({
@@ -984,7 +930,7 @@ publicRoutes.get('/admin/recovery/status', async (c) => {
 });
 
 publicRoutes.post('/admin/recovery', async (c) => {
-  const limited = await guardAdminRecovery(c);
+  const limited = await adminRecoverySubmitRateLimit(c);
   if (limited) return limited;
 
   const parsed = await readPublicJsonObject(c);
@@ -1050,8 +996,7 @@ publicRoutes.post('/admin/recovery', async (c) => {
 
 // 登录
 publicRoutes.post('/login', async (c) => {
-  const metrics: TimingMetric[] = [];
-  const parsed = await timed(metrics, 'parse_body', () => readPublicJsonObject(c));
+  const parsed = await readPublicJsonObject(c);
   if ('response' in parsed) return parsed.response;
   const body = parsed.body;
 
@@ -1074,36 +1019,39 @@ publicRoutes.post('/login', async (c) => {
     runLoginBackground(c, cleanupExpiredLoginRateLimits(database, nowMs));
   }
 
-  const rateLimitStates = await timed(metrics, 'db_rate_limit', () => loadLoginRateLimitStates(database, rateLimitBuckets));
+  const rateLimitStates = await loadLoginRateLimitStates(database, rateLimitBuckets);
   const retryAfter = getLoginRetryAfterSeconds(rateLimitStates, nowMs);
   if (retryAfter > 0) {
     c.header('Retry-After', String(retryAfter));
-    await timed(metrics, 'audit_failure', () => auditLoginFailure(database, username, clientIp, 'rate_limited', nowMs));
-    setServerTiming(c, metrics);
-    return c.json({ error: `登录尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
+    await auditLoginFailure(database, username, clientIp, 'rate_limited', nowMs);
+      return c.json({ error: `登录尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
   }
 
-  const user = await timed(metrics, 'db_user', () => db.getUserByUsername(database, username));
+  const turnstile = await db.getSettingsByKeys(database, ['turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key'], true);
+  if (!await verifyLoginTurnstile(turnstile, body.turnstile_token, new URL(c.req.url).hostname, clientIp)) {
+    await recordLoginFailure(database, rateLimitBuckets, Date.now());
+    return c.json({ error: '人机验证未通过，请重新验证后再试', code: 'TURNSTILE_FAILED' }, 403);
+  }
+
+  const user = await db.getUserByUsername(database, username);
   if (!user) {
-    const userCount = await timed(metrics, 'db_user_count', () => db.countUsers(database));
-    await timed(metrics, 'verify_password', () => verifyPassword(password, DUMMY_ADMIN_PASSWORD_HASH));
+    const userCount = await db.countUsers(database);
+    await verifyPassword(password, DUMMY_ADMIN_PASSWORD_HASH);
     const failedAt = Date.now();
-    await timed(metrics, 'db_record_failure', () => recordLoginFailure(database, rateLimitBuckets, failedAt, rateLimitStates));
-    await timed(metrics, 'audit_failure', () => auditLoginFailure(database, username, clientIp, 'unknown_user', failedAt));
-    setServerTiming(c, metrics);
-    if (userCount === 0) {
+    await recordLoginFailure(database, rateLimitBuckets, failedAt, rateLimitStates);
+    await auditLoginFailure(database, username, clientIp, 'unknown_user', failedAt);
+      if (userCount === 0) {
       return c.json({ error: '请先在登录页创建管理员账号' }, 409);
     }
     return c.json({ error: '用户名或密码错误' }, 401);
   }
 
-  const valid = await timed(metrics, 'verify_password', () => verifyPassword(password, user.passwd));
+  const valid = await verifyPassword(password, user.passwd);
   if (!valid) {
     const failedAt = Date.now();
-    await timed(metrics, 'db_record_failure', () => recordLoginFailure(database, rateLimitBuckets, failedAt, rateLimitStates));
-    await timed(metrics, 'audit_failure', () => auditLoginFailure(database, username, clientIp, 'invalid_password', failedAt));
-    setServerTiming(c, metrics);
-    return c.json({ error: '用户名或密码错误' }, 401);
+    await recordLoginFailure(database, rateLimitBuckets, failedAt, rateLimitStates);
+    await auditLoginFailure(database, username, clientIp, 'invalid_password', failedAt);
+      return c.json({ error: '用户名或密码错误' }, 401);
   }
 
   if (needsPasswordRehash(user.passwd)) {
@@ -1115,13 +1063,12 @@ publicRoutes.post('/login', async (c) => {
 
   if (user.totp_enabled_at && user.totp_secret_enc) {
     try {
-      const challenge = await timed(metrics, 'sign_mfa_challenge', () => generateMfaToken({
+      const challenge = await generateMfaToken({
         userId: user.uuid,
         username: user.username,
         sessionVersion: user.session_version,
         purpose: 'mfa-login',
-      }, c.env));
-      setServerTiming(c, metrics);
+      }, c.env);
       return c.json({
         code: 'MFA_REQUIRED',
         mfa_required: true,
@@ -1142,13 +1089,11 @@ publicRoutes.post('/login', async (c) => {
     database,
     user,
     rateLimitStates,
-    metrics,
   );
 });
 
 publicRoutes.post('/login/mfa', async (c) => {
-  const metrics: TimingMetric[] = [];
-  const parsed = await timed(metrics, 'parse_body', () => readPublicJsonObject(c));
+  const parsed = await readPublicJsonObject(c);
   if ('response' in parsed) return parsed.response;
 
   const challenge = typeof parsed.body.challenge === 'string' ? parsed.body.challenge : '';
@@ -1166,7 +1111,7 @@ publicRoutes.post('/login/mfa', async (c) => {
 
   let payload;
   try {
-    payload = await timed(metrics, 'verify_mfa_challenge', () => verifyMfaToken(challenge, 'mfa-login', c.env));
+    payload = await verifyMfaToken(challenge, 'mfa-login', c.env);
   } catch (error) {
     if (error instanceof AuthConfigurationError) {
       console.error('[auth] JWT_SECRET is missing or shorter than 32 bytes');
@@ -1179,7 +1124,7 @@ publicRoutes.post('/login/mfa', async (c) => {
   }
 
   const database = getDatabase(c.env);
-  const user = await timed(metrics, 'db_user', () => db.getUserByUuid(database, payload.userId));
+  const user = await db.getUserByUuid(database, payload.userId);
   if (
     !user ||
     user.username !== payload.username ||
@@ -1194,23 +1139,22 @@ publicRoutes.post('/login/mfa', async (c) => {
   const mfaBuckets = mfaRateLimitBuckets(clientIp, user.uuid);
   const loginBuckets = loginRateLimitBuckets(clientIp, user.username);
   const nowMs = Date.now();
-  const rateLimitStates = await timed(metrics, 'db_rate_limit', () =>
-    loadLoginRateLimitStates(database, [...loginBuckets, ...mfaBuckets]));
+  const rateLimitStates = await loadLoginRateLimitStates(database, [...loginBuckets, ...mfaBuckets]);
   const mfaStates = new Map(mfaBuckets.map(bucket => [bucket, rateLimitStates.get(bucket) || null]));
   const retryAfter = getLoginRetryAfterSeconds(mfaStates, nowMs);
   if (retryAfter > 0) {
     c.header('Retry-After', String(retryAfter));
-    await timed(metrics, 'audit_failure', () => auditLoginFailure(database, user.username, clientIp, 'mfa_rate_limited', nowMs));
+    await auditLoginFailure(database, user.username, clientIp, 'mfa_rate_limited', nowMs);
     return c.json({ code: 'MFA_RATE_LIMITED', error: `验证尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
   }
 
   let verified = false;
   if (method === 'totp') {
     try {
-      const secret = await timed(metrics, 'decrypt_totp', () => decryptTotpSecret(user.totp_secret_enc!, user.uuid, c.env));
-      const result = await timed(metrics, 'verify_totp', () => verifyTotpCode(secret, code));
+      const secret = await decryptTotpSecret(user.totp_secret_enc!, user.uuid, c.env);
+      const result = await verifyTotpCode(secret, code);
       if (result.valid && result.step !== undefined) {
-        verified = await timed(metrics, 'consume_totp_step', () => db.consumeTotpStep(database, user.uuid, result.step!));
+        verified = await db.consumeTotpStep(database, user.uuid, result.step!);
       }
     } catch (error) {
       if (error instanceof AuthConfigurationError) {
@@ -1222,8 +1166,8 @@ publicRoutes.post('/login/mfa', async (c) => {
     }
   } else {
     try {
-      const codeHash = await timed(metrics, 'hash_recovery_code', () => hashRecoveryCode(code, c.env));
-      verified = await timed(metrics, 'consume_recovery_code', () => db.consumeRecoveryCode(database, user.uuid, codeHash));
+      const codeHash = await hashRecoveryCode(code, c.env);
+      verified = await db.consumeRecoveryCode(database, user.uuid, codeHash);
     } catch (error) {
       if (error instanceof AuthConfigurationError) {
         console.error('[auth] JWT_SECRET is missing or shorter than 32 bytes');
@@ -1235,13 +1179,12 @@ publicRoutes.post('/login/mfa', async (c) => {
 
   if (!verified) {
     const failedAt = Date.now();
-    await timed(metrics, 'db_record_failure', () => recordLoginFailure(database, mfaBuckets, failedAt, rateLimitStates));
-    await timed(metrics, 'audit_failure', () => auditLoginFailure(database, user.username, clientIp, 'invalid_mfa', failedAt));
-    setServerTiming(c, metrics);
-    return c.json({ code: 'MFA_INVALID', error: '验证码或恢复码无效' }, 401);
+    await recordLoginFailure(database, mfaBuckets, failedAt, rateLimitStates);
+    await auditLoginFailure(database, user.username, clientIp, 'invalid_mfa', failedAt);
+      return c.json({ code: 'MFA_INVALID', error: '验证码或恢复码无效' }, 401);
   }
 
-  return completeAdminLogin(c, database, user, rateLimitStates, metrics);
+  return completeAdminLogin(c, database, user, rateLimitStates);
 });
 // 退出登录
 publicRoutes.post('/logout', async (c) => {
@@ -1259,13 +1202,10 @@ publicRoutes.post('/logout', async (c) => {
   }
   if (payload) {
     await deleteAdminSessionEdgeCache(c, payload.userId, payload.sessionVersion);
-    const database = getDatabase(c.env);
-    const user = await validateAdminSession(database, payload);
-    if (user) {
-      await db.rotateUserSession(database, user.uuid);
-      invalidateAdminSessionCache(user.uuid);
-      await deleteAdminSessionEdgeCache(c, payload.userId, payload.sessionVersion);
-    }
+    // 退出登录只撤销当前设备：清除本机 Cookie，并尽快让当前机房的会话缓存失效。
+    // 不轮换 session_version，否则会把这个账号其他设备上的登录状态一起踢掉；
+    // 改密码/改用户名时仍会轮换 session_version（见 docs/operations.md）。
+    invalidateAdminSessionCache(payload.userId);
   }
   clearAdminSessionCookie(c);
   c.header('Clear-Site-Data', LOGOUT_CLEAR_SITE_DATA_HEADER);
@@ -1299,57 +1239,79 @@ async function authSessionHeadResponse(c: PublicContext): Promise<Response> {
   }
 }
 
-// 获取当前用户信息（需要 token）
+// 当前会话信息 + monitor 主题的站点公开信息（合并响应）
+// 这条路径同时服务两种消费者，字段键名不重叠，所以合并成一份响应：
+// - monitor 主题：需要 `authed/github/history_days/public_page/site/site_name`
+//   （见 preview/hub.js 的 /api/me），未登录时也要 200 —— 主题只是在页面上显示站名。
+// - 后台前端（AuthContext）：需要 `uuid/username/csrf_token`，且以「能否解析出
+//   uuid/username」判登录，不依赖 401 状态码。
 publicRoutes.get('/me', async (c) => {
   if (c.req.method === 'HEAD') return authSessionHeadResponse(c);
+  // 响应随会话变化，不能进共享缓存。
+  c.header('Cache-Control', 'private, no-store');
+
+  let origin = '';
+  try {
+    origin = new URL(c.req.url).origin;
+  } catch {
+    origin = '';
+  }
+  let title = 'CF VPS Monitor';
+  try {
+    const settings = await getPublicSettings(getDatabase(c.env));
+    if (typeof settings.site_title === 'string' && settings.site_title.trim() !== '') {
+      title = settings.site_title;
+    }
+  } catch {
+    // 数据库未就绪：站名退回默认值，不影响公开形状。
+  }
+  const monitorFields = buildMonitorMe({ siteUrl: origin, siteName: title, authed: false });
+  const anonymous = () => c.json(monitorFields);
+  const authenticated = (uuid: string, username: string) => c.json({
+    ...buildMonitorMe({ siteUrl: origin, siteName: title, authed: true }),
+    uuid,
+    username,
+    csrf_token: ensureAdminCsrfCookie(c),
+  });
 
   const token = getAdminSessionToken(c);
-  if (!token) {
-    return c.json({ error: '未登录' }, 401);
-  }
+  if (!token) return anonymous();
 
   try {
     const payload = await verifyAdminToken(token, c.env);
-    if (!payload) {
-      return c.json({ error: 'Token 无效' }, 401);
-    }
+    if (!payload) return anonymous();
     if (await getAdminSessionEdgeCache(payload.userId, payload.sessionVersion)) {
-      const csrfToken = ensureAdminCsrfCookie(c);
-      return c.json({
-        uuid: payload.userId,
-        username: payload.username,
-        csrf_token: csrfToken,
-      });
+      return authenticated(payload.userId, payload.username);
     }
     const database = getDatabase(c.env);
     const user = await validateAdminSession(database, payload);
-    if (!user) {
-      return c.json({ error: 'Token 无效' }, 401);
-    }
+    if (!user) return anonymous();
     putAdminSessionEdgeCache(c, user);
-    const csrfToken = ensureAdminCsrfCookie(c);
-    return c.json({
-      uuid: user.uuid,
-      username: user.username,
-      csrf_token: csrfToken,
-    });
+    return authenticated(user.uuid, user.username);
   } catch (error) {
     if (error instanceof AuthConfigurationError) {
       console.error('[auth] JWT_SECRET is missing or shorter than 32 bytes');
       return c.json({ error: '服务端 JWT_SECRET 未正确配置' }, 500);
     }
-    return c.json({ error: 'Token 无效' }, 401);
+    return anonymous();
   }
 });
 
 // 获取所有客户端列表（公开）
 publicRoutes.get('/site-logo', async (c) => {
+  const limited = await guardPublicMetadata(c, 'site-logo');
+  if (limited) return limited;
+  if (siteLogoCache && siteLogoCache.expiresAt > Date.now()) return siteLogoCache.response.clone();
   const settings = await db.getSettingsByKeys(getDatabase(c.env), ['site_logo_data', 'site_logo_type']);
   const contentBase64 = settings.site_logo_data || '';
   const contentType = settings.site_logo_type || '';
-  if (!contentBase64 || !SITE_LOGO_TYPES.has(contentType)) return c.body(null, 404);
+  if (!contentBase64 || !SITE_LOGO_TYPES.has(contentType)) {
+    const response = new Response(null, { status: 404, headers: { 'Cache-Control': 'public, max-age=300, s-maxage=300' } });
+    siteLogoCache = { response: response.clone(), expiresAt: Date.now() + 300_000 };
+    return response;
+  }
 
-  return new Response(base64ToBytes(contentBase64), {
+  const response = new Response(base64ToBytes(contentBase64), {
     headers: {
       'Content-Type': contentType,
       'Cache-Control': 'public, max-age=300, s-maxage=300, stale-while-revalidate=600',
@@ -1357,46 +1319,44 @@ publicRoutes.get('/site-logo', async (c) => {
       'Content-Security-Policy': "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
     },
   });
+  siteLogoCache = { response: response.clone(), expiresAt: Date.now() + 300_000 };
+  return response;
 });
 
 publicRoutes.get('/clients', async (c) => {
-  const fresh = isFreshPublicMetadataRequest(c);
+  const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const cached = !fresh && !includeHidden ? await getCachedPublicMetadataResponse(c, 'clients') : null;
-  if (cached) return cached;
-  const limited = await guardPublicMetadata(c, 'clients');
+  const limited = includeHidden ? null : await guardPublicMetadata(c, 'clients');
   if (limited) return limited;
+  const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
+  if (cached) return cached;
   const snapshot = await getPublicClientsSnapshot(c, getDatabase(c.env), fresh, includeHidden);
-  return includeHidden ? privateJsonResponse(snapshot.clients) : setPublicMetadataResponse(c, snapshot.clients, !fresh);
+  return includeHidden ? privateJsonResponse(snapshot.clients) : setPublicMetadataResponse(c, snapshot.clients);
 });
 
 // 获取公开设置
 publicRoutes.get('/public', async (c) => {
-  const fresh = isFreshPublicMetadataRequest(c);
-  const cached = !fresh ? await getCachedPublicMetadataResponse(c, 'settings') : null;
-  if (cached) return cached;
+  const fresh = await isFreshPublicMetadataRequest(c);
   const limited = await guardPublicMetadata(c, 'settings');
   if (limited) return limited;
-  return setPublicMetadataResponse(c, await getPublicSettings(getDatabase(c.env), fresh), !fresh);
+  const cached = !fresh ? getCachedPublicMetadataResponse(c) : null;
+  if (cached) return cached;
+  return setPublicMetadataResponse(c, await getPublicSettings(getDatabase(c.env), fresh));
 });
 
 // 公开首屏 bootstrap：合并设置、节点元数据和最近实时快照，减少冷启动串行请求。
 publicRoutes.get('/public/bootstrap', async (c) => {
-  const fresh = isFreshPublicMetadataRequest(c);
+  const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const cached = !fresh && !includeHidden ? await getCachedPublicMetadataResponse(c, 'bootstrap') : null;
-  if (cached) return cached;
-  const limited = await guardPublicMetadata(c, 'bootstrap');
+  const limited = includeHidden ? null : await guardPublicMetadata(c, 'bootstrap');
   if (limited) return limited;
+  const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
+  if (cached) return cached;
 
   const [settings, snapshot, live] = await Promise.all([
     getPublicSettings(getDatabase(c.env), fresh),
     getPublicClientsSnapshot(c, getDatabase(c.env), fresh, includeHidden),
-    c.env.LIVE_DATA
-      .get(c.env.LIVE_DATA.idFromName('global'))
-      .fetch(new Request(`https://do/live${includeHidden ? '?include_hidden=1' : ''}`, { method: 'GET' }))
-      .then(response => readLiveSnapshot(response))
-      .then(snapshot => snapshot ?? { online: [], count: 0 }),
+    loadLiveSnapshot(c.env, includeHidden),
   ]);
   const payload = {
     settings,
@@ -1407,19 +1367,7 @@ publicRoutes.get('/public/bootstrap', async (c) => {
     snapshot_at: Date.now(),
     server_time: Date.now(),
   };
-  return includeHidden ? privateJsonResponse(payload) : setPublicMetadataResponse(c, payload, !fresh);
-});
-
-// 获取客户端最近的监控记录
-publicRoutes.get('/recent/:uuid', async (c) => {
-  const uuid = c.req.param('uuid');
-  const limit = readIntParam(c.req.query('limit'), 30, 150);
-  const database = getDatabase(c.env);
-  const prepared = await preparePublicHistoryRequest(c, database, uuid, 'recent');
-  if (prepared.response) return prepared.response;
-  if (!prepared.visible) return publicHistoryResult(c, prepared, []);
-  const records = await db.getRecentRecords(database, uuid, limit);
-  return publicHistoryResult(c, prepared, records);
+  return includeHidden ? privateJsonResponse(payload) : setPublicMetadataResponse(c, payload);
 });
 
 // 获取系统负载历史记录
@@ -1463,215 +1411,98 @@ publicRoutes.get('/records/load', async (c) => {
       return publicHistoryResult(c, prepared, await db.getRecordsByTimeRangePaged(database, uuid, start, end, params.page, params.limit));
     }
 
-    const limit = readIntParam(limitQuery, 500, 1000);
-    return publicHistoryResult(c, prepared, await db.getRecordsByTimeRangeLimited(database, uuid, start, end, limit));
+    const limit = readIntParam(limitQuery, 800, 1200);
+    return publicHistoryResult(c, prepared, await loadHostHistory(database, { uuid, start, end, limit }));
   }
 
-  const records = await db.getRecentRecords(database, uuid, readIntParam(c.req.query('limit'), 150, 500));
+  const recentRecords = await db.getRecentRecords(database, uuid, readIntParam(c.req.query('limit'), 150, 500));
   if (wantsPagedResponse(c)) {
     return publicHistoryResult(c, prepared, {
-      data: records,
-      total: records.length,
+      data: recentRecords,
+      total: recentRecords.length,
       page: 1,
-      limit: records.length,
+      limit: recentRecords.length,
       has_more: false,
     });
   }
-  return publicHistoryResult(c, prepared, records);
+  return publicHistoryResult(c, prepared, recentRecords);
 });
 
-// 获取 GPU 记录
-publicRoutes.get('/records/gpu', async (c) => {
+// 内置 Ping 图表与 Monitor 共用 hours/points、保留期和最终网格，一次返回曲线与整窗统计。
+publicRoutes.get('/records/ping/window', async (c) => {
   const uuid = c.req.query('uuid');
-  const start = c.req.query('start');
-  const end = c.req.query('end');
-  const limit = readIntParam(c.req.query('limit'), 100, 500);
-
-  if (!uuid) {
-    return c.json({ error: '缺少 uuid 参数' }, 400);
-  }
-
-  if (start && end) {
-    const rangeError = validatePublicTimeRange(start, end);
-    if (rangeError) return c.json({ error: rangeError }, 400);
-  }
-
+  if (!uuid) return c.json({ error: '缺少参数' }, 400);
+  const hours = monitorHours(c.req.query('hours'));
+  const requestedStep = monitorStep(hours, c.req.query('points'));
+  const maxTasks = readIntParam(c.req.query('max_tasks'), 8, 16);
   const database = getDatabase(c.env);
-  const prepared = await preparePublicHistoryRequest(c, database, uuid, 'records-gpu');
-  if (prepared.response) return prepared.response;
-  if (!prepared.visible) {
-    if (wantsPagedResponse(c)) {
-      const params = readPublicHistoryPageParams(c, 100, 500);
-      if ('response' in params) return params.response;
-      return publicHistoryResult(c, prepared, emptyPagedResult(params.page, params.limit));
-    }
-    return publicHistoryResult(c, prepared, []);
-  }
-
-  if (wantsPagedResponse(c)) {
-    const cursorParam = readTimeCursorParam(c.req.query('cursor'));
-    if (cursorParam.error) return c.json({ error: cursorParam.error }, 400);
-    if (cursorParam.cursor) {
-      return publicHistoryResult(c, prepared, await db.getGPURecordsCursor(database, uuid, start, end, cursorParam.cursor, limit));
-    }
-    const params = readPublicHistoryPageParams(c, 100, 500);
-    if ('response' in params) return params.response;
-    return publicHistoryResult(c, prepared, await db.getGPURecordsPaged(database, uuid, start, end, params.page, params.limit));
-  }
-
-  const records = await db.getGPURecords(database, uuid, start, end, limit);
-  return publicHistoryResult(c, prepared, records);
-});
-
-// 获取 Ping 记录
-publicRoutes.get('/records/ping', async (c) => {
-  const uuid = c.req.query('uuid');
-  const taskId = parseInt(c.req.query('task_id') || '0');
-  const limit = readIntParam(c.req.query('limit'), 120, 360);
-
-  if (!uuid || !taskId) {
-    return c.json({ error: '缺少参数' }, 400);
-  }
-
-  const database = getDatabase(c.env);
-  const prepared = await preparePublicHistoryRequest(c, database, uuid, 'records-ping');
-  if (prepared.response) return prepared.response;
-  if (!prepared.visible) {
-    if (wantsPagedResponse(c)) {
-      const params = readPublicHistoryPageParams(c, 120, 360);
-      if ('response' in params) return params.response;
-      return publicHistoryResult(c, prepared, emptyPagedResult(params.page, params.limit));
-    }
-    return publicHistoryResult(c, prepared, []);
-  }
-
-  if (wantsPagedResponse(c)) {
-    const cursorParam = readTimeCursorParam(c.req.query('cursor'));
-    if (cursorParam.error) return c.json({ error: cursorParam.error }, 400);
-    if (cursorParam.cursor) {
-      return publicHistoryResult(c, prepared, await db.getPingRecordsCursor(database, uuid, taskId, cursorParam.cursor, limit));
-    }
-    const params = readPublicHistoryPageParams(c, 120, 360);
-    if ('response' in params) return params.response;
-    return publicHistoryResult(c, prepared, await db.getPingRecordsPaged(database, uuid, taskId, params.page, params.limit));
-  }
-
-  const records = await db.getPingRecords(database, uuid, taskId, limit);
-  return publicHistoryResult(c, prepared, records);
-});
-
-// 批量获取 Ping 记录。详情页用它一次读取多个任务，避免同一批 ping_snapshots 被重复扫描。
-publicRoutes.get('/records/ping/batch', async (c) => {
-  const uuid = c.req.query('uuid');
-  const taskSpecs = readPingTaskHistorySpecs(c.req.query('task_specs'), 16);
-  const taskIds = taskSpecs.length > 0
-    ? taskSpecs.map(task => task.taskId)
-    : readIntListParam(c.req.query('task_ids'), 16);
-  const limit = readIntParam(c.req.query('limit'), 120, 360);
-  const baseIntervalSec = readIntParam(c.req.query('base_interval'), 60, 86_400);
-  const cursorParam = readTimeCursorParam(c.req.query('cursor'));
-  if (cursorParam.error) return c.json({ error: cursorParam.error }, 400);
-
-  if (!uuid || taskIds.length === 0) {
-    return c.json({ error: '缺少参数' }, 400);
-  }
-
-  const database = getDatabase(c.env);
-  const prepared = await preparePublicHistoryRequest(c, database, uuid, 'records-ping-batch');
-  if (prepared.response) return prepared.response;
-  if (!prepared.visible) return publicHistoryResult(c, prepared, {});
-
-  const records = await db.getPingRecordsForTasks(
-    database,
-    uuid,
-    taskSpecs.length > 0 ? taskSpecs : taskIds,
-    limit,
-    baseIntervalSec,
-    cursorParam.cursor,
+  const retentionHours = await publicRawRetentionHours(
+    database, 'ping_record_preserve_time', PING_RAW_RETENTION_DEFAULT_HOURS, PING_RAW_RETENTION_MAX_HOURS,
   );
-  return publicHistoryResult(c, prepared, records);
+  const historyNow = Date.now();
+  const legacySettings = await db.getSettingsByKeys(database, ['ping_rollup_legacy_until']);
+  const legacyUntil = Date.parse(legacySettings.ping_rollup_legacy_until || '') || 0;
+  const rollupBucketSec = historyNow - hours * 3_600_000 < legacyUntil ? 1800 : 360;
+  const { start, end, plan } = resolveHistoryWindow(hours * 3_600_000, requestedStep, retentionHours, historyNow, historyNow, rollupBucketSec);
+  const prepared = await preparePublicHistoryRequest(c, database, uuid, 'records-ping-window', `${retentionHours}|${start}`);
+  if (prepared.response) return prepared.response;
+  if (!prepared.visible) return publicHistoryResult(c, prepared, { tasks: [], records: {}, stats: {}, start, end, step: plan.stepSec });
+
+  const settings = await getPublicSettings(database);
+  const tasks = (await getPublicPingTasks(database, new Set([uuid]), boundedPublicPingIntervalSec(settings)))
+    .filter((task): task is db.PingTask & { id: number } => Number.isInteger(task.id) && Number(task.id) > 0)
+    .slice(0, maxTasks);
+  const taskIds = tasks.map(task => task.id);
+  // 点预算最大 1440，额外预留窗口边界桶；统计始终扫描同源完整窗口，不以绘图点估算。
+  const [records, stats] = taskIds.length === 0 ? [{}, {}] : await Promise.all([
+    loadPingHistory(database, { uuid, taskIds, start, end, limit: 2000, plan }),
+    loadPingWindowStats(database, { uuid, taskIds, start, end, source: plan.source }),
+  ]);
+  return publicHistoryResult(c, prepared, { tasks, records, stats, start, end, step: plan.stepSec });
 });
 
 // 获取 Ping 任务列表（公开）
 publicRoutes.get('/task/ping', async (c) => {
-  const fresh = isFreshPublicMetadataRequest(c);
+  const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const cached = !fresh && !includeHidden ? await getCachedPublicMetadataResponse(c, 'ping-tasks') : null;
-  if (cached) return cached;
-  const limited = await guardPublicMetadata(c, 'ping-tasks');
+  const limited = includeHidden ? null : await guardPublicMetadata(c, 'ping-tasks');
   if (limited) return limited;
+  const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
+  if (cached) return cached;
   const database = getDatabase(c.env);
   const snapshot = await getPublicClientsSnapshot(c, database, fresh, includeHidden);
   const settings = await getPublicSettings(database, fresh);
   const tasks = await getPublicPingTasks(database, snapshot.publicClientIds, boundedPublicPingIntervalSec(settings), fresh);
-  return includeHidden ? privateJsonResponse(tasks) : setPublicMetadataResponse(c, tasks, !fresh);
+  return includeHidden ? privateJsonResponse(tasks) : setPublicMetadataResponse(c, tasks);
 });
 
-// 获取网站监控列表（公开）
-publicRoutes.get('/websites', async (c) => {
-  const metrics: TimingMetric[] = [];
-  const fresh = isFreshPublicMetadataRequest(c);
+// 首页节点卡片的延迟色块：只返回每个节点「首页探测点」那一个任务最新的 N 次原始采样（不聚合），
+// 一次请求覆盖所有节点，避免首页给每张卡片各发一轮 ping 查询。
+publicRoutes.get('/ping/home', async (c) => {
+  const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const cached = !fresh && !includeHidden ? await getCachedPublicMetadataResponse(c, 'websites') : null;
-  if (cached) return cached;
-  const limited = await guardPublicMetadata(c, 'websites');
+  const limited = includeHidden ? null : await guardPublicMetadata(c, 'ping-home');
   if (limited) return limited;
+  const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
+  if (cached) return cached;
   const database = getDatabase(c.env);
-  const periodHours = readIntParam(c.req.query('hours'), 24, 72);
-  const monitors = await timed(metrics, 'db_list_websites', () => db.listPublicWebsiteMonitors(database, 120, fresh, periodHours, includeHidden));
-  const response = includeHidden ? privateJsonResponse(monitors) : setPublicMetadataResponse(c, monitors, !fresh);
-  response.headers.set('Server-Timing', metrics.map(metric => `${metric.name};dur=${metric.dur.toFixed(1)}`).join(', '));
-  return response;
-});
-
-publicRoutes.get('/websites/:id/checks', async (c) => {
-  const id = Number(c.req.param('id'));
-  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Not Found' }, 404);
-  const limited = await guardPublicHistory(c, 'website-checks');
-  if (limited) return limited;
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const cacheKey = publicHistoryCacheKey(c, 'website-checks');
-  const cached = includeHidden ? null : await getPublicHistoryCache(c, cacheKey);
-  if (cached) return cached;
-  const limit = readIntParam(c.req.query('limit'), 120, 500);
-  const database = getDatabase(c.env);
-  const monitor = await db.getPublicWebsiteMonitorById(database, id, 1, includeHidden);
-  if (!monitor) return c.json({ error: 'Not Found' }, 404);
-  const checks = (await db.listWebsiteChecks(database, id, limit)).map(check => ({
-    checked_at: check.checked_at,
-    ok: check.ok,
-    effective_status: check.effective_status,
-    effective_reason: check.effective_reason,
-    status_code: check.status_code,
-    raw_status_code: check.raw_status_code,
-    latency_ms: check.latency_ms,
-  }));
-  return includeHidden ? privateJsonResponse(checks) : setPublicHistoryCache(c, cacheKey, checks);
-});
-
-publicRoutes.get('/websites/:id', async (c) => {
-  const id = Number(c.req.param('id'));
-  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Not Found' }, 404);
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const cached = includeHidden ? null : await getCachedPublicMetadataResponse(c, 'website-detail');
-  if (cached) return cached;
-  const limited = await guardPublicMetadata(c, 'website-detail');
-  if (limited) return limited;
-  const database = getDatabase(c.env);
-  const monitor = await db.getPublicWebsiteMonitorById(database, id, readIntParam(c.req.query('limit'), 120, 500), includeHidden);
-  if (!monitor) return c.json({ error: 'Not Found' }, 404);
-  return includeHidden ? privateJsonResponse(monitor) : setPublicMetadataResponse(c, monitor);
-});
-
-// 节点信息（兼容旧版格式）
-publicRoutes.get('/nodes', async (c) => {
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const cached = includeHidden ? null : await getCachedPublicMetadataResponse(c, 'nodes');
-  if (cached) return cached;
-  const limited = await guardPublicMetadata(c, 'nodes');
-  if (limited) return limited;
-  const snapshot = await getPublicClientsSnapshot(c, getDatabase(c.env), false, includeHidden);
-  return includeHidden ? privateJsonResponse(snapshot.nodes) : setPublicMetadataResponse(c, snapshot.nodes);
+  const snapshot = await getPublicClientsSnapshot(c, database, fresh, includeHidden);
+  const nowMs = Date.now();
+  const range = homePingQueryRange(nowMs);
+  let rawSources: Awaited<ReturnType<typeof db.getHomePingRows>>;
+  try {
+    rawSources = await db.getHomePingRows(database, range.start, range.end, HOME_PING_SAMPLE_COUNT);
+  } catch {
+    // 迁移还没执行或数据库暂时不可用：首页色块只是附加信息，返回空结果即可，
+    // 且不要缓存，等数据库恢复后下一次请求就能拿到数据。
+    return privateJsonResponse(buildHomePingSummary({}, nowMs));
+  }
+  const sources: Record<string, HomePingSource> = {};
+  for (const [uuid, source] of Object.entries(rawSources || {})) {
+    if (snapshot.publicClientIds.has(uuid)) sources[uuid] = source;
+  }
+  const summary = buildHomePingSummary(sources, nowMs);
+  return includeHidden ? privateJsonResponse(summary) : setPublicMetadataResponse(c, summary);
 });
 
 // 实时数据 - 代理到 Durable Object
@@ -1679,19 +1510,8 @@ publicRoutes.get('/live', async (c) => {
   const limited = await guardPublicLive(c);
   if (limited) return limited;
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const cached = includeHidden ? null : await getPublicEdgeCache(c, PUBLIC_LIVE_CACHE_SECONDS);
-  if (cached) return cached;
-
-  const doId = c.env.LIVE_DATA.idFromName('global');
-  const stub = c.env.LIVE_DATA.get(doId);
-  const doUrl = new URL(c.req.url);
-  if (includeHidden) doUrl.searchParams.set('include_hidden', '1');
-  else doUrl.searchParams.delete('include_hidden');
-  const response = includeHidden
-    ? privateJsonResponse(await (await stub.fetch(new Request(doUrl.toString(), c.req.raw))).json())
-    : withPublicCacheHeader(c, await stub.fetch(new Request(doUrl.toString(), c.req.raw)), PUBLIC_LIVE_CACHE_SECONDS, 'miss');
-  if (!includeHidden) putPublicEdgeCache(c, response);
-  return response;
+  const snapshot = await loadLiveSnapshot(c.env, includeHidden);
+  return includeHidden ? privateJsonResponse(snapshot) : publicJsonResponse(c, snapshot, PUBLIC_LIVE_CACHE_SECONDS, 'miss');
 });
 
 export { publicRoutes, generateToken, hashPassword, verifyPassword };

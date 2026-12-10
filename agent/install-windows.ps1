@@ -6,14 +6,14 @@ param(
   [Alias("t")]
   [string]$Token,
 
+  [string]$Enrollment,
+
   [Alias("n")]
   [string]$Name = $env:COMPUTERNAME,
   [Alias("Interval")]
   [int]$ReportInterval = 3,
   [int]$PingInterval = 120,
-  [Alias("r")]
-  [ValidateRange(1, 31)]
-  [int]$TrafficResetDay = 1,
+  [int]$ReconnectInterval = 5,
   [ValidateSet("websocket", "http")]
   [string]$Mode = "websocket",
   [Alias("i")]
@@ -27,14 +27,23 @@ param(
   [string]$BinaryBaseUrl = "",
   [string]$ChecksumUrl = "",
   [string]$ReleaseTag = "",
+  [ValidatePattern('^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')]
+  [string]$Repository = "oilvlio/cf-vps-monitor",
   [string]$Proxy = "",
   [string]$MountInclude = "",
   [string]$MountExclude = "",
   [string]$NicInclude = "",
   [string]$NicExclude = "",
+  [bool]$AllowHostLoad = $true,
+  [int]$HostCpuCores = 0,
+  [string]$PublicIpv4Urls = "",
+  [string]$PublicIpv6Urls = "",
   [switch]$DisableWebSsh,
   [switch]$DisableAutoUpdate,
   [switch]$IgnoreUnsafeCert,
+  [switch]$EnableGpu,
+  [ValidateSet("debug", "info", "warn", "error")]
+  [string]$LogLevel = "info",
   [string]$InstallGhproxy = "",
   [switch]$DryRun,
   [switch]$Uninstall,
@@ -91,7 +100,7 @@ function Set-InstanceDefaults {
   $base = ConvertTo-InstanceId $InstanceId
   $script:NormalizedInstanceId = $base
   if ([string]::IsNullOrWhiteSpace($script:ServiceName)) {
-    $script:ServiceName = "CFVpsMonitorAgent-$base"
+    $script:ServiceName = "CFVpsMonitorAgent"
   }
   if ([string]::IsNullOrWhiteSpace($script:InstallDir)) {
     $script:InstallDir = Join-Path "$env:ProgramFiles\CF VPS Monitor" $base
@@ -103,29 +112,6 @@ function Get-AgentInstallMarker {
   $markerPath = Join-Path $Directory '.cf-vps-monitor-instance.json'
   if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return $null }
   try { return Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
-}
-
-function Test-LegacyAgentInstallDirectory {
-  param([string]$Directory, [string]$TaskName)
-  $runner = Join-Path $Directory 'run-agent.ps1'
-  if (-not (Test-Path -LiteralPath (Join-Path $Directory 'cf-vps-monitor-agent.exe') -PathType Leaf) -or
-      -not (Test-Path -LiteralPath $runner -PathType Leaf)) { return $false }
-  $tasks = @(Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
-  if ($tasks.Count -ne 1 -or -not (Test-AgentTaskDefinition -Task $tasks[0] -Directory $Directory -TaskName $TaskName)) { return $false }
-
-  # Legacy installers had no marker. Only their dedicated files prove the whole directory is ours.
-  foreach ($entry in Get-ChildItem -LiteralPath $Directory -Force) {
-    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
-    if ($entry.PSIsContainer) {
-      if ($entry.Name -ne 'state') { return $false }
-      foreach ($stateEntry in Get-ChildItem -LiteralPath $entry.FullName -Force) {
-        if ($stateEntry.PSIsContainer -or ($stateEntry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
-        if ($stateEntry.Name -notin @('agent.log', 'runner.log') -and
-            $stateEntry.Name -notmatch '^traffic-state\.json(?:\.bak|\.tmp(?:-\d+)?|\.backup-\d+)?$') { return $false }
-      }
-    } elseif ($entry.Name -notin @('cf-vps-monitor-agent.exe', 'run-agent.ps1')) { return $false }
-  }
-  return $true
 }
 
 function Test-AgentTaskDefinition {
@@ -184,11 +170,6 @@ function Assert-AgentInstallDirectory {
   $owned = $marker -and $marker.application -eq 'cf-vps-monitor-agent' -and $marker.version -eq 1 -and
     $marker.instance_id -ceq $Id -and $marker.service_name -ceq $TaskName -and
     [string]::Equals([string]$marker.install_dir, $resolved, [StringComparison]::OrdinalIgnoreCase)
-  # Default and custom legacy installs need the same exact task and dedicated-file proof.
-  if (-not $owned -and -not (Test-Path -LiteralPath (Join-Path $resolved '.cf-vps-monitor-instance.json')) -and
-      $exists) {
-    $owned = Test-LegacyAgentInstallDirectory -Directory $resolved -TaskName $TaskName
-  }
   if (-not $owned -and ($RequireOwnership -or ($exists -and @(Get-ChildItem -LiteralPath $resolved -Force).Count -gt 0))) {
     throw '-InstallDir does not contain a matching CF VPS Monitor installation marker. Refusing to modify an unowned directory.'
   }
@@ -236,7 +217,6 @@ function Assert-AgentSystemResources {
 }
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$repository = "kadidalax/cf-vps-monitor"
 $branch = "main"
 $autoBinaryUrl = $false
 
@@ -507,8 +487,15 @@ function Wait-AgentInstanceStarted {
   throw 'Agent startup could not be confirmed within 15 seconds.'
 }
 
+function ConvertTo-EnvValue {
+  param([string]$Value)
+  if ($null -eq $Value) { $Value = "" }
+  $escaped = $Value.Replace('\', '\\').Replace('"', '\"').Replace('$', '\$')
+  return '"' + $escaped + '"'
+}
+
 function Install-AgentInstance {
-  param([string]$RunnerContent)
+  param([string]$RunnerContent, [string]$ConfigContent)
   $null = Assert-AgentInstallDirectory -Directory $InstallDir -Id $NormalizedInstanceId -TaskName $ServiceName
   Assert-AgentSystemResources -Directory $InstallDir -Id $NormalizedInstanceId -TaskName $ServiceName
   New-Item -ItemType Directory -Force $InstallDir | Out-Null
@@ -517,6 +504,7 @@ function Install-AgentInstance {
   New-Item -ItemType Directory -Path $stageDir | Out-Null
   $stagedExe = Join-Path $stageDir 'new-agent.exe'
   $stagedRunner = Join-Path $stageDir 'new-runner.ps1'
+  $stagedConfig = Join-Path $stageDir 'new-agent.env'
   $markerPath = Join-Path $InstallDir '.cf-vps-monitor-instance.json'
   $previousTask = Get-ScheduledTask -TaskName $ServiceName -TaskPath '\' -ErrorAction SilentlyContinue
   $previousTaskXml = if ($previousTask) { Export-ScheduledTask -TaskName $ServiceName -TaskPath '\' -ErrorAction Stop } else { $null }
@@ -532,7 +520,8 @@ function Install-AgentInstance {
     Copy-Item -LiteralPath $BinaryPath -Destination $stagedExe -Force
     if ((Get-Item -LiteralPath $stagedExe).Length -eq 0) { throw 'Staged Agent executable is empty.' }
     [IO.File]::WriteAllText($stagedRunner, $RunnerContent, [Text.UTF8Encoding]::new($true))
-    foreach ($file in @($targetExe, $runnerPath, $markerPath)) {
+    [IO.File]::WriteAllText($stagedConfig, $ConfigContent, [Text.UTF8Encoding]::new($false))
+    foreach ($file in @($targetExe, $runnerPath, $configPath, $markerPath)) {
       if (Test-Path -LiteralPath $file -PathType Leaf) {
         $backup = Join-Path $stageDir ('old-' + (Split-Path $file -Leaf))
         Copy-Item -LiteralPath $file -Destination $backup
@@ -546,6 +535,7 @@ function Install-AgentInstance {
     Stop-AgentInstanceProcesses $targetExe
     Copy-Item -LiteralPath $stagedExe -Destination $targetExe -Force
     Copy-Item -LiteralPath $stagedRunner -Destination $runnerPath -Force
+    Copy-Item -LiteralPath $stagedConfig -Destination $configPath -Force
     Write-AgentInstallMarker
 
     takeown.exe /F $InstallDir /R /A /D Y 2>$null | Out-Null
@@ -690,6 +680,7 @@ Assert-AgentSystemResources -Directory $InstallDir -Id $NormalizedInstanceId -Ta
 
 $targetExe = Join-Path $InstallDir "cf-vps-monitor-agent.exe"
 $runnerPath = Join-Path $InstallDir "run-agent.ps1"
+$configPath = Join-Path $InstallDir "agent.env"
 $StateDir = Join-Path $InstallDir "state"
 $AgentLogPath = Join-Path $StateDir "agent.log"
 
@@ -712,8 +703,17 @@ if ($Uninstall) {
   exit 0
 }
 
-if ([string]::IsNullOrWhiteSpace($Server) -or [string]::IsNullOrWhiteSpace($Token)) {
-  throw "-Server and -Token are required for install or upgrade."
+$script:ExistingInstall = (Test-Path -LiteralPath (Join-Path $InstallDir '.cf-vps-monitor-instance.json')) -or
+  (Test-Path -LiteralPath (Join-Path $InstallDir '.cf-vps-monitor-owned'))
+if (-not $Token -and $script:ExistingInstall -and (Test-Path -LiteralPath $runnerPath)) {
+  $match = [regex]::Match([IO.File]::ReadAllText($runnerPath), '(?m)^\$env:CF_MONITOR_TOKEN = ''([A-Za-z0-9._:-]+)''\r?$')
+  if ($match.Success) { $Token = $match.Groups[1].Value }
+}
+$credentialPath = Join-Path $InstallDir 'runtime-token'
+if (Test-Path -LiteralPath $credentialPath) { $Token = [IO.File]::ReadAllText($credentialPath).Trim() }
+if (-not $Enrollment -and -not $Token) { throw 'Existing Agent credential was not found. Provide a new one-time -Enrollment code.' }
+if ([string]::IsNullOrWhiteSpace($Server) -or (-not $Token -and -not $Enrollment)) {
+  throw "-Server and -Enrollment are required for a new install; upgrades reuse local credentials."
 }
 
 if ($BinaryPath -ne "" -and ($BinaryUrl -ne "" -or $BuildFromSource)) {
@@ -792,25 +792,43 @@ if ($DryRun) {
   exit 0
 }
 
+if ($Enrollment) {
+  New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+  Write-AgentInstallMarker
+  $Token = & $BinaryPath --server $Server --token "$Token" --enrollment $Enrollment --credential-file $credentialPath --enroll-only
+  if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed; generate a new installation command and retry.' }
+}
+
+$configContent = @"
+CF_MONITOR_SERVER=$(ConvertTo-EnvValue $Server)
+CF_MONITOR_TOKEN=$(ConvertTo-EnvValue $Token)
+CF_MONITOR_NAME=$(ConvertTo-EnvValue $Name)
+CF_MONITOR_INTERVAL=$(ConvertTo-EnvValue "$ReportInterval")
+CF_MONITOR_PING_INTERVAL=$(ConvertTo-EnvValue "$PingInterval")
+CF_MONITOR_RECONNECT_INTERVAL=$(ConvertTo-EnvValue "$ReconnectInterval")
+CF_MONITOR_MODE=$(ConvertTo-EnvValue $Mode)
+CF_MONITOR_MOUNT_INCLUDE=$(ConvertTo-EnvValue $MountInclude)
+CF_MONITOR_MOUNT_EXCLUDE=$(ConvertTo-EnvValue $MountExclude)
+CF_MONITOR_NIC_INCLUDE=$(ConvertTo-EnvValue $NicInclude)
+CF_MONITOR_NIC_EXCLUDE=$(ConvertTo-EnvValue $NicExclude)
+CF_MONITOR_ALLOW_HOST_LOAD=$(ConvertTo-EnvValue $(if ($AllowHostLoad) { 'true' } else { 'false' }))
+CF_MONITOR_HOST_CPU_CORES=$(ConvertTo-EnvValue "$HostCpuCores")
+CF_MONITOR_ENABLE_GPU=$(ConvertTo-EnvValue $(if ($EnableGpu) { 'true' } else { 'false' }))
+CF_MONITOR_LOG_LEVEL=$(ConvertTo-EnvValue $LogLevel)
+CF_MONITOR_PUBLIC_IPV4_URLS=$(ConvertTo-EnvValue $PublicIpv4Urls)
+CF_MONITOR_PUBLIC_IPV6_URLS=$(ConvertTo-EnvValue $PublicIpv6Urls)
+"@
+
 $runnerContent = @"
 `$ErrorActionPreference = "Stop"
-`$env:CF_MONITOR_SERVER = $(ConvertTo-PowerShellLiteral $Server)
-`$env:CF_MONITOR_TOKEN = $(ConvertTo-PowerShellLiteral $Token)
-`$env:CF_MONITOR_NAME = $(ConvertTo-PowerShellLiteral $Name)
-`$env:CF_MONITOR_MODE = $(ConvertTo-PowerShellLiteral $Mode)
-`$env:CF_MONITOR_MOUNT_INCLUDE = $(ConvertTo-PowerShellLiteral $MountInclude)
-`$env:CF_MONITOR_MOUNT_EXCLUDE = $(ConvertTo-PowerShellLiteral $MountExclude)
-`$env:CF_MONITOR_NIC_INCLUDE = $(ConvertTo-PowerShellLiteral $NicInclude)
-`$env:CF_MONITOR_NIC_EXCLUDE = $(ConvertTo-PowerShellLiteral $NicExclude)
-`$env:CF_MONITOR_TRAFFIC_RESET_DAY = $(ConvertTo-PowerShellLiteral ([string]$TrafficResetDay))
-`$env:CF_MONITOR_TRAFFIC_STATE_FILE = Join-Path `$PSScriptRoot "state\traffic-state.json"
 `$logPath = Join-Path `$PSScriptRoot "state\agent.log"
 `$runnerLogPath = Join-Path `$PSScriptRoot "state\runner.log"
+`$configFile = Join-Path `$PSScriptRoot "agent.env"
 Set-Location `$PSScriptRoot
 
 try {
   `$agentPath = Join-Path `$PSScriptRoot "cf-vps-monitor-agent.exe"
-  `$command = '"' + `$agentPath + '" --interval $ReportInterval --ping-interval $PingInterval --traffic-reset-day $TrafficResetDay >> "' + `$logPath + '" 2>&1'
+  `$command = '"' + `$agentPath + '" --config "' + `$configFile + '" >> "' + `$logPath + '" 2>&1'
   & `$env:ComSpec /d /c `$command
   `$exitCode = `$LASTEXITCODE
 } catch {
@@ -819,4 +837,4 @@ try {
 }
 exit `$exitCode
 "@
-Install-AgentInstance -RunnerContent $runnerContent
+Install-AgentInstance -RunnerContent $runnerContent -ConfigContent $configContent

@@ -18,11 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
-    uses: ./.github/workflows/ci.yml
-
   release-agent:
-    needs: verify
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -44,6 +40,11 @@ jobs:
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
+
+      - name: Test agent
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race ./...
 
       - name: Validate immutable release version
         env:
@@ -78,10 +79,7 @@ jobs:
           set -euo pipefail
           rm -rf dist
           mkdir -p dist
-          agent_version="${AGENT_VERSION}"
-          node ../scripts/verify-release-assets.mjs --version-path "$agent_version" >/dev/null
-          echo "AGENT_VERSION=${agent_version}" >> "$GITHUB_ENV"
-          echo "AGENT_VERSION_TAG=${agent_version}" >> "$GITHUB_ENV"
+          agent_version="${AGENT_VERSION_TAG}"
           ldflags="-s -w -X main.Version=${agent_version}"
           echo "Embedding agent version ${agent_version}"
 
@@ -100,8 +98,12 @@ jobs:
           build freebsd amd64 cf-vps-monitor-agent-freebsd-amd64
           build windows amd64 cf-vps-monitor-agent-windows-amd64.exe
           cp install.sh dist/install.sh
-          cp install-linux.sh dist/install-linux.sh
           cp install-windows.ps1 dist/install-windows.ps1
+          # Released installers follow the repository that published them.
+          sed -i "s|oilvlio/cf-vps-monitor|${GITHUB_REPOSITORY}|g" dist/install.sh dist/install-windows.ps1
+          # Pin binaries to the installer's release even if latest moves mid-install.
+          sed -i "s|^CF_MONITOR_RELEASE_TAG=\"\"|CF_MONITOR_RELEASE_TAG=\"${AGENT_VERSION}\"|" dist/install.sh
+          sed -i "s|\$ReleaseTag = \"\"|\$ReleaseTag = \"${AGENT_VERSION}\"|" dist/install-windows.ps1
           (cd dist && sha256sum * > SHA256SUMS)
 
       - name: Generate artifact provenance

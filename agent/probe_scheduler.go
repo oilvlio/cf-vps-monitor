@@ -8,6 +8,21 @@ import (
 
 const maxConcurrentProbes = 4
 
+// pingSchedulerLagWarnThreshold 是任务超过采样格多久后提示调度落后。
+// 并发已打满时不再无限排队等待，而是让运维看到「探测频率跟不上任务量」。
+const pingSchedulerLagWarnThreshold = 30 * time.Second
+
+func probeConcurrencyLimit(taskCount int) int {
+	limit := maxConcurrentProbes
+	if taskCount > 0 && taskCount < limit {
+		limit = taskCount
+	}
+	if limit < 1 {
+		return 1
+	}
+	return limit
+}
+
 type probeRun struct{ cancel context.CancelFunc }
 
 func (s *pingReportState) close() {
@@ -70,7 +85,8 @@ func (s *pingReportState) nextPingLocked() (PingTask, time.Time, bool) {
 	var due time.Time
 	found := false
 	for _, task := range s.tasks {
-		if task.ID <= 0 || s.pendingPing[task.ID] != nil || s.runningPing[task.ID] != nil {
+		// Reporting never blocks probes; only avoid overlapping the same task.
+		if task.ID <= 0 || s.runningPing[task.ID] != nil {
 			continue
 		}
 		candidate := time.Time{}
@@ -84,100 +100,54 @@ func (s *pingReportState) nextPingLocked() (PingTask, time.Time, bool) {
 	return best, due, found
 }
 
-func (s *pingReportState) nextWebsiteLocked() (WebsiteProbeTask, time.Time, bool) {
-	var best WebsiteProbeTask
-	var due time.Time
-	found := false
-	for _, task := range s.websiteTasks {
-		if task.ID <= 0 || s.pendingWebsites[task.ID] != nil || s.runningWebsites[task.ID] != nil {
-			continue
-		}
-		candidate := time.Time{}
-		if last, ok := s.websiteScheduler.lastRunByTaskID[task.ID]; ok {
-			candidate = last.Add(websiteProbeInterval(task))
-		}
-		if !found || candidate.Before(due) {
-			best, due, found = task, candidate, true
-		}
-	}
-	return best, due, found
-}
-
 func (s *pingReportState) launchDueProbes(now time.Time) time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.activeProbes < maxConcurrentProbes && s.ctx.Err() == nil {
-		ping, pingDue, hasPing := s.nextPingLocked()
-		website, websiteDue, hasWebsite := s.nextWebsiteLocked()
-		if !hasPing && !hasWebsite {
+	limit := probeConcurrencyLimit(len(s.tasks))
+	for s.activeProbes < limit && s.ctx.Err() == nil {
+		ping, due, hasPing := s.nextPingLocked()
+		if !hasPing {
 			return time.Time{}
-		}
-		useWebsite := hasWebsite && (!hasPing || websiteDue.Before(pingDue) || (websiteDue.Equal(pingDue) && s.preferWebsite))
-		due := pingDue
-		if useWebsite {
-			due = websiteDue
 		}
 		if due.After(now) {
 			return due
-		}
-		if hasPing && hasWebsite && websiteDue.Equal(pingDue) {
-			s.preferWebsite = !s.preferWebsite
 		}
 		ctx, cancel := context.WithCancel(s.ctx)
 		run := &probeRun{cancel: cancel}
 		s.activeProbes++
 		s.probeWorkers.Add(1)
-		if useWebsite {
-			s.runningWebsites[website.ID] = run
-			s.websiteScheduler.lastRunByTaskID[website.ID] = now
-			go s.runWebsiteProbe(ctx, website, run)
-		} else {
-			s.runningPing[ping.ID] = run
-			s.scheduler.lastRunByTaskID[ping.ID] = now
-			go s.runPingProbe(ctx, ping, run)
+		s.runningPing[ping.ID] = run
+		s.scheduler.lastRunByTaskID[ping.ID] = now
+		go s.runPingProbe(ctx, ping, run, now)
+	}
+	if s.activeProbes >= limit && s.ctx.Err() == nil {
+		if ping, due, hasPing := s.nextPingLocked(); hasPing && now.Sub(due) >= pingSchedulerLagWarnThreshold {
+			logWarnThrottled("ping-scheduler-lag",
+				"[probe] Ping scheduler is behind: task %d overdue by %s with %d/%d probes running",
+				ping.ID, now.Sub(due).Round(time.Second), s.activeProbes, limit)
 		}
 	}
 	return time.Time{}
 }
 
-func (s *pingReportState) runPingProbe(ctx context.Context, task PingTask, run *probeRun) {
+// runPingProbe records the actual probe start time; it never replays missed slots.
+func (s *pingReportState) runPingProbe(ctx context.Context, task PingTask, run *probeRun, slot time.Time) {
 	defer s.probeWorkers.Done()
 	defer run.cancel()
 	var value float64
 	switch strings.ToLower(task.Type) {
 	case "icmp":
-		value = executeICMPPingWithContext(ctx, task.Target)
+		value = executeICMPPingWithContext(ctx, task.Target, task.TimeoutMS)
 	case "http", "https":
-		value = executeHTTPPingWithContext(ctx, task.Target)
+		value = executeHTTPPingWithContext(ctx, task.Target, task.TimeoutMS)
 	default:
-		value, _ = executeTCPProbeWithContext(ctx, task.Target, 3*time.Second)
+		value = executeTCPPingWithContext(ctx, task.Target, task.TimeoutMS)
 	}
 	s.mu.Lock()
 	if s.runningPing[task.ID] == run {
 		delete(s.runningPing, task.ID)
 		if ctx.Err() == nil {
-			s.queuePingResultsLocked([]PingResult{{TaskID: task.ID, Value: value}})
-		}
-	}
-	s.activeProbes--
-	s.mu.Unlock()
-	s.signalProbeScheduler()
-}
-
-func (s *pingReportState) runWebsiteProbe(ctx context.Context, task WebsiteProbeTask, run *probeRun) {
-	defer s.probeWorkers.Done()
-	defer run.cancel()
-	var result WebsiteProbeResult
-	if strings.EqualFold(task.Method, "TCP") {
-		result = executeWebsiteTCPProbeWithContext(ctx, task)
-	} else {
-		result = executeWebsiteHTTPProbeWithContext(ctx, task)
-	}
-	s.mu.Lock()
-	if s.runningWebsites[task.ID] == run {
-		delete(s.runningWebsites, task.ID)
-		if ctx.Err() == nil {
-			s.queueWebsiteResultsLocked([]WebsiteProbeResult{result})
+			s.queuePingResultsLocked([]PingResult{{TaskID: task.ID, Value: value, Timestamp: slot.UnixMilli()}})
 		}
 	}
 	s.activeProbes--

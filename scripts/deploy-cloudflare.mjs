@@ -3,13 +3,14 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { prepareCloudflareVerificationEnv } from './cloudflare-build-tools.mjs';
+import { resolveAgentRepository } from './repository.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const wrangler = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 const sourceConfig = join(root, 'wrangler.toml');
 const deployConfig = join(root, 'worker', '.tmp', 'wrangler-deploy.toml');
 const deploySecretsFile = join(root, 'worker', '.tmp', 'wrangler-secrets.json');
-const requiredSecrets = ['JWT_SECRET'];
+const requiredSecrets = ['JWT_SECRET', 'SETTINGS_ENCRYPTION_KEY'];
 const supabaseSecretNames = ['SUPABASE_SECRET_KEY', 'SUPABASE_SERVICE_ROLE_KEY'];
 const deployArgs = process.argv.slice(2);
 const isDryRun = deployArgs.includes('--dry-run');
@@ -145,7 +146,18 @@ function writeDeployConfig() {
   generated = /\nCURRENT_GIT_COMMIT\s*=/.test(generated)
     ? generated.replace(/CURRENT_GIT_COMMIT\s*=\s*"[^"]*"/, `CURRENT_GIT_COMMIT = "${commit}"`)
     : generated.replace(/(\[vars\]\s*)/, `$1\nCURRENT_GIT_COMMIT = "${commit}"\n`);
+  const agentRepository = resolveAgentRepository(root);
+  generated = /\nCF_MONITOR_AGENT_REPOSITORY\s*=/.test(generated)
+    ? generated.replace(/CF_MONITOR_AGENT_REPOSITORY\s*=\s*"[^"]*"/, `CF_MONITOR_AGENT_REPOSITORY = "${agentRepository}"`)
+    : generated.replace(/(\[vars\]\s*)/, `$1\nCF_MONITOR_AGENT_REPOSITORY = "${agentRepository}"\n`);
   generated = generated
+    // Same-account deployments must not share counters just because their
+    // checked-in templates use the same namespace IDs. Stable per Worker/tier.
+    .replace(/name = "RATE_LIMIT_(\d+)"\nnamespace_id = "\d+"/g, (_, tier) => {
+      let hash = 2166136261;
+      for (const char of workerName) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619) >>> 0;
+      return `name = "RATE_LIMIT_${tier}"\nnamespace_id = "${hash * 10000 + Number(tier)}"`;
+    })
     .replace('main = "worker/src/index.ts"', 'main = "../src/index.ts"')
     .replace('directory = "frontend/dist"', 'directory = "../../frontend/dist"');
   mkdirSync(dirname(deployConfig), { recursive: true });
@@ -159,15 +171,9 @@ function writeDeploySecretsFile() {
       .filter(([, value]) => value),
   );
   if (Object.keys(secrets).length === 0) return false;
-
   const missing = requiredSecrets.filter(name => !secrets[name]);
-  if (missing.length) {
-    fail(`Missing required Worker secrets in build environment: ${missing.join(', ')}`);
-  }
-  if (!supabaseSecretNames.some(name => secrets[name])) {
-    fail('Missing required Worker secret in build environment: SUPABASE_SECRET_KEY');
-  }
-
+  if (missing.length) fail(`Missing required Worker secrets in build environment: ${missing.join(', ')}`);
+  if (!supabaseSecretNames.some(name => secrets[name])) fail('Missing required Worker secret in build environment: SUPABASE_SECRET_KEY');
   mkdirSync(dirname(deploySecretsFile), { recursive: true });
   writeFileSync(deploySecretsFile, JSON.stringify(secrets), { mode: 0o600 });
   return true;
@@ -177,7 +183,7 @@ function checkSecrets() {
   // 按实际目标 Worker 查询，而不是按配置里的 name——CI 可能用 --name 覆盖了目标。
   const result = runWrangler(['secret', 'list', '--name', workerName]);
   if (result.status !== 0) {
-    fail(`Could not list Worker secrets. Set them first with: npx wrangler secret put JWT_SECRET\n${result.stderr || result.stdout}`);
+    fail(`Could not list Worker secrets. Set them first with: npx wrangler secret put JWT_SECRET and npx wrangler secret put SETTINGS_ENCRYPTION_KEY\n${result.stderr || result.stdout}`);
   }
 
   let secrets;
@@ -217,9 +223,7 @@ if (isDryRun) {
   process.exit(deploy.status ?? 1);
 }
 
-if (!keepsExistingVars && !hasDeploySecretsFile) {
-  checkSecrets();
-}
+if (!hasDeploySecretsFile) checkSecrets();
 
 console.log('Deploying Worker. Initialize the database after deploy at /db-init.');
 

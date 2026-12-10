@@ -84,6 +84,34 @@ export function validateExpiryNotificationInput(
   };
 }
 
+export function validateIpChangeNotificationInput(
+  input: unknown,
+  allowedClientIds: Set<string>,
+): { ok: true; item: { client: string; enable: boolean } } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) {
+    return { ok: false, errors: ['IP 变更通知必须是对象'] };
+  }
+
+  const client = stringField(input.client);
+  if (!client || !allowedClientIds.has(client)) {
+    errors.push('客户端不存在或不可用');
+  }
+
+  if (typeof input.enable !== 'boolean') {
+    errors.push('enable 必须是布尔值');
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+  return {
+    ok: true,
+    item: {
+      client,
+      enable: Boolean(input.enable),
+    },
+  };
+}
+
 export function validateLoadNotificationInput(
   input: unknown,
   allowedClientIds: Set<string>,
@@ -139,8 +167,9 @@ export function validateLoadNotificationInput(
   }
 
   const threshold = numberField(input.threshold ?? 80);
-  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100000) {
-    errors.push('threshold 必须是 0 到 100000 之间的数字');
+  const maxThreshold = ['cpu', 'ram', 'disk'].includes(metric) ? 100 : 100000;
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > maxThreshold) {
+    errors.push(`threshold 必须是 0 到 ${maxThreshold} 之间的数字`);
   }
 
   const ratio = numberField(input.ratio ?? 0.8);

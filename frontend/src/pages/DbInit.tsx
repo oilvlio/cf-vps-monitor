@@ -6,7 +6,6 @@ import { toast } from 'sonner';
 
 type InitInfo = {
   ok: boolean;
-  project_ref?: string | null;
   migration_count?: number;
 };
 
@@ -78,7 +77,7 @@ export default function DbInit() {
           </Box>
           <Heading size="6">初始化数据库</Heading>
           <Text size="2" color="gray" align="center">
-            输入 1 小时有效的 Supabase Access Token，一键创建所需表、索引和 RPC。
+            输入 Supabase Access Token（建议最短有效期，并勾选 Database 权限），一键创建所需表、索引和 RPC。
           </Text>
         </Flex>
 
@@ -86,7 +85,7 @@ export default function DbInit() {
 
         <Flex className="db-init-meta" gap="2" wrap="wrap" mb="4">
           <Badge color={info?.ok ? 'green' : 'red'} variant="soft">
-            项目: {info?.project_ref || '未识别'}
+            数据库配置: {info?.ok ? '已配置' : '未配置'}
           </Badge>
           <Badge color="gray" variant="soft">
             迁移: {info?.migration_count ?? '-'}
@@ -104,7 +103,7 @@ export default function DbInit() {
                 size="3"
                 type="password"
                 value={token}
-                onChange={(event) => setToken(event.target.value)}
+                onChange={(event) => { setToken(event.target.value); setResult(null); }}
                 placeholder="sbp_xxx"
                 autoComplete="off"
                 disabled={loading}
@@ -127,7 +126,7 @@ export default function DbInit() {
             <Flex align="center" gap="2" mb="2">
               {done ? <CheckCircle2 size={18} /> : <XCircle size={18} />}
               <Text size="2" weight="bold">
-                {done ? `完成：新执行 ${result.applied ?? 0} 个，跳过 ${result.skipped ?? 0} 个` : '初始化失败'}
+                {done ? `完成：已执行 ${result.applied ?? 0} 个初始化脚本` : '初始化失败'}
               </Text>
             </Flex>
             {result.error && <Text size="2">{result.error}</Text>}

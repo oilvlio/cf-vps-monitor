@@ -8,11 +8,11 @@ import {
   type LoginResult,
   type MfaMethod,
 } from '../utils/mfa';
-import { normalizeAuthUser, shouldCheckAdminSessionOnLoad, shouldClearAuthForStatus, type User } from './auth-state';
+import { AUTH_USER_STORAGE_KEY, normalizeAuthUser, shouldCheckAdminSessionOnLoad, shouldClearAuthForStatus, type User } from './auth-state';
 
 interface AuthContextType {
   user: User | null;
-  login: (username: string, password: string) => Promise<LoginResult>;
+  login: (username: string, password: string, turnstileToken?: string) => Promise<LoginResult>;
   completeMfaLogin: (challenge: string, method: MfaMethod, code: string) => Promise<LoginResult>;
   logout: () => Promise<void>;
   clearAuth: () => void;
@@ -31,8 +31,6 @@ const AuthContext = createContext<AuthContextType>({
   isAuthenticated: false,
   authLoading: true,
 });
-
-const AUTH_USER_STORAGE_KEY = 'cf_monitor_user';
 
 async function readJson(res: Response) {
   return res.json().catch(() => ({}));
@@ -125,13 +123,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return { kind: 'success', user: nextUser };
   }, []);
 
-  const login = useCallback(async (username: string, password: string): Promise<LoginResult> => {
+  const login = useCallback(async (username: string, password: string, turnstileToken?: string): Promise<LoginResult> => {
     try {
       const res = await fetch(`${API_BASE}/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username, password, turnstile_token: turnstileToken }),
       });
       return finishLogin(parseLoginResponse(res.status, await readJson(res)));
     } catch {

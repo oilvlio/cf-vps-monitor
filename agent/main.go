@@ -3,45 +3,91 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"log"
+	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/shirou/gopsutil/v3/cpu"
-	"github.com/shirou/gopsutil/v3/disk"
-	"github.com/shirou/gopsutil/v3/host"
-	"github.com/shirou/gopsutil/v3/load"
-	"github.com/shirou/gopsutil/v3/mem"
-	gnet "github.com/shirou/gopsutil/v3/net"
-	"github.com/shirou/gopsutil/v3/process"
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/shirou/gopsutil/v4/host"
+	"github.com/shirou/gopsutil/v4/load"
+	"github.com/shirou/gopsutil/v4/mem"
+	gnet "github.com/shirou/gopsutil/v4/net"
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 var Version = "dev"
 
 const basicInfoRefreshInterval = 30 * time.Minute
 const defaultPingIntervalSec = 120
-const minReportInterval = 3 * time.Second
+const minReportInterval = 2 * time.Second
 const maxHTTPErrorBodyBytes = 4096
 const publicIPProbeTimeout = 3 * time.Second
 const publicIPProbeBodyLimit = 4096
+const webSocketFailureThreshold = 5
+const webSocketShortSession = 45 * time.Second
+const webSocketHTTPFallbackDuration = 10 * time.Minute
+
+// Control-plane requests (report upload and policy polling) share one client so
+// they reuse keep-alive connections instead of building a client per call.
+const (
+	agentServerRequestTimeout = 30 * time.Second
+	agentPolicyRequestTimeout = 15 * time.Second
+)
+
+var agentServerHTTPClient = &http.Client{
+	Timeout:   agentServerRequestTimeout,
+	Transport: newAgentServerTransport(),
+}
+
+func newAgentServerTransport() *http.Transport {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func setAgentRequestHeaders(req *http.Request) {
+	req.Header.Set("User-Agent", "cf-vps-monitor-agent/"+Version)
+}
+
+// Ping 任务的超时是探测的硬期限，超过即记为丢包（-1），与 Zeno-Agent 的
+// timeout_ms 语义一致。DNS 解析单独限时，不计入延迟，也不受任务超时影响。
+const defaultPingTimeoutMS = 3000
+const minPingTimeoutMS = 100
+const maxPingTimeoutMS = 5000
+const pingResolveTimeout = 3 * time.Second
 const maxReasonableCgroupLimit = uint64(1 << 60)
 
 // defaultExcludedNetworkInterfacePrefixes 是默认不计入流量/速率的网卡前缀。
@@ -93,21 +139,23 @@ var defaultExcludedNetworkInterfacePrefixes = []string{
 }
 
 var (
-	token                   string
-	serverURL               string
-	reportInterval          int
-	clientName              string
-	reportMode              string
-	reconnectInterval       int
-	pingInterval            int
-	trafficResetDay         int
-	mountInclude            string
-	mountExclude            string
-	containerDiskTotalBytes containerDiskTotalValue
-	nicInclude              string
-	nicExclude              string
-	trafficTracker          *trafficResetTracker
-	publicIPv4ProbeURLs     = []string{
+	token               string
+	serverURL           string
+	reportInterval      int
+	clientName          string
+	reportMode          string
+	reconnectInterval   int
+	pingInterval        int
+	mountInclude        string
+	mountExclude        string
+	nicInclude          string
+	nicExclude          string
+	allowHostLoad       bool
+	hostCPUCores        int
+	enableGPU           bool
+	configFile          string
+	logLevelName        string
+	publicIPv4ProbeURLs = []string{
 		"https://api.ipify.org",
 		"https://ipv4.icanhazip.com",
 	}
@@ -115,36 +163,15 @@ var (
 		"https://api6.ipify.org",
 		"https://ipv6.icanhazip.com",
 	}
-	publicIPCache = struct {
+	publicIPv4ProbeURLsRaw string
+	publicIPv6ProbeURLsRaw string
+	publicIPProbeEnabled   atomic.Bool
+	publicIPCache          = struct {
 		sync.Mutex
 		ipv4      string
 		ipv6      string
 		expiresAt time.Time
 	}{}
-)
-
-var blockedPingTargetCIDRs = mustParseCIDRs(
-	"0.0.0.0/8",
-	"10.0.0.0/8",
-	"100.64.0.0/10",
-	"127.0.0.0/8",
-	"169.254.0.0/16",
-	"172.16.0.0/12",
-	"192.0.0.0/24",
-	"192.0.2.0/24",
-	"192.168.0.0/16",
-	"198.18.0.0/15",
-	"198.51.100.0/24",
-	"203.0.113.0/24",
-	"224.0.0.0/4",
-	"240.0.0.0/4",
-	"::/128",
-	"::1/128",
-	"100::/64",
-	"2001:db8::/32",
-	"fc00::/7",
-	"fe80::/10",
-	"ff00::/8",
 )
 
 type BasicInfo struct {
@@ -162,46 +189,49 @@ type BasicInfo struct {
 	Name           string `json:"name,omitempty"`
 	MemTotal       int64  `json:"mem_total"`
 	SwapTotal      int64  `json:"swap_total"`
-	DiskTotal      int64  `json:"disk_total"`
+	DiskTotal      int64  `json:"disk_total,omitempty"`
 	Uptime         int64  `json:"uptime"`
 }
 
 type Report struct {
-	CPU       float64 `json:"cpu"`
-	GPU       float64 `json:"gpu"`
-	RAM       int64   `json:"ram"`
-	RAMTotal  int64   `json:"ram_total"`
-	Swap      int64   `json:"swap"`
-	SwapTotal int64   `json:"swap_total"`
+	CPU float64 `json:"cpu"`
+	// 顶层 GPU 平均利用率：检测到 GPU 但一张卡都读不到时为 nil（序列化成 null），
+	// 没有 GPU 或未启用采集时仍上报 0，与旧版一致。
+	GPU       *float64 `json:"gpu"`
+	RAM       int64    `json:"ram"`
+	RAMTotal  int64    `json:"ram_total"`
+	Swap      int64    `json:"swap"`
+	SwapTotal int64    `json:"swap_total"`
 	// Load 为空指针表示「本机负载不可取信」（例如 lxcfs 未虚拟化 loadavg 的 LXC
 	// 容器，/proc/loadavg 直接透传宿主机数值）。序列化成 null，服务端据此跳过负载告警。
 	// 不能报 0——0 会被读成「空闲」，比报错值更误导。
 	Load *float64 `json:"load"`
-	Temp *float64 `json:"temp"`
+	// Load5/Load15 与 Load 同门控：可信才赋值，否则保持 nil（序列化成 null）。
+	// Load（Load1）保留做兼容，老链路行为不变。
+	Load5  *float64 `json:"load5"`
+	Load15 *float64 `json:"load15"`
+	Temp   *float64 `json:"temp"`
 	// A nil disk or uptime value is unavailable, including host data that
 	// cannot be attributed to the current container. Keep JSON null explicit.
-	Disk                *int64               `json:"disk"`
-	DiskTotal           *int64               `json:"disk_total"`
-	DiskSource          string               `json:"disk_source,omitempty"`
-	DiskSampledAt       int64                `json:"disk_sampled_at,omitempty"`
-	NetIn               int64                `json:"net_in"`
-	NetOut              int64                `json:"net_out"`
-	NetTotalUp          int64                `json:"net_total_up"`
-	NetTotalDown        int64                `json:"net_total_down"`
-	ProcessCount        int                  `json:"process_count"`
-	Connections         int                  `json:"connections"`
-	ConnectionsUdp      int                  `json:"connections_udp"`
-	Uptime              *int64               `json:"uptime"`
-	Version             string               `json:"version"`
-	Name                string               `json:"name,omitempty"`
-	ReportInterval      int                  `json:"report_interval,omitempty"`
-	Timestamp           int64                `json:"timestamp,omitempty"`
-	IPv4                string               `json:"ipv4,omitempty"`
-	IPv6                string               `json:"ipv6,omitempty"`
-	GPUs                []GPUInfo            `json:"gpus,omitempty"`
-	BasicInfo           *BasicInfo           `json:"basic_info,omitempty"`
-	PingResults         []PingResult         `json:"ping_results,omitempty"`
-	WebsiteProbeResults []WebsiteProbeResult `json:"website_probe_results,omitempty"`
+	Disk      *int64 `json:"disk"`
+	DiskTotal *int64 `json:"disk_total"`
+	NetIn  int64 `json:"net_in"`
+	NetOut int64 `json:"net_out"`
+	// TrafficSample 是各网卡的累计读数，服务端据此换算增量并记入每日流量。
+	TrafficSample  *TrafficSample `json:"traffic_sample,omitempty"`
+	ProcessCount   int            `json:"process_count"`
+	Connections    int            `json:"connections"`
+	ConnectionsUdp int            `json:"connections_udp"`
+	Uptime         *int64         `json:"uptime"`
+	Version        string         `json:"version"`
+	Name           string         `json:"name,omitempty"`
+	ReportInterval int            `json:"report_interval,omitempty"`
+	Timestamp      int64          `json:"timestamp,omitempty"`
+	IPv4           string         `json:"ipv4,omitempty"`
+	IPv6           string         `json:"ipv6,omitempty"`
+	GPUs           []GPUInfo      `json:"gpus,omitempty"`
+	BasicInfo      *BasicInfo     `json:"basic_info,omitempty"`
+	PingResults    []PingResult   `json:"ping_results,omitempty"`
 
 	hasRawNetTotals bool
 	rawNetTotalUp   int64
@@ -210,11 +240,7 @@ type Report struct {
 	// 不能只靠上面的汇总标量做差：一旦参与统计的接口集合发生变化
 	//（隧道/VPN 接口起来、容器网卡出现），汇总值会跳增该接口的历史累计流量，
 	// 被当成一个采样周期内的增量，算出几百 MB/s 的荒谬速率。
-	netPerInterface     map[string]interfaceCounters
-	pingResultLeases    map[int]uint64
-	websiteResultLeases map[int]uint64
-	basicInfoOwner      *reportPreparer
-	basicInfoRevision   uint64
+	netPerInterface map[string]interfaceCounters
 }
 
 // interfaceCounters 是单个网卡的累计收发字节数。
@@ -233,51 +259,62 @@ type memorySnapshot struct {
 }
 
 type GPUInfo struct {
-	DeviceIndex int     `json:"device_index"`
-	DeviceName  string  `json:"device_name"`
-	MemTotal    int64   `json:"mem_total"`
-	MemUsed     int64   `json:"mem_used"`
-	Utilization float64 `json:"utilization"`
-	Temperature int     `json:"temperature"`
+	DeviceIndex int    `json:"device_index"`
+	DeviceName  string `json:"device_name"`
+	// 下面四项为 nil 表示该指标不可用，序列化为 null；不能用 0 代替，
+	// 否则「读不到」会被展示成 0% 利用率或 0°C。
+	MemTotal    *int64   `json:"mem_total"`
+	MemUsed     *int64   `json:"mem_used"`
+	Utilization *float64 `json:"utilization"`
+	Temperature *int     `json:"temperature"`
+}
+
+// gpuReportAverage 是上报里的顶层 gpu 值：一张卡都读不到利用率时返回 nil。
+func gpuReportAverage(gpus []GPUInfo) *float64 {
+	average, ok := averageGPUUtilization(gpus)
+	if !ok {
+		return nil
+	}
+	return &average
+}
+
+// averageGPUUtilization 只统计读得到利用率的卡；全部不可用时返回 false，
+// 调用方据此不要把 0 当成测得的平均值。
+func averageGPUUtilization(gpus []GPUInfo) (float64, bool) {
+	var total float64
+	var known int
+	for _, gpu := range gpus {
+		if gpu.Utilization == nil {
+			continue
+		}
+		total += *gpu.Utilization
+		known++
+	}
+	if known == 0 {
+		return 0, false
+	}
+	return total / float64(known), true
 }
 
 type PingTask struct {
-	ID          int      `json:"id"`
-	Name        string   `json:"name"`
-	Type        string   `json:"type"`
-	Target      string   `json:"target"`
-	IntervalSec int      `json:"interval_sec"`
-	Clients     []string `json:"clients"`
-	AllClients  jsonBool `json:"all_clients"`
+	ID          int    `json:"id"`
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	Target      string `json:"target"`
+	IntervalSec int    `json:"interval_sec"`
+	// TimeoutMS 是该任务在目标节点上的探测硬期限；超过即按丢包上报。
+	// 老服务端不下发该字段时按 defaultPingTimeoutMS 处理。
+	TimeoutMS  int      `json:"timeout_ms"`
+	Clients    []string `json:"clients"`
+	AllClients jsonBool `json:"all_clients"`
 }
 
 type PingResult struct {
 	TaskID int     `json:"task_id"`
 	Value  float64 `json:"value"`
-}
-
-type WebsiteProbeTask struct {
-	ID                int    `json:"id"`
-	ConfigRevision    string `json:"config_revision"`
-	Name              string `json:"name"`
-	URL               string `json:"url"`
-	Method            string `json:"method"`
-	ExpectedStatusMin int    `json:"expected_status_min"`
-	ExpectedStatusMax int    `json:"expected_status_max"`
-	TimeoutSec        int    `json:"timeout_sec"`
-	IntervalSec       int    `json:"interval_sec"`
-}
-
-type WebsiteProbeResult struct {
-	MonitorID       int     `json:"monitor_id"`
-	ConfigRevision  string  `json:"config_revision"`
-	OK              bool    `json:"ok"`
-	EffectiveStatus string  `json:"effective_status"`
-	EffectiveReason string  `json:"effective_reason"`
-	StatusCode      *int    `json:"status_code"`
-	RawStatusCode   *int    `json:"raw_status_code"`
-	LatencyMS       int64   `json:"latency_ms"`
-	Error           *string `json:"error"`
+	// Timestamp 是这次探测的开始时间（Unix 毫秒）。探测结果会先在本地积压，
+	// 等到下一次常规上报才发送，所以接收端必须按它而不是上报时间记录这条结果。
+	Timestamp int64 `json:"timestamp,omitempty"`
 }
 
 type jsonBool bool
@@ -305,10 +342,6 @@ type pingTaskScheduler struct {
 	lastRunByTaskID map[int]time.Time
 }
 
-type websiteProbeScheduler struct {
-	lastRunByTaskID map[int]time.Time
-}
-
 func newPingTaskScheduler() *pingTaskScheduler {
 	return &pingTaskScheduler{lastRunByTaskID: make(map[int]time.Time)}
 }
@@ -318,14 +351,6 @@ func pingTaskInterval(task PingTask) time.Duration {
 	if interval < 1 {
 		interval = pingInterval
 	}
-	if interval < 1 {
-		interval = defaultPingIntervalSec
-	}
-	return time.Duration(interval) * time.Second
-}
-
-func websiteProbeInterval(task WebsiteProbeTask) time.Duration {
-	interval := task.IntervalSec
 	if interval < 1 {
 		interval = defaultPingIntervalSec
 	}
@@ -365,35 +390,6 @@ func (s *pingTaskScheduler) dueTasks(tasks []PingTask, now time.Time, blocked ..
 	return due
 }
 
-func (s *websiteProbeScheduler) dueTasks(tasks []WebsiteProbeTask, now time.Time, blocked ...map[int]bool) []WebsiteProbeTask {
-	if s.lastRunByTaskID == nil {
-		s.lastRunByTaskID = make(map[int]time.Time)
-	}
-	seen := make(map[int]struct{}, len(tasks))
-	due := make([]WebsiteProbeTask, 0, len(tasks))
-	for _, task := range tasks {
-		if task.ID <= 0 {
-			continue
-		}
-		seen[task.ID] = struct{}{}
-		if len(blocked) > 0 && blocked[0][task.ID] {
-			continue
-		}
-		lastRun, ok := s.lastRunByTaskID[task.ID]
-		if ok && now.Sub(lastRun) < websiteProbeInterval(task) {
-			continue
-		}
-		s.lastRunByTaskID[task.ID] = now
-		due = append(due, task)
-	}
-	for taskID := range s.lastRunByTaskID {
-		if _, ok := seen[taskID]; !ok {
-			delete(s.lastRunByTaskID, taskID)
-		}
-	}
-	return due
-}
-
 type reportEnvelope struct {
 	Type string `json:"type"`
 	Data Report `json:"data"`
@@ -405,23 +401,19 @@ type reportsEnvelope struct {
 }
 
 type serverMessage struct {
-	Type              string             `json:"type"`
-	Timestamp         int64              `json:"timestamp,omitempty"`
-	Mode              string             `json:"mode,omitempty"`
-	SampleIntervalSec int                `json:"sample_interval_sec,omitempty"`
-	ReportIntervalSec int                `json:"report_interval_sec,omitempty"`
-	PingIntervalSec   int                `json:"ping_interval_sec,omitempty"`
-	PingPolicyVersion string             `json:"ping_policy_version,omitempty"`
-	PingTasks         []PingTask         `json:"ping_tasks,omitempty"`
-	WebsiteProbeTasks []WebsiteProbeTask `json:"website_probe_tasks,omitempty"`
-	ReportNow         bool               `json:"report_now,omitempty"`
-	ViewerCount       int                `json:"viewer_count,omitempty"`
-	ViewerTTLSec      int                `json:"viewer_ttl_sec,omitempty"`
-	PolicyTTL         int                `json:"policy_ttl_sec,omitempty"`
-	IdlePolicyTTL     int                `json:"idle_policy_ttl_sec,omitempty"`
-	// 指针：字段缺席表示「后台没有这个节点的重置日」，此时保留本地取值，
-	// 不能被一个默认 1 悄悄改掉安装时指定的 --traffic-reset-day。
-	TrafficResetDay *int `json:"traffic_reset_day,omitempty"`
+	Type              string     `json:"type"`
+	Code              string     `json:"code,omitempty"`
+	Timestamp         int64      `json:"timestamp,omitempty"`
+	Mode              string     `json:"mode,omitempty"`
+	SampleIntervalSec int        `json:"sample_interval_sec,omitempty"`
+	ReportIntervalSec int        `json:"report_interval_sec,omitempty"`
+	PingIntervalSec   int        `json:"ping_interval_sec,omitempty"`
+	PingPolicyVersion string     `json:"ping_policy_version,omitempty"`
+	PingTasks         []PingTask `json:"ping_tasks,omitempty"`
+	ReportNow         bool       `json:"report_now,omitempty"`
+	PolicyTTL         int        `json:"policy_ttl_sec,omitempty"`
+	IdlePolicyTTL     int        `json:"idle_policy_ttl_sec,omitempty"`
+	PublicIPProbe     bool       `json:"public_ip_probe,omitempty"`
 }
 
 type agentPolicy = serverMessage
@@ -434,35 +426,23 @@ type reportPreparer struct {
 	lastNetPerInterface map[string]interfaceCounters
 	lastTimestampMs     int64
 	lastBasicInfoAt     time.Time
-	basicInfoMu         sync.Mutex
-	pendingBasicInfo    *BasicInfo
-	basicInfoRevision   uint64
 	ready               bool
 }
 
 type pingReportState struct {
-	mu               sync.Mutex
-	scheduler        *pingTaskScheduler
-	websiteScheduler *websiteProbeScheduler
-	tasks            []PingTask
-	websiteTasks     []WebsiteProbeTask
-	policyVersion    string
-	intervalSec      int
-	pendingPing      map[int]*queuedPingResult
-	pendingWebsites  map[int]*queuedWebsiteResult
-	pingOrder        []int
-	websiteOrder     []int
-	nextResultID     uint64
-	retryQueue       []Report
-	ctx              context.Context
-	cancel           context.CancelFunc
-	probeWake        chan struct{}
-	probeDone        chan struct{}
-	probeWorkers     sync.WaitGroup
-	runningPing      map[int]*probeRun
-	runningWebsites  map[int]*probeRun
-	activeProbes     int
-	preferWebsite    bool
+	mu            sync.Mutex
+	scheduler     *pingTaskScheduler
+	tasks         []PingTask
+	policyVersion string
+	intervalSec   int
+	pendingPing   map[int][]PingResult
+	ctx           context.Context
+	cancel        context.CancelFunc
+	probeWake     chan struct{}
+	probeDone     chan struct{}
+	probeWorkers  sync.WaitGroup
+	runningPing   map[int]*probeRun
+	activeProbes  int
 }
 
 type safeWebSocketConn struct {
@@ -473,6 +453,10 @@ type safeWebSocketConn struct {
 }
 
 func init() {
+	flag.StringVar(&configFile, "config", "", "Path to key=value config file (or set CF_MONITOR_CONFIG)")
+	flag.StringVar(&enrollmentCode, "enrollment", "", "One-time enrollment code")
+	flag.StringVar(&credentialFile, "credential-file", "", "Local runtime credential file")
+	flag.BoolVar(&enrollOnly, "enroll-only", false, "Enroll and print the local credential for the installer")
 	flag.StringVar(&token, "token", "", "Agent token from the admin panel")
 	flag.StringVar(&serverURL, "server", "", "Worker URL, for example https://cf-vps-monitor.example.workers.dev")
 	flag.IntVar(&reportInterval, "interval", 120, "Report interval in seconds")
@@ -480,24 +464,30 @@ func init() {
 	flag.StringVar(&reportMode, "mode", "websocket", "Report mode: websocket or http")
 	flag.IntVar(&reconnectInterval, "reconnect-interval", 5, "WebSocket reconnect interval in seconds")
 	flag.IntVar(&pingInterval, "ping-interval", defaultPingIntervalSec, "Ping task poll interval in seconds")
-	flag.IntVar(&trafficResetDay, "traffic-reset-day", 1, "Monthly traffic reset day for network totals, from 1 to 31")
 	flag.StringVar(&mountInclude, "mount-include", "", "Comma-separated mountpoint/device patterns to include in disk totals, for example /,/data,/dev/sd*")
-	flag.StringVar(&mountExclude, "mount-exclude", "", "Comma-separated mountpoint/device patterns to exclude from disk totals, for example /boot,tmpfs,/run")
-	flag.Var(&containerDiskTotalBytes, "container-disk-total-bytes", "Verified container root disk allocation in decimal bytes, used only when automatic capacity is unavailable (0 = automatic)")
-	flag.StringVar(&diskUsageFile, "disk-usage-file", "", "Read a root-owned container file allocation cache (empty = disabled)")
-	flag.String("disk-usage-collector", "", "Local-only root disk collector for SERVICE_NAME; does not start the Agent")
-	flag.Bool("disk-usage-once", false, "With --disk-usage-collector, collect one sample and exit")
-	flag.Bool("disk-usage-check", false, "Check whether root directory collection is required (exit 0 required, 3 not required)")
+	flag.StringVar(&mountExclude, "mount-exclude", "", "Comma-separated mountpoint/device patterns to exclude from disk totals, for example /boot,tmpfs,/run; a mountpoint pattern also excludes the mounts below it (/boot covers /boot/efi but not /bootstrap)")
 	flag.StringVar(&nicInclude, "nic-include", "", "Comma-separated network interface patterns to include in traffic totals, for example eth*,ens*")
+	flag.BoolVar(&allowHostLoad, "allow-host-load", true, "In containers whose /proc/loadavg is the host's (no lxcfs loadavg), report the host load average; pass --allow-host-load=false to leave load unavailable there")
+	flag.IntVar(&hostCPUCores, "host-cpu-cores", 0, "Host CPU core count; with --allow-host-load, host load is scaled to this container's core count so load/cores reflects host utilization (0 = report the raw host load)")
 	flag.StringVar(&nicExclude, "nic-exclude", "", "Comma-separated network interface patterns to exclude from traffic totals, for example lo,docker*,veth*")
+	flag.StringVar(&logLevelName, "log-level", "info", "Log level: debug, info, warn or error (routine report/ack lines are debug; debug/info go to stdout, warn/error to stderr)")
+	flag.BoolVar(&enableGPU, "enable-gpu", false, "Probe and report GPUs (runs nvidia-smi / rocm-smi); off by default")
+	flag.StringVar(&publicIPv4ProbeURLsRaw, "public-ipv4-urls", "", "Comma-separated public IPv4 echo URLs, for example https://api.ipify.org,https://ipv4.icanhazip.com")
+	flag.StringVar(&publicIPv6ProbeURLsRaw, "public-ipv6-urls", "", "Comma-separated public IPv6 echo URLs, for example https://api6.ipify.org,https://ipv6.icanhazip.com")
 }
 
 func main() {
-	if handled, code := handleDirectoryCollectorCLI(os.Args[1:], os.Stderr); handled {
-		os.Exit(code)
+	if os.Getenv("GOMAXPROCS") == "" && runtime.GOMAXPROCS(0) > 1 {
+		runtime.GOMAXPROCS(1)
 	}
 	flag.Parse()
 	applyEnvDefaults()
+	applyPublicIPProbeURLs()
+	if level, err := parseLogLevel(logLevelName); err != nil {
+		logFatalf("[config] %v", err)
+	} else {
+		currentLogLevel.Store(level)
+	}
 
 	if reportInterval < int(minReportInterval/time.Second) {
 		reportInterval = int(minReportInterval / time.Second)
@@ -508,86 +498,260 @@ func main() {
 	if pingInterval < 1 {
 		pingInterval = defaultPingIntervalSec
 	}
-	trafficResetDay = normalizeTrafficResetDay(trafficResetDay)
 
 	normalizedServer, err := normalizeServerURL(serverURL)
 	if err != nil {
-		log.Fatalf("invalid server URL: %v", err)
+		logFatalf("[config] invalid server URL: %v", err)
 	}
 	serverURL = normalizedServer
+	if enrollOnly {
+		if credentialFile == "" { logFatalf("[config] --credential-file is required") }
+		value, err := enrollAgent(serverURL, enrollmentCode, credentialFile, token)
+		if err != nil { logFatalf("[config] %v", err) }
+		fmt.Println(value)
+		return
+	}
 	reportMode = strings.ToLower(strings.TrimSpace(reportMode))
 
 	if token == "" {
-		log.Fatal("missing token: pass --token or set CF_MONITOR_TOKEN")
+		logFatalf("[config] missing token: pass --token or set CF_MONITOR_TOKEN")
 	}
-	trafficTracker = newTrafficResetTracker(trafficResetDay, token, trafficCounterScope())
-	trafficResetDay = trafficTracker.resetDay
 
-	log.Printf("CF VPS Monitor Agent %s", Version)
-	log.Printf("server: %s", serverURL)
-	log.Printf("interval: %ds", reportInterval)
-	log.Printf("mode: %s", reportMode)
-	log.Printf("ping interval: every %ds", pingInterval)
-	log.Printf("traffic reset day: %d", trafficResetDay)
+	logInfof("CF VPS Monitor Agent %s", Version)
+	logInfof("[config] server: %s", serverURL)
+	logInfof("[config] interval: %ds", reportInterval)
+	logInfof("[config] mode: %s", reportMode)
+	logInfof("[config] ping interval: every %ds", pingInterval)
+	logInfof("[config] traffic: counters are reported as-is; daily totals and the reset day are kept on the server")
 	logFilter("disk include", mountInclude)
 	logFilter("disk exclude", mountExclude)
-	if containerDiskTotalBytes > 0 {
-		log.Printf("configured container root disk allocation: %d bytes; this does not measure used space", containerDiskTotalBytes)
-	}
 	logFilter("network include", nicInclude)
 	logFilter("network exclude", nicExclude)
+	if enableGPU {
+		logInfof("[gpu] GPU collection enabled (--enable-gpu)")
+	}
+
+	// Cancellation from SIGINT/SIGTERM is propagated into the reporter loops so
+	// sampling and reconnect waits exit promptly instead of sleeping out.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	switch reportMode {
 	case "websocket", "ws":
-		runWebSocketReporter()
+		runWebSocketReporter(ctx)
 	case "http":
-		runHTTPReporter()
+		runHTTPReporter(ctx)
 	default:
-		log.Fatalf("unsupported mode %q, expected websocket or http", reportMode)
+		logFatalf("[config] unsupported mode %q, expected websocket or http", reportMode)
 	}
+	logInfof("shutdown complete")
+}
+
+func parseConfigValue(raw string) string {
+	val := strings.TrimSpace(raw)
+	if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
+		inner := val[1 : len(val)-1]
+		return strings.ReplaceAll(inner, "'\\''", "'")
+	}
+	if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+		inner := val[1 : len(val)-1]
+		var out strings.Builder
+		out.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				next := inner[i+1]
+				switch next {
+				case 'n':
+					out.WriteByte('\n')
+					i++
+					continue
+				case 'r':
+					out.WriteByte('\r')
+					i++
+					continue
+				case 't':
+					out.WriteByte('\t')
+					i++
+					continue
+				case '\\', '"', '$':
+					out.WriteByte(next)
+					i++
+					continue
+				}
+			}
+			out.WriteByte(inner[i])
+		}
+		return out.String()
+	}
+	if idx := strings.Index(val, " #"); idx >= 0 {
+		val = strings.TrimSpace(val[:idx])
+	}
+	return val
+}
+
+func parseConfigContent(content string) map[string]string {
+	values := make(map[string]string)
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		eqIdx := strings.IndexByte(line, '=')
+		if eqIdx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eqIdx])
+		if key == "" {
+			continue
+		}
+		values[key] = parseConfigValue(line[eqIdx+1:])
+	}
+	return values
+}
+
+func loadConfigFile(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseConfigContent(string(data)), nil
+}
+
+func lookupConfigValue(cfg map[string]string, key string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	if cfg != nil {
+		return cfg[key]
+	}
+	return ""
 }
 
 func applyEnvDefaults() {
-	if token == "" {
-		token = os.Getenv("CF_MONITOR_TOKEN")
+	cfgPath := strings.TrimSpace(configFile)
+	if cfgPath == "" {
+		cfgPath = strings.TrimSpace(os.Getenv("CF_MONITOR_CONFIG"))
 	}
-	if serverURL == "" {
-		serverURL = os.Getenv("CF_MONITOR_SERVER")
+	var cfg map[string]string
+	if cfgPath != "" {
+		loaded, err := loadConfigFile(cfgPath)
+		if err != nil {
+			logFatalf("[config] failed to read config file %q: %v", cfgPath, err)
+		}
+		cfg = loaded
 	}
-	if clientName == "" {
-		clientName = os.Getenv("CF_MONITOR_NAME")
+
+	if v := lookupConfigValue(cfg, "CF_MONITOR_ENROLLMENT"); !flagWasSet("enrollment") && v != "" {
+		enrollmentCode = v
 	}
-	if mode := os.Getenv("CF_MONITOR_MODE"); !flagWasSet("mode") && mode != "" {
+	if v := lookupConfigValue(cfg, "CF_MONITOR_CREDENTIAL_FILE"); !flagWasSet("credential-file") && v != "" {
+		credentialFile = v
+	}
+	if v := lookupConfigValue(cfg, "CF_MONITOR_TOKEN"); !flagWasSet("token") && v != "" {
+		token = v
+	}
+	if v := lookupConfigValue(cfg, "CF_MONITOR_SERVER"); !flagWasSet("server") && v != "" {
+		serverURL = v
+	}
+	if v := lookupConfigValue(cfg, "CF_MONITOR_NAME"); !flagWasSet("name") && v != "" {
+		clientName = v
+	}
+	if v := strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_INTERVAL")); !flagWasSet("interval") && v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			reportInterval = parsed
+		}
+	}
+	if v := strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_PING_INTERVAL")); !flagWasSet("ping-interval") && v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			pingInterval = parsed
+		}
+	}
+	if v := strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_RECONNECT_INTERVAL")); !flagWasSet("reconnect-interval") && v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			reconnectInterval = parsed
+		}
+	}
+	if level := lookupConfigValue(cfg, "CF_MONITOR_LOG_LEVEL"); !flagWasSet("log-level") && level != "" {
+		logLevelName = level
+	}
+	if mode := lookupConfigValue(cfg, "CF_MONITOR_MODE"); !flagWasSet("mode") && mode != "" {
 		reportMode = mode
 	}
-	if mountInclude == "" {
-		mountInclude = os.Getenv("CF_MONITOR_MOUNT_INCLUDE")
+	if v := lookupConfigValue(cfg, "CF_MONITOR_MOUNT_INCLUDE"); !flagWasSet("mount-include") && v != "" {
+		mountInclude = v
 	}
-	if mountExclude == "" {
-		mountExclude = os.Getenv("CF_MONITOR_MOUNT_EXCLUDE")
+	if v := lookupConfigValue(cfg, "CF_MONITOR_MOUNT_EXCLUDE"); !flagWasSet("mount-exclude") && v != "" {
+		mountExclude = v
 	}
-	if !flagWasSet("container-disk-total-bytes") {
-		if value := strings.TrimSpace(os.Getenv("CF_MONITOR_CONTAINER_DISK_TOTAL_BYTES")); value != "" {
-			if err := containerDiskTotalBytes.Set(value); err != nil {
-				log.Fatalf("invalid CF_MONITOR_CONTAINER_DISK_TOTAL_BYTES: %v", err)
+	if v := lookupConfigValue(cfg, "CF_MONITOR_NIC_INCLUDE"); !flagWasSet("nic-include") && v != "" {
+		nicInclude = v
+	}
+	if v := lookupConfigValue(cfg, "CF_MONITOR_NIC_EXCLUDE"); !flagWasSet("nic-exclude") && v != "" {
+		nicExclude = v
+	}
+	if !flagWasSet("allow-host-load") {
+		switch strings.ToLower(strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_ALLOW_HOST_LOAD"))) {
+		case "1", "true", "yes", "on":
+			allowHostLoad = true
+		case "0", "false", "no", "off":
+			allowHostLoad = false
+		}
+	}
+	if !flagWasSet("enable-gpu") {
+		switch strings.ToLower(strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_ENABLE_GPU"))) {
+		case "1", "true", "yes", "on":
+			enableGPU = true
+		case "0", "false", "no", "off":
+			enableGPU = false
+		}
+	}
+	if !flagWasSet("host-cpu-cores") {
+		if value := strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_HOST_CPU_CORES")); value != "" {
+			if parsed, err := strconv.Atoi(value); err == nil && parsed > 0 {
+				hostCPUCores = parsed
 			}
 		}
 	}
-	if !flagWasSet("disk-usage-file") {
-		diskUsageFile = os.Getenv("CF_MONITOR_DISK_USAGE_FILE")
+	if v := lookupConfigValue(cfg, "CF_MONITOR_PUBLIC_IPV4_URLS"); !flagWasSet("public-ipv4-urls") && v != "" {
+		publicIPv4ProbeURLsRaw = v
 	}
-	if nicInclude == "" {
-		nicInclude = os.Getenv("CF_MONITOR_NIC_INCLUDE")
+	if v := lookupConfigValue(cfg, "CF_MONITOR_PUBLIC_IPV6_URLS"); !flagWasSet("public-ipv6-urls") && v != "" {
+		publicIPv6ProbeURLsRaw = v
 	}
-	if nicExclude == "" {
-		nicExclude = os.Getenv("CF_MONITOR_NIC_EXCLUDE")
-	}
-	if !flagWasSet("traffic-reset-day") {
-		if value := strings.TrimSpace(os.Getenv("CF_MONITOR_TRAFFIC_RESET_DAY")); value != "" {
-			if parsed, err := strconv.Atoi(value); err == nil {
-				trafficResetDay = parsed
-			}
+}
+
+// parseProbeURLList 解析逗号分隔的公网 IP 探测地址，只接受 http/https。
+func parseProbeURLList(raw string) []string {
+	var urls []string
+	seen := map[string]struct{}{}
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
 		}
+		parsed, err := url.Parse(item)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			logWarnf("[config] ignoring invalid public IP probe URL %q", item)
+			continue
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		urls = append(urls, item)
+	}
+	return urls
+}
+
+func applyPublicIPProbeURLs() {
+	if urls := parseProbeURLList(publicIPv4ProbeURLsRaw); len(urls) > 0 {
+		publicIPv4ProbeURLs = urls
+	}
+	if urls := parseProbeURLList(publicIPv6ProbeURLsRaw); len(urls) > 0 {
+		publicIPv6ProbeURLs = urls
 	}
 }
 
@@ -604,7 +768,7 @@ func flagWasSet(name string) bool {
 func logFilter(label string, value string) {
 	value = strings.TrimSpace(value)
 	if value != "" {
-		log.Printf("%s: %s", label, value)
+		logInfof("[config] %s: %s", label, value)
 	}
 }
 
@@ -629,6 +793,31 @@ func detectGPU() (string, []GPUInfo) {
 	return strings.Join(names, "; "), details
 }
 
+func parseOptionalGPUInt(value string) (int64, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.EqualFold(value, "[N/A]") || strings.EqualFold(value, "N/A") {
+		return 0, false
+	}
+	if parsed, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return parsed, true
+	}
+	if parsed, err := strconv.ParseFloat(value, 64); err == nil {
+		return int64(parsed), true
+	}
+	return 0, false
+}
+
+func parseOptionalGPUFloat(value string) (float64, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.EqualFold(value, "[N/A]") || strings.EqualFold(value, "N/A") {
+		return 0, false
+	}
+	if parsed, err := strconv.ParseFloat(value, 64); err == nil {
+		return parsed, true
+	}
+	return 0, false
+}
+
 func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 	var names []string
 	var details []GPUInfo
@@ -648,35 +837,71 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 			continue
 		}
 		name := parts[1]
-		memTotal, err := strconv.ParseInt(parts[2], 10, 64)
-		if err != nil {
+		if name == "" {
 			continue
 		}
-		memUsed, err := strconv.ParseInt(parts[3], 10, 64)
-		if err != nil {
-			continue
-		}
-		util, err := strconv.ParseFloat(parts[4], 64)
-		if err != nil {
-			continue
-		}
-		temp, err := strconv.Atoi(parts[5])
-		if err != nil {
-			continue
+		// 单项字段不可用（常见于虚拟 GPU、消费卡的 ECC/温度或利用率）时
+		// 只把该字段记为「不可用」（null），不能因此丢掉整张卡，也不能记成 0。
+		memTotal, memTotalOK := parseOptionalGPUInt(parts[2])
+		memUsed, memUsedOK := parseOptionalGPUInt(parts[3])
+		util, utilOK := parseOptionalGPUFloat(parts[4])
+		temp, tempOK := parseOptionalGPUInt(parts[5])
+		for field, ok := range map[string]bool{
+			"memory.total": memTotalOK,
+			"memory.used":  memUsedOK,
+			"utilization":  utilOK,
+			"temperature":  tempOK,
+		} {
+			if !ok {
+				logWarnThrottled("nvidia-gpu-field-"+field,
+					"[gpu] nvidia-smi returned no usable %s for GPU[%d] %s; reporting it as unavailable", field, index, name)
+			}
 		}
 
+		info := GPUInfo{DeviceIndex: index, DeviceName: name}
+		if memTotalOK {
+			value := memTotal * 1024 * 1024 // MiB to bytes
+			info.MemTotal = &value
+		}
+		if memUsedOK {
+			value := memUsed * 1024 * 1024
+			info.MemUsed = &value
+		}
+		if utilOK {
+			info.Utilization = &util
+		}
+		if tempOK {
+			value := int(temp)
+			info.Temperature = &value
+		}
 		names = append(names, name)
-		details = append(details, GPUInfo{
-			DeviceIndex: index,
-			DeviceName:  name,
-			MemTotal:    memTotal * 1024 * 1024, // MiB to bytes
-			MemUsed:     memUsed * 1024 * 1024,
-			Utilization: util,
-			Temperature: temp,
-		})
+		details = append(details, info)
 	}
 
 	return names, details
+}
+
+// GPU 指标允许为 nil（读不到时序列化为 null），日志里要按「不可用」打印，
+// 不能直接解引用，否则一张虚拟卡就能让整个 agent 编译失败/崩溃。
+func formatOptionalFloat(value *float64) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.FormatFloat(*value, 'f', 1, 64)
+}
+
+func formatOptionalMiB(value *int64) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.FormatInt(*value/1024/1024, 10)
+}
+
+func formatOptionalInt(value *int) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.Itoa(*value)
 }
 
 func detectNvidiaGPU() ([]string, []GPUInfo) {
@@ -690,19 +915,20 @@ func detectNvidiaGPU() ([]string, []GPUInfo) {
 		"--format=csv,noheader,nounits",
 	)
 	if err != nil {
-		log.Printf("nvidia-smi query failed: %v", err)
+		logFailure("nvidia-smi", "[gpu] nvidia-smi query", err)
 		return nil, nil
 	}
+	logRecovered("nvidia-smi", "[gpu] nvidia-smi query")
 
 	names, details := parseNvidiaGPUOutput(string(output))
 	for _, detail := range details {
-		log.Printf("GPU[%d] %s: util=%.1f%% mem=%d/%dMiB temp=%dC",
+		logDebugf("[gpu] GPU[%d] %s: util=%s%% mem=%s/%sMiB temp=%sC",
 			detail.DeviceIndex,
 			detail.DeviceName,
-			detail.Utilization,
-			detail.MemUsed/1024/1024,
-			detail.MemTotal/1024/1024,
-			detail.Temperature,
+			formatOptionalFloat(detail.Utilization),
+			formatOptionalMiB(detail.MemUsed),
+			formatOptionalMiB(detail.MemTotal),
+			formatOptionalInt(detail.Temperature),
 		)
 	}
 
@@ -761,19 +987,20 @@ func parseAMDGPUOutput(output string) ([]string, []GPUInfo) {
 			}
 		case strings.EqualFold(fieldName, "GPU use (%)"):
 			if value, err := parseNumberPrefix(fieldValue); err == nil {
-				gpu.Utilization = value
+				gpu.Utilization = &value
 			}
 		case strings.EqualFold(fieldName, "VRAM Total Used Memory (B)"):
 			if value, err := parseIntPrefix(fieldValue); err == nil {
-				gpu.MemUsed = value
+				gpu.MemUsed = &value
 			}
 		case strings.EqualFold(fieldName, "VRAM Total Memory (B)"):
 			if value, err := parseIntPrefix(fieldValue); err == nil {
-				gpu.MemTotal = value
+				gpu.MemTotal = &value
 			}
 		case strings.HasPrefix(fieldName, "Temperature") && strings.Contains(fieldName, "(C)"):
 			if value, err := parseNumberPrefix(fieldValue); err == nil {
-				gpu.Temperature = int(value)
+				temperature := int(value)
+				gpu.Temperature = &temperature
 			}
 		}
 	}
@@ -806,9 +1033,10 @@ func detectAMDGPU() ([]string, []GPUInfo) {
 
 	output, err := runBoundedCommand(context.Background(), auxiliaryCommandTimeout, rocmSmi, "--showproductname", "--showmeminfo", "vram", "--showuse", "--showtemp")
 	if err != nil {
-		log.Printf("rocm-smi query failed: %v", err)
+		logFailure("rocm-smi", "[gpu] rocm-smi query", err)
 		return nil, nil
 	}
+	logRecovered("rocm-smi", "[gpu] rocm-smi query")
 
 	return parseAMDGPUOutput(string(output))
 }
@@ -818,13 +1046,11 @@ func detectAMDGPU() ([]string, []GPUInfo) {
 func newPingReportState() *pingReportState {
 	ctx, cancel := context.WithCancel(context.Background())
 	state := &pingReportState{
-		scheduler:        newPingTaskScheduler(),
-		websiteScheduler: &websiteProbeScheduler{lastRunByTaskID: make(map[int]time.Time)},
-		intervalSec:      defaultPingIntervalSec,
-		pendingPing:      make(map[int]*queuedPingResult),
-		pendingWebsites:  make(map[int]*queuedWebsiteResult),
-		ctx:              ctx, cancel: cancel, probeWake: make(chan struct{}, 1), probeDone: make(chan struct{}),
-		runningPing: make(map[int]*probeRun), runningWebsites: make(map[int]*probeRun), preferWebsite: true,
+		scheduler:   newPingTaskScheduler(),
+		intervalSec: defaultPingIntervalSec,
+		pendingPing: make(map[int][]PingResult),
+		ctx:         ctx, cancel: cancel, probeWake: make(chan struct{}, 1), probeDone: make(chan struct{}),
+		runningPing: make(map[int]*probeRun),
 	}
 	go state.runProbeScheduler()
 	return state
@@ -836,6 +1062,7 @@ func (s *pingReportState) applyPolicy(policy agentPolicy) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	previousInterval := s.intervalSec
 	if policy.PingIntervalSec > 0 {
 		s.intervalSec = policy.PingIntervalSec
 	}
@@ -847,21 +1074,17 @@ func (s *pingReportState) applyPolicy(policy agentPolicy) {
 		if task.IntervalSec < 1 {
 			task.IntervalSec = s.intervalSec
 		}
+		task.TimeoutMS = int(normalizePingTimeout(task.TimeoutMS) / time.Millisecond)
 		tasks = append(tasks, task)
 	}
-	websiteTasks := make([]WebsiteProbeTask, 0, len(policy.WebsiteProbeTasks))
-	for _, task := range policy.WebsiteProbeTasks {
-		if task.IntervalSec < 1 {
-			task.IntervalSec = s.intervalSec
-		}
-		websiteTasks = append(websiteTasks, task)
-	}
-	s.invalidateResultsForPolicyLocked(tasks, websiteTasks)
-	s.tasks, s.websiteTasks = tasks, websiteTasks
+	changed := s.policyVersion != policy.PingPolicyVersion || previousInterval != s.intervalSec || !reflect.DeepEqual(s.tasks, tasks)
+	hadTasks := len(s.tasks) > 0
+	s.invalidateResultsForPolicyLocked(tasks)
+	s.tasks = tasks
 	s.policyVersion = policy.PingPolicyVersion
 	s.signalProbeScheduler()
-	if len(tasks) > 0 || len(websiteTasks) > 0 {
-		log.Printf("policy updated: %d ping task(s), %d website probe(s), interval=%ds, version=%s", len(tasks), len(websiteTasks), s.intervalSec, s.policyVersion)
+	if changed && (len(tasks) > 0 || hadTasks) {
+		logInfof("[probe] policy updated: %d ping task(s), interval=%ds, version=%s", len(tasks), s.intervalSec, s.policyVersion)
 	}
 }
 
@@ -993,36 +1216,96 @@ func dialResolvedTCP(ctx context.Context, network string, ips []net.IP, port str
 	return nil, fmt.Errorf("no dialable IP addresses")
 }
 
-func executeICMPPing(target string) float64 {
-	return executeICMPPingWithContext(context.Background(), target)
+// normalizePingTimeout 把任务超时限制在服务端允许的范围内；
+// 老任务没有 timeout_ms 时使用默认值，保证升级后行为可预期。
+func normalizePingTimeout(timeoutMS int) time.Duration {
+	if timeoutMS <= 0 {
+		timeoutMS = defaultPingTimeoutMS
+	}
+	if timeoutMS < minPingTimeoutMS {
+		timeoutMS = minPingTimeoutMS
+	}
+	if timeoutMS > maxPingTimeoutMS {
+		timeoutMS = maxPingTimeoutMS
+	}
+	return time.Duration(timeoutMS) * time.Millisecond
 }
 
-func executeICMPPingWithContext(parent context.Context, target string) float64 {
-	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
-	defer cancel()
-	ips, err := resolvePublicIPsForPing(ctx, target)
+func executeICMPPing(target string) float64 {
+	return executeICMPPingWithContext(context.Background(), target, defaultPingTimeoutMS)
+}
+
+var icmpRTTPattern = regexp.MustCompile(`(?i)(?:time|时间|temps|zeit|tiempo|zaman|tempo)[=<]\s*([0-9]+(?:[.,][0-9]+)?)\s*ms`)
+
+// parseICMPRTTMillis 从 ping 输出里解析单包往返时间。
+// Windows/Linux/macOS 的 ping 都打印 time=…ms（本地化后关键字不同），
+// 使用该值比进程总耗时更接近真实 RTT——进程启动、调度和退出的开销都不该计入延迟。
+func parseICMPRTTMillis(output []byte) (float64, bool) {
+	match := icmpRTTPattern.FindSubmatch(output)
+	if len(match) < 2 {
+		return 0, false
+	}
+	text := strings.ReplaceAll(string(match[1]), ",", ".")
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return 0, false
+	}
+	return value, true
+}
+
+func executeICMPPingWithContext(parent context.Context, target string, timeoutMS int) float64 {
+	timeout := normalizePingTimeout(timeoutMS)
+	// DNS 只用于取得目标 IP，不参与延迟计时；单独限时避免域名解析无限挂起。
+	resolveCtx, cancelResolve := context.WithTimeout(parent, pingResolveTimeout)
+	ips, err := resolvePublicIPsForPing(resolveCtx, target)
+	cancelResolve()
 	if err != nil {
-		log.Printf("ICMP target resolution failed for %q: %v", target, err)
+		logWarnThrottled("icmp-resolve-"+target, "[probe] ICMP target resolution failed for %q: %v", target, err)
 		return -1
 	}
-	program, args, err := icmpPingCommand(runtime.GOOS, ips[0])
-	if err != nil {
-		log.Printf("ICMP command unavailable for %q: %v", target, err)
-		return -1
+	var lastOutput []byte
+	var lastErr error
+	for _, ip := range ips {
+		if parent.Err() != nil {
+			return -1
+		}
+		program, args, err := icmpPingCommand(runtime.GOOS, ip, timeout)
+		if err != nil {
+			logWarnThrottled("icmp-command", "[probe] ICMP command unavailable for %q: %v", target, err)
+			return -1
+		}
+		started := time.Now()
+		output, err := runBoundedCommand(parent, timeout, program, args...)
+		elapsed := time.Since(started)
+		if err == nil && elapsed <= timeout {
+			if rtt, ok := parseICMPRTTMillis(output); ok {
+				return rtt
+			}
+			// 假 ping/精简输出没有 RTT 字段时退回进程耗时，保持向后兼容。
+			return float64(elapsed) / float64(time.Millisecond)
+		}
+		lastOutput, lastErr = output, err
 	}
-	started := time.Now()
-	output, err := runBoundedCommand(ctx, 2*time.Second, program, args...)
-	if err != nil {
-		log.Printf("ICMP ping failed for %q: %v: %s", target, err, strings.TrimSpace(string(output)))
-		return -1
-	}
-	return float64(time.Since(started).Milliseconds())
+	// 单次探测超时是每轮例行的可自愈失败；按 DEBUG 记录，避免刷屏。
+	logDebugf("[probe] ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, lastErr, strings.TrimSpace(string(lastOutput)))
+	return -1
 }
 
 func executeTCPPing(target string) float64 {
-	value, err := executeTCPProbeWithContext(context.Background(), target, 3*time.Second)
+	return executeTCPPingWithContext(context.Background(), target, defaultPingTimeoutMS)
+}
+
+// executeTCPPingWithContext 是调度器实际使用的 TCP 延迟测量。
+// 连接耗时超过任务 timeout_ms 即按丢包(-1)上报，不再做 >1000ms 的补测。
+func executeTCPPingWithContext(ctx context.Context, target string, timeoutMS int) float64 {
+	timeout := normalizePingTimeout(timeoutMS)
+	value, err := executeTCPProbeWithContext(ctx, target, timeout)
 	if err != nil {
-		log.Printf("TCP ping failed for %q: %v", target, err)
+		if ctx.Err() == nil {
+			// 单次连接超时同样属于可自愈的例行失败。
+			logDebugf("[probe] TCP ping failed for %q (timeout %s): %v", target, timeout, err)
+		}
+		return -1
 	}
 	return value
 }
@@ -1032,28 +1315,33 @@ func executeTCPProbeWithContext(parent context.Context, target string, timeout t
 	if err != nil {
 		return -1, err
 	}
+	// 名称解析不计入 TCP 连接延迟，也不占用任务超时预算。
+	resolveCtx, cancelResolve := context.WithTimeout(parent, pingResolveTimeout)
+	ips, err := resolvePublicIPsForPing(resolveCtx, host)
+	cancelResolve()
+	if err != nil {
+		return -1, fmt.Errorf("DNS resolution for %s: %w", address, err)
+	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	ips, err := resolvePublicIPsForPing(ctx, host)
-	if err != nil {
-		return -1, fmt.Errorf("%s: %w", address, err)
-	}
-	// The budget includes DNS, but TCP latency still measures only the connect phase.
 	started := time.Now()
 	conn, err := dialResolvedTCP(ctx, "tcp", ips, port, timeout)
-	elapsed := time.Since(started).Milliseconds()
+	elapsed := time.Since(started)
 	if err != nil {
-		return -1, err
+		return -1, fmt.Errorf("TCP connect to %s: %w", address, err)
 	}
 	_ = conn.Close()
-	return float64(elapsed), nil
+	if elapsed > timeout {
+		return -1, fmt.Errorf("TCP connect to %s exceeded %s", address, timeout)
+	}
+	return float64(elapsed) / float64(time.Millisecond), nil
 }
 
 func executeHTTPPing(target string) float64 {
-	return executeHTTPPingWithContext(context.Background(), target)
+	return executeHTTPPingWithContext(context.Background(), target, defaultPingTimeoutMS)
 }
 
-func executeHTTPPingWithContext(parent context.Context, target string) float64 {
+func executeHTTPPingWithContext(parent context.Context, target string, timeoutMS int) float64 {
 	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
 		target = "https://" + target
 	}
@@ -1061,15 +1349,31 @@ func executeHTTPPingWithContext(parent context.Context, target string) float64 {
 	if err != nil || parsed.Hostname() == "" {
 		return -1
 	}
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	timeout := normalizePingTimeout(timeoutMS)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+
+	// 与 TCP/ICMP 对齐：只统计连接（含 TLS）到首字节的时间，DNS 解析不计入延迟。
+	var connectStart, firstByte time.Time
+	trace := &httptrace.ClientTrace{
+		ConnectStart: func(_, _ string) {
+			if connectStart.IsZero() {
+				connectStart = time.Now()
+			}
+		},
+		GotFirstResponseByte: func() {
+			if firstByte.IsZero() {
+				firstByte = time.Now()
+			}
+		},
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return -1
 	}
+	request = request.WithContext(httptrace.WithClientTrace(ctx, trace))
 	started := time.Now()
-	client := &http.Client{Timeout: 5 * time.Second, Transport: publicHTTPTransport(5 * time.Second)}
-	defer client.CloseIdleConnections()
+	client := &http.Client{Timeout: timeout, Transport: sharedPublicHTTPTransport()}
 	response, err := client.Do(request)
 	if err != nil {
 		return -1
@@ -1078,175 +1382,65 @@ func executeHTTPPingWithContext(parent context.Context, target string) float64 {
 	if response.StatusCode >= 400 {
 		return -1
 	}
-	return float64(time.Since(started).Milliseconds())
-}
-
-func intPtr(value int) *int {
-	return &value
-}
-
-func stringPtr(value string) *string {
-	return &value
-}
-
-func normalizeWebsiteProbeHTTPResult(task WebsiteProbeTask, status int, latency int64) WebsiteProbeResult {
-	minStatus := task.ExpectedStatusMin
-	if minStatus < 100 {
-		minStatus = 200
-	}
-	maxStatus := task.ExpectedStatusMax
-	if maxStatus < minStatus || maxStatus > 599 {
-		maxStatus = 399
-	}
-	inRange := status >= minStatus && status <= maxStatus
-	challengeReachable := minStatus == 200 && maxStatus == 399 && (status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusMethodNotAllowed || status == http.StatusPreconditionFailed || status == http.StatusTooManyRequests)
-	ok := inRange || challengeReachable
-	reason := "http_status_mismatch"
-	if inRange {
-		reason = "status_in_expected_range"
-	} else if challengeReachable {
-		reason = "reachable_challenge"
-	}
-	result := WebsiteProbeResult{
-		MonitorID:       task.ID,
-		ConfigRevision:  task.ConfigRevision,
-		OK:              ok,
-		EffectiveStatus: "down",
-		EffectiveReason: reason,
-		StatusCode:      intPtr(status),
-		RawStatusCode:   intPtr(status),
-		LatencyMS:       latency,
-	}
-	if ok {
-		result.EffectiveStatus = "up"
-		return result
-	}
-	result.Error = stringPtr(fmt.Sprintf("http_%d", status))
-	return result
-}
-
-func websiteProbeError(task WebsiteProbeTask, latency int64, reason string) WebsiteProbeResult {
-	return WebsiteProbeResult{
-		MonitorID:       task.ID,
-		ConfigRevision:  task.ConfigRevision,
-		OK:              false,
-		EffectiveStatus: "down",
-		EffectiveReason: reason,
-		LatencyMS:       latency,
-		Error:           stringPtr(reason),
-	}
-}
-
-func websiteProbeTimeout(task WebsiteProbeTask) time.Duration {
-	seconds := task.TimeoutSec
-	if seconds <= 0 {
-		seconds = 5
-	}
-	if seconds > 30 {
-		seconds = 30
-	}
-	return time.Duration(seconds) * time.Second
-}
-
-func probeFailureReason(err error) string {
-	var networkError net.Error
-	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkError) && networkError.Timeout()) || strings.Contains(strings.ToLower(err.Error()), "timeout") {
-		return "timeout"
-	}
-	return "network_error"
-}
-
-func executeWebsiteHTTPProbe(task WebsiteProbeTask) WebsiteProbeResult {
-	return executeWebsiteHTTPProbeWithContext(context.Background(), task)
-}
-
-func executeWebsiteHTTPProbeWithContext(ctx context.Context, task WebsiteProbeTask) WebsiteProbeResult {
-	timeout := websiteProbeTimeout(task)
-	client := &http.Client{Timeout: timeout, Transport: publicHTTPTransport(timeout)}
-	defer client.CloseIdleConnections()
-	return executeWebsiteHTTPProbeWithClientContext(ctx, task, client)
-}
-
-func executeWebsiteHTTPProbeWithClient(task WebsiteProbeTask, client *http.Client) WebsiteProbeResult {
-	return executeWebsiteHTTPProbeWithClientContext(context.Background(), task, client)
-}
-
-func executeWebsiteHTTPProbeWithClientContext(parent context.Context, task WebsiteProbeTask, client *http.Client) WebsiteProbeResult {
-	target := task.URL
-	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-		target = "https://" + target
-	}
-	parsed, err := url.Parse(target)
-	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return websiteProbeError(task, 0, "invalid_url")
-	}
-	method := strings.ToUpper(task.Method)
-	if method != http.MethodHead {
-		method = http.MethodGet
-	}
-	ctx, cancel := context.WithTimeout(parent, websiteProbeTimeout(task))
-	defer cancel()
-	started := time.Now()
-	request, err := http.NewRequestWithContext(ctx, method, parsed.String(), nil)
-	if err != nil {
-		return websiteProbeError(task, 0, "invalid_url")
-	}
-	request.Header.Set("User-Agent", "cf-vps-monitor-agent/"+Version)
-	response, err := client.Do(request)
-	if err != nil {
-		return websiteProbeError(task, time.Since(started).Milliseconds(), probeFailureReason(err))
-	}
-	defer response.Body.Close()
-	if _, err := io.Copy(io.Discard, io.LimitReader(response.Body, 512)); err != nil {
-		return websiteProbeError(task, time.Since(started).Milliseconds(), probeFailureReason(err))
-	}
-	return normalizeWebsiteProbeHTTPResult(task, response.StatusCode, time.Since(started).Milliseconds())
-}
-
-func publicHTTPTransport(timeout time.Duration) *http.Transport {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
+	elapsed := time.Since(started)
+	if !connectStart.IsZero() {
+		elapsed = time.Since(connectStart)
+		if !firstByte.IsZero() && firstByte.After(connectStart) {
+			elapsed = firstByte.Sub(connectStart)
 		}
-		return dialPublicTCP(ctx, network, host, port, timeout)
 	}
-	return transport
+	if elapsed > timeout {
+		return -1
+	}
+	return float64(elapsed) / float64(time.Millisecond)
 }
 
-func executeWebsiteTCPProbe(task WebsiteProbeTask) WebsiteProbeResult {
-	return executeWebsiteTCPProbeWithContext(context.Background(), task)
-}
+var (
+	publicHTTPTransportOnce   sync.Once
+	publicHTTPTransportShared *http.Transport
+)
 
-func executeWebsiteTCPProbeWithContext(ctx context.Context, task WebsiteProbeTask) WebsiteProbeResult {
-	target := task.URL
-	if strings.HasPrefix(strings.ToLower(target), "tcp://") {
-		parsed, err := url.Parse(target)
-		if err != nil || parsed.Hostname() == "" || parsed.Port() == "" {
-			return websiteProbeError(task, 0, "invalid_url")
+func sharedPublicHTTPTransport() *http.Transport {
+	publicHTTPTransportOnce.Do(func() {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
+		transport.DisableKeepAlives = true
+		transport.MaxIdleConns = 0
+		transport.TLSClientConfig = &tls.Config{
+			ClientSessionCache: tls.NewLRUClientSessionCache(64),
 		}
-		target = net.JoinHostPort(parsed.Hostname(), parsed.Port())
-	}
-	started := time.Now()
-	value, err := executeTCPProbeWithContext(ctx, target, websiteProbeTimeout(task))
-	if err != nil {
-		return websiteProbeError(task, time.Since(started).Milliseconds(), probeFailureReason(err))
-	}
-	return WebsiteProbeResult{MonitorID: task.ID, ConfigRevision: task.ConfigRevision, OK: true, EffectiveStatus: "up", EffectiveReason: "tcp_connect", LatencyMS: int64(value)}
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			timeout := defaultPingTimeoutMS * time.Millisecond
+			if deadline, ok := ctx.Deadline(); ok {
+				if remaining := time.Until(deadline); remaining > 0 {
+					timeout = remaining
+				}
+			}
+			return dialPublicTCP(ctx, network, host, port, timeout)
+		}
+		publicHTTPTransportShared = transport
+	})
+	return publicHTTPTransportShared
 }
 
 // ==================== Original Functions (Enhanced) ====================
 
-func runHTTPReporter() {
-	log.Println("HTTP reporter started")
-	preparer := &reportPreparer{}
+func runHTTPReporter(ctx context.Context) {
+	runHTTPReporterWithPreparer(ctx, &reportPreparer{})
+}
+
+func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) {
+	logInfof("[transport] HTTP reporter started")
 	pingState := newPingReportState()
 	defer pingState.close()
 	currentSampleInterval := normalizeReportDuration(time.Duration(reportInterval) * time.Second)
 	currentUploadInterval := currentSampleInterval
 	nextUploadAt := time.Now()
+	nextSampleAt := time.Now()
 	var pending []Report
 
 	// Policy caching — only refetch when TTL expires.
@@ -1255,8 +1449,14 @@ func runHTTPReporter() {
 	var policyExpiresAt time.Time
 
 	for {
+		if ctx.Err() != nil {
+			logInfof("[transport] HTTP reporter stopped")
+			return
+		}
+		collected := false
 		if time.Now().After(policyExpiresAt) {
-			if newPolicy, err := fetchAgentPolicy(); err == nil {
+			if newPolicy, err := fetchAgentPolicy(ctx); err == nil {
+				logRecovered("http-policy-fetch", "[transport] HTTP policy fetch")
 				policy = newPolicy
 				// Pick TTL: use service-provided value, otherwise default idle=120s active=30s.
 				ttl := policy.IdlePolicyTTL
@@ -1271,31 +1471,43 @@ func runHTTPReporter() {
 				}
 				policyExpiresAt = time.Now().Add(time.Duration(ttl) * time.Second)
 				pingState.applyPolicy(policy)
-				applyTrafficResetDayPolicy(policy)
+				applyPublicIPProbePolicy(policy, preparer)
 				nextSampleInterval, nextUploadInterval := policyDurations(policy, currentSampleInterval)
 				if nextSampleInterval != currentSampleInterval || nextUploadInterval != currentUploadInterval {
 					currentSampleInterval = nextSampleInterval
 					currentUploadInterval = nextUploadInterval
 					reportInterval = int(currentSampleInterval / time.Second)
+					nextSampleAt = time.Now()
 					nextUploadAt = time.Now().Add(currentUploadInterval)
-					log.Printf("HTTP policy: mode=%s sample=%s upload=%s viewers=%d ttl=%ds cache=%ds",
+					logInfof("[transport] HTTP policy: mode=%s sample=%s upload=%s cache=%ds",
 						policy.Mode,
 						currentSampleInterval,
 						currentUploadInterval,
-						policy.ViewerCount,
-						policy.ViewerTTLSec,
 						ttl,
 					)
 				}
 				if policy.ReportNow {
-					pending = append(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval)...)
-					_ = deliverHTTPReports(pingState, pending)
+					nextSampleAt = time.Now()
+					pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval), maxReportsPerEnvelope)
+					collected = true
+					_ = deliverHTTPReportsContext(ctx, pending)
 					pending = nil
-					nextUploadAt = time.Now().Add(currentUploadInterval)
+					nextUploadAt = nextReportDeadline(nextSampleAt.Add(currentUploadInterval), currentUploadInterval, time.Now())
 				}
 			} else {
-				log.Printf("HTTP policy fetch failed: %v", err)
-				// Keep current policy but force a short retry.
+				if ctx.Err() != nil {
+					logInfof("[transport] HTTP reporter stopped")
+					return
+				}
+				logFailure("http-policy-fetch", "[transport] HTTP policy fetch", err)
+				// An expired active policy must not keep installer cadence (3s)
+				// running indefinitely while the control plane is unavailable.
+				currentSampleInterval = 120 * time.Second
+				currentUploadInterval = currentSampleInterval
+				reportInterval = 120
+				nextSampleAt = time.Now()
+				nextUploadAt = nextSampleAt
+				policy.ReportNow = false
 				if policyExpiresAt.IsZero() {
 					policyExpiresAt = time.Now().Add(30 * time.Second)
 				} else {
@@ -1304,50 +1516,121 @@ func runHTTPReporter() {
 			}
 		}
 
-		pending = append(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval)...)
-		if currentUploadInterval <= currentSampleInterval || !time.Now().Before(nextUploadAt) {
-			_ = deliverHTTPReports(pingState, pending)
-			pending = nil
-			nextUploadAt = time.Now().Add(currentUploadInterval)
+		if !collected {
+			pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval), maxReportsPerEnvelope)
 		}
-		time.Sleep(currentSampleInterval)
+		if len(pending) > 0 && (currentUploadInterval <= currentSampleInterval || !time.Now().Before(nextUploadAt)) {
+			_ = deliverHTTPReportsContext(ctx, pending)
+			pending = nil
+			nextUploadAt = nextReportDeadline(nextUploadAt, currentUploadInterval, time.Now())
+		}
+		nextSampleAt = nextReportDeadline(nextSampleAt, currentSampleInterval, time.Now())
+		if !waitForContext(ctx, time.Until(nextSampleAt)) {
+			logInfof("[transport] HTTP reporter stopped")
+			return
+		}
 	}
 }
 
-func runWebSocketReporter() {
+func runWebSocketReporter(ctx context.Context) {
 	endpoint, err := webSocketEndpoint(serverURL, token)
 	if err != nil {
-		log.Fatalf("invalid WebSocket endpoint: %v", err)
+		logFatalf("[config] invalid WebSocket endpoint: %v", err)
 	}
 
-	log.Printf("WebSocket reporter started: %s", endpoint)
+	logInfof("[transport] WebSocket reporter started: %s", endpoint)
 	preparer := &reportPreparer{}
 	pingState := newPingReportState()
 	defer pingState.close()
+	connectAttempt := 0
+	failureStreak := 0
 
 	for {
+		if ctx.Err() != nil {
+			logInfof("[transport] WebSocket reporter stopped")
+			return
+		}
 		conn, err := connectWebSocket(endpoint, token)
 		if err != nil {
-			delay := webSocketReconnectDelay(err)
-			log.Printf("WebSocket connect failed: %v; reconnecting in %s", err, delay)
-			time.Sleep(delay)
+			failureStreak++
+			if failureStreak >= webSocketFailureThreshold {
+				if !runHTTPFallback(ctx, preparer, &failureStreak) {
+					return
+				}
+				connectAttempt = 0
+				continue
+			}
+			delay := webSocketReconnectDelayForAttempt(err, connectAttempt)
+			connectAttempt++
+			logFailure("ws-connect", "[transport] WebSocket connect", fmt.Errorf("%w; reconnecting in %s", err, delay))
+			if !waitForContext(ctx, delay) {
+				logInfof("[transport] WebSocket reporter stopped")
+				return
+			}
 			continue
 		}
 
-		log.Println("WebSocket connected")
+		logRecovered("ws-connect", "[transport] WebSocket connect")
+		logInfof("[transport] WebSocket connected")
+		connectedAt := time.Now()
 		err = runWebSocketSession(
+			ctx,
 			conn,
 			preparer,
 			pingState,
 			time.Duration(reportInterval)*time.Second,
 			30*time.Second,
 		)
-		if err != nil {
-			log.Printf("WebSocket session ended: %v", err)
+		// 稳定连接过一段时间才清零退避；反复握手后立刻断开也应继续退避。
+		sessionAge := time.Since(connectedAt)
+		if sessionAge >= webSocketShortSession {
+			connectAttempt = 0
+			failureStreak = 0
+			logRecovered("ws-session", "[transport] WebSocket session")
+		} else {
+			failureStreak++
 		}
-		log.Printf("reconnecting in %ds", reconnectInterval)
-		time.Sleep(time.Duration(reconnectInterval) * time.Second)
+		// 单次断线通常由网络抖动或服务端重启引起，会自动重连，记 DEBUG 即可；
+		// 连续多次短命连接才升级为 WARN，避免把正常重连写成告警。
+		if err != nil && ctx.Err() == nil {
+			logFailure("ws-session", "[transport] WebSocket session", err)
+		}
+		if ctx.Err() != nil {
+			logInfof("[transport] WebSocket reporter stopped")
+			return
+		}
+		if failureStreak >= webSocketFailureThreshold {
+			if !runHTTPFallback(ctx, preparer, &failureStreak) {
+				return
+			}
+			connectAttempt = 0
+			continue
+		}
+		delay := webSocketReconnectDelayForAttempt(err, connectAttempt)
+		connectAttempt++
+		logInfof("[transport] reconnecting in %s", delay)
+		if !waitForContext(ctx, delay) {
+			logInfof("[transport] WebSocket reporter stopped")
+			return
+		}
 	}
+}
+
+// After repeated connection failures, keep monitoring over HTTP for a bounded
+// period. The timeout is the probe: once it expires the loop tries WS again.
+func runHTTPFallback(parent context.Context, preparer *reportPreparer, failureStreak *int) bool {
+	logWarnf("[transport] WebSocket unstable (%d failures); falling back to HTTP for %s", *failureStreak, webSocketHTTPFallbackDuration)
+	fallbackCtx, cancel := context.WithTimeout(parent, webSocketHTTPFallbackDuration)
+	defer cancel()
+	runHTTPReporterWithPreparer(fallbackCtx, preparer)
+	if parent.Err() != nil {
+		return false
+	}
+	// A failed recovery probe returns directly to HTTP, rather than spending
+	// another five attempts offline. A stable WS session resets the streak.
+	*failureStreak = webSocketFailureThreshold - 1
+	logInfof("[transport] HTTP fallback probe window ended; probing WebSocket again")
+	return true
 }
 
 func webSocketReconnectDelay(err error) time.Duration {
@@ -1357,7 +1640,59 @@ func webSocketReconnectDelay(err error) time.Duration {
 	return time.Duration(reconnectInterval) * time.Second
 }
 
+// webSocketReconnectDelayForAttempt 在基础重连间隔上做指数退避并加入抖动。
+// 认证失败仍然固定 10 分钟（重试无意义，避免放大登录失败）；
+// 429 握手优先使用服务端 Retry-After，避免客户端自作主张提前重连。
+func webSocketReconnectDelayForAttempt(err error, attempt int) time.Duration {
+	var handshake *webSocketHandshakeError
+	if errors.As(err, &handshake) && handshake.retryAfter > 0 {
+		// 只做正向抖动：可以晚一点，但绝不能早于 Retry-After 再撞一次限流。
+		return addPositiveJitter(handshake.retryAfter, 20)
+	}
+	base := webSocketReconnectDelay(err)
+	if base >= 10*time.Minute {
+		return base
+	}
+	if attempt < 0 {
+		attempt = 0
+	}
+	const maxBackoff = 5 * time.Minute
+	shift := attempt
+	if shift > 5 {
+		shift = 5
+	}
+	delay := base * time.Duration(1<<shift)
+	if delay > maxBackoff {
+		delay = maxBackoff
+	}
+	// 抖动 ±20%，避免大量 Agent 在同一秒同时重连。
+	if delay > 0 {
+		jitterRange := delay / 5
+		if jitterRange > 0 {
+			delay += time.Duration(rand.Int64N(int64(jitterRange)*2+1)) - jitterRange
+		}
+	}
+	if delay < time.Second {
+		delay = time.Second
+	}
+	return delay
+}
+
+// addPositiveJitter 在延迟上加入 [0, percent]% 的随机增量。
+// 用于 Retry-After：多个 Agent 同时被限流时错开重连，但不会提前于服务端允许的时间。
+func addPositiveJitter(delay time.Duration, percent int64) time.Duration {
+	if delay <= 0 || percent <= 0 {
+		return delay
+	}
+	jitterRange := delay * time.Duration(percent) / 100
+	if jitterRange <= 0 {
+		return delay
+	}
+	return delay + time.Duration(rand.Int64N(int64(jitterRange)+1))
+}
+
 func runWebSocketSession(
+	parent context.Context,
 	conn *safeWebSocketConn,
 	preparer *reportPreparer,
 	pingState *pingReportState,
@@ -1371,16 +1706,15 @@ func runWebSocketSession(
 	if err := conn.configureLiveness(heartbeatInterval); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	done := make(chan error, 2) // Reader and heartbeat each send at most one failure.
 	policies := make(chan serverMessage, 8)
-	acks := make(chan struct{}, 1)
 	var socketWorkers sync.WaitGroup
 	socketWorkers.Add(2)
 	go func() {
 		defer socketWorkers.Done()
 		defer conn.Close()
-		readWebSocketMessages(conn, done, policies, acks)
+		readWebSocketMessages(conn, done, policies)
 	}()
 	go func() {
 		defer socketWorkers.Done()
@@ -1395,103 +1729,101 @@ func runWebSocketSession(
 		socketWorkers.Wait()
 	}()
 
-	ackTimer := time.NewTimer(conn.readTimeout)
-	ackTimer.Stop()
-	defer ackTimer.Stop()
-	var ackDeadline <-chan time.Time
-	stopAckTimer := func() {
-		if !ackTimer.Stop() {
-			select {
-			case <-ackTimer.C:
-			default:
-			}
-		}
-		ackDeadline = nil
-	}
-
 	currentInterval := normalizeReportDuration(dataInterval)
 	currentUploadInterval := currentInterval
+	startedAt := time.Now()
 	pending := prepareReportsWithPing(preparer, pingState, currentInterval)
-	var inFlight []Report
 	uploadReady := true
-	defer func() {
-		// A reconnect retries the original probe sample and timestamp, without executing it again.
-		pingState.retryReports(inFlight)
-		pingState.retryReports(pending)
-	}()
 	flush := func() error {
-		if !uploadReady || len(inFlight) > 0 || len(pending) == 0 {
+		if !uploadReady || len(pending) == 0 {
 			return nil
 		}
-		for len(acks) > 0 {
-			<-acks
+		reports := pending
+		pending = nil
+		uploadReady = false
+		for len(reports) > 0 {
+			batch, rawItems, count, err := reportBatchWithRaw(reports)
+			if err != nil {
+				return err
+			}
+			if err := sendWebSocketReportsWithRaw(conn, batch, rawItems); err != nil {
+				return err
+			}
+			reports = reports[count:]
 		}
-		count := min(len(pending), maxReportsPerEnvelope)
-		inFlight = pingState.currentReportResults(pending[:count])
-		pending = pending[count:]
-		uploadReady = len(pending) > 0
-		if err := sendWebSocketReports(conn, inFlight); err != nil {
-			return err
-		}
-		// Pong proves socket liveness; only ACK accepts this report batch.
-		ackTimer.Reset(conn.readTimeout)
-		ackDeadline = ackTimer.C
 		return nil
 	}
 	if err := flush(); err != nil {
 		return err
 	}
-	sampleTimer := time.NewTimer(currentInterval)
+	nextSampleAt := nextReportDeadline(startedAt.Add(currentInterval), currentInterval, time.Now())
+	nextUploadAt := nextReportDeadline(startedAt.Add(currentUploadInterval), currentUploadInterval, time.Now())
+	sampleTimer := time.NewTimer(time.Until(nextSampleAt))
 	defer sampleTimer.Stop()
-	uploadTimer := time.NewTimer(currentUploadInterval)
+	uploadTimer := time.NewTimer(time.Until(nextUploadAt))
 	defer uploadTimer.Stop()
 
 	for {
 		select {
 		case <-sampleTimer.C:
-			pending = append(pending, prepareReportsWithPing(preparer, pingState, currentInterval)...)
+			pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentInterval), maxReportsPerEnvelope)
 			if currentUploadInterval <= currentInterval {
 				uploadReady = true
 				if err := flush(); err != nil {
 					return err
 				}
-				resetTimer(uploadTimer, currentUploadInterval)
+				nextUploadAt = nextReportDeadline(nextUploadAt, currentUploadInterval, time.Now())
+				resetTimer(uploadTimer, time.Until(nextUploadAt))
 			}
-			resetTimer(sampleTimer, currentInterval)
+			nextSampleAt = nextReportDeadline(nextSampleAt, currentInterval, time.Now())
+			resetTimer(sampleTimer, time.Until(nextSampleAt))
 		case <-uploadTimer.C:
 			uploadReady = len(pending) > 0
 			if err := flush(); err != nil {
 				return err
 			}
-			resetTimer(uploadTimer, currentUploadInterval)
-		case <-acks:
-			if len(inFlight) > 0 {
-				stopAckTimer()
-				pingState.acknowledgeReports(inFlight)
-				inFlight = nil
-				if err := flush(); err != nil {
-					return err
-				}
-			}
+			nextUploadAt = nextReportDeadline(nextUploadAt, currentUploadInterval, time.Now())
+			resetTimer(uploadTimer, time.Until(nextUploadAt))
 		case policy := <-policies:
 			if policy.Type != "policy" {
 				continue
 			}
 			pingState.applyPolicy(policy)
-			applyTrafficResetDayPolicy(policy)
-			currentInterval, currentUploadInterval = policyDurations(policy, currentInterval)
+			probeEnabledNow := applyPublicIPProbePolicy(policy, preparer)
+			triggerImmediateReport := policy.ReportNow || probeEnabledNow
+			nextInterval, nextUploadInterval := policyDurations(policy, currentInterval)
+			now := time.Now()
+			resetSample := nextInterval != currentInterval || triggerImmediateReport
+			resetUpload := nextUploadInterval != currentUploadInterval || triggerImmediateReport
+			if resetSample {
+				nextSampleAt = now.Add(nextInterval)
+			}
+			if resetUpload {
+				nextUploadAt = now.Add(nextUploadInterval)
+			}
+			currentInterval, currentUploadInterval = nextInterval, nextUploadInterval
 			reportInterval = int(currentInterval / time.Second)
-			if policy.ReportNow {
-				pending = append(pending, prepareReportsWithPing(preparer, pingState, currentInterval)...)
+			if triggerImmediateReport {
+				pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentInterval), maxReportsPerEnvelope)
 				uploadReady = true
 				if err := flush(); err != nil {
 					return err
 				}
 			}
-			resetTimer(sampleTimer, currentInterval)
-			resetTimer(uploadTimer, currentUploadInterval)
-		case <-ackDeadline:
-			return errors.New("WebSocket report acknowledgement timed out")
+			// Unchanged policy refreshes retain both deadlines, including overdue ones.
+			// ReportNow may itself take longer than an interval; do not catch up in a burst.
+			if triggerImmediateReport {
+				nextSampleAt = nextReportDeadline(nextSampleAt, currentInterval, time.Now())
+				nextUploadAt = nextReportDeadline(nextUploadAt, currentUploadInterval, time.Now())
+			}
+			if resetSample {
+				resetTimer(sampleTimer, time.Until(nextSampleAt))
+			}
+			if resetUpload {
+				resetTimer(uploadTimer, time.Until(nextUploadAt))
+			}
+		case <-ctx.Done():
+			return ctx.Err()
 		case err := <-done:
 			return err
 		}
@@ -1522,14 +1854,38 @@ func intervalSeconds(interval time.Duration) int {
 	return int(normalizeReportDuration(interval) / time.Second)
 }
 
-func resetTimer(timer *time.Timer, interval time.Duration) {
+// nextReportDeadline keeps the original cadence and skips missed slots rather
+// than adding collection/network time to every period or catching up in a burst.
+func nextReportDeadline(deadline time.Time, interval time.Duration, now time.Time) time.Time {
+	interval = normalizeReportDuration(interval)
+	if !deadline.After(now) {
+		deadline = deadline.Add((now.Sub(deadline)/interval + 1) * interval)
+	}
+	return deadline
+}
+
+func resetTimer(timer *time.Timer, delay time.Duration) {
 	if !timer.Stop() {
 		select {
 		case <-timer.C:
 		default:
 		}
 	}
-	timer.Reset(normalizeReportDuration(interval))
+	timer.Reset(delay)
+}
+
+// waitForContext waits for d, but returns false as soon as ctx is cancelled.
+// Reporters use it instead of time.Sleep so shutdown does not wait out a full
+// sample or reconnect interval.
+func waitForContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func outboundIP(network, address string) string {
@@ -1623,7 +1979,7 @@ func fetchPublicIPFromURLs(ctx context.Context, client *http.Client, urls []stri
 		if err != nil {
 			continue
 		}
-		req.Header.Set("User-Agent", "cf-vps-monitor-agent/"+Version)
+		setAgentRequestHeaders(req)
 		resp, err := client.Do(req)
 		if err != nil {
 			continue
@@ -1659,7 +2015,36 @@ func publicIPAddresses() (string, string) {
 	return ipv4, ipv6
 }
 
+func resetPublicIPCache() {
+	publicIPCache.Lock()
+	publicIPCache.ipv4 = ""
+	publicIPCache.ipv6 = ""
+	publicIPCache.expiresAt = time.Time{}
+	publicIPCache.Unlock()
+}
+
+func applyPublicIPProbePolicy(policy agentPolicy, preparer *reportPreparer) bool {
+	prev := publicIPProbeEnabled.Swap(policy.PublicIPProbe)
+	if !policy.PublicIPProbe {
+		if prev {
+			resetPublicIPCache()
+		}
+		return false
+	}
+	if !prev {
+		resetPublicIPCache()
+		if preparer != nil {
+			preparer.lastBasicInfoAt = time.Time{}
+		}
+		return true
+	}
+	return false
+}
+
 func cachedPublicIPAddresses() (string, string) {
+	if !publicIPProbeEnabled.Load() {
+		return "", ""
+	}
 	now := time.Now()
 	publicIPCache.Lock()
 	if now.Before(publicIPCache.expiresAt) {
@@ -1683,9 +2068,12 @@ func cachedPublicIPAddresses() (string, string) {
 }
 
 func localIPAddresses() (string, string) {
-	ipv4, ipv6 := cachedPublicIPAddresses()
-	if ipv4 != "" && ipv6 != "" {
-		return ipv4, ipv6
+	var ipv4, ipv6 string
+	if publicIPProbeEnabled.Load() {
+		ipv4, ipv6 = cachedPublicIPAddresses()
+		if ipv4 != "" && ipv6 != "" {
+			return ipv4, ipv6
+		}
 	}
 
 	if ipv4 == "" {
@@ -1744,8 +2132,12 @@ func getBasicInfo() BasicInfo {
 		info.DiskTotal = *diskTotal
 	}
 
-	// GPU detection
-	gpuName, gpuDetails := detectGPU()
+	// GPU detection（默认关闭，--enable-gpu 才探测；关闭时完全跳过：不出子进程，也不上报 GPU 字段）
+	var gpuName string
+	var gpuDetails []GPUInfo
+	if enableGPU {
+		gpuName, gpuDetails = detectGPU()
+	}
 	info.GPUName = gpuName
 
 	// Store detailed GPU info globally for reports
@@ -1773,8 +2165,8 @@ func detectVirtualization(current string) string {
 	if runtime.GOOS != "linux" {
 		return current
 	}
-	if out, err := runBoundedCommand(context.Background(), auxiliaryCommandTimeout, "systemd-detect-virt"); err == nil {
-		if virt := strings.TrimSpace(string(out)); virt != "" {
+	if data, err := os.ReadFile("/run/systemd/container"); err == nil {
+		if virt := strings.TrimSpace(string(data)); virt != "" && virt != "none" {
 			return virt
 		}
 	}
@@ -2019,6 +2411,40 @@ func partitionMatchesFilter(partition disk.PartitionStat, filters []string) bool
 		matchFilter(partition.Fstype, filters)
 }
 
+// partitionExcluded 是排除规则的匹配：设备名、文件系统类型仍按整串匹配，
+// 挂载点则按路径边界匹配——规则 /boot 会同时排除 /boot 和 /boot/efi，
+// 但不会误伤 /bootstrap；通配符规则（例如 /mnt/*）同样作用于更深层的子挂载点。
+// 根目录 "/" 只匹配根挂载点本身，不会当成所有挂载点的祖先。
+func partitionExcluded(partition disk.PartitionStat, filters []string) bool {
+	if len(filters) == 0 {
+		return false
+	}
+	if matchFilter(partition.Device, filters) || matchFilter(partition.Fstype, filters) {
+		return true
+	}
+	cleaned := make([]string, 0, len(filters))
+	for _, filter := range filters {
+		if trimmed := strings.TrimRight(filter, `/\`); trimmed != "" {
+			filter = trimmed
+		}
+		cleaned = append(cleaned, filter)
+	}
+	if matchFilter(partition.Mountpoint, cleaned) {
+		return true
+	}
+	for dir := filepath.Dir(partition.Mountpoint); dir != "" && dir != "."; {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break // dir 已是根目录，不作为祖先参与匹配
+		}
+		if matchFilter(dir, cleaned) {
+			return true
+		}
+		dir = parent
+	}
+	return false
+}
+
 func selectDiskPartitions(partitions []disk.PartitionStat, include string, exclude string) []disk.PartitionStat {
 	includeFilters := parseFilterList(include)
 	excludeFilters := parseFilterList(exclude)
@@ -2030,7 +2456,7 @@ func selectDiskPartitions(partitions []disk.PartitionStat, include string, exclu
 		if len(includeFilters) == 0 && !isKomariPhysicalDisk(partition) {
 			continue
 		}
-		if partitionMatchesFilter(partition, excludeFilters) {
+		if partitionExcluded(partition, excludeFilters) {
 			continue
 		}
 		selected = append(selected, partition)
@@ -2045,9 +2471,10 @@ func isKomariPhysicalDisk(partition disk.PartitionStat) bool {
 	mountpoint := strings.ToLower(partition.Mountpoint)
 	for _, prefix := range []string{
 		"/tmp", "/var/tmp", "/dev", "/run", "/var/lib/containers", "/var/lib/docker",
-		"/proc", "/sys", "/sys/fs/cgroup", "/etc/resolv.conf", "/etc/host", "/nix/store",
+		"/proc", "/sys", "/sys/fs/cgroup", "/etc/resolv.conf", "/etc/host", "/etc/hosts",
+		"/etc/hostname", "/nix/store",
 	} {
-		if mountpoint == prefix || strings.HasPrefix(mountpoint, prefix) {
+		if mountpoint == prefix || strings.HasPrefix(mountpoint, prefix+"/") {
 			return false
 		}
 	}
@@ -2355,9 +2782,9 @@ func trafficInterfaceSelection(counters []gnet.IOCountersStat) map[string]bool {
 
 	if changed {
 		if fingerprint == "" {
-			log.Printf("traffic interfaces: none matched (check --nic-include/--nic-exclude)")
+			logInfof("[config] traffic interfaces: none matched (check --nic-include/--nic-exclude)")
 		} else {
-			log.Printf("traffic interfaces: %s", fingerprint)
+			logInfof("[config] traffic interfaces: %s", fingerprint)
 		}
 	}
 	return selected
@@ -2540,8 +2967,9 @@ func evaluateLoadAverageTrust(root string) (bool, string) {
 		runtimeName, taskTotal, visibleThreads)
 }
 
-// loadAverageReportable 决定本轮是否上报负载。判定结果缓存，避免每个采样周期都扫 /proc。
-func loadAverageReportable() bool {
+// loadAverageTrusted 判断 /proc/loadavg 是否为本机（容器）自己的口径。判定结果缓存，
+// 避免每个采样周期都扫 /proc。
+func loadAverageTrusted() bool {
 	if runtime.GOOS != "linux" {
 		return true
 	}
@@ -2558,12 +2986,63 @@ func loadAverageReportable() bool {
 	loadAverageTrustStamp = time.Now()
 	if !trusted && !loadAverageTrustLogged {
 		loadAverageTrustLogged = true
-		log.Printf("load average is not container-local (%s); reporting load as unavailable", detail)
+		if allowHostLoad {
+			logInfof("[capacity] load average is not container-local (%s); --allow-host-load is set, reporting host load", detail)
+		} else {
+			logWarnf("[capacity] load average is not container-local (%s); reporting load as unavailable", detail)
+		}
 	}
 	if trusted {
 		loadAverageTrustLogged = false
 	}
 	return trusted
+}
+
+// loadAverageReportable 决定本轮是否上报负载：本机口径可信，或运维显式
+// 允许（--allow-host-load）容器上报宿主机负载（宿主机繁忙时容器同样受影响）。
+func loadAverageReportable() bool {
+	trusted := loadAverageTrusted()
+	return trusted || allowHostLoad
+}
+
+// hostLoadScaleFactor 把宿主机负载折算为"本容器核数口径"的系数：
+// 前端用 load / cpu_cores 着色，折算后该比值等于宿主机的整体利用率。
+// 任一核数无效、或宿主机核数不大于容器核数时不折算（返回 1）。
+func hostLoadScaleFactor(containerCores, hostCores int) float64 {
+	if containerCores <= 0 || hostCores <= containerCores {
+		return 1
+	}
+	return float64(containerCores) / float64(hostCores)
+}
+
+// scaleHostLoadAverage 仅在"取自宿主机的负载 + 配置了宿主机核数"时折算；
+// 本机可信的负载一律原样上报。
+func scaleHostLoadAverage(avg load.AvgStat) load.AvgStat {
+	if !allowHostLoad || hostCPUCores <= 0 || loadAverageTrusted() {
+		return avg
+	}
+	containerCores := 1
+	if count, err := cpu.Counts(true); err == nil && count > 0 {
+		containerCores = count
+	}
+	factor := hostLoadScaleFactor(containerCores, hostCPUCores)
+	avg.Load1 *= factor
+	avg.Load5 *= factor
+	avg.Load15 *= factor
+	return avg
+}
+
+// applyLoadAverage 把 load.Avg() 的三元组写入 report，与 Load1 同门控：
+// reportable 为 false（load.Avg() 出错或 loadAverageReportable() 判不可信）
+// 时三个字段都保持 nil，序列化成 null。抽成函数方便单测，不读 /proc。
+func applyLoadAverage(r *Report, avg load.AvgStat, reportable bool) {
+	if r == nil || !reportable {
+		return
+	}
+	load1, load5, load15 := avg.Load1, avg.Load5, avg.Load15
+	r.Load = &load1
+	r.Load5 = &load5
+	r.Load15 = &load15
 }
 
 func processCount() int {
@@ -2578,14 +3057,31 @@ func processCount() int {
 	return 0
 }
 
+func isASCIIDigits(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func processCountFromProc(root string) int {
-	entries, err := os.ReadDir(root)
+	f, err := os.Open(root)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(0)
 	if err != nil {
 		return 0
 	}
 	count := 0
-	for _, entry := range entries {
-		if _, err := strconv.ParseInt(entry.Name(), 10, 64); err == nil {
+	for _, name := range names {
+		if isASCIIDigits(name) {
 			count++
 		}
 	}
@@ -2638,374 +3134,63 @@ func countProcNetFiles(root string, names ...string) (int, error) {
 	return total, nil
 }
 
+var procNetReadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 func countProcNetFile(path string) (int, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
 	}
-	count := 0
-	header := true
-	for _, line := range strings.Split(string(data), "\n") {
-		if header {
-			header = false
-			continue
-		}
-		if strings.TrimSpace(line) != "" {
-			count++
-		}
-	}
-	return count, nil
-}
+	defer f.Close()
 
-type trafficInterfaceState struct {
-	Sent uint64 `json:"sent"`
-	Recv uint64 `json:"recv"`
-}
+	bufPtr := procNetReadBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer procNetReadBufPool.Put(bufPtr)
 
-type trafficResetState struct {
-	ResetDay          int                              `json:"reset_day"`
-	Period            string                           `json:"period"`
-	Scope             string                           `json:"scope"`
-	LastRawUp         int64                            `json:"last_raw_up"`
-	LastRawDown       int64                            `json:"last_raw_down"`
-	PeriodUp          int64                            `json:"period_up"`
-	PeriodDown        int64                            `json:"period_down"`
-	BaselineUp        int64                            `json:"baseline_up,omitempty"`
-	BaselineDown      int64                            `json:"baseline_down,omitempty"`
-	LastBootUnix      int64                            `json:"last_boot_unix,omitempty"`
-	CounterVersion    int                              `json:"counter_version,omitempty"`
-	Interfaces        map[string]trafficInterfaceState `json:"interfaces,omitempty"`
-	ResetDaySource    string                           `json:"reset_day_source,omitempty"`
-	PolicyResetDay    *int                             `json:"policy_reset_day,omitempty"`
-	Revision          uint64                           `json:"revision,omitempty"`
-	HistoryIncomplete bool                             `json:"history_incomplete,omitempty"`
-}
-
-type trafficResetTracker struct {
-	mu             sync.Mutex
-	resetDay       int
-	scope          string
-	statePath      string
-	state          trafficResetState
-	loaded         bool
-	resetDaySource string
-	policyResetDay *int
-}
-
-func normalizeTrafficResetDay(day int) int {
-	if day < 1 {
-		return 1
-	}
-	if day > 31 {
-		return 31
-	}
-	return day
-}
-
-func newTrafficResetTracker(resetDay int, token string, scope string) *trafficResetTracker {
-	tracker := &trafficResetTracker{
-		resetDay:       normalizeTrafficResetDay(resetDay),
-		scope:          scope,
-		statePath:      trafficResetStatePath(token),
-		resetDaySource: "local",
-	}
-	tracker.load()
-	tracker.loaded = true
-	if day := tracker.state.PolicyResetDay; day != nil && *day >= 1 && *day <= 31 {
-		tracker.resetDay, tracker.policyResetDay, tracker.resetDaySource = *day, intPtr(*day), "server"
-	} else if tracker.state.ResetDay >= 1 && tracker.state.ResetDay <= 31 && tracker.state.Period != "" && tracker.state.ResetDaySource != "local" {
-		// Legacy state did not record policy origin. Preserve its valid effective cycle until a fresh policy arrives.
-		tracker.resetDay, tracker.resetDaySource = tracker.state.ResetDay, "restored"
-	}
-	return tracker
-}
-
-// setResetDay 更新重置日。改动会让下一次 adjust 因 period key 变化而走重建分支，
-// 当期累计从此刻重新起算——这是设计意图（周期定义变了，旧累计无法换算），
-// 所以后台表单上必须提示用户。
-func (t *trafficResetTracker) setResetDay(day int) bool {
-	if t == nil {
-		return false
-	}
-	day = normalizeTrafficResetDay(day)
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.resetDay == day {
-		return false
-	}
-	t.resetDay = day
-	t.resetDaySource = "local"
-	t.policyResetDay = nil
-	return true
-}
-
-func (t *trafficResetTracker) setPolicyResetDay(day int) bool {
-	if t == nil {
-		return false
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	changed := t.resetDay != day
-	known := t.policyResetDay != nil && *t.policyResetDay == day
-	t.resetDay = day
-	t.resetDaySource = "server"
-	t.policyResetDay = intPtr(day)
-	if !known {
-		// Keep period counters intact until adjust applies an intentional cycle change.
-		t.state.PolicyResetDay = intPtr(day)
-		t.state.ResetDaySource = "server"
-		t.save()
-	}
-	return changed
-}
-
-// applyTrafficResetDayPolicy 应用后台下发的流量重置日。
-// 优先级：policy > --traffic-reset-day > 环境变量 > 默认 1。
-// 非法值一律忽略而不是钳到边界：服务端已校验 1~31，能到这里的越界值只可能是异常，
-// 钳成 1 会把用户的配置悄悄改掉。
-func applyTrafficResetDayPolicy(policy agentPolicy) {
-	if policy.TrafficResetDay == nil {
-		return
-	}
-	day := *policy.TrafficResetDay
-	if day < 1 || day > 31 {
-		return
-	}
-	previous := trafficResetDay
-	trafficResetDay = day
-	if trafficTracker.setPolicyResetDay(day) {
-		log.Printf("traffic reset day updated by server policy: %d -> %d (current period restarts)", previous, day)
-	}
-}
-
-func trafficCounterScope() string {
-	// 统计口径的版本号。scope 一变，adjust 会走「重建」分支重新起基线；
-	// 不变则旧的 traffic-state.json 基线继续有效。
-	//
-	// 因此**只要参与统计的网卡集合的算法变了，这里就必须跟着变**——
-	// 不只是用户传的 --nic-include/--nic-exclude。v2 收敛到默认路由网卡、
-	// 并把 wg/tun/ipip/warp 等隧道前缀加进内置排除表，raw 计数因此骤降；
-	// 若沿用 v1 的 scope，旧基线会被当成有效值，负 delta 被当作计数器回绕处理，
-	// 把整个物理网卡计数器再加一遍到当期累计上（一次性虚增）。
-	const counterBasisVersion = "v2-default-route"
-	return shortHash(counterBasisVersion + "\n" + strings.TrimSpace(nicInclude) + "\n" + strings.TrimSpace(nicExclude))
-}
-
-func trafficResetStatePath(_ string) string {
-	if override := strings.TrimSpace(os.Getenv("CF_MONITOR_TRAFFIC_STATE_FILE")); override != "" {
-		return override
-	}
-	if exePath, err := os.Executable(); err == nil {
-		if dir := filepath.Dir(exePath); strings.TrimSpace(dir) != "" && dir != "." {
-			return filepath.Join(dir, "traffic-state.json")
-		}
-	}
-	baseDir, err := os.UserConfigDir()
-	if err != nil || strings.TrimSpace(baseDir) == "" {
-		baseDir = os.TempDir()
-	}
-	return filepath.Join(baseDir, "cf-vps-monitor-agent", "traffic-state.json")
-}
-
-func shortHash(value string) string {
-	sum := sha256.Sum256([]byte(value))
-	return hex.EncodeToString(sum[:])[:16]
-}
-
-func trafficResetPeriodKey(now time.Time, resetDay int) string {
-	resetDay = normalizeTrafficResetDay(resetDay)
-	return lastTrafficResetDate(resetDay, now).Format(time.DateOnly)
-}
-
-func lastTrafficResetDate(resetDay int, currentDate time.Time) time.Time {
-	resetDay = normalizeTrafficResetDay(resetDay)
-	thisMonth := actualTrafficResetDate(currentDate.Year(), currentDate.Month(), resetDay, currentDate.Location())
-	if !currentDate.Before(thisMonth) {
-		return thisMonth
-	}
-	previousMonth := time.Date(currentDate.Year(), currentDate.Month(), 1, 0, 0, 0, 0, currentDate.Location()).AddDate(0, -1, 0)
-	return actualTrafficResetDate(previousMonth.Year(), previousMonth.Month(), resetDay, currentDate.Location())
-}
-
-func actualTrafficResetDate(year int, month time.Month, resetDay int, location *time.Location) time.Time {
-	firstDayOfNextMonth := time.Date(year, month+1, 1, 0, 0, 0, 0, location)
-	lastDayOfMonth := firstDayOfNextMonth.AddDate(0, 0, -1).Day()
-	if resetDay <= lastDayOfMonth {
-		return time.Date(year, month, resetDay, 0, 0, 0, 0, location)
-	}
-	return firstDayOfNextMonth
-}
-
-func trafficBootTime(now time.Time) time.Time {
-	info, err := host.Info()
-	if err != nil || info.BootTime == 0 {
-		return time.Time{}
-	}
-	return time.Unix(int64(info.BootTime), 0).In(now.Location())
-}
-
-func rawTrafficCoversPeriod(periodStart time.Time, now time.Time, bootedAt time.Time) bool {
-	return !bootedAt.IsZero() && !bootedAt.Before(periodStart) && !bootedAt.After(now)
-}
-
-func trafficBootUnix(bootedAt time.Time) int64 {
-	if bootedAt.IsZero() {
-		return 0
-	}
-	return bootedAt.Unix()
-}
-
-func maxInt64(a int64, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func (t *trafficResetTracker) adjust(rawUp int64, rawDown int64, now time.Time) (int64, int64) {
-	return t.adjustSinceBoot(rawUp, rawDown, now, trafficBootTime(now))
-}
-
-func (t *trafficResetTracker) adjustSinceBoot(rawUp int64, rawDown int64, now time.Time, bootedAt time.Time) (int64, int64) {
-	// An empty interface name represents the original single-counter API.
-	return t.adjustInterfacesSinceBoot(map[string]interfaceCounters{
-		"": {sent: uint64(maxInt64(0, rawUp)), recv: uint64(maxInt64(0, rawDown))},
-	}, now, bootedAt)
-}
-
-func (t *trafficResetTracker) adjustInterfaces(current map[string]interfaceCounters, now time.Time) (int64, int64) {
-	return t.adjustInterfacesSinceBoot(current, now, trafficBootTime(now))
-}
-
-func trafficCounterDelta(previous, current uint64) int64 {
-	if current < previous {
-		return int64(current)
-	}
-	return int64(current - previous)
-}
-
-func (t *trafficResetTracker) adjustInterfacesSinceBoot(current map[string]interfaceCounters, now time.Time, bootedAt time.Time) (int64, int64) {
-	var rawUp, rawDown int64
-	snapshot := make(map[string]trafficInterfaceState, len(current))
-	for name, counter := range current {
-		rawUp += int64(counter.sent)
-		rawDown += int64(counter.recv)
-		snapshot[name] = trafficInterfaceState{Sent: counter.sent, Recv: counter.recv}
-	}
-	if t == nil {
-		return rawUp, rawDown
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if !t.loaded {
-		t.load()
-		t.loaded = true
-	}
-
-	periodStart := lastTrafficResetDate(t.resetDay, now)
-	period := periodStart.Format(time.DateOnly)
-	rawCoversPeriod := rawTrafficCoversPeriod(periodStart, now, bootedAt)
-	bootUnix := trafficBootUnix(bootedAt)
-	bootChanged := bootUnix != 0 && t.state.LastBootUnix != 0 && t.state.LastBootUnix != bootUnix
-	if t.state.ResetDay != t.resetDay || t.state.Period == "" || t.state.Scope != t.scope {
-		t.state = trafficResetState{ResetDay: t.resetDay, Period: period, Scope: t.scope, Revision: t.state.Revision, HistoryIncomplete: t.state.HistoryIncomplete}
-		if rawCoversPeriod {
-			t.state.PeriodUp, t.state.PeriodDown = rawUp, rawDown
-		}
-		log.Printf("traffic tracker initialized for period %s", period)
-	} else {
-		previous := t.state.Interfaces
-		migratedTotals := false
-		if t.state.CounterVersion == 0 {
-			switch {
-			case t.state.Period == period && t.state.LastRawUp == 0 && t.state.LastRawDown == 0 &&
-				(t.state.BaselineUp != 0 || t.state.BaselineDown != 0):
-				t.state.PeriodUp = maxInt64(0, rawUp-t.state.BaselineUp)
-				t.state.PeriodDown = maxInt64(0, rawDown-t.state.BaselineDown)
-				migratedTotals = true
-			case t.state.Period == period && rawCoversPeriod && t.state.PeriodUp == 0 && t.state.PeriodDown == 0:
-				// Repair the historical zero-install baseline only during old-format migration.
-				t.state.PeriodUp, t.state.PeriodDown = rawUp, rawDown
-				migratedTotals = true
-			default:
-				if _, singleCounter := current[""]; singleCounter {
-					previous = map[string]trafficInterfaceState{"": {
-						Sent: uint64(maxInt64(0, t.state.LastRawUp)), Recv: uint64(maxInt64(0, t.state.LastRawDown)),
-					}}
-				}
+	newlines := 0
+	hasTrailingNonSpace := false
+	for {
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			newlines += bytes.Count(chunk, []byte{'\n'})
+			lastNL := bytes.LastIndexByte(chunk, '\n')
+			var tail []byte
+			if lastNL >= 0 {
+				tail = chunk[lastNL+1:]
+				hasTrailingNonSpace = false
+			} else {
+				tail = chunk
 			}
-			log.Printf("traffic state migrated to per-interface counters; prior period totals retained")
-		}
-		var deltaUp, deltaDown int64
-		if !migratedTotals {
-			for name, counter := range snapshot {
-				if prior, exists := previous[name]; exists {
-					deltaUp += trafficCounterDelta(prior.Sent, counter.Sent)
-					deltaDown += trafficCounterDelta(prior.Recv, counter.Recv)
+			if !hasTrailingNonSpace {
+				for _, b := range tail {
+					if b != ' ' && b != '\t' && b != '\r' {
+						hasTrailingNonSpace = true
+						break
+					}
 				}
 			}
 		}
-		if bootChanged && rawCoversPeriod {
-			deltaUp, deltaDown = rawUp, rawDown
-		}
-		if t.state.Period != period {
-			if rawCoversPeriod {
-				deltaUp, deltaDown = rawUp, rawDown
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
 			}
-			t.state.Period = period
-			t.state.HistoryIncomplete = false
-			t.state.PeriodUp, t.state.PeriodDown = deltaUp, deltaDown
-			log.Printf("traffic period rotated to %s", period)
-		} else {
-			t.state.PeriodUp += deltaUp
-			t.state.PeriodDown += deltaDown
+			return 0, readErr
 		}
 	}
-	t.state.ResetDay = t.resetDay
-	t.state.Scope = t.scope
-	t.state.LastRawUp, t.state.LastRawDown = rawUp, rawDown
-	t.state.BaselineUp, t.state.BaselineDown = 0, 0
-	if bootUnix != 0 {
-		t.state.LastBootUnix = bootUnix
+	totalLines := newlines
+	if hasTrailingNonSpace {
+		totalLines++
 	}
-	t.state.CounterVersion = 1
-	t.state.Interfaces = snapshot
-	t.state.ResetDaySource = t.resetDaySource
-	t.state.PolicyResetDay = t.policyResetDay
-	t.save()
-	return t.state.PeriodUp, t.state.PeriodDown
-}
-
-func (t *trafficResetTracker) load() {
-	if t.statePath == "" {
-		return
+	if totalLines <= 1 {
+		return 0, nil
 	}
-	state, _, recoveredFrom, err := readTrafficResetState(t.statePath)
-	if err != nil {
-		var corruption *trafficStateCorruption
-		if errors.As(err, &corruption) {
-			t.state.HistoryIncomplete = true
-			log.Printf("traffic history is incomplete; corrupt generations will be retained while new accumulation resumes")
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			log.Printf("traffic reset state recovery failed; existing files retained: %v", err)
-		}
-		return
-	}
-	if recoveredFrom != t.statePath {
-		log.Printf("traffic reset state recovered from %s", filepath.Base(recoveredFrom))
-	}
-	t.state = state
-}
-
-func (t *trafficResetTracker) save() {
-	if t.statePath == "" {
-		return
-	}
-	t.state.Revision++
-	if err := writeTrafficResetState(t.statePath, t.state, replaceTrafficStateFile); err != nil {
-		log.Printf("traffic reset state save failed; recovery generations retained: %v", err)
-	}
+	return totalLines - 1, nil
 }
 
 var (
@@ -3013,14 +3198,58 @@ var (
 	gpuDetailsMu     sync.Mutex
 )
 
+var (
+	cpuDeltaMu   sync.Mutex
+	cpuDeltaPrev cpu.TimesStat
+	cpuDeltaInit bool
+)
+
+func cpuTimesTotal(t cpu.TimesStat) float64 {
+	return t.User + t.System + t.Idle + t.Nice + t.Iowait + t.Irq + t.Softirq + t.Steal
+}
+
+func cpuTimesBusy(t cpu.TimesStat) float64 {
+	return t.User + t.System + t.Nice + t.Irq + t.Softirq + t.Steal
+}
+
+// sampledCPUPercent 通过前后两次上报的 /proc/stat 累计时间片差值计算周期平均 CPU 利用率，
+// 避免常驻后台协程在空闲模式（如 120 秒上报）下每 1.25 秒唤醒读两次 /proc/stat。
+func sampledCPUPercent() float64 {
+	times, err := cpu.Times(false)
+	if err == nil && len(times) > 0 {
+		cur := times[0]
+		cpuDeltaMu.Lock()
+		prev := cpuDeltaPrev
+		hadPrev := cpuDeltaInit
+		cpuDeltaPrev = cur
+		cpuDeltaInit = true
+		cpuDeltaMu.Unlock()
+
+		if hadPrev {
+			deltaTotal := cpuTimesTotal(cur) - cpuTimesTotal(prev)
+			deltaBusy := cpuTimesBusy(cur) - cpuTimesBusy(prev)
+			if deltaTotal > 0 && deltaBusy >= 0 {
+				pct := (deltaBusy / deltaTotal) * 100
+				if pct > 100 {
+					pct = 100
+				}
+				return pct
+			}
+		}
+	}
+	if percent, err := cpu.Percent(0, false); err == nil && len(percent) > 0 {
+		return percent[0]
+	}
+	return 0
+}
+
 func collectReportWithInterval(intervalSec int) Report {
 	now := time.Now()
 	r := Report{Version: Version, ReportInterval: intervalSec, Timestamp: now.UnixMilli()}
+	r.GPU = new(float64)
 	r.IPv4, r.IPv6 = localIPAddresses()
 
-	if percent, err := cpu.Percent(time.Second, false); err == nil && len(percent) > 0 {
-		r.CPU = percent[0]
-	}
+	r.CPU = sampledCPUPercent()
 	if memory := readMemorySnapshot(); memory.hasRAM {
 		r.RAM = int64(memory.ramUsed)
 		r.RAMTotal = int64(memory.ramTotal)
@@ -3030,13 +3259,10 @@ func collectReportWithInterval(intervalSec int) Report {
 		}
 	}
 	if loadInfo, err := load.Avg(); err == nil && loadAverageReportable() {
-		value := loadInfo.Load1
-		r.Load = &value
+		applyLoadAverage(&r, scaleHostLoadAverage(*loadInfo), true)
 	}
 	r.Temp = nodeMetrics.temperature(context.Background())
-	diskSnapshot := nodeMetrics.diskSnapshot(mountInclude, mountExclude)
-	r.Disk, r.DiskTotal = diskSnapshot.used, diskSnapshot.total
-	r.DiskSource, r.DiskSampledAt = diskSnapshot.source, diskSnapshot.sampledAt
+	r.Disk, r.DiskTotal = nodeMetrics.diskUsageTotals(mountInclude, mountExclude)
 	if netIO, err := gnet.IOCounters(true); err == nil && len(netIO) > 0 {
 		// 只算一次网卡集合，累计流量与实时速率共用，避免两个数字用不同口径。
 		selected := trafficInterfaceSelection(netIO)
@@ -3045,11 +3271,7 @@ func collectReportWithInterval(intervalSec int) Report {
 		r.rawNetTotalUp = rawUp
 		r.rawNetTotalDown = rawDown
 		r.netPerInterface = collectPerInterfaceCounters(netIO, selected)
-		if trafficTracker != nil {
-			r.NetTotalUp, r.NetTotalDown = trafficTracker.adjustInterfaces(r.netPerInterface, now)
-		} else {
-			r.NetTotalUp, r.NetTotalDown = rawUp, rawDown
-		}
+		r.TrafficSample = buildTrafficSample(r.netPerInterface, now, trafficBootUnix())
 	}
 	r.ProcessCount = processCount()
 	r.Connections, r.ConnectionsUdp = connectionsCount()
@@ -3057,18 +3279,13 @@ func collectReportWithInterval(intervalSec int) Report {
 
 	// GPU details
 	gpuDetailsMu.Lock()
-	if len(globalGPUDetails) > 0 {
+	if enableGPU && len(globalGPUDetails) > 0 {
 		// Refresh GPU data for each report
 		_, gpuDetails := detectGPU()
 		r.GPUs = gpuDetails
-		if len(gpuDetails) > 0 {
-			// Average utilization across all GPUs
-			var totalUtil float64
-			for _, g := range gpuDetails {
-				totalUtil += g.Utilization
-			}
-			r.GPU = totalUtil / float64(len(gpuDetails))
-		}
+		// 这个节点配置并检测到了 GPU：平均值只统计读得到利用率的卡；一张都读不到
+		// （包括这轮刷新失败、列表为空）就如实上报「不可用」，而不是 0%。
+		r.GPU = gpuReportAverage(gpuDetails)
 	}
 	gpuDetailsMu.Unlock()
 
@@ -3104,9 +3321,8 @@ func prepareReportWithPing(preparer *reportPreparer, pingState *pingReportState,
 }
 
 func prepareReportsWithPing(preparer *reportPreparer, pingState *pingReportState, interval time.Duration) []Report {
-	retry := pingState.takeRetryReports()
 	first := prepareReportWithPing(preparer, pingState, interval)
-	return append(retry, pingState.appendPendingReports(first)...)
+	return pingState.appendPendingReports(first)
 }
 
 func (p *reportPreparer) prepareReport(report Report) Report {
@@ -3126,7 +3342,7 @@ func (p *reportPreparer) prepareReportForInterval(report Report, intervalSec int
 		report.Name = clientName
 	}
 
-	speedTotalUp, speedTotalDown := report.NetTotalUp, report.NetTotalDown
+	var speedTotalUp, speedTotalDown int64
 	if report.hasRawNetTotals {
 		speedTotalUp = report.rawNetTotalUp
 		speedTotalDown = report.rawNetTotalDown
@@ -3167,20 +3383,27 @@ func (p *reportPreparer) prepareReportForInterval(report Report, intervalSec int
 		}
 	}
 
-	effectiveIntervalSec := intervalSec
+	// 速率分母用真实经过的毫秒数，而不是四舍五入后的整数秒：
+	// 定时器抖动/网络延迟会把 2.5s 的真实间隔算成 3s，速率被低估约 17%。
+	// 上报的 report_interval 字段仍保持整数秒（并受 2s 下限约束）。
+	effectiveIntervalMs := float64(intervalSec) * 1000
 	if report.Timestamp > 0 && p.lastTimestampMs > 0 {
 		elapsedMs := report.Timestamp - p.lastTimestampMs
 		if elapsedMs > 0 {
-			effectiveIntervalSec = int((elapsedMs + 500) / 1000)
+			effectiveIntervalMs = float64(elapsedMs)
 		}
 	}
-	minIntervalSec := int(minReportInterval / time.Second)
-	if effectiveIntervalSec < minIntervalSec {
-		effectiveIntervalSec = minIntervalSec
+	minIntervalMs := float64(minReportInterval / time.Millisecond)
+	if effectiveIntervalMs < minIntervalMs {
+		effectiveIntervalMs = minIntervalMs
 	}
-	report.ReportInterval = effectiveIntervalSec
-	report.NetOut = upDelta / int64(effectiveIntervalSec)
-	report.NetIn = downDelta / int64(effectiveIntervalSec)
+	effectiveIntervalSec := (int64(effectiveIntervalMs) + 500) / 1000
+	if effectiveIntervalSec < int64(minReportInterval/time.Second) {
+		effectiveIntervalSec = int64(minReportInterval / time.Second)
+	}
+	report.ReportInterval = int(effectiveIntervalSec)
+	report.NetOut = int64(float64(upDelta) * 1000 / effectiveIntervalMs)
+	report.NetIn = int64(float64(downDelta) * 1000 / effectiveIntervalMs)
 	p.lastNetUp = speedTotalUp
 	p.lastNetDown = speedTotalDown
 	p.lastNetPerInterface = report.netPerInterface
@@ -3193,21 +3416,40 @@ func (p *reportPreparer) attachBasicInfoIfDue(report *Report, now time.Time) {
 	if p == nil || report == nil {
 		return
 	}
-	p.basicInfoMu.Lock()
-	defer p.basicInfoMu.Unlock()
+	// Basic info is attached once per refresh and never retained for a retry.
+	// A failed delivery is covered by the next periodic refresh.
 	if p.lastBasicInfoAt.IsZero() || now.Sub(p.lastBasicInfoAt) >= basicInfoRefreshInterval {
 		info := getBasicInfo()
-		p.pendingBasicInfo = &info
-		p.basicInfoRevision++
+		report.BasicInfo = &info
 		p.lastBasicInfoAt = now
-	}
-	if p.pendingBasicInfo != nil {
-		report.BasicInfo = p.pendingBasicInfo
-		report.basicInfoOwner, report.basicInfoRevision = p, p.basicInfoRevision
 	}
 }
 
-func sendHTTPReports(reports []Report) error {
+func sendHTTPReports(ctx context.Context, reports []Report) error {
+	return sendHTTPReportsWithRaw(ctx, reports, nil)
+}
+
+func buildJSONArrayEnvelope(prefix string, rawItems [][]byte, suffix string) []byte {
+	total := len(prefix) + len(suffix)
+	for i, item := range rawItems {
+		if i > 0 {
+			total++
+		}
+		total += len(item)
+	}
+	buf := make([]byte, 0, total)
+	buf = append(buf, prefix...)
+	for i, item := range rawItems {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, item...)
+	}
+	buf = append(buf, suffix...)
+	return buf
+}
+
+func sendHTTPReportsWithRaw(ctx context.Context, reports []Report, rawItems [][]byte) error {
 	if len(reports) == 0 {
 		return nil
 	}
@@ -3215,22 +3457,37 @@ func sendHTTPReports(reports []Report) error {
 		return fmt.Errorf("report envelope exceeds %d reports", maxReportsPerEnvelope)
 	}
 	endpoint := serverURL + "/api/clients/report"
-	payload := any(reports[0])
-	if len(reports) > 1 {
-		payload = map[string]any{"reports": reports}
+	var body []byte
+	var err error
+	if len(rawItems) == len(reports) {
+		if len(rawItems) == 1 {
+			body = rawItems[0]
+		} else {
+			body = buildJSONArrayEnvelope(`{"reports":[`, rawItems, `]}`)
+		}
+	} else {
+		payload := any(reports[0])
+		if len(reports) > 1 {
+			payload = map[string]any{"reports": reports}
+		}
+		body, err = json.Marshal(payload)
+		if err != nil {
+			return err
+		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, agentServerRequestTimeout)
 	defer cancel()
-	resp, err := postJSONResponse(ctx, endpoint, payload, token)
+	resp, err := postRawJSONResponse(ctx, endpoint, body, token)
 	if err != nil {
-		log.Printf("HTTP report failed: %v", err)
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return httpStatusError(resp)
 	}
-	var accepted struct{ Success bool }
+	var accepted struct {
+		Success bool
+	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes)).Decode(&accepted); err != nil {
 		return fmt.Errorf("invalid report acknowledgement: %w", err)
 	}
@@ -3240,21 +3497,23 @@ func sendHTTPReports(reports []Report) error {
 	if len(reports) == 1 {
 		logReport("HTTP report accepted", reports[0])
 	} else {
-		log.Printf("HTTP report batch accepted: %d reports", len(reports))
+		logDebugf("[transport] HTTP report batch accepted: %d reports", len(reports))
 	}
 	return nil
 }
 
-func fetchAgentPolicy() (agentPolicy, error) {
+func fetchAgentPolicy(ctx context.Context) (agentPolicy, error) {
 	endpoint := serverURL + "/api/clients/policy"
-	req, err := http.NewRequest("GET", endpoint, nil)
+	ctx, cancel := context.WithTimeout(ctx, agentPolicyRequestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return agentPolicy{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	setAgentRequestHeaders(req)
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := agentServerHTTPClient.Do(req)
 	if err != nil {
 		return agentPolicy{}, err
 	}
@@ -3281,25 +3540,39 @@ func fetchAgentPolicy() (agentPolicy, error) {
 }
 
 func sendWebSocketReports(conn *safeWebSocketConn, reports []Report) error {
+	return sendWebSocketReportsWithRaw(conn, reports, nil)
+}
+
+func sendWebSocketReportsWithRaw(conn *safeWebSocketConn, reports []Report, rawItems [][]byte) error {
 	if len(reports) == 0 {
 		return nil
 	}
 	if len(reports) == 1 {
-		if err := conn.WriteJSON(reportEnvelope{Type: "report", Data: reports[0]}); err != nil {
+		if len(rawItems) == 1 {
+			payload := buildJSONArrayEnvelope(`{"type":"report","data":`, rawItems, `}`)
+			if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+				return err
+			}
+		} else if err := conn.WriteJSON(reportEnvelope{Type: "report", Data: reports[0]}); err != nil {
 			return err
 		}
 		logReport("WebSocket report sent", reports[0])
 		return nil
 	}
-	if err := conn.WriteJSON(reportsEnvelope{Type: "reports", Reports: reports}); err != nil {
+	if len(rawItems) == len(reports) {
+		payload := buildJSONArrayEnvelope(`{"type":"reports","reports":[`, rawItems, `]}`)
+		if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+			return err
+		}
+	} else if err := conn.WriteJSON(reportsEnvelope{Type: "reports", Reports: reports}); err != nil {
 		return err
 	}
-	log.Printf("WebSocket report batch sent: %d reports", len(reports))
+	logDebugf("[transport] WebSocket report batch sent: %d reports", len(reports))
 	return nil
 }
 
 func logReport(prefix string, report Report) {
-	log.Printf("%s: CPU %.1f%%, RAM %s/%s, Net in=%dB/s out=%dB/s",
+	logDebugf("[transport] %s: CPU %.1f%%, RAM %s/%s, Net in=%dB/s out=%dB/s",
 		prefix,
 		report.CPU,
 		formatMemoryBytes(report.RAM),
@@ -3339,7 +3612,11 @@ func postJSONResponse(ctx context.Context, endpoint string, data interface{}, be
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewBuffer(body))
+	return postRawJSONResponse(ctx, endpoint, body, bearerToken)
+}
+
+func postRawJSONResponse(ctx context.Context, endpoint string, body []byte, bearerToken string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -3347,8 +3624,8 @@ func postJSONResponse(ctx context.Context, endpoint string, data interface{}, be
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
-	return client.Do(req)
+	setAgentRequestHeaders(req)
+	return agentServerHTTPClient.Do(req)
 }
 
 func httpStatusError(resp *http.Response) error {
@@ -3456,14 +3733,54 @@ func connectWebSocket(endpoint string, agentToken string) (*safeWebSocketConn, e
 	conn, resp, err := dialer.Dial(endpoint, headers)
 	if err != nil {
 		if resp != nil {
-			return nil, fmt.Errorf("%s", resp.Status)
+			handshake := &webSocketHandshakeError{status: resp.Status, statusCode: resp.StatusCode}
+			if resp.StatusCode == 429 {
+				handshake.retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
+				if handshake.retryAfter <= 0 {
+					handshake.retryAfter = time.Minute
+				}
+			}
+			return nil, handshake
 		}
 		return nil, err
 	}
 	return &safeWebSocketConn{conn: conn}, nil
 }
 
-func readWebSocketMessages(conn *safeWebSocketConn, done chan<- error, policies chan<- serverMessage, acknowledgements ...chan<- struct{}) {
+type webSocketHandshakeError struct {
+	status     string
+	statusCode int
+	retryAfter time.Duration
+}
+
+func (e *webSocketHandshakeError) Error() string {
+	return e.status
+}
+
+// parseRetryAfterHeader 支持秒数与 HTTP-date 两种格式，结果限制在 1 秒到 1 小时。
+func parseRetryAfterHeader(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	var delay time.Duration
+	if seconds, err := strconv.Atoi(value); err == nil {
+		delay = time.Duration(seconds) * time.Second
+	} else if at, err := http.ParseTime(value); err == nil {
+		delay = at.Sub(now)
+	} else {
+		return 0
+	}
+	if delay < time.Second {
+		delay = time.Second
+	}
+	if delay > time.Hour {
+		delay = time.Hour
+	}
+	return delay
+}
+
+func readWebSocketMessages(conn *safeWebSocketConn, done chan<- error, policies chan<- serverMessage) {
 	for {
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
@@ -3473,7 +3790,12 @@ func readWebSocketMessages(conn *safeWebSocketConn, done chan<- error, policies 
 
 		var message serverMessage
 		if err := json.Unmarshal(raw, &message); err != nil {
-			log.Printf("WebSocket message: %s", string(raw))
+			// 不打印原始载荷：可能有敏感字段，也容易被日志注入。
+			logWarnThrottled("ws-message", "[transport] WebSocket message rejected: invalid JSON (%d bytes)", len(raw))
+			continue
+		}
+		if message.Type == "error" {
+			logWarnThrottled("ws-report-rejected", "[transport] server rejected a report; continuing with new samples")
 			continue
 		}
 		if message.Type == "ack" || message.Type == "policy" {
@@ -3483,23 +3805,17 @@ func readWebSocketMessages(conn *safeWebSocketConn, done chan<- error, policies 
 			}
 		}
 		if message.Type == "ack" {
-			log.Printf("WebSocket ack received: %d", message.Timestamp)
-			if len(acknowledgements) > 0 {
-				select {
-				case acknowledgements[0] <- struct{}{}:
-				default:
-				}
-			}
+			logDebugf("[transport] WebSocket ack received: %d", message.Timestamp)
 			continue
 		}
 		if message.Type == "policy" {
 			select {
 			case policies <- message:
 			default:
-				log.Printf("WebSocket policy dropped: queue full")
+				logWarnThrottled("ws-policy-queue", "[transport] WebSocket policy dropped: queue full")
 			}
 			continue
 		}
-		log.Printf("WebSocket message type=%s", message.Type)
+		logDebugf("[transport] WebSocket message type=%s", message.Type)
 	}
 }

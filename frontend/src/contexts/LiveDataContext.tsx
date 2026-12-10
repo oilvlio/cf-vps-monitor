@@ -9,6 +9,7 @@ import {
   getLiveWsReconnectDelay,
   isLiveWsCircuitOpen,
   LIVE_POLL_SETTINGS_UPDATED_EVENT,
+  LIVE_WS_HIDDEN_CLOSE_MS,
   normalizeLivePollConfig,
   shouldPollLiveData,
   shouldReconnectLiveWebSocket,
@@ -21,26 +22,27 @@ import { notifyPublicDataUpdated, subscribePublicDataUpdated } from '../utils/pu
 import type { PublicDataUpdateDetail } from '../utils/publicDataEvents';
 import { mergePublicClientPatch } from '../utils/publicClients';
 import type { ClientInfo } from '../types';
-import { notifyWebsiteMonitorsUpdated, type WebsiteMonitorsUpdateDetail } from '../utils/websiteMonitorEvents';
 import { useAuth } from './AuthContext';
 
 export interface LiveRecord {
   cpu: number;
-  gpu?: number;
+  // null = 探针检测到 GPU 但一张卡都读不到利用率；没有 GPU / 旧探针缺字段时仍是 0。
+  gpu?: number | null;
   ram: number;
   ram_total: number;
   swap: number;
   swap_total: number;
   disk: number | null;
   disk_total: number | null;
-  disk_source?: 'directory';
-  disk_sampled_at?: number;
   net_in: number;
   net_out: number;
   net_total_up: number;
   net_total_down: number;
   // null = 本机负载不可取信（容器内 /proc/loadavg 透传宿主机），不是 0。
   load: number | null;
+  // load5/load15 与 load 同语义，缺字段按 0（老数据兼容）。
+  load5: number | null;
+  load15: number | null;
   // null = 主机温度未采集或不可用；0 和负值仍是有效摄氏温度。
   temp: number | null;
   uptime: number | null;
@@ -94,7 +96,6 @@ interface LiveDataViewerExpiredMessage {
 interface LiveDataMetadataChangedMessage {
   type: 'metadata_changed';
   timestamp: number;
-  websites?: true | WebsiteMonitorsUpdateDetail;
   clients?: {
     upsert?: unknown[];
     remove?: string[];
@@ -343,6 +344,8 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialSnapshotTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 标签页隐藏后延迟断开观看连接，避免后台标签页长期把 Agent 压在 active。 */
+  const hiddenCloseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const wsOpenRef = useRef(false);
   /** 连续重连失败次数；`open` 成功归零，达到阈值即熔断（见 livePolling.ts）。 */
@@ -415,7 +418,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
   }, [authLoading, enabled, includeHidden, scopeOwner]);
 
   const refresh = useCallback(() => {
-    fetchLiveData();
+    void fetchLiveData();
   }, [fetchLiveData]);
 
   useEffect(() => {
@@ -538,6 +541,18 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
 
     let cancelled = false;
     let connectionRequest = 0;
+    let renewTimer: ReturnType<typeof setTimeout> | null = null;
+    const stopRenewing = () => {
+      if (renewTimer !== null) clearTimeout(renewTimer);
+      renewTimer = null;
+    };
+    const renewViewer = () => {
+      stopRenewing();
+      const ws = wsRef.current;
+      if (cancelled || document.hidden || !ws || ws.readyState !== WebSocket.OPEN) return;
+      try { ws.send(JSON.stringify({ type: 'viewer_renew' })); } catch { return; }
+      renewTimer = setTimeout(renewViewer, 30_000);
+    };
     const scope = liveScopeRef.current;
     if (!scope) return;
 
@@ -580,7 +595,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
     };
 
     const connect = async () => {
-      if (cancelled || typeof WebSocket === 'undefined') return;
+      if (cancelled || document.hidden || typeof WebSocket === 'undefined') return;
       const connection = ++connectionRequest;
 
       let viewerToken = '';
@@ -608,7 +623,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
         scheduleReconnect();
         return;
       }
-      if (cancelled || !scope.active || connectionRequest !== connection || !viewerToken) return;
+      if (cancelled || document.hidden || !scope.active || connectionRequest !== connection || !viewerToken) return;
 
       const ws = new WebSocket(
         buildLiveWebSocketUrl(window.location.origin, `/api/ws/live${includeHidden ? '?include_hidden=1' : ''}`),
@@ -619,6 +634,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
 
       ws.addEventListener('open', () => {
         if (!isCurrentSocket()) return;
+        renewViewer();
         wsOpenRef.current = true;
         wsFailStreakRef.current = 0;
         if (scope.hasSnapshot) setError(null);
@@ -686,19 +702,11 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
             return;
           }
           if (isMetadataChangedMessage(message)) {
-            if (message.websites) notifyWebsiteMonitorsUpdated(message.websites);
             if (message.clients) {
               notifyPublicDataUpdated({ clients: message.clients });
-            } else if (!message.websites) {
+            } else {
               notifyPublicDataUpdated();
             }
-            // 纯网站监控变更（live-data.ts:1610 的 `{ websites: true }`）不再走
-            // notifyPublicDataUpdated：/api/public/bootstrap 的内容是"设置 + 客户端快照
-            // + 实时快照"，不含网站数据，网站本身已由上面的 notifyWebsiteMonitorsUpdated
-            // 经 /api/websites 单独刷新。此前无条件调用会扇出到 4 个订阅者
-            // （Layout 主题+站点设置、LiveDataContext bootstrap、Index 客户端列表、
-            // Dashboard 管理端列表），实测 2 次/分 × 3 请求 = 360 请求/小时/标签页，
-            // 且与标签页是否可见无关。
             return;
           }
         } catch {
@@ -716,6 +724,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
 
       ws.addEventListener('close', () => {
         if (!isCurrentSocket()) return;
+        stopRenewing();
         wsRef.current = null;
         wsOpenRef.current = false;
         if (cancelled) return;
@@ -729,6 +738,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
     };
 
     const reconnectLiveWebSocket = () => {
+      stopRenewing();
       wsOpenRef.current = false;
       setLoading(false);
       const ws = wsRef.current;
@@ -736,10 +746,46 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         try {
           ws.close();
-        } catch {}
+        } catch {
+          // Closing an already-closed socket is harmless.
+        }
       }
       clearReconnectTimeout();
       reconnectTimeoutRef.current = setTimeout(() => { void connect(); }, 0);
+    };
+
+    const clearHiddenCloseTimeout = () => {
+      if (hiddenCloseTimeoutRef.current) {
+        clearTimeout(hiddenCloseTimeoutRef.current);
+        hiddenCloseTimeoutRef.current = null;
+      }
+    };
+
+    /**
+     * 隐藏超过 LIVE_WS_HIDDEN_CLOSE_MS 就主动断开观看连接：
+     * - 服务端把这次断开当作离开，按保持时长把 Agent 切回 idle 上报；
+     * - 先摘掉 wsRef 再 close，close 回调就不会把它记成一次重连失败；
+     * - 切回可见时由 handleWsVisibility 立即重连。
+     */
+    const scheduleHiddenClose = () => {
+      if (!document.hidden || hiddenCloseTimeoutRef.current) return;
+      hiddenCloseTimeoutRef.current = setTimeout(() => {
+        hiddenCloseTimeoutRef.current = null;
+        if (cancelled || !document.hidden) return;
+        connectionRequest += 1;
+        const ws = wsRef.current;
+        wsRef.current = null;
+        wsOpenRef.current = false;
+        clearReconnectTimeout();
+        clearInitialSnapshotTimeout();
+        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+          try {
+            ws.close();
+          } catch {
+            // Closing an already-closed socket is harmless.
+          }
+        }
+      }, LIVE_WS_HIDDEN_CLOSE_MS);
     };
 
     /**
@@ -747,7 +793,14 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
      * 网络环境可能已经变了（换 WiFi、离开公司代理），值得免费再试一次。
      */
     const handleWsVisibility = () => {
-      if (cancelled || document.hidden) return;
+      if (cancelled) return;
+      if (document.hidden) {
+        stopRenewing();
+        scheduleHiddenClose();
+        return;
+      }
+      clearHiddenCloseTimeout();
+      renewViewer();
       wsFailStreakRef.current = 0;
       if (!wsRef.current) {
         clearReconnectTimeout();
@@ -760,13 +813,16 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
     // 多挂一个入口让熔断后的恢复更及时（有 wsRef 判空兜底，不会重复建连）。
     window.addEventListener('focus', handleWsVisibility);
     void connect();
+    scheduleHiddenClose();
 
     return () => {
       cancelled = true;
+      stopRenewing();
       document.removeEventListener('visibilitychange', handleWsVisibility);
       window.removeEventListener('focus', handleWsVisibility);
       clearReconnectTimeout();
       clearInitialSnapshotTimeout();
+      clearHiddenCloseTimeout();
       wsOpenRef.current = false;
       const ws = wsRef.current;
       wsRef.current = null;
@@ -811,7 +867,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
         clearPollTimeout();
         if (cancelled) return;
         timeoutRef.current = setTimeout(
-          pollSnapshot,
+          () => { void pollSnapshot(); },
           DEFAULT_LIVE_POLL_CONFIG.idleIntervalMs,
         );
       };
@@ -860,7 +916,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
       if (wsOpenRef.current) {
         lastScheduledDelay = config.idleIntervalMs;
         lastScheduleWasIdle = true;
-        timeoutRef.current = setTimeout(poll, lastScheduledDelay);
+        timeoutRef.current = setTimeout(() => { void poll(); }, lastScheduledDelay);
         return;
       }
       lastScheduledDelay = getLivePollDelay({
@@ -871,7 +927,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
       });
       lastScheduleWasIdle = wsOpenRef.current ||
         (activeSinceRef.current !== null && now - activeSinceRef.current >= config.activeMaxDurationMs);
-      timeoutRef.current = setTimeout(poll, lastScheduledDelay);
+      timeoutRef.current = setTimeout(() => { void poll(); }, lastScheduledDelay);
     };
 
     const poll = async () => {
@@ -908,7 +964,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
       activeSinceRef.current = Date.now();
       if (lastScheduleWasIdle) {
         clearPollTimeout();
-        poll();
+        void poll();
       }
     };
 
@@ -917,7 +973,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
     window.addEventListener('pointerdown', handleUserActivity);
     window.addEventListener('keydown', handleUserActivity);
     window.addEventListener('scroll', handleUserActivity, { passive: true });
-    poll();
+    void poll();
 
     return () => {
       cancelled = true;

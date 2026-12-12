@@ -47,12 +47,20 @@ export default function AlertChannelsPage() {
     }
   };
 
+  const method = form.notification_method || 'telegram';
+
   const handleTest = async () => {
     setTesting(true);
     try {
       await apiFetch('/admin/test/sendMessage', {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          channel: method,
+          settings: {
+            ...form,
+            notification_method: method,
+          },
+        }),
       });
       toast.success('测试通知已发送');
     } catch (error) {
@@ -61,8 +69,6 @@ export default function AlertChannelsPage() {
       setTesting(false);
     }
   };
-
-  const method = form.notification_method || 'telegram';
 
   return (
     <div className="sa-page">

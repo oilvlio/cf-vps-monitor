@@ -93,7 +93,6 @@ export function ServerManageDialog({
     region: '',
     remark: '',
     public_remark: '',
-    weight: '0',
     hidden: false,
     price: '',
     billing_cycle: '30',
@@ -117,7 +116,6 @@ export function ServerManageDialog({
       region: client.region || '',
       remark: client.remark || '',
       public_remark: client.public_remark || '',
-      weight: String((client as ClientInfo & { weight?: number }).weight ?? client.sort_order ?? 0),
       hidden: Boolean(client.hidden),
       price: client.price !== undefined && client.price !== null ? String(client.price) : '',
       billing_cycle: String(client.billing_cycle ?? 30),
@@ -182,7 +180,6 @@ export function ServerManageDialog({
           region: profileForm.region.trim(),
           remark: profileForm.remark.trim(),
           public_remark: profileForm.public_remark.trim(),
-          sort_order: Number(profileForm.weight) || 0,
           hidden: profileForm.hidden,
           price: profileForm.price ? Number(profileForm.price) : 0,
           billing_cycle: Number(profileForm.billing_cycle) || 0,
@@ -343,19 +340,6 @@ export function ServerManageDialog({
                   value={profileForm.region}
                   onChange={(e) => setProfileForm(p => ({ ...p, region: e.target.value }))}
                   placeholder="JP / US / SG"
-                />
-              </div>
-
-              <div style={CELL_STYLE}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
-                  <span>排序权重</span>
-                  <HintIcon text="数值越大越靠前。" />
-                </div>
-                <input
-                  type="number"
-                  className="sa-input"
-                  value={profileForm.weight}
-                  onChange={(e) => setProfileForm(p => ({ ...p, weight: e.target.value }))}
                 />
               </div>
 

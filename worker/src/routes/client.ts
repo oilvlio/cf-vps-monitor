@@ -17,7 +17,7 @@ import { getCloudflareClientIp, isPublicIpAddress, normalizeRateLimitIp } from '
 import { hashAgentToken, isAgentTokenShape } from '../utils/client';
 import { readClientReportResult, readRateLimitResult, type ClientReportResult } from '../utils/do-response';
 import { liveDataStub } from '../utils/live-data-object';
-import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
+import { RATE_LIMIT_OBJECT_NAMES, getCachedDoRateLimitBlock, rateLimitStub, setCachedDoRateLimitBlock } from '../utils/rate-limit-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
 import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-request';
 import { invalidatePublicMetadataCache } from './public';
@@ -32,6 +32,17 @@ const AGENT_ENROLL_MAX_BODY_BYTES = 4096;
 async function enforceAgentEnrollRateLimit(c: ClientContext): Promise<Response | null> {
   const ip = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
   const bucket = 'agent-enroll';
+  const nativeCheck = await checkNativeRateLimit(c.env, bucket, ip);
+  if (nativeCheck.outcome === 'limited') {
+    return rateLimitResponse(c, Math.ceil(AGENT_ENROLL_RATE_LIMIT_WINDOW_MS / 1000), AGENT_ENROLL_RATE_LIMIT_MAX, 0);
+  }
+  const cachedBlock = getCachedDoRateLimitBlock(bucket, ip);
+  if (cachedBlock) {
+    c.header('X-RateLimit-Limit', String(cachedBlock.limit));
+    c.header('X-RateLimit-Remaining', '0');
+    c.header('X-RateLimit-Reset', String(cachedBlock.reset));
+    return rateLimitResponse(c, cachedBlock.retryAfter, cachedBlock.limit, 0);
+  }
   try {
     const namespace = c.env.RATE_LIMIT;
     if (!namespace) {
@@ -54,7 +65,11 @@ async function enforceAgentEnrollRateLimit(c: ClientContext): Promise<Response |
     c.header('X-RateLimit-Limit', String(result.limit));
     c.header('X-RateLimit-Remaining', String(result.remaining));
     c.header('X-RateLimit-Reset', String(result.reset));
-    return result.allowed ? null : rateLimitResponse(c, result.retryAfter, result.limit, result.remaining);
+    if (!result.allowed) {
+      setCachedDoRateLimitBlock(bucket, ip, result.limit, result.reset);
+      return rateLimitResponse(c, result.retryAfter, result.limit, result.remaining);
+    }
+    return null;
   } catch {
     return localAgentRateLimit(c, `${bucket}:${ip}`, AGENT_ENROLL_RATE_LIMIT_MAX, AGENT_ENROLL_RATE_LIMIT_WINDOW_MS);
   }
@@ -94,8 +109,8 @@ const AGENT_REPORT_MAX_BODY_BYTES = 512 * 1024;
 const AGENT_REPORT_MAX_BATCH = 300;
 const AGENT_RATE_LIMIT_WINDOW_MS = 60_000;
 // Coarse pre-auth flood guard; valid HTTP Agents behind one NAT share this allowance.
-const AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX = 3000;
-const AGENT_AUTH_FAILURE_RATE_LIMIT_MAX = 6;
+const AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX = 300;
+const AGENT_AUTH_FAILURE_RATE_LIMIT_MAX = 12;
 const AGENT_REPORT_RATE_LIMIT_MAX = 120;
 const IP_CHANGE_NOTIFICATION_SETTING_KEYS = [
   ...NOTIFICATION_DISPATCH_SETTING_KEYS,
@@ -755,12 +770,9 @@ async function enforceAgentRateLimit(
   return enforceAgentBucketRateLimit(c, bucket, tokenKey, max);
 }
 
-async function agentPresentedTokenKey(c: ClientContext, token: string): Promise<string> {
-  const ip = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
-  const tokenPart = token
-    ? (isAgentTokenShape(token) ? await agentTokenKey(token) : 'malformed')
-    : 'missing';
-  return `${ip}:${tokenPart}`;
+function agentAuthFailureIpKey(c: ClientContext): string {
+  const ipKey = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
+  return `agent-auth-failure-ip:${ipKey}`;
 }
 
 async function enforceAgentAuthAttemptLimit(c: ClientContext): Promise<Response | null> {
@@ -768,11 +780,20 @@ async function enforceAgentAuthAttemptLimit(c: ClientContext): Promise<Response 
   return localAgentRateLimit(c, `agent-auth-attempt-ip:${ipKey}`, AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX, AGENT_RATE_LIMIT_WINDOW_MS);
 }
 
-async function enforceAgentAuthFailureLimit(c: ClientContext, token: string): Promise<Response | null> {
-  const key = await agentPresentedTokenKey(c, token);
-  // Failed-token counting is intentionally isolate-local. It is a cheap abuse
-  // guard, not a correctness/security state that needs a DO round trip.
-  return localAgentRateLimit(c, `agent-auth-failure:${key}`, AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, AGENT_RATE_LIMIT_WINDOW_MS);
+function checkAgentAuthFailureLimit(c: ClientContext): Response | null {
+  const key = agentAuthFailureIpKey(c);
+  const current = localAgentRateLimitBuckets.get(key);
+  const now = Date.now();
+  if (!current || current.resetAt <= now) return null;
+  if (current.count < AGENT_AUTH_FAILURE_RATE_LIMIT_MAX) return null;
+  const retryAfter = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
+  return rateLimitResponse(c, retryAfter, AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, 0);
+}
+
+async function enforceAgentAuthFailureLimit(c: ClientContext, _token: string): Promise<Response | null> {
+  // Failed-auth counting is intentionally isolate-local and keyed purely by IP
+  // so rotating random tokens cannot bypass the per-IP failure budget.
+  return localAgentRateLimit(c, agentAuthFailureIpKey(c), AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, AGENT_RATE_LIMIT_WINDOW_MS);
 }
 
 async function readJsonBodyWithLimit(c: ClientContext, maxBytes: number): Promise<JsonBodyResult> {
@@ -827,6 +848,8 @@ async function clientAuth(c: ClientContext, next: Next) {
 
   const attemptLimited = await enforceAgentAuthAttemptLimit(c);
   if (attemptLimited) return attemptLimited;
+  const preFailureLimited = checkAgentAuthFailureLimit(c);
+  if (preFailureLimited) return preFailureLimited;
 
   if (!token) {
     const failureLimited = await enforceAgentAuthFailureLimit(c, token);
@@ -868,6 +891,8 @@ async function clientIdentityAuth(c: ClientContext, next: Next) {
 
   const attemptLimited = await enforceAgentAuthAttemptLimit(c);
   if (attemptLimited) return attemptLimited;
+  const preFailureLimited = checkAgentAuthFailureLimit(c);
+  if (preFailureLimited) return preFailureLimited;
 
   if (!token) {
     const failureLimited = await enforceAgentAuthFailureLimit(c, token);

@@ -54,13 +54,13 @@ test('Agent NAT guard makes one coarse check while authenticated reports retain 
     req: { header: () => '8.8.8.8' }, get: () => identity, header() {},
     json: (value, status) => Response.json(value, { status }),
   };
-  for (let i = 0; i < 300; i++) assert.equal(await enforceAgentAuthAttemptLimit(c), null);
+  for (let i = 0; i < 100; i++) assert.equal(await enforceAgentAuthAttemptLimit(c), null);
   assert.equal(seen.length, 0, 'authentication attempts use the isolate-local failure guard');
   await enforceAgentRateLimit(c, 'agent-report', 120);
   identity = 'token-b';
   await enforceAgentRateLimit(c, 'agent-report', 120);
   assert.deepEqual(seen.slice(-2), ['agent-report:token-a', 'agent-report:token-b']);
   c.env = {};
-  for (let i = 0; i < 2700; i++) assert.equal(await enforceAgentAuthAttemptLimit(c), null);
+  for (let i = 0; i < 200; i++) assert.equal(await enforceAgentAuthAttemptLimit(c), null);
   assert.equal((await enforceAgentAuthAttemptLimit(c)).status, 429);
 });

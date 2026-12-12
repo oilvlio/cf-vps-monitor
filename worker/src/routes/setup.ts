@@ -4,7 +4,14 @@ import type { Bindings, Variables } from '../index';
 import { sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
 import { getCloudflareClientIp } from '../utils/request-ip';
 import { readRateLimitResult } from '../utils/do-response';
-import { rateLimitStub } from '../utils/rate-limit-object';
+import { getCachedDoRateLimitBlock, rateLimitStub, setCachedDoRateLimitBlock } from '../utils/rate-limit-object';
+import { checkNativeRateLimit } from '../utils/native-rate-limit';
+import { getDatabase } from '../db/provider';
+import * as db from '../db/queries';
+import { validateAdminSession } from '../auth/admin-session';
+import { verifyAdminToken } from '../auth/jwt';
+import { getAdminSessionToken } from '../auth/session';
+import { TtlCache } from '../monitor/cache/ttl-cache';
 import { BUNDLED_SUPABASE_MIGRATIONS, type BundledMigration } from '../generated/supabase-migrations';
 
 const setupRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
@@ -12,6 +19,8 @@ type SetupContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 const SETUP_INIT_RATE_LIMIT_WINDOW_MS = 60 * 60_000;
 const SETUP_INIT_RATE_LIMIT_MAX = 5;
 const SETUP_DO_FETCH_TIMEOUT_MS = 1_000;
+const SETUP_INITIALIZED_CACHE_MS = 60_000;
+const setupInitializedCache = new TtlCache<boolean>(SETUP_INITIALIZED_CACHE_MS, 16);
 const localSetupRateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
 const SUPABASE_MANAGEMENT_API = 'https://api.supabase.com/v1';
 
@@ -74,6 +83,19 @@ function localSetupRateLimit(c: SetupContext, ip: string, bucket: string, max: n
 async function setupInitRateLimit(c: SetupContext): Promise<Response | null> {
   const bucket = 'setup-init';
   const ip = requestIp(c);
+  const nativeCheck = await checkNativeRateLimit(c.env, bucket, ip);
+  if (nativeCheck.outcome === 'limited') {
+    c.header('X-RateLimit-Limit', String(SETUP_INIT_RATE_LIMIT_MAX));
+    c.header('X-RateLimit-Remaining', '0');
+    return rateLimitResponse(c, 60);
+  }
+  const cachedBlock = getCachedDoRateLimitBlock(bucket, ip);
+  if (cachedBlock) {
+    c.header('X-RateLimit-Limit', String(cachedBlock.limit));
+    c.header('X-RateLimit-Remaining', '0');
+    c.header('X-RateLimit-Reset', String(cachedBlock.reset));
+    return rateLimitResponse(c, cachedBlock.retryAfter);
+  }
   try {
     const namespace = c.env.RATE_LIMIT;
     if (!namespace) return localSetupRateLimit(c, ip, bucket, SETUP_INIT_RATE_LIMIT_MAX, SETUP_INIT_RATE_LIMIT_WINDOW_MS);
@@ -95,6 +117,7 @@ async function setupInitRateLimit(c: SetupContext): Promise<Response | null> {
     c.header('X-RateLimit-Remaining', String(result.remaining));
     c.header('X-RateLimit-Reset', String(result.reset));
     if (result.allowed) return null;
+    setCachedDoRateLimitBlock(bucket, ip, result.limit, result.reset);
     return rateLimitResponse(c, result.retryAfter);
   } catch {
     return localSetupRateLimit(c, ip, bucket, SETUP_INIT_RATE_LIMIT_MAX, SETUP_INIT_RATE_LIMIT_WINDOW_MS);
@@ -236,8 +259,44 @@ async function applyBundledMigrations(projectRef: string, accessToken: string) {
   };
 }
 
-setupRoutes.get('/database/init', (c) => {
+async function isDatabaseInitialized(c: SetupContext, projectRef: string | null): Promise<boolean> {
+  const cacheKey = projectRef || 'default';
+  const cached = setupInitializedCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  try {
+    const initialized = (await db.countUsers(getDatabase(c.env))) > 0;
+    if (initialized) setupInitializedCache.set(cacheKey, true);
+    return initialized;
+  } catch {
+    return false;
+  }
+}
+
+async function hasAdminSetupSession(c: SetupContext): Promise<boolean> {
+  const token = getAdminSessionToken(c);
+  if (!token) return false;
+  try {
+    const payload = await verifyAdminToken(token, c.env);
+    if (!payload) return false;
+    const session = await validateAdminSession(getDatabase(c.env), payload);
+    return Boolean(session);
+  } catch {
+    return false;
+  }
+}
+
+setupRoutes.get('/database/init', async (c) => {
+  const ip = requestIp(c);
+  const nativeCheck = await checkNativeRateLimit(c.env, 'setup-init-get', ip);
+  if (nativeCheck.outcome === 'limited') {
+    return rateLimitResponse(c, 60);
+  }
+
   const projectRef = supabaseProjectRef(c.env);
+  if (await isDatabaseInitialized(c, projectRef) && !(await hasAdminSetupSession(c))) {
+    return c.json({ error: 'Not Found' }, 404, { 'Cache-Control': 'no-store' });
+  }
+
   return c.json({
     ok: Boolean(projectRef),
     project_ref: projectRef,

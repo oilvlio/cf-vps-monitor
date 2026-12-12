@@ -142,7 +142,7 @@ export function normalizeViewerIp(value?: string): string | undefined {
 
 const VIEWER_MAX_TOTAL_SESSIONS = 128;
 const VIEWER_ADMIN_RESERVED_SESSIONS = 8;
-const VIEWER_MAX_SESSIONS_PER_IP = 8;
+const VIEWER_MAX_SESSIONS_PER_IP = 3;
 const ADMIN_CLIENTS_SNAPSHOT_KEY = 'admin-clients:snapshot';
 // monitor 主题契约的 /api/ws：按 active 上报间隔合并各节点的最新值。
 // 使用 DO 自己的推帧时钟，不要求不同网络上的 Agent 同时到达。
@@ -1927,6 +1927,18 @@ export class LiveDataDO {
   private enforceViewerConnectionLimit(viewerIp?: string, admin = false): Response | null {
     this.removeExpiredViewers(Date.now());
     let counts = this.countViewers(viewerIp);
+    if (!admin && viewerIp && counts.sameIp >= VIEWER_MAX_SESSIONS_PER_IP) {
+      const now = Date.now();
+      for (const [id, ws] of this.sessions.entries()) {
+        const attachment = this.getSessionAttachment(ws);
+        if (!attachment || (attachment.role !== 'viewer' && attachment.role !== 'monitor')) continue;
+        if (attachment.admin || attachment.includeHidden) continue;
+        if (normalizeViewerIp(attachment.viewerIp) !== viewerIp) continue;
+        this.expireViewer(id, ws, now);
+        break;
+      }
+      counts = this.countViewers(viewerIp);
+    }
     if (viewerIp && counts.sameIp >= VIEWER_MAX_SESSIONS_PER_IP) {
       return Response.json({ error: 'Too many live viewers from this IP' }, {
         status: 429, headers: { 'Retry-After': '60', 'Cache-Control': 'no-store' },

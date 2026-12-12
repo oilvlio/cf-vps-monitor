@@ -40,13 +40,14 @@ import { readRateLimitResult } from '../utils/do-response';
 import { readJsonWithLimit } from '../utils/request-body';
 import { liveDataStub } from '../utils/live-data-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
-import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
+import { RATE_LIMIT_OBJECT_NAMES, getCachedDoRateLimitBlock, rateLimitStub, setCachedDoRateLimitBlock } from '../utils/rate-limit-object';
 import { historyBucketSec, resolveHistoryWindow } from '../utils/history-bucket';
 import { buildMonitorMe, monitorHours, monitorStep } from '../monitor/contract';
 import { loadLiveSnapshot } from '../services/read/live';
 import { publicNodeList, type PublicNode } from '../services/read/nodes';
 import { loadHostHistory, loadPingHistory, loadPingWindowStats } from '../services/read/history';
 import { readFailureResponse } from '../services/read/failure';
+import { TtlCache } from '../monitor/cache/ttl-cache';
 
 const publicRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 publicRoutes.onError(readFailureResponse);
@@ -65,6 +66,8 @@ const PUBLIC_RECORD_RANGE_SLOP_MS = 60 * 1000;
 const PUBLIC_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 
 const PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX = 5;
+const LOGIN_IP_REQUEST_RATE_LIMIT_MAX = 20;
+const LOGIN_UNKNOWN_USER_DUMMY_HASH_MAX = 3;
 const PUBLIC_METADATA_CACHE_SECONDS = 30;
 const PUBLIC_HISTORY_CACHE_SECONDS = 10;
 // 后台视角的客户端快照用更短的 TTL：同一 isolate 里的管理员改动立即失效，
@@ -117,6 +120,16 @@ const publicHistoryCache = new Map<string, { value: unknown; expiresAt: number }
 const publicClientVisibilityCache = new Map<string, { value: boolean; expiresAt: number }>();
 let lastLoginRateLimitCleanupAt = 0;
 const loginFailureAuditThrottle = new Map<string, { expiresAt: number }>();
+const loginLockoutCache = new TtlCache<number>(60_000, 1024);
+const loginUnknownUserDummyHashAttempts = new TtlCache<number>(60_000, 1024);
+
+function shouldRunUnknownUserDummyHash(ip: string, turnstileEnabled: boolean): boolean {
+  if (turnstileEnabled) return false;
+  const key = normalizeRateLimitIp(ip);
+  const count = (loginUnknownUserDummyHashAttempts.get(key) ?? 0) + 1;
+  loginUnknownUserDummyHashAttempts.set(key, count);
+  return count <= LOGIN_UNKNOWN_USER_DUMMY_HASH_MAX;
+}
 
 function adminSessionEdgeCacheRequest(userId: string, sessionVersion: number): Request {
   return new Request(
@@ -598,6 +611,24 @@ async function publicNativeRateLimit(
  */
 async function adminRecoverySubmitRateLimit(c: PublicContext): Promise<Response | null> {
   const clientIp = getRateLimitIp(c);
+  const nativeCheck = await checkNativeRateLimit(c.env, 'admin-recovery', clientIp);
+  if (nativeCheck.outcome === 'limited') {
+    const retryAfter = Math.ceil(PUBLIC_RATE_LIMIT_WINDOW_MS / 1000);
+    c.header('X-RateLimit-Limit', String(PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX));
+    c.header('X-RateLimit-Remaining', '0');
+    c.header('Retry-After', String(retryAfter));
+    c.header('Cache-Control', 'no-store');
+    return c.json({ error: `公开 API 请求过于频繁，请 ${retryAfter} 秒后再试` }, 429);
+  }
+  const cachedBlock = getCachedDoRateLimitBlock('admin-recovery', clientIp);
+  if (cachedBlock) {
+    c.header('X-RateLimit-Limit', String(cachedBlock.limit));
+    c.header('X-RateLimit-Remaining', '0');
+    c.header('X-RateLimit-Reset', String(cachedBlock.reset));
+    c.header('Retry-After', String(cachedBlock.retryAfter));
+    c.header('Cache-Control', 'no-store');
+    return c.json({ error: `公开 API 请求过于频繁，请 ${cachedBlock.retryAfter} 秒后再试` }, 429);
+  }
   try {
     const namespace = c.env.RATE_LIMIT;
     if (!namespace) {
@@ -626,6 +657,7 @@ async function adminRecoverySubmitRateLimit(c: PublicContext): Promise<Response 
     c.header('X-RateLimit-Reset', String(result.reset));
     if (result.allowed) return null;
 
+    setCachedDoRateLimitBlock('admin-recovery', clientIp, result.limit, result.reset);
     c.header('Retry-After', String(result.retryAfter));
     c.header('Cache-Control', 'no-store');
     return c.json({ error: `公开 API 请求过于频繁，请 ${result.retryAfter} 秒后再试` }, 429);
@@ -800,6 +832,9 @@ export async function clearLoginFailures(
   for (const bucket of new Set(buckets)) {
     const state = observedStates.get(bucket);
     if (state) states.push(state);
+  }
+  for (const bucket of new Set(buckets)) {
+    loginLockoutCache.delete(bucket);
   }
   await db.clearObservedLoginRateLimits(database, states);
 }
@@ -1001,9 +1036,22 @@ publicRoutes.post('/login', async (c) => {
     return c.json({ error: '用户名或密码长度超出限制' }, 400);
   }
 
+  const requestLimited = localPublicApiRateLimit(c, 'login-ip', LOGIN_IP_REQUEST_RATE_LIMIT_MAX);
+  if (requestLimited) return requestLimited;
+
   const clientIp = getClientIp(c);
   const rateLimitBuckets = loginRateLimitBuckets(clientIp, username);
   const nowMs = Date.now();
+  for (const bucket of rateLimitBuckets) {
+    const lockedUntilMs = loginLockoutCache.get(bucket);
+    if (lockedUntilMs && lockedUntilMs > nowMs) {
+      const cachedRetryAfter = Math.max(1, Math.ceil((lockedUntilMs - nowMs) / 1000));
+      c.header('Retry-After', String(cachedRetryAfter));
+      c.header('Cache-Control', 'no-store');
+      return c.json({ error: `登录尝试过于频繁，请 ${cachedRetryAfter} 秒后再试` }, 429);
+    }
+  }
+
   const database = getDatabase(c.env);
   if (
     lastLoginRateLimitCleanupAt === 0 ||
@@ -1015,12 +1063,17 @@ publicRoutes.post('/login', async (c) => {
   const rateLimitStates = await loadLoginRateLimitStates(database, rateLimitBuckets);
   const retryAfter = getLoginRetryAfterSeconds(rateLimitStates, nowMs);
   if (retryAfter > 0) {
+    const lockedUntilMs = nowMs + retryAfter * 1000;
+    for (const bucket of rateLimitBuckets) {
+      loginLockoutCache.set(bucket, lockedUntilMs);
+    }
     c.header('Retry-After', String(retryAfter));
+    c.header('Cache-Control', 'no-store');
     await auditLoginFailure(database, username, clientIp, 'rate_limited', nowMs);
-      return c.json({ error: `登录尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
+    return c.json({ error: `登录尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
   }
 
-  const turnstile = await db.getSettingsByKeys(database, ['turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key'], true);
+  const turnstile = await db.getSettingsByKeys(database, ['turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key'], false);
   if (!await verifyLoginTurnstile(turnstile, body.turnstile_token, new URL(c.req.url).hostname, clientIp)) {
     await recordLoginFailure(database, rateLimitBuckets, Date.now());
     return c.json({ error: '人机验证未通过，请重新验证后再试', code: 'TURNSTILE_FAILED' }, 403);
@@ -1029,7 +1082,9 @@ publicRoutes.post('/login', async (c) => {
   const user = await db.getUserByUsername(database, username);
   if (!user) {
     const userCount = await db.countUsers(database);
-    await verifyPassword(password, DUMMY_ADMIN_PASSWORD_HASH);
+    if (shouldRunUnknownUserDummyHash(clientIp, turnstile.turnstile_enabled === 'true')) {
+      await verifyPassword(password, DUMMY_ADMIN_PASSWORD_HASH);
+    }
     const failedAt = Date.now();
     await recordLoginFailure(database, rateLimitBuckets, failedAt, rateLimitStates);
     await auditLoginFailure(database, username, clientIp, 'unknown_user', failedAt);

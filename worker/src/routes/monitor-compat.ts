@@ -51,7 +51,17 @@ export { clearMetricsMetaCache as clearMonitorMetricsMetaCache };
 // 主题配置只在管理员保存时变化；按 isolate 缓存 5 秒，避免每次页面加载都查一次
 // Supabase。GET 仍然 no-store，管理员保存后会主动清掉本地缓存。
 const THEME_CONFIG_CACHE_MS = 5_000;
+const THEME_CONFIG_SHORT_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
 const themeConfigCache = new TtlCache<Record<string, unknown>>(THEME_CONFIG_CACHE_MS, 64);
+const anonThemeConfigEdgeCache = createAnonEdgeCache({
+  seconds: 5,
+  header: 'X-CF-VPS-Monitor-Theme-Cache',
+  cachedAtHeader: 'X-CF-VPS-Monitor-Theme-Cached-At',
+});
+
+function anonThemeConfigCacheRequest(c: MonitorContext, short: string): Request {
+  return new Request(new URL(`/api/themes/${encodeURIComponent(short)}/config`, c.req.url).toString(), { method: 'GET' });
+}
 
 /** 测试和保存路径用：清掉一个（或全部）主题配置缓存。 */
 export function clearThemeConfigCache(short?: string): void {
@@ -316,6 +326,19 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
 monitorCompatRoutes.get('/themes/:short/config', async (c) => {
   const short = (c.req.param('short') || '').trim();
   if (!short) return jsonWithCache(c, {}, 60);
+  if (!THEME_CONFIG_SHORT_REGEX.test(short)) {
+    return c.json({ error: '主题 ID 无效' }, 400, { 'Cache-Control': 'private, no-store' });
+  }
+
+  const limited = await guardPublicMetadata(c, 'theme-config');
+  if (limited) return limited;
+
+  const isAnon = !c.req.header('Cookie');
+  const edgeCacheReq = isAnon ? anonThemeConfigCacheRequest(c, short) : null;
+  if (edgeCacheReq) {
+    const edgeCached = await anonThemeConfigEdgeCache.get(edgeCacheReq);
+    if (edgeCached) return edgeCached;
+  }
 
   let config = themeConfigCache.get(short);
   if (config === undefined) {
@@ -329,7 +352,9 @@ monitorCompatRoutes.get('/themes/:short/config', async (c) => {
     }
     themeConfigCache.set(short, config);
   }
-  return jsonWithCache(c, config, 0);
+  const response = jsonWithCache(c, config, 0);
+  if (edgeCacheReq) anonThemeConfigEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
+  return response;
 });
 
 monitorCompatRoutes.put('/themes/:short/config', async (c) => {
@@ -337,7 +362,7 @@ monitorCompatRoutes.put('/themes/:short/config', async (c) => {
   if (!verifyAdminWriteRequest(c, false)) return c.json({ error: 'Origin 无效' }, 403);
 
   const short = (c.req.param('short') || '').trim();
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(short)) return c.json({ error: '主题 ID 无效' }, 400);
+  if (!THEME_CONFIG_SHORT_REGEX.test(short)) return c.json({ error: '主题 ID 无效' }, 400);
 
   const database = getDatabase(c.env);
   if (!await isConfigurableTheme(database, short)) {
@@ -359,6 +384,11 @@ monitorCompatRoutes.put('/themes/:short/config', async (c) => {
   }
   await db.setSetting(database, `${THEME_CONFIG_SETTING_PREFIX}${short}`, serialized);
   clearThemeConfigCache(short);
+  if (typeof caches !== 'undefined') {
+    const task = caches.default.delete(anonThemeConfigCacheRequest(c, short)).catch(() => undefined);
+    const waitUntil = waitUntilFrom(c);
+    if (waitUntil) waitUntil(task);
+  }
   // 主题当前只检查 PUT 状态码、不读响应体；把新配置带回来是为了让其他客户端
   // （或以后版本的主题）保存后立刻用上新值，而不必等 5 秒缓存过期。
   return c.json({ success: true, config }, 200, { 'Cache-Control': 'no-store' });

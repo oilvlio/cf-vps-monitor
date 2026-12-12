@@ -3,7 +3,6 @@ export * from './types';
 import type { AppDatabase } from './provider';
 import * as sba from './supabase-api/client';
 import type * as t from './types';
-import { TtlCache } from '../monitor/cache/ttl-cache';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 
 export type QueryDatabase = AppDatabase;
@@ -185,10 +184,36 @@ export async function deleteLoginRateLimitsBefore(database: QueryDatabase, befor
   return sba.deleteSupabaseLoginRateLimitsBefore(database.env, beforeTime);
 }
 
-const SETTINGS_CACHE_TTL_MS = 60_000;
-const SETTINGS_CACHE_MAX_ENTRIES = 512;
-type SettingsCacheEntry = { value: string | undefined };
-type SettingsCacheStore = Map<string, TtlCache<SettingsCacheEntry>>;
+type SettingsCacheEntry = { value: string | undefined; expiresAt: number };
+type SettingsCacheStore = Map<string, Map<string, SettingsCacheEntry>>;
+
+function getSettingsCacheTtlMs(): number {
+  return 60_000;
+}
+
+function getSettingsCacheMaxEntries(): number {
+  return 512;
+}
+
+function setBoundedSettingsCacheEntry(
+  cache: Map<string, SettingsCacheEntry>,
+  key: string,
+  entry: SettingsCacheEntry,
+  now: number,
+): void {
+  const maxEntries = getSettingsCacheMaxEntries();
+  if (!cache.has(key) && cache.size >= maxEntries) {
+    for (const [existingKey, existingEntry] of cache) {
+      if (existingEntry.expiresAt <= now) cache.delete(existingKey);
+    }
+    while (cache.size >= maxEntries) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, entry);
+}
 
 function getSettingsCacheStore(): SettingsCacheStore {
   const holder = getSettingsCacheStore as typeof getSettingsCacheStore & { store?: SettingsCacheStore };
@@ -232,16 +257,18 @@ export async function getSettingsByKeys(database: QueryDatabase, keys: string[],
   const scope = settingsCacheScope(database);
   let cache = store.get(scope);
   if (!cache) {
-    cache = new TtlCache<SettingsCacheEntry>(SETTINGS_CACHE_TTL_MS, SETTINGS_CACHE_MAX_ENTRIES);
+    cache = new Map();
     store.set(scope, cache);
   }
 
+  const now = Date.now();
   if (!fresh) {
     const missing: string[] = [];
     const hit: Record<string, string> = {};
     for (const key of uniqueKeys) {
       const entry = cache.get(key);
-      if (!entry) {
+      if (!entry || entry.expiresAt <= now) {
+        if (entry) cache.delete(key);
         missing.push(key);
       } else if (entry.value !== undefined) {
         hit[key] = entry.value;
@@ -249,17 +276,21 @@ export async function getSettingsByKeys(database: QueryDatabase, keys: string[],
     }
     if (missing.length === 0) return hit;
     const fetched = await sba.getSupabaseSettingsByKeys(database.env, missing);
+    const writeNow = Date.now();
+    const expiresAt = writeNow + getSettingsCacheTtlMs();
     for (const key of missing) {
       const value = key in fetched ? fetched[key] : undefined;
-      cache.set(key, { value });
+      setBoundedSettingsCacheEntry(cache, key, { value, expiresAt }, writeNow);
       if (value !== undefined) hit[key] = value;
     }
     return filterSettings(hit, uniqueKeys);
   }
 
   const fetched = await sba.getSupabaseSettingsByKeys(database.env, uniqueKeys);
+  const writeNow = Date.now();
+  const expiresAt = writeNow + getSettingsCacheTtlMs();
   for (const key of uniqueKeys) {
-    cache.set(key, { value: key in fetched ? fetched[key] : undefined });
+    setBoundedSettingsCacheEntry(cache, key, { value: key in fetched ? fetched[key] : undefined, expiresAt }, writeNow);
   }
   return filterSettings(fetched, uniqueKeys);
 }

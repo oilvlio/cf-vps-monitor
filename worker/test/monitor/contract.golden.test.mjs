@@ -309,9 +309,9 @@ const onlineNode = contract.buildMonitorNode({
 
 // 主题配置是任意 JSON 对象。
 {
-  themeConfigs.set('monitor_theme_config:hex', '{"accent":"#fff"}');
+  themeConfigs.set('monitor_theme_config:monitor', '{"accent":"#fff"}');
   clearThemeConfigCache();
-  const body = await (await get('/themes/hex/config')).json();
+  const body = await (await get('/themes/monitor/config')).json();
   assert.equal(typeOf(body), golden.endpoints.themeConfig.type);
 }
 

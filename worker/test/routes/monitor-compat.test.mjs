@@ -370,8 +370,8 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 
 // --- /themes/:short/config ---
 {
-  monitorThemeConfigs.set('monitor_theme_config:hex', '{"accent":"#fff"}');
-  assert.deepEqual(await (await get('/themes/hex/config')).json(), { accent: '#fff' });
+  monitorThemeConfigs.set('monitor_theme_config:monitor', '{"accent":"#fff"}');
+  assert.deepEqual(await (await get('/themes/monitor/config')).json(), { accent: '#fff' });
   assert.deepEqual(await (await get('/themes/unknown/config')).json(), {});
 
   const path = '/themes/HostedTheme/config';

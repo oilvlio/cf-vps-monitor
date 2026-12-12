@@ -110,7 +110,7 @@ const AGENT_REPORT_MAX_BATCH = 300;
 const AGENT_RATE_LIMIT_WINDOW_MS = 60_000;
 // Coarse pre-auth flood guard; valid HTTP Agents behind one NAT share this allowance.
 const AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX = 300;
-const AGENT_AUTH_FAILURE_RATE_LIMIT_MAX = 12;
+const AGENT_AUTH_FAILURE_RATE_LIMIT_MAX = 6;
 const AGENT_REPORT_RATE_LIMIT_MAX = 120;
 const IP_CHANGE_NOTIFICATION_SETTING_KEYS = [
   ...NOTIFICATION_DISPATCH_SETTING_KEYS,
@@ -791,8 +791,18 @@ function checkAgentAuthFailureLimit(c: ClientContext): Response | null {
 }
 
 async function enforceAgentAuthFailureLimit(c: ClientContext, _token: string): Promise<Response | null> {
-  // Failed-auth counting is intentionally isolate-local and keyed purely by IP
-  // so rotating random tokens cannot bypass the per-IP failure budget.
+  // Failed-auth counting is keyed purely by IP (per-isolate cap + per-colo native
+  // RATE_LIMIT_120 cap) so rotating random tokens cannot bypass the IP budget.
+  const ipKey = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
+  const nativeCheck = await checkNativeRateLimit(c.env, 'agent-auth-failure-ip', ipKey);
+  if (nativeCheck.outcome === 'limited') {
+    const key = agentAuthFailureIpKey(c);
+    localAgentRateLimitBuckets.set(key, {
+      count: AGENT_AUTH_FAILURE_RATE_LIMIT_MAX,
+      resetAt: Date.now() + AGENT_RATE_LIMIT_WINDOW_MS,
+    });
+    return rateLimitResponse(c, Math.ceil(AGENT_RATE_LIMIT_WINDOW_MS / 1000), AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, 0);
+  }
   return localAgentRateLimit(c, agentAuthFailureIpKey(c), AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, AGENT_RATE_LIMIT_WINDOW_MS);
 }
 

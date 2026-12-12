@@ -21,6 +21,8 @@ import { loadMonitorMetrics, clearMetricsMetaCache, findMonitorClient } from '..
 import { loadNodes, type MonitorContext } from '../monitor/services/nodes';
 import { MonitorMetricsQuota } from '../monitor/services/metrics-quota';
 import {
+  activeHostedThemeShort,
+  clearActiveHostedThemeShortCache,
   loadThemeConfig,
   isConfigurableTheme,
   THEME_CONFIG_MAX_BYTES,
@@ -67,6 +69,7 @@ function anonThemeConfigCacheRequest(c: MonitorContext, short: string): Request 
 export function clearThemeConfigCache(short?: string): void {
   if (short) themeConfigCache.delete(short);
   else themeConfigCache.clear();
+  clearActiveHostedThemeShortCache();
 }
 
 // 历史桶在 10s 内不会变化（records 按 record_persist_interval_sec 批量落库），
@@ -343,7 +346,13 @@ monitorCompatRoutes.get('/themes/:short/config', async (c) => {
   let config = themeConfigCache.get(short);
   if (config === undefined) {
     try {
-      config = await loadThemeConfig(getDatabase(c.env), short);
+      const database = getDatabase(c.env);
+      if (short !== 'monitor' && short !== await activeHostedThemeShort(database)) {
+        const emptyResponse = jsonWithCache(c, {}, 60);
+        if (edgeCacheReq) anonThemeConfigEdgeCache.put(waitUntilFrom(c), edgeCacheReq, emptyResponse);
+        return emptyResponse;
+      }
+      config = await loadThemeConfig(database, short);
     } catch (error) {
       // 读取失败不能伪装成空配置：管理页会在读到的对象上继续保存，
       // 把数据库故障当成 {} 会覆盖已存的值。

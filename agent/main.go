@@ -3872,6 +3872,7 @@ func connectWebSocket(endpoint string, agentToken string) (*safeWebSocketConn, e
 	}
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+agentToken)
+	headers.Set("User-Agent", "cf-vps-monitor-agent/"+Version)
 	conn, resp, err := dialer.Dial(endpoint, headers)
 	if err != nil {
 		if resp != nil {

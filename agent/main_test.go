@@ -123,8 +123,10 @@ func testWebSocketURL(httpURL string) string {
 func TestConnectWebSocketSendsBearerToken(t *testing.T) {
 	upgrader := websocket.Upgrader{}
 	authHeader := make(chan string, 1)
+	uaHeader := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader <- r.Header.Get("Authorization")
+		uaHeader <- r.Header.Get("User-Agent")
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			t.Errorf("upgrade websocket: %v", err)
@@ -147,6 +149,14 @@ func TestConnectWebSocketSendsBearerToken(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("server did not receive websocket handshake")
+	}
+	select {
+	case got := <-uaHeader:
+		if got != "cf-vps-monitor-agent/"+Version {
+			t.Fatalf("User-Agent = %q, want %q", got, "cf-vps-monitor-agent/"+Version)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server did not receive websocket User-Agent")
 	}
 }
 

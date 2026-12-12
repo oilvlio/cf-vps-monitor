@@ -1036,6 +1036,8 @@ publicRoutes.post('/login', async (c) => {
     return c.json({ error: '用户名或密码长度超出限制' }, 400);
   }
 
+  const nativeLimited = await publicNativeRateLimit(c, 'login-ip');
+  if (nativeLimited) return nativeLimited;
   const requestLimited = localPublicApiRateLimit(c, 'login-ip', LOGIN_IP_REQUEST_RATE_LIMIT_MAX);
   if (requestLimited) return requestLimited;
 

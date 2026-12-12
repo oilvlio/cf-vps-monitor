@@ -1,5 +1,5 @@
-import type { AuditLogsFilter, AuditLogsPage, Client, ClientCapacityCounts, ClientIdentity, ClientReferenceCleanupResult, ClientTokenMeta, DeleteClientsResult, DeleteOldRowsOptions, ExpiryNotification, ExpiryNotificationUpdate, HistoryMaintenanceResult, HistoryMaintenanceStatus,
-  IpChangeNotification, LoadMetricWindowStats, LoadNotification, LoadNotificationInput, LoadNotificationMetric, LoginRateLimit, MonitorMetricsBucket, MonitorRecord, MonitorTrafficMonth, MonitorTrafficTotals, OfflineNotification, OfflineNotificationUpdate, OfflineTransition, OrphanClientDataCleanupResult, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskClientTimeout, PingTaskEstimateRow, PingTaskHistoryRequest, PingTaskStats, PublicClientRow, ScheduledClientRow, User } from '../types.ts';
+import type { AgentPolicyRow, AlertRule, AlertRuleInput, AlertState, AuditLogsFilter, AuditLogsPage, Client, ClientIdentity, ClientReferenceCleanupResult, ClientTokenMeta, DeleteClientsResult, DeleteOldRowsOptions, HistoryMaintenanceResult, HistoryMaintenanceStatus,
+  LoadMetricWindowStats, LoadNotificationMetric, LoginRateLimit, MonitorMetricsBucket, MonitorRecord, MonitorTrafficMonth, MonitorTrafficTotals, OrphanClientDataCleanupResult, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskClientTimeout, PingTaskStats, PolicyScope, PublicClientRow, ScheduledClientRow, User } from '../types.ts';
 import type { ClientPingAssignmentResult } from '../types.ts';
 import { redactDatabaseSecrets } from '../../utils/setup-diagnostics.ts';
 import { generateAgentToken, hashAgentToken } from '../../utils/client.ts';
@@ -270,15 +270,7 @@ function normalizePingTaskList<T extends { clients?: unknown; all_clients?: unkn
 }
 
 function decryptSettings(env: SupabaseApiEnv, stored: Record<string, string>): Promise<Record<string, string>> {
-  return readSecretSettings(stored, env, async (name, previous, encrypted) => {
-    await callSupabaseRpc(env, 'cfm_encrypt_legacy_setting', {
-      input_key: name, input_previous: previous, input_encrypted: encrypted,
-    });
-  });
-}
-
-export async function getSupabasePublicSettings(env: SupabaseApiEnv): Promise<Record<string, string>> {
-  return callSupabaseRpc<Record<string, string>>(env, 'cfm_public_settings');
+  return readSecretSettings(stored, env);
 }
 
 export async function getSupabaseSettingsByKeys(env: SupabaseApiEnv, keys: string[]): Promise<Record<string, string>> {
@@ -349,12 +341,6 @@ export async function enrollSupabaseClient(env: SupabaseApiEnv, code: string, to
   });
 }
 
-export async function promoteSupabasePendingToken(env: SupabaseApiEnv, uuid: string, token: string): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_promote_pending_token', {
-    input_uuid: uuid, input_token_hash: await hashAgentToken(token),
-  });
-}
-
 export async function getSupabaseClientIdentityByToken(env: SupabaseApiEnv, token: string): Promise<ClientIdentity | null> {
   const tokenHash = await hashAgentToken(token);
   return callSupabaseRpc<ClientIdentity | null>(env, 'cfm_agent_client_identity_by_token', {
@@ -404,7 +390,6 @@ export function markSupabaseClientTokenUsed(env: SupabaseApiEnv, uuid: string, i
 export async function rotateSupabaseClientToken(env: SupabaseApiEnv, uuid: string, token: string): Promise<Client | null> {
   return callSupabaseRpc<Client | null>(env, 'cfm_rotate_client_token', {
     input_uuid: uuid,
-    input_token: '',
     input_token_hash: await hashAgentToken(token),
   }).then(normalizeClientBooleans);
 }
@@ -448,14 +433,6 @@ export function updateSupabaseClientsHidden(env: SupabaseApiEnv, uuids: string[]
 
 export function reorderSupabaseClients(env: SupabaseApiEnv, uuids: string[]): Promise<number> {
   return callSupabaseRpc<number>(env, 'cfm_reorder_clients', { input_uuids: uuids });
-}
-
-export function getSupabaseClientCapacityCounts(env: SupabaseApiEnv): Promise<ClientCapacityCounts> {
-  return callSupabaseRpc<ClientCapacityCounts>(env, 'cfm_client_capacity_counts');
-}
-
-export function getSupabasePingTaskEstimateRows(env: SupabaseApiEnv): Promise<PingTaskEstimateRow[]> {
-  return callSupabaseRpc<PingTaskEstimateRow[]>(env, 'cfm_ping_task_estimate_rows').then(normalizePingTaskList);
 }
 
 
@@ -512,71 +489,65 @@ export function deleteSupabaseOldAuditLogs(
 }
 
 
-export function listSupabaseOfflineNotifications(env: SupabaseApiEnv): Promise<OfflineNotification[]> {
-  return callSupabaseRpc<OfflineNotification[]>(env, 'cfm_offline_notifications');
+export function listSupabaseAgentPolicies(env: SupabaseApiEnv): Promise<AgentPolicyRow[]> {
+  return callSupabaseRpc<AgentPolicyRow[]>(env, 'cfm_agent_policies');
 }
 
-export function setSupabaseOfflineNotifications(env: SupabaseApiEnv, items: OfflineNotificationUpdate[]): Promise<number> {
-  return callSupabaseRpc<number>(env, 'cfm_set_offline_notifications', { input_items: items });
-}
-
-export function listSupabaseIpChangeNotifications(env: SupabaseApiEnv): Promise<IpChangeNotification[]> {
-  return callSupabaseRpc<IpChangeNotification[]>(env, 'cfm_ip_change_notifications');
-}
-
-export function ipChangeNotificationEnabled(env: SupabaseApiEnv, uuid: string): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_ip_change_notification_enabled', { input_uuid: uuid });
-}
-
-export function setSupabaseIpChangeNotifications(env: SupabaseApiEnv, items: IpChangeNotification[]): Promise<number> {
-  return callSupabaseRpc<number>(env, 'cfm_set_ip_change_notifications', { input_items: items });
-}
-
-export function recordSupabaseOfflineTransition(
+export function setSupabaseAgentPolicy(
   env: SupabaseApiEnv,
+  scope: PolicyScope,
+  scopeId: string,
+  patch: Record<string, unknown> | null,
+): Promise<AgentPolicyRow & { deleted?: boolean }> {
+  return callSupabaseRpc<AgentPolicyRow & { deleted?: boolean }>(env, 'cfm_set_agent_policy', {
+    input_scope: scope,
+    input_scope_id: scopeId,
+    input_patch: patch,
+  });
+}
+
+export function listSupabaseAlertRules(env: SupabaseApiEnv): Promise<AlertRule[]> {
+  return callSupabaseRpc<AlertRule[]>(env, 'cfm_alert_rules');
+}
+
+export function createSupabaseAlertRule(env: SupabaseApiEnv, rule: AlertRuleInput): Promise<AlertRule> {
+  return callSupabaseRpc<AlertRule>(env, 'cfm_create_alert_rule', { input_rule: rule });
+}
+
+export function updateSupabaseAlertRule(
+  env: SupabaseApiEnv,
+  id: number,
+  patch: AlertRuleInput,
+): Promise<AlertRule | null> {
+  return callSupabaseRpc<AlertRule | null>(env, 'cfm_update_alert_rule', {
+    input_id: id,
+    input_patch: patch,
+  });
+}
+
+export function deleteSupabaseAlertRule(env: SupabaseApiEnv, id: number): Promise<boolean> {
+  return callSupabaseRpc<boolean>(env, 'cfm_delete_alert_rule', { input_id: id });
+}
+
+export function listSupabaseAlertStates(env: SupabaseApiEnv, ruleId?: number): Promise<AlertState[]> {
+  return callSupabaseRpc<AlertState[]>(env, 'cfm_alert_states', {
+    input_rule_id: ruleId ?? null,
+  });
+}
+
+export function upsertSupabaseAlertState(
+  env: SupabaseApiEnv,
+  ruleId: number,
   client: string,
-  transition: OfflineTransition,
-): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_record_offline_transition', {
+  lastNotified?: string | null,
+  state?: Record<string, unknown> | null,
+): Promise<void> {
+  return callSupabaseRpc<void>(env, 'cfm_upsert_alert_state', {
+    input_rule_id: ruleId,
     input_client: client,
-    input_phase: transition.phase,
-    input_time: transition.time ?? null,
-    input_since: transition.since ?? null,
-    input_month_key: transition.monthKey ?? null,
-    input_month_offline_ms: transition.monthOfflineMs ?? null,
+    input_last_notified: lastNotified === undefined ? null : (lastNotified ?? ''),
+    input_state: state === undefined ? null : state,
   });
-}
-
-
-export function listSupabaseExpiryNotifications(env: SupabaseApiEnv): Promise<ExpiryNotification[]> {
-  return callSupabaseRpc<ExpiryNotification[]>(env, 'cfm_expiry_notifications');
-}
-
-export function setSupabaseExpiryNotifications(env: SupabaseApiEnv, items: ExpiryNotificationUpdate[]): Promise<number> {
-  return callSupabaseRpc<number>(env, 'cfm_set_expiry_notifications', { input_items: items });
-}
-
-export function markSupabaseExpiryNotificationSent(env: SupabaseApiEnv, client: string, time: string): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_mark_expiry_notification_sent', {
-    input_client: client,
-    input_time: time,
-  });
-}
-
-export function markSupabaseLoadNotificationSent(
-  env: SupabaseApiEnv, id: number, client: string, time: string,
-): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_mark_load_notification_sent', {
-    input_id: id, input_client: client, input_time: time,
-  });
-}
-
-export function listSupabaseLoadNotifications(env: SupabaseApiEnv): Promise<LoadNotification[]> {
-  return callSupabaseRpc<LoadNotification[]>(env, 'cfm_load_notifications');
-}
-
-export function getSupabaseLoadNotification(env: SupabaseApiEnv, id: number): Promise<LoadNotification | null> {
-  return callSupabaseRpc<LoadNotification | null>(env, 'cfm_load_notification', { input_id: id });
 }
 
 export async function getSupabaseLoadMetricWindowStatsForClients(
@@ -605,21 +576,6 @@ export async function getSupabaseLoadMetricWindowStatsForClients(
   }]));
 }
 
-export function updateSupabaseLoadNotification(env: SupabaseApiEnv, id: number, data: LoadNotificationInput): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_update_load_notification', {
-    input_id: id,
-    input_patch: data,
-  });
-}
-
-export function createSupabaseLoadNotification(env: SupabaseApiEnv, data: LoadNotificationInput): Promise<void> {
-  return callSupabaseRpc<void>(env, 'cfm_create_load_notification', { input_item: data });
-}
-
-export function deleteSupabaseLoadNotification(env: SupabaseApiEnv, id: number): Promise<void> {
-  return callSupabaseRpc<void>(env, 'cfm_delete_load_notification', { input_id: id });
-}
-
 export function listSupabaseAuditLogsPaged(
   env: SupabaseApiEnv,
   page: number,
@@ -636,14 +592,6 @@ export function listSupabaseAuditLogsPaged(
 
 export function insertSupabaseMonitorRecord(env: SupabaseApiEnv, record: MonitorRecord): Promise<void> {
   return callSupabaseRpc<void>(env, 'cfm_insert_monitor_record', { input_record: record });
-}
-
-export function insertSupabasePingSnapshot(env: SupabaseApiEnv, client: string, time: string, results: PingSnapshotInput[]): Promise<void> {
-  return callSupabaseRpc<void>(env, 'cfm_insert_ping_snapshot', {
-    input_client: client,
-    input_time: time,
-    input_results: results,
-  });
 }
 
 export interface PersistClientReportPingRound {
@@ -798,21 +746,6 @@ export function getSupabaseLatestRecordTimesForClients(
 }
 
 
-export function getSupabaseRecordsByTimeRangeLimited(
-  env: SupabaseApiEnv,
-  client: string,
-  start: string,
-  end: string,
-  limit: number,
-): Promise<MonitorRecord[]> {
-  return callSupabaseRpc<MonitorRecord[]>(env, 'cfm_records_range_limited', {
-    input_client: client,
-    input_start: start,
-    input_end: end,
-    input_limit: limit,
-  });
-}
-
 export function getSupabaseRecordsByTimeRangeBucketed(
   env: SupabaseApiEnv,
   client: string,
@@ -844,25 +777,6 @@ export function getSupabaseRecordsByTimeRangeAggregated(
   sampleSec = 120,
 ): Promise<MonitorMetricsBucket[]> {
   return callSupabaseRpc<MonitorMetricsBucket[]>(env, 'cfm_records_range_aggregated', {
-    input_client: client,
-    input_start: start,
-    input_end: end,
-    input_bucket_sec: bucketSec,
-    input_limit: limit,
-    input_sample_sec: sampleSec,
-  });
-}
-
-export function getSupabaseRecordsByTimeRangeAggregatedRaw(
-  env: SupabaseApiEnv,
-  client: string,
-  start: string,
-  end: string,
-  bucketSec: number,
-  limit = 2000,
-  sampleSec = 120,
-): Promise<MonitorMetricsBucket[]> {
-  return callSupabaseRpc<MonitorMetricsBucket[]>(env, 'cfm_records_range_aggregated_raw', {
     input_client: client,
     input_start: start,
     input_end: end,
@@ -930,70 +844,7 @@ export function getSupabaseRecordsByTimeRangeCursor(
   });
 }
 
-export function getSupabasePingRecords(env: SupabaseApiEnv, client: string, taskId: number, limit: number): Promise<PingHistoryRecord[]> {
-  return callSupabaseRpc<PingHistoryRecord[]>(env, 'cfm_ping_records', {
-    input_client: client,
-    input_task_id: taskId,
-    input_limit: limit,
-  });
-}
 
-export function getSupabasePingRecordsPaged(
-  env: SupabaseApiEnv,
-  client: string,
-  taskId: number,
-  page: number,
-  limit: number,
-  start?: string,
-  end?: string,
-): Promise<{ data: PingHistoryRecord[]; total: number; page: number; limit: number; has_more: boolean }> {
-  return callSupabaseRpc(env, 'cfm_ping_records_paged', {
-    input_client: client,
-    input_task_id: taskId,
-    input_page: page,
-    input_limit: limit,
-    input_start: start,
-    input_end: end,
-  });
-}
-
-export function getSupabasePingRecordsCursor(
-  env: SupabaseApiEnv,
-  client: string,
-  taskId: number,
-  cursor: string | undefined,
-  limit: number,
-  start?: string,
-  end?: string,
-): Promise<{ data: PingHistoryRecord[]; total: number; page: number; limit: number; has_more: boolean; next_cursor?: string }> {
-  return callSupabaseRpc(env, 'cfm_ping_records_cursor', {
-    input_client: client,
-    input_task_id: taskId,
-    input_cursor: cursor,
-    input_limit: limit,
-    input_start: start,
-    input_end: end,
-  });
-}
-
-export function getSupabasePingRecordsForTasks(
-  env: SupabaseApiEnv,
-  client: string,
-  tasks: number[] | PingTaskHistoryRequest[],
-  limit: number,
-  cursor?: string,
-): Promise<Record<string, PingHistoryRecord[]>> {
-  if (tasks.some(task => typeof task !== 'number')) {
-    return getSupabasePingRecordsForTaskSpecs(env, client, tasks as PingTaskHistoryRequest[], limit, cursor);
-  }
-  const taskIds = tasks.map(task => typeof task === 'number' ? task : task.taskId);
-  return callSupabaseRpc<Record<string, PingHistoryRecord[]>>(env, 'cfm_ping_records_for_tasks', {
-    input_client: client,
-    input_task_ids: taskIds,
-    input_limit: limit,
-    input_cursor: cursor,
-  });
-}
 
 export function getSupabasePingRecordsForTasksRange(
   env: SupabaseApiEnv,
@@ -1139,24 +990,6 @@ export function getSupabaseHomePingRows(
 }
 
 
-async function getSupabasePingRecordsForTaskSpecs(
-  env: SupabaseApiEnv,
-  client: string,
-  tasks: PingTaskHistoryRequest[],
-  fallbackLimit: number,
-  cursor?: string,
-): Promise<Record<string, PingHistoryRecord[]>> {
-  const entries = await Promise.all(tasks.map(async (task) => {
-    const taskLimit = Number.isInteger(task.limit) && task.limit && task.limit > 0
-      ? Math.min(task.limit, 1000)
-      : fallbackLimit;
-    const records = cursor
-      ? (await getSupabasePingRecordsCursor(env, client, task.taskId, cursor, taskLimit)).data
-      : await getSupabasePingRecords(env, client, task.taskId, taskLimit);
-    return [String(task.taskId), records] as const;
-  }));
-  return Object.fromEntries(entries);
-}
 
 
 export function getSupabaseHistoryMaintenanceStatus(env: SupabaseApiEnv): Promise<HistoryMaintenanceStatus> {
@@ -1310,12 +1143,6 @@ export function updateSupabaseUserPasswordAndRotateSession(
   return callSupabaseRpc<User | null>(env, 'cfm_update_user_password_rotate_session', {
     input_uuid: uuid,
     input_passwd: hashedPassword,
-  });
-}
-
-export function rotateSupabaseUserSession(env: SupabaseApiEnv, uuid: string): Promise<User | null> {
-  return callSupabaseRpc<User | null>(env, 'cfm_rotate_user_session', {
-    input_uuid: uuid,
   });
 }
 

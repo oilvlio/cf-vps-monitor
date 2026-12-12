@@ -50,14 +50,9 @@ export type PublicClientRow = Pick<Client,
   | 'created_at' | 'updated_at'
 >;
 
-export type ScheduledClientRow = Pick<Client, 'uuid' | 'name' | 'created_at' | 'expired_at'>;
+export type ScheduledClientRow = Pick<Client, 'uuid' | 'name' | 'created_at' | 'expired_at' | 'group'>;
 export type ClientTokenMeta = Pick<Client, 'uuid' | 'token' | 'token_hash' | 'name'>;
 export type ClientIdentity = Pick<Client, 'uuid' | 'token' | 'token_last_used_ip' | 'token_rotated_at' | 'created_at' | 'name' | 'hidden'>;
-
-export interface ClientCapacityCounts {
-  clients: number;
-  gpu_clients: number;
-}
 
 export interface MonitorRecord {
   id?: number;
@@ -89,10 +84,6 @@ export interface MonitorRecord {
   uptime: number | null;
 }
 
-/**
- * `cfm_records_range_aggregated` 的一个分桶：桶内所有记录一起聚合，
- * `samples` 是桶内记录数，`minutes` 是按落库间隔折算出的分钟数。
- */
 export interface MonitorMetricsBucket {
   ts: number;
   samples: number;
@@ -111,7 +102,6 @@ export interface MonitorMetricsBucket {
   procs: number;
 }
 
-/** `cfm_traffic_totals` 给单个节点的当日 / 累计流量（字节）。 */
 export interface MonitorTrafficTotals {
   day_rx: number;
   day_tx: number;
@@ -119,7 +109,6 @@ export interface MonitorTrafficTotals {
   total_tx: number;
 }
 
-/** `cfm_traffic_month` 给单个节点的自然月流量（字节）。 */
 export interface MonitorTrafficMonth {
   rx: number;
   tx: number;
@@ -166,13 +155,11 @@ export type DeleteClientsResult = {
 export interface GPUInfo {
   device_index: number;
   device_name: string;
-  // null 表示该指标不可用（例如 nvidia-smi 输出 [N/A]），不是测得的 0。
   mem_total: number | null;
   mem_used: number | null;
   utilization: number | null;
   temperature: number | null;
 }
-
 
 export interface User {
   uuid: string;
@@ -210,14 +197,11 @@ export interface AuditLogsPage {
   logs: AuditLogEntry[];
   total: number;
   has_more: boolean;
-  /** 全表出现过的动作类型（不受当前筛选影响），供前端下拉框使用。 */
   actions?: string[];
 }
 
 export interface AuditLogsFilter {
-  /** 精确匹配动作；空值表示不过滤。 */
   action?: string;
-  /** 在 ID / 用户 / 动作 / 详情中做不区分大小写的子串匹配；空值表示不过滤。 */
   search?: string;
 }
 
@@ -229,17 +213,11 @@ export interface PingTask {
   type: string;
   target: string;
   interval_sec: number;
-  /** 任务默认探测硬期限（毫秒），超过即按丢包记录。 */
   timeout_ms: number;
-  /**
-   * 仅管理端列表使用：client uuid -> 该节点上的超时覆盖。
-   * Agent 下发前会被解析成最终生效的 timeout_ms，不会原样下发。
-   */
   client_timeouts?: Record<string, number>;
   sort_order?: number;
 }
 
-/** 节点—任务级超时覆盖。 */
 export interface PingTaskClientTimeout {
   task_id: number;
   client: string;
@@ -250,16 +228,12 @@ export type ClientPingAssignmentResult =
   | { ok: true; tasks: PingTask[]; timeouts: number }
   | { ok: false; status: 400 | 404; error: string };
 
-export type PingTaskEstimateRow = Pick<PingTask, 'id' | 'name' | 'clients' | 'all_clients' | 'interval_sec'>;
-
 export interface PingHistoryRecord {
   id?: number;
   client: string;
   task_id: number;
   time: string;
-  /** 原始点为整数 ms；分桶点为桶内中位数（不取整），桶内全部丢包时为 -1。 */
   value: number;
-  /** 以下仅分桶结果带有。 */
   sample_count?: number;
   success_count?: number;
   loss_count?: number;
@@ -270,7 +244,6 @@ export interface PingHistoryRecord {
   p75_latency?: number | null;
 }
 
-/** 整个时间窗口的 Ping 统计（cfm_ping_stats_for_tasks_range）；没有成功样本时延迟类字段为 null。 */
 export interface PingTaskStats {
   samples: number;
   success_count: number;
@@ -281,7 +254,6 @@ export interface PingTaskStats {
   max_latency: number | null;
   p50_latency: number | null;
   p75_latency: number | null;
-  /** 成功样本延迟的样本标准差（ms），不足 2 个样本时为 null。 */
   jitter: number | null;
 }
 
@@ -290,83 +262,57 @@ export interface PingSnapshotInput {
   value: number;
 }
 
-export interface PingTaskHistoryRequest {
-  taskId: number;
-  limit?: number;
-  intervalSec?: number;
+
+export type PolicyScope = 'global' | 'server';
+
+export interface AgentPolicyRow {
+  scope: PolicyScope;
+  scope_id: string;
+  patch: Record<string, unknown>;
+  updated_at: string;
 }
 
-export interface OfflineNotificationUpdate {
-  client: string;
-  enable: boolean;
-  grace_period: number;
+export type AlertKind = 'offline' | 'expiry' | 'load' | 'ip_change';
+
+export interface AlertScope {
+  mode: 'all' | 'groups' | 'servers';
+  ids: string[];
 }
 
-export interface OfflineNotification extends OfflineNotificationUpdate {
-  last_notified: string | null;
-  /** 本次离线起点（断线前最后一次上报；从未上报时为创建时间）。 */
-  offline_since: string | null;
-  /** 本月累计离线所属月份，北京时间 `YYYY-MM`。 */
-  month_key: string | null;
-  /** 本月已完成离线累计毫秒。PostgREST 可能把 bigint 序列化为字符串。 */
-  month_offline_ms: number | string | null;
-}
-
-export interface OfflineTransition {
-  phase: 'offline' | 'recovery';
-  time?: string | null;
-  since?: string | null;
-  monthKey?: string | null;
-  monthOfflineMs?: number | null;
-}
-
-export interface IpChangeNotification {
-  client: string;
-  enable: boolean;
-}
-
-export interface ExpiryNotificationUpdate {
-  client: string;
-  enable: boolean;
-  advance_days: number;
-}
-
-export interface ExpiryNotification extends ExpiryNotificationUpdate {
-  last_notified: string | null;
-}
-
-export interface LoadNotification {
-  id?: number;
+export interface AlertRule {
+  id: number;
+  kind: AlertKind;
   name: string;
-  clients: string[];
-  metric: LoadNotificationMetric;
-  threshold: number;
-  ratio: number;
-  interval_min: number;
-  last_notified: string | null;
+  enabled: boolean;
+  scope: AlertScope;
+  params: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
 }
 
-export interface LoadNotificationInput {
-  id?: unknown;
-  name?: unknown;
-  clients?: unknown;
-  metric?: unknown;
-  threshold?: unknown;
-  ratio?: unknown;
-  interval_min?: unknown;
-  last_notified?: unknown;
-  [key: string]: unknown;
+export interface AlertRuleInput {
+  kind?: AlertKind;
+  name?: string;
+  enabled?: boolean;
+  scope?: AlertScope;
+  params?: Record<string, unknown>;
+}
+
+export interface AlertState {
+  rule_id: number;
+  client: string;
+  last_notified: string | null;
+  state: Record<string, unknown>;
+  updated_at: string;
 }
 
 export interface ClientReferenceCleanupResult {
   ping_tasks_updated: number;
-  load_notifications_updated: number;
-  load_notifications_deleted: number;
-  expiry_notifications_deleted: number;
+  alert_rules_updated: number;
+  agent_policy_deleted: number;
 }
 
 export interface OrphanClientDataCleanupResult extends ClientReferenceCleanupResult {
-  offline_notifications_deleted: number;
   host_rollup_deleted: number;
   ping_rollup_deleted: number;
 }

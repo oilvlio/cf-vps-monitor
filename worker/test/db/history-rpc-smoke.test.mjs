@@ -23,7 +23,6 @@ const RPC_ARGS = {
   cfm_build_rollup: { input_family: 'ping', input_now: LATER, input_max_buckets: 4 },
 
   cfm_recent_records: { input_client: CLIENT, input_limit: 10 },
-  cfm_records_range_limited: { input_client: CLIENT, input_start: BASE, input_end: END, input_limit: 10 },
   cfm_records_range_bucketed: {
     input_client: CLIENT, input_start: BASE, input_end: END, input_bucket_sec: 900, input_limit: 10,
   },
@@ -48,11 +47,6 @@ const RPC_ARGS = {
   },
 
   cfm_ping_records: { input_client: CLIENT, input_task_id: TASK, input_limit: 10 },
-  cfm_ping_records_paged: {
-    input_client: CLIENT, input_task_id: TASK, input_page: 1, input_limit: 10,
-  },
-  cfm_ping_records_cursor: { input_client: CLIENT, input_task_id: TASK, input_limit: 10 },
-  cfm_ping_records_for_tasks: { input_client: CLIENT, input_task_ids: [TASK], input_limit: 10 },
   cfm_ping_records_for_tasks_range: {
     input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END, input_limit: 10,
   },

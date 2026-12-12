@@ -16,7 +16,7 @@ import {
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Activity, Globe, Grip, ListChecks, Pencil, Plus, Search, Server, Trash2, Unlink } from 'lucide-react';
+import { Activity, Globe, Grip, ListChecks, Pencil, Plus, Save, Search, Server, Trash2, Unlink } from 'lucide-react';
 import { toast } from 'sonner';
 import Loading from '../../components/Loading';
 import { useApi } from '../../contexts/AuthContext';
@@ -47,9 +47,7 @@ interface PingTask {
   type: 'icmp' | 'tcp' | 'http' | string;
   target: string;
   interval_sec: number;
-  /** 任务默认探测硬期限；超过即按丢包记录。 */
   timeout_ms: number;
-  /** 后台列表附带：client uuid -> 节点级超时覆盖。 */
   client_timeouts?: Record<string, number>;
   sort_order?: number;
 }
@@ -107,6 +105,8 @@ function TaskDialog({
   const apiFetch = useApi();
   const [saving, setSaving] = useState(false);
   const [formData, setFormData] = useState<Record<string, unknown>>({});
+  const [clientTimeouts, setClientTimeouts] = useState<Record<string, string>>({});
+  const [globalTimeoutsOpen, setGlobalTimeoutsOpen] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -120,6 +120,14 @@ function TaskDialog({
         clients: editingTask.clients || [],
         all_clients: editingTask.all_clients,
       });
+      const initialOverrides: Record<string, string> = {};
+      for (const [uuid, ms] of Object.entries(editingTask.client_timeouts ?? {})) {
+        if (typeof ms === 'number' && Number.isFinite(ms)) {
+          initialOverrides[uuid] = String(ms);
+        }
+      }
+      setClientTimeouts(initialOverrides);
+      setGlobalTimeoutsOpen(Object.keys(initialOverrides).length > 0);
       return;
     }
 
@@ -131,6 +139,8 @@ function TaskDialog({
       clients: [],
       all_clients: true,
     });
+    setClientTimeouts({});
+    setGlobalTimeoutsOpen(false);
   }, [open, editingTask]);
 
   const selectedClients = (formData.clients as string[] | undefined) || [];
@@ -164,6 +174,29 @@ function TaskDialog({
       return;
     }
 
+    const activeClientIds = allClients ? clients.map((c) => c.uuid) : selectedClients;
+    const nextClientTimeouts: Record<string, number | null> = {};
+    for (const uuid of activeClientIds) {
+      const parsed = readTimeoutInput(clientTimeouts[uuid] ?? '');
+      if (Number.isNaN(parsed)) {
+        const clientName = clients.find((c) => c.uuid === uuid)?.name || uuid;
+        toast.error(`「${clientName}」的超时必须是 ${MIN_PING_TIMEOUT_MS} 到 ${MAX_PING_TIMEOUT_MS} 毫秒之间的整数`);
+        return;
+      }
+      if (parsed !== null) {
+        nextClientTimeouts[uuid] = parsed;
+      } else if (editingTask?.client_timeouts?.[uuid] !== undefined) {
+        nextClientTimeouts[uuid] = null;
+      }
+    }
+    if (!allClients && editingTask?.client_timeouts) {
+      for (const uuid of Object.keys(editingTask.client_timeouts)) {
+        if (!selectedClients.includes(uuid)) {
+          nextClientTimeouts[uuid] = null;
+        }
+      }
+    }
+
     setSaving(true);
 
     const payload = {
@@ -173,6 +206,7 @@ function TaskDialog({
       timeout_ms: timeoutMs,
       clients: allClients ? [] : selectedClients,
       all_clients: allClients,
+      client_timeouts: nextClientTimeouts,
     };
 
     try {
@@ -204,7 +238,7 @@ function TaskDialog({
     <MinimalDialog
       open={open}
       onOpenChange={onOpenChange}
-      title={editingTask ? '编辑 Ping 任务' : '添加 Ping 任务'}
+      title={editingTask ? '编辑探测任务' : '添加探测任务'}
       size="lg"
       footer={(
         <>
@@ -237,7 +271,7 @@ function TaskDialog({
           value={String(formData.timeout_ms ?? DEFAULT_PING_TIMEOUT_MS)}
           onChange={(value) => setFormData({ ...formData, timeout_ms: value })}
           hint={`${MIN_PING_TIMEOUT_MS}–${MAX_PING_TIMEOUT_MS} ms；超过即按丢包记录，默认 ${DEFAULT_PING_TIMEOUT_MS}`}
-          tip="这是任务的默认超时。可在「服务器视图 → 分配任务」里为单台服务器单独覆盖。"
+          tip="这是任务的默认超时；也可在下方按服务器单独覆写，或在「服务器视图 → 分配任务」中调整。"
         />
       </div>
 
@@ -264,6 +298,49 @@ function TaskDialog({
           <Notice tone="warning">未选择服务器：任务会先保存，但暂不在任何服务器上运行。</Notice>
         )}
 
+        {allClients && clients.length > 0 && (
+          <div style={{ marginTop: 8 }}>
+            <SaButton
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setGlobalTimeoutsOpen((v) => !v)}
+            >
+              {globalTimeoutsOpen ? '收起单机超时覆写' : `单机超时覆写（${Object.values(clientTimeouts).filter((v) => v.trim() !== '').length} 台已设置）`}
+            </SaButton>
+            {globalTimeoutsOpen && (
+              <div className="sa-pick-grid" style={{ marginTop: 8 }}>
+                {clients.map((client) => (
+                  <div key={client.uuid} className="sa-pick is-selected" style={{ cursor: 'default' }}>
+                    <span className="sa-pick-main">
+                      <span className="sa-pick-title"><span className="sa-ellipsis">{client.name}</span></span>
+                      <span className="sa-pick-sub">{(client.group || '未分组') + (client.region ? ` / ${client.region}` : '')}</span>
+                    </span>
+                    <label
+                      className="sa-pick-toggle admin-ping-timeout"
+                      title={`留空使用任务默认值 ${formData.timeout_ms || DEFAULT_PING_TIMEOUT_MS} ms`}
+                    >
+                      超时
+                      <input
+                        className="sa-input admin-ping-timeout-input"
+                        type="number"
+                        min={MIN_PING_TIMEOUT_MS}
+                        max={MAX_PING_TIMEOUT_MS}
+                        step={100}
+                        placeholder={String(formData.timeout_ms || DEFAULT_PING_TIMEOUT_MS)}
+                        value={clientTimeouts[client.uuid] ?? ''}
+                        onChange={(event) => setClientTimeouts((prev) => ({ ...prev, [client.uuid]: event.target.value }))}
+                        aria-label={`${client.name} 的探测超时（毫秒）`}
+                      />
+                      ms
+                    </label>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {!allClients && (
           <div className="sa-pick-grid">
             {clients.map((client) => {
@@ -281,6 +358,27 @@ function TaskDialog({
                     <span className="sa-pick-title"><span className="sa-ellipsis">{client.name}</span></span>
                     <span className="sa-pick-sub">{(client.group || '未分组') + (client.region ? ` / ${client.region}` : '')}</span>
                   </span>
+                  {selected && (
+                    <label
+                      className="sa-pick-toggle admin-ping-timeout"
+                      title={`留空使用任务默认值 ${formData.timeout_ms || DEFAULT_PING_TIMEOUT_MS} ms`}
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      超时
+                      <input
+                        className="sa-input admin-ping-timeout-input"
+                        type="number"
+                        min={MIN_PING_TIMEOUT_MS}
+                        max={MAX_PING_TIMEOUT_MS}
+                        step={100}
+                        placeholder={String(formData.timeout_ms || DEFAULT_PING_TIMEOUT_MS)}
+                        value={clientTimeouts[client.uuid] ?? ''}
+                        onChange={(event) => setClientTimeouts((prev) => ({ ...prev, [client.uuid]: event.target.value }))}
+                        aria-label={`${client.name} 的探测超时（毫秒）`}
+                      />
+                      ms
+                    </label>
+                  )}
                 </div>
               );
             })}
@@ -307,18 +405,14 @@ function NodeTasksDialog({
   const [search, setSearch] = useState('');
   const [chosen, setChosen] = useState<number[]>([]);
   const [base, setBase] = useState<number[]>([]);
-  // 节点级超时覆盖：输入框留空 = 使用任务默认值。
   const [timeouts, setTimeouts] = useState<Record<number, string>>({});
   const [initialTimeouts, setInitialTimeouts] = useState<Record<number, number | null>>({});
-  // 首页探测点：每台服务器只能有一个，null 表示首页不显示。
   const [homeTaskId, setHomeTaskId] = useState<number | null>(null);
   const [initialHomeTaskId, setInitialHomeTaskId] = useState<number | null>(null);
   const [homeLoaded, setHomeLoaded] = useState(false);
   const [homeError, setHomeError] = useState('');
   const clientUuid = client?.uuid ?? null;
 
-  // 以打开时的勾选作为起点：保存只提交相对它的改动，
-  // 编辑期间别处对这台服务器做的分配不会被一份过期列表覆盖。
   useEffect(() => {
     if (!clientUuid) return;
     const initial = tasks
@@ -336,10 +430,8 @@ function NodeTasksDialog({
     setInitialTimeouts(overrides);
     setTimeouts(inputs);
     setSearch('');
-    // 只在切换服务器时重置；任务列表的后续刷新不应冲掉正在进行的勾选。
   }, [clientUuid]);
 
-  // 读取这台服务器当前的首页探测点。读取失败时不允许改动，避免用一个空值覆盖真实设置。
   useEffect(() => {
     if (!clientUuid) return undefined;
     let cancelled = false;
@@ -380,7 +472,6 @@ function NodeTasksDialog({
     return Number.isNaN(parsed) || parsed !== initialValue;
   });
   const timeoutChanged = timeoutChangedTasks.length;
-  // 首页探测点必须是已勾选（或全局）的任务；取消勾选后自动视为不显示。
   const effectiveHomeId = homeTaskId !== null && tasks.some((task) => task.id === homeTaskId && isTaskSelected(task))
     ? homeTaskId
     : null;
@@ -439,7 +530,6 @@ function NodeTasksDialog({
         }
         updatedTasks = Array.isArray(result.tasks) ? result.tasks : [];
         onSaved(updatedTasks);
-        // 任务分配 / 超时已落库：即使后面的首页设置失败，也别让下次保存重复提交这部分。
         setBase(chosen);
         setInitialTimeouts(nextInitialTimeouts);
       }
@@ -503,7 +593,7 @@ function NodeTasksDialog({
 
       <div className="sa-pick-list sa-scroll-list">
         {tasks.length === 0 ? (
-          <div className="sa-empty-block">暂无 Ping 任务，请先添加任务</div>
+          <div className="sa-empty-block">暂无探测任务，请先添加任务</div>
         ) : visibleTasks.length === 0 ? (
           <div className="sa-empty-block">没有匹配的任务</div>
         ) : visibleTasks.map((task) => {
@@ -574,25 +664,27 @@ function NodeTasksDialog({
   );
 }
 
-// 与 Worker 下发任务时的取值一致：缺省 120 秒，限制在 60 到 3600 秒。
-function resolveProbeIntervalSec(settings: unknown): number | null {
-  if (!settings || typeof settings !== 'object') return null;
-  const raw = Number((settings as Record<string, unknown>).ping_record_persist_interval_sec);
+function resolveProbeIntervalSec(policyResp: unknown): number | null {
+  if (!policyResp || typeof policyResp !== 'object') return null;
+  const obj = policyResp as Record<string, unknown>;
+  const effective = obj.effective as Record<string, unknown> | undefined;
+  const patch = obj.patch as Record<string, unknown> | undefined;
+  const raw = Number(effective?.['ping.intervalSec'] ?? patch?.['ping.intervalSec']);
   if (!Number.isFinite(raw)) return 120;
   return Math.min(3600, Math.max(60, Math.trunc(raw)));
 }
 
 function TaskRow({
   task,
+  clients,
   boundNames,
-  probeIntervalSec,
   onEdit,
   onDelete,
   dragDisabled,
 }: {
   task: PingTask;
+  clients: ClientLite[];
   boundNames: string;
-  probeIntervalSec: number | null;
   onEdit: (task: PingTask) => void;
   onDelete: (task: PingTask) => void;
   dragDisabled: boolean;
@@ -639,9 +731,19 @@ function TaskRow({
       </td>
       <td><SaBadge variant="secondary">{task.type.toUpperCase()}</SaBadge></td>
       <td><span className="sa-mono sa-ellipsis admin-ping-target" title={task.target}>{task.target}</span></td>
-      {/* 任务自身存的 interval_sec 只是占位值，Agent 实际按全局「Ping 探测间隔」调度，所以这里显示生效值。 */}
-      <td className="sa-col-md"><span className="sa-muted" title="所有 Ping 任务共用「通用设置」里的 Ping 探测间隔">{probeIntervalSec ? `${probeIntervalSec} 秒` : '—'}</span></td>
-      <td className="sa-col-md"><span className="sa-muted">{task.timeout_ms ? `${task.timeout_ms} ms` : '-'}</span></td>
+      <td className="sa-col-md">
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span className="sa-muted">{task.timeout_ms ? `${task.timeout_ms} ms` : '-'}</span>
+          {(() => {
+            const entries = Object.entries(task.client_timeouts ?? {});
+            if (entries.length === 0) return null;
+            const tip = entries
+              .map(([uuid, ms]) => `${clients.find((c) => c.uuid === uuid)?.name || uuid}: ${ms} ms`)
+              .join('；');
+            return <SaBadge variant="info" title={tip}>{entries.length} 台覆写</SaBadge>;
+          })()}
+        </span>
+      </td>
       <td>
         <span className="sa-scope-cell" title={scopeTitle}>
           {task.all_clients ? (
@@ -688,8 +790,10 @@ export default function AdminPingTasks() {
   const [taskSearch, setTaskSearch] = useState('');
   const [serverSearch, setServerSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<TaskScopeFilter>('all');
-  // Agent 实际使用的探测间隔（全局设置）；读取失败时显示「—」，不猜一个数。
-  const [probeIntervalSec, setProbeIntervalSec] = useState<number | null>(null);
+  const [globalPolicyPatch, setGlobalPolicyPatch] = useState<Record<string, unknown>>({});
+  const [probeIntervalSec, setProbeIntervalSec] = useState<number>(120);
+  const [intervalDraft, setIntervalDraft] = useState<string>('120');
+  const [savingInterval, setSavingInterval] = useState(false);
 
   const loadData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -697,12 +801,18 @@ export default function AdminPingTasks() {
     try {
       const [tasksData, generalSettings] = await Promise.all([
         apiFetch('/admin/ping'),
-        apiFetch('/admin/settings?scope=general').catch(() => null),
+        apiFetch('/admin/agent-policy/global').catch(() => null),
       ]);
       if (Array.isArray(tasksData)) setTasks(tasksData);
-      setProbeIntervalSec(resolveProbeIntervalSec(generalSettings));
+      const resolvedInterval = resolveProbeIntervalSec(generalSettings) ?? 120;
+      const rawPatch = (generalSettings && typeof generalSettings === 'object' && 'patch' in generalSettings
+        ? (generalSettings as { patch?: Record<string, unknown> }).patch
+        : undefined) ?? {};
+      setGlobalPolicyPatch(rawPatch);
+      setProbeIntervalSec(resolvedInterval);
+      setIntervalDraft(String(resolvedInterval));
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Ping 任务加载失败';
+      const message = error instanceof Error ? error.message : '探测任务加载失败';
       setLoadError(message);
       toast.error(message);
     } finally {
@@ -711,8 +821,6 @@ export default function AdminPingTasks() {
   }, [apiFetch]);
 
   const taskOrderRef = useRef(0);
-  // 拖拽范围 = 任务列表主体（拖拽开始时测一次）。把被拖的行夹在里面，否则它会撑大外层可滚动的 Card，
-  // 触发 dnd-kit 自动滚动并越滚越长（无限下拉）。
   const taskBodyRef = useRef<HTMLTableSectionElement | null>(null);
   const taskDragBoundsRef = useRef<DragBounds | null>(null);
   const taskDragModifiers = useMemo(() => [lockXClampYToBounds(() => taskDragBoundsRef.current)], []);
@@ -725,7 +833,6 @@ export default function AdminPingTasks() {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  // 拉取服务器列表并按后台「服务器」页的手动顺序排好；任务分配弹窗、服务器视图都用这一份顺序。
   const refreshClients = useCallback(async () => {
     try {
       const clientsData = await apiFetch('/admin/clients');
@@ -747,12 +854,10 @@ export default function AdminPingTasks() {
     void loadData();
   }, [loadData]);
 
-  // 每次切到服务器视图都重新拉一次，这样在「服务器」页调整过的顺序能马上同步过来。
   useEffect(() => {
     if (viewMode === 'server') void refreshClients();
   }, [refreshClients, viewMode]);
 
-  // 进入页面就加载服务器列表：任务作用域、按下方的搜索框们一开始就能显示昵称而非 UUID。
   useEffect(() => {
     void ensureClients();
   }, [ensureClients]);
@@ -780,7 +885,6 @@ export default function AdminPingTasks() {
     });
   }, [scopedTasks, clients, taskSearch]);
 
-  // “未分配”本身不属于任何服务器，服务器视图在该筛选下仍显示每台服务器的实际任务。
   const serverScopedTasks = scopeFilter === 'unbound' ? tasks : scopedTasks;
 
   const serverRows = useMemo(() => {
@@ -834,7 +938,6 @@ export default function AdminPingTasks() {
     }
   });
 
-  // 有搜索 / 范围筛选时列表只是任务的子集，拖拽结果无法对应完整顺序，因此暂停拖拽（与「服务器」页一致）。
   const taskDragDisabled = Boolean(taskSearch.trim()) || scopeFilter !== 'all';
 
   const handleTaskDragEnd = async (event: DragEndEvent) => {
@@ -856,7 +959,6 @@ export default function AdminPingTasks() {
         method: 'POST',
         body: JSON.stringify({ ids: nextTasks.map((item) => item.id) }),
       });
-      // 连续拖拽时只认最后一次请求的结果，较早请求的回包不再回滚 / 提示。
       if (taskOrderRef.current !== request) return;
 
       if (result.success) {
@@ -874,6 +976,31 @@ export default function AdminPingTasks() {
     }
   };
 
+  const intervalDirty = intervalDraft.trim() !== String(probeIntervalSec);
+
+  const handleSaveInterval = async () => {
+    const parsed = Number(intervalDraft.trim());
+    if (!Number.isInteger(parsed) || parsed < 60 || parsed > 3600) {
+      toast.error('延迟探测间隔必须是 60 到 3600 秒之间的整数');
+      return;
+    }
+    setSavingInterval(true);
+    try {
+      await apiFetch('/admin/agent-policy/global', {
+        method: 'PUT',
+        body: JSON.stringify({ ...globalPolicyPatch, 'ping.intervalSec': parsed }),
+      });
+      setGlobalPolicyPatch((prev) => ({ ...prev, 'ping.intervalSec': parsed }));
+      setProbeIntervalSec(parsed);
+      setIntervalDraft(String(parsed));
+      toast.success('延迟探测间隔已更新并下发');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '保存探测间隔失败');
+    } finally {
+      setSavingInterval(false);
+    }
+  };
+
   if (loading) return <Loading />;
 
   return (
@@ -881,7 +1008,7 @@ export default function AdminPingTasks() {
       <div className="admin-parent-title-row">
         <div className="sa-page-title">
           <Activity size={20} />
-          <span>延迟监测</span>
+          <span>探测任务</span>
         </div>
       </div>
 
@@ -893,7 +1020,7 @@ export default function AdminPingTasks() {
       )}
 
       <StatGrid
-        label="延迟监测概览"
+        label="探测任务概览"
         items={[
           { label: '任务总数', value: String(tasks.length), detail: `当前结果 ${currentResultCount}`, icon: <Activity /> },
           { label: '全局任务', value: String(globalTaskCount), detail: '默认应用到全部服务器', icon: <Globe /> },
@@ -940,6 +1067,30 @@ export default function AdminPingTasks() {
             </select>
           </div>
           <div className="sa-toolbar-group">
+            <div className="admin-ping-interval-bar">
+              <span className="sa-form-label">探测间隔</span>
+              <InfoTip text="全局延迟探测周期（60–3600 秒），所有探测任务共用；单机覆盖可在「服务器 → 管理」中配置。" />
+              <input
+                type="number"
+                className="sa-input"
+                aria-label="延迟探测间隔（秒）"
+                min={60}
+                max={3600}
+                value={intervalDraft}
+                disabled={savingInterval}
+                onChange={(event) => setIntervalDraft(event.target.value)}
+                style={{ width: 72 }}
+              />
+              <span className="sa-aside">秒</span>
+              <SaButton
+                variant="outline"
+                size="sm"
+                disabled={savingInterval || !intervalDirty}
+                onClick={() => void handleSaveInterval()}
+              >
+                <Save size={13} /> {savingInterval ? '保存中…' : '保存'}
+              </SaButton>
+            </div>
             <SaButton size="sm" onClick={() => openTaskModal(null)}><Plus size={16} /> 添加任务</SaButton>
           </div>
         </div>
@@ -958,12 +1109,11 @@ export default function AdminPingTasks() {
                 <thead>
                   <tr>
                     <th className="sa-td-narrow" aria-label="排序" />
-                    <th>名称</th>
-                    <th>类型</th>
-                    <th>目标</th>
-                    <th className="sa-col-md">间隔</th>
-                    <th className="sa-col-md">超时</th>
-                    <th>应用范围</th>
+                    <th style={{ width: '20%', minWidth: 140 }}>名称</th>
+                    <th style={{ width: 72 }}>类型</th>
+                    <th style={{ width: '28%' }}>目标</th>
+                    <th className="sa-col-md" style={{ width: 96 }}>超时</th>
+                    <th style={{ width: '22%' }}>应用范围</th>
                     <th className="sa-td-actions">操作</th>
                   </tr>
                 </thead>
@@ -971,8 +1121,8 @@ export default function AdminPingTasks() {
                   <SortableContext items={filteredTasks.map((task) => task.id)} strategy={verticalListSortingStrategy}>
                     {filteredTasks.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="sa-empty">
-                          {taskSearch || scopeFilter !== 'all' ? '没有匹配的 Ping 任务' : '暂无 Ping 任务'}
+                        <td colSpan={7} className="sa-empty">
+                          {taskSearch || scopeFilter !== 'all' ? '没有匹配的探测任务' : '暂无探测任务'}
                         </td>
                       </tr>
                     ) : (
@@ -980,8 +1130,8 @@ export default function AdminPingTasks() {
                         <TaskRow
                           key={task.id}
                           task={task}
+                          clients={clients}
                           boundNames={getTaskScopeLabel(task, clients)}
-                          probeIntervalSec={probeIntervalSec}
                           onEdit={openTaskModal}
                           onDelete={(task) => setModal({ type: 'delete', task })}
                           dragDisabled={taskDragDisabled}
@@ -1026,15 +1176,19 @@ export default function AdminPingTasks() {
                           {boundTasks.length > 0 ? (
                             <>
                               <span className="sa-chip-count">{boundTasks.length} 项</span>
-                              {boundTasks.map((task) => (
-                                <SaBadge
-                                  key={task.id}
-                                  variant={task.all_clients ? 'secondary' : 'outline'}
-                                  title={`${task.name} / ${task.type.toUpperCase()} / ${task.target}`}
-                                >
-                                  {task.name}
-                                </SaBadge>
-                              ))}
+                              {boundTasks.map((task) => {
+                                const override = task.client_timeouts?.[client.uuid];
+                                const effectiveTimeout = override ?? task.timeout_ms ?? DEFAULT_PING_TIMEOUT_MS;
+                                return (
+                                  <SaBadge
+                                    key={task.id}
+                                    variant={task.all_clients ? 'secondary' : 'outline'}
+                                    title={`${task.name} / ${task.type.toUpperCase()} / ${task.target} / 超时 ${effectiveTimeout} ms${override !== undefined ? '（已覆写）' : '（默认）'}`}
+                                  >
+                                    {task.name}{override !== undefined ? ` · ${override}ms` : ''}
+                                  </SaBadge>
+                                );
+                              })}
                             </>
                           ) : (
                             <span className="sa-muted">暂无匹配任务</span>
@@ -1081,7 +1235,6 @@ export default function AdminPingTasks() {
         onClose={() => setModal(null)}
         onSaved={(updated) => {
           mergeUpdatedTasks(updated);
-          // 超时覆盖不在 assign 的返回任务里，重新拉一次列表保证下次打开显示最新值。
           void loadData(true);
         }}
       />
@@ -1089,7 +1242,7 @@ export default function AdminPingTasks() {
       <ConfirmDialog
         open={modal?.type === 'delete'}
         onOpenChange={(open) => { if (!open) setModal(null); }}
-        title="删除 Ping 任务"
+        title="删除探测任务"
         description={<>确定删除 <strong>{modal?.type === 'delete' ? modal.task.name : ''}</strong> 吗？相关 Ping 记录也会被清理。</>}
         confirmLabel="确认删除"
         destructive

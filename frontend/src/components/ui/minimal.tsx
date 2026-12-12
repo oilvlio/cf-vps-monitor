@@ -191,42 +191,6 @@ export function Switch({
   );
 }
 
-/** 弹窗里的开关字段：标签在上，开关在下方（带状态文字）。 */
-export function FormSwitch({
-  label,
-  hint,
-  tip,
-  checked,
-  onCheckedChange,
-  disabled,
-  inline,
-}: {
-  label: string;
-  hint?: string;
-  tip?: string;
-  checked: boolean;
-  onCheckedChange: (checked: boolean) => void;
-  disabled?: boolean;
-  /** 标签与开关同一行（默认标签在上、开关另起一行）。 */
-  inline?: boolean;
-}) {
-  const id = useId();
-  return (
-    <div className={`sa-scope sa-form-field${inline ? ' is-inline' : ''}`}>
-      <div className="sa-form-label-row is-tip">
-        <label htmlFor={id} className="sa-form-label">{label}</label>
-        {tip && <InfoTip text={tip} />}
-      </div>
-      <div className="sa-control">
-        <Switch id={id} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} aria-describedby={tip ? `${id}-tip` : undefined} />
-        <span className="sa-muted">{checked ? '已开启' : '已关闭'}</span>
-      </div>
-      {hint && <span className="sa-form-hint">{hint}</span>}
-      {tip && <span id={`${id}-tip`} className="sa-sr-only">{tip}</span>}
-    </div>
-  );
-}
-
 export function SwitchRow({ label, description, checked, onCheckedChange }: {
   label: string;
   description?: string;
@@ -508,11 +472,6 @@ export function FormField({
       {hint && <span className="sa-form-hint">{hint}</span>}
     </div>
   );
-}
-
-/** 弹窗里的分组小标题。 */
-export function FormSection({ title, span = true }: { title: string; span?: boolean }) {
-  return <h4 className={cx('sa-scope sa-form-section', span && 'sa-form-span')}>{title}</h4>;
 }
 
 /* ========== FormSelect（弹窗里的下拉：标签在上，下拉占满整行） ========== */

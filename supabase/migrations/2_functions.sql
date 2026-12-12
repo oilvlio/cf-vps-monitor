@@ -13,9 +13,7 @@ AS $function$
   from settings
   where key = any(array[
     'turnstile_enabled','turnstile_site_key','site_title','site_subtitle','site_description',
-    'language','script_domain','site_logo_url','ping_record_persist_interval_sec',
-    'live_poll_active_interval_sec','live_poll_idle_interval_sec',
-    'live_poll_active_max_duration_sec','active_theme','theme_bg_desktop',
+    'language','script_domain','site_logo_url','active_theme','theme_bg_desktop',
     'theme_bg_mobile','theme_content_width'
   ]);
 $function$;
@@ -55,18 +53,6 @@ begin
   from jsonb_each_text(input_settings)
   on conflict (key) do update set value = excluded.value;
 end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_encrypt_legacy_setting(input_key text, input_previous text, input_encrypted text)
- RETURNS void
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  update settings set value = input_encrypted
-  where key = input_key and value = input_previous
-    and input_encrypted like 'enc:settings:v1:%'
-    and input_key in ('telegram_bot_token','telegram_chat_id','webhook_url','webhook_secret',
-      'webhook_password','webhook_headers_json','webhook_body_template','webhook_username','turnstile_secret_key');
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_public_clients()
@@ -227,16 +213,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_promote_pending_token(input_uuid text, input_token_hash text)
- RETURNS boolean LANGUAGE sql SET search_path TO 'public' AS $function$
-  with promoted as (
-    update clients set token_hash = pending_token_hash, pending_token_hash = null,
-      token = null, token_rotated_at = now(), updated_at = now()
-    where uuid = input_uuid and pending_token_hash = input_token_hash
-    returning 1
-  ) select exists(select 1 from promoted);
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_create_enrollment(input_uuid text, input_hash text)
  RETURNS boolean LANGUAGE plpgsql SET search_path TO 'public' AS $function$
 begin
@@ -374,7 +350,7 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_rotate_client_token(input_uuid text, input_token text, input_token_hash text)
+CREATE OR REPLACE FUNCTION public.cfm_rotate_client_token(input_uuid text, input_token_hash text)
  RETURNS jsonb
  LANGUAGE sql
  SET search_path TO 'public'
@@ -510,9 +486,8 @@ AS $function$
 declare
   remove_ids text[] := '{}';
   ping_tasks_updated integer := 0;
-  load_notifications_updated integer := 0;
-  load_notifications_deleted integer := 0;
-  expiry_notifications_deleted integer := 0;
+  alert_rules_updated integer := 0;
+  agent_policy_deleted integer := 0;
 begin
   select coalesce(array_agg(distinct trim(uuid)), '{}')
   into remove_ids
@@ -522,9 +497,8 @@ begin
   if array_length(remove_ids, 1) is null then
     return jsonb_build_object(
       'ping_tasks_updated', 0,
-      'load_notifications_updated', 0,
-      'load_notifications_deleted', 0,
-      'expiry_notifications_deleted', 0
+      'alert_rules_updated', 0,
+      'agent_policy_deleted', 0
     );
   end if;
 
@@ -553,60 +527,41 @@ begin
   select count(*)::integer into ping_tasks_updated from updated;
 
   with candidates as (
-    select l.id,
-      (
-        select coalesce(jsonb_agg(client), '[]'::jsonb)
-        from jsonb_array_elements_text(l.clients) as item(client)
-        where not (client = any(remove_ids))
-      ) as next_clients
-    from load_notifications l
-    where exists (
-      select 1
-      from jsonb_array_elements_text(l.clients) as item(client)
-      where client = any(remove_ids)
-    )
-  ), deleted as (
-    delete from load_notifications l
-    using candidates
-    where l.id = candidates.id
-      and jsonb_array_length(candidates.next_clients) = 0
-    returning 1
-  )
-  select count(*)::integer into load_notifications_deleted from deleted;
-
-  with candidates as (
-    select l.id,
-      (
-        select coalesce(jsonb_agg(client), '[]'::jsonb)
-        from jsonb_array_elements_text(l.clients) as item(client)
-        where not (client = any(remove_ids))
-      ) as next_clients
-    from load_notifications l
-    where exists (
-      select 1
-      from jsonb_array_elements_text(l.clients) as item(client)
-      where client = any(remove_ids)
-    )
+    select r.id,
+      jsonb_set(
+        r.scope,
+        '{ids}',
+        (
+          select coalesce(jsonb_agg(client), '[]'::jsonb)
+          from jsonb_array_elements_text(coalesce(r.scope->'ids', '[]'::jsonb)) as item(client)
+          where not (client = any(remove_ids))
+        )
+      ) as next_scope
+    from alert_rules r
+    where r.scope->>'mode' = 'servers'
+      and exists (
+        select 1
+        from jsonb_array_elements_text(coalesce(r.scope->'ids', '[]'::jsonb)) as item(client)
+        where client = any(remove_ids)
+      )
   ), updated as (
-    update load_notifications l
-    set clients = candidates.next_clients
+    update alert_rules r
+    set scope = candidates.next_scope, updated_at = now()
     from candidates
-    where l.id = candidates.id
-      and jsonb_array_length(candidates.next_clients) > 0
-      and l.clients is distinct from candidates.next_clients
+    where r.id = candidates.id
+      and r.scope is distinct from candidates.next_scope
     returning 1
   )
-  select count(*)::integer into load_notifications_updated from updated;
+  select count(*)::integer into alert_rules_updated from updated;
 
-  delete from expiry_notifications
-  where client = any(remove_ids);
-  get diagnostics expiry_notifications_deleted = row_count;
+  delete from agent_policy
+  where scope = 'server' and scope_id = any(remove_ids);
+  get diagnostics agent_policy_deleted = row_count;
 
   return jsonb_build_object(
     'ping_tasks_updated', ping_tasks_updated,
-    'load_notifications_updated', load_notifications_updated,
-    'load_notifications_deleted', load_notifications_deleted,
-    'expiry_notifications_deleted', expiry_notifications_deleted
+    'alert_rules_updated', alert_rules_updated,
+    'agent_policy_deleted', agent_policy_deleted
   );
 end;
 $function$;
@@ -618,10 +573,8 @@ CREATE OR REPLACE FUNCTION public.cfm_cleanup_orphan_client_data()
 AS $function$
 declare
   ping_tasks_updated integer := 0;
-  load_notifications_updated integer := 0;
-  load_notifications_deleted integer := 0;
-  offline_notifications_deleted integer := 0;
-  expiry_notifications_deleted integer := 0;
+  alert_rules_updated integer := 0;
+  agent_policy_deleted integer := 0;
   host_rollup_deleted integer := 0;
   ping_rollup_deleted integer := 0;
 begin
@@ -650,55 +603,32 @@ begin
   select count(*)::integer into ping_tasks_updated from updated;
 
   with candidates as (
-    select l.id,
-      (
-        select coalesce(jsonb_agg(client), '[]'::jsonb)
-        from jsonb_array_elements_text(l.clients) as item(client)
-        where exists (select 1 from clients c where c.uuid = client)
-      ) as next_clients
-    from load_notifications l
-  ), changed as (
-    select id, next_clients
-    from candidates
-    where (select count(*) from jsonb_array_elements_text(next_clients)) is distinct from (
-      select count(*) from jsonb_array_elements_text((select clients from load_notifications where load_notifications.id = candidates.id))
-    )
-  ), deleted as (
-    delete from load_notifications l
-    using changed
-    where l.id = changed.id and jsonb_array_length(changed.next_clients) = 0
-    returning 1
-  )
-  select count(*)::integer into load_notifications_deleted from deleted;
-
-  with candidates as (
-    select l.id,
-      (
-        select coalesce(jsonb_agg(client), '[]'::jsonb)
-        from jsonb_array_elements_text(l.clients) as item(client)
-        where exists (select 1 from clients c where c.uuid = client)
-      ) as next_clients
-    from load_notifications l
-  ), changed as (
-    select id, next_clients
-    from candidates
-    where (select count(*) from jsonb_array_elements_text(next_clients)) is distinct from (
-      select count(*) from jsonb_array_elements_text((select clients from load_notifications where load_notifications.id = candidates.id))
-    )
+    select r.id,
+      jsonb_set(
+        r.scope,
+        '{ids}',
+        (
+          select coalesce(jsonb_agg(client), '[]'::jsonb)
+          from jsonb_array_elements_text(coalesce(r.scope->'ids', '[]'::jsonb)) as item(client)
+          where exists (select 1 from clients c where c.uuid = client)
+        )
+      ) as next_scope
+    from alert_rules r
+    where r.scope->>'mode' = 'servers'
   ), updated as (
-    update load_notifications l
-    set clients = changed.next_clients
-    from changed
-    where l.id = changed.id and jsonb_array_length(changed.next_clients) > 0
+    update alert_rules r
+    set scope = candidates.next_scope, updated_at = now()
+    from candidates
+    where r.id = candidates.id
+      and r.scope is distinct from candidates.next_scope
     returning 1
   )
-  select count(*)::integer into load_notifications_updated from updated;
+  select count(*)::integer into alert_rules_updated from updated;
 
-  delete from offline_notifications o where not exists (select 1 from clients c where c.uuid = o.client);
-  get diagnostics offline_notifications_deleted = row_count;
-
-  delete from expiry_notifications e where not exists (select 1 from clients c where c.uuid = e.client);
-  get diagnostics expiry_notifications_deleted = row_count;
+  delete from agent_policy a
+  where a.scope = 'server'
+    and not exists (select 1 from clients c where c.uuid = a.scope_id);
+  get diagnostics agent_policy_deleted = row_count;
 
   delete from host_rollup h where not exists (select 1 from clients c where c.uuid = h.client);
   get diagnostics host_rollup_deleted = row_count;
@@ -710,10 +640,8 @@ begin
 
   return jsonb_build_object(
     'ping_tasks_updated', ping_tasks_updated,
-    'load_notifications_updated', load_notifications_updated,
-    'load_notifications_deleted', load_notifications_deleted,
-    'expiry_notifications_deleted', expiry_notifications_deleted,
-    'offline_notifications_deleted', offline_notifications_deleted,
+    'alert_rules_updated', alert_rules_updated,
+    'agent_policy_deleted', agent_policy_deleted,
     'host_rollup_deleted', host_rollup_deleted,
     'ping_rollup_deleted', ping_rollup_deleted
   );
@@ -803,33 +731,6 @@ begin
 
   return updated_count;
 end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_client_capacity_counts()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select jsonb_build_object(
-    'clients', count(*)::integer,
-    'gpu_clients', coalesce(sum(case when trim(coalesce(gpu_name, '')) <> '' then 1 else 0 end), 0)::integer
-  )
-  from clients;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_ping_task_estimate_rows()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by sort_order asc, id asc), '[]'::jsonb)
-  from (
-    select id, name, clients, all_clients, interval_sec, sort_order
-    from ping_tasks
-    order by sort_order asc, id asc
-  ) row_data;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_create_ping_task(input_task jsonb)
@@ -1235,75 +1136,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_offline_notifications()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by client), '[]'::jsonb)
-  from (
-    select client, enable <> 0 as enable, grace_period, last_notified,
-           offline_since, month_key, month_offline_ms
-    from offline_notifications
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_expiry_notifications()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by client), '[]'::jsonb)
-  from (
-    select client, enable <> 0 as enable, advance_days, last_notified
-    from expiry_notifications
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_set_expiry_notifications(input_items jsonb)
- RETURNS integer
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  with parsed as (
-    select distinct on (client)
-      client,
-      case when lower(coalesce(item->>'enable', 'false')) in ('true', '1') then 1 else 0 end as enable,
-      coalesce(nullif(item->>'advance_days', '')::integer, 7) as advance_days,
-      ord
-    from jsonb_array_elements(coalesce(input_items, '[]'::jsonb)) with ordinality as value(item, ord)
-    cross join lateral (select trim(item->>'client') as client) normalized
-    where client <> ''
-    order by client, ord desc
-  ),
-  upserted as (
-    insert into expiry_notifications (client, enable, advance_days)
-    select client, enable, advance_days
-    from parsed
-    on conflict (client) do update set
-      enable = excluded.enable,
-      advance_days = excluded.advance_days
-    where expiry_notifications.enable is distinct from excluded.enable
-       or expiry_notifications.advance_days is distinct from excluded.advance_days
-    returning client
-  )
-  select count(*)::integer from upserted;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_mark_expiry_notification_sent(input_client text, input_time text)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  update expiry_notifications set last_notified = greatest(last_notified, input_time::timestamptz)
-  where client = input_client and enable <> 0;
-  return found;
-end;
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_audit_logs_paged(input_page integer DEFAULT 1, input_limit integer DEFAULT 50, input_action text DEFAULT NULL::text, input_search text DEFAULT NULL::text)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1358,51 +1190,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_load_notifications()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by id), '[]'::jsonb)
-  from (
-    select id, name, clients, metric, threshold, ratio, interval_min, last_notified
-    from load_notifications
-    order by id asc
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_load_notification(input_id integer)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select to_jsonb(row_data)
-  from (
-    select id, name, clients, metric, threshold, ratio, interval_min, last_notified
-    from load_notifications
-    where id = input_id
-    limit 1
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_create_load_notification(input_item jsonb)
- RETURNS void
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  insert into load_notifications (name, clients, metric, threshold, ratio, interval_min)
-  values (
-    coalesce(input_item->>'name', ''),
-    case when jsonb_typeof(input_item->'clients') = 'array' then input_item->'clients' else '[]'::jsonb end,
-    coalesce(input_item->>'metric', 'cpu'),
-    coalesce((input_item->>'threshold')::double precision, 80),
-    coalesce((input_item->>'ratio')::double precision, 0.8),
-    coalesce((input_item->>'interval_min')::integer, 15)
-  );
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_load_metric_window_stats(input_clients jsonb, input_start text, input_end text, input_metric text, input_threshold double precision)
  RETURNS jsonb
  LANGUAGE sql
@@ -1444,42 +1231,6 @@ AS $function$
     from samples
     group by client
   ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_update_load_notification(input_id integer, input_patch jsonb)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  updated_count integer;
-begin
-  if input_patch is null or jsonb_typeof(input_patch) <> 'object' then
-    return false;
-  end if;
-
-  update load_notifications
-  set
-    name = case when input_patch ? 'name' then coalesce(input_patch->>'name', '') else name end,
-    clients = case when input_patch ? 'clients' and jsonb_typeof(input_patch->'clients') = 'array' then input_patch->'clients' else clients end,
-    metric = case when input_patch ? 'metric' and input_patch->>'metric' in ('cpu', 'ram', 'load', 'disk', 'temp') then input_patch->>'metric' else metric end,
-    threshold = case when input_patch ? 'threshold' then coalesce((input_patch->>'threshold')::double precision, threshold) else threshold end,
-    ratio = case when input_patch ? 'ratio' then coalesce((input_patch->>'ratio')::double precision, ratio) else ratio end,
-    interval_min = case when input_patch ? 'interval_min' then coalesce((input_patch->>'interval_min')::integer, interval_min) else interval_min end,
-    last_notified = case when input_patch ? 'last_notified' then nullif(input_patch->>'last_notified', '')::timestamptz else last_notified end
-  where id = input_id;
-
-  get diagnostics updated_count = row_count;
-  return updated_count > 0;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_delete_load_notification(input_id integer)
- RETURNS void
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  delete from load_notifications where id = input_id;
 $function$;
 
 CREATE OR REPLACE FUNCTION cfm_internal.raw_write_allowed(p_parent regclass, p_time timestamp with time zone)
@@ -1559,28 +1310,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_records_range_limited(input_client text, input_start text, input_end text, input_limit integer DEFAULT 100)
- RETURNS jsonb
- LANGUAGE plpgsql
- STABLE
- SET search_path TO 'public'
-AS $function$
-begin
-  return (
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by time asc), '[]'::jsonb)
-  from (
-    select *
-    from records
-    where client = input_client
-      and time >= input_start::timestamptz
-      and time <= input_end::timestamptz
-    order by time desc
-    limit least(greatest(coalesce(input_limit, 100), 1), 2000)
-  ) row_data
-  );
-end;
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_latest_record_times_for_clients(input_clients jsonb)
  RETURNS jsonb
  LANGUAGE sql
@@ -1618,130 +1347,6 @@ begin
     limit least(greatest(coalesce(input_limit, 120), 1), 1000)
   ) row_data
   );
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_ping_records_paged(input_client text, input_task_id integer, input_page integer DEFAULT 1, input_limit integer DEFAULT 120, input_start text DEFAULT NULL::text, input_end text DEFAULT NULL::text)
- RETURNS jsonb
- LANGUAGE plpgsql
- STABLE
- SET search_path TO 'public'
-AS $function$
-begin
-  return (
-  with
-    params as (
-      select greatest(coalesce(input_page, 1), 1)::integer as page,
-        least(greatest(coalesce(input_limit, 120), 1), 500)::integer as limit_value
-    ),
-    raw_rows as (
-      select client, input_task_id as task_id, time, (values_json ->> input_task_id::text)::integer as value
-      from ping_snapshots, params
-      where client = input_client and values_json ? input_task_id::text
-        and (input_start is null or time >= input_start::timestamptz)
-        and (input_end is null or time <= input_end::timestamptz)
-      order by time desc
-      limit (select limit_value + 1 from params)
-      offset (select (page - 1) * limit_value from params)
-    ),
-    numbered as (
-      select raw_rows.*, row_number() over (order by time asc) as rn from raw_rows
-    ),
-    data_rows as (
-      select client, task_id, time, value
-      from numbered, params
-      where not ((select count(*) from raw_rows) > params.limit_value and rn = 1)
-    )
-  select jsonb_build_object(
-    'data', coalesce((select jsonb_agg(to_jsonb(data_rows) order by time asc) from data_rows), '[]'::jsonb),
-    'total', (params.page - 1) * params.limit_value + (select count(*) from data_rows)
-      + case when (select count(*) from raw_rows) > params.limit_value then 1 else 0 end,
-    'page', params.page,
-    'limit', params.limit_value,
-    'has_more', (select count(*) from raw_rows) > params.limit_value
-  )
-  from params
-  );
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_ping_records_cursor(input_client text, input_task_id integer, input_cursor text DEFAULT NULL::text, input_limit integer DEFAULT 120, input_start text DEFAULT NULL::text, input_end text DEFAULT NULL::text)
- RETURNS jsonb
- LANGUAGE plpgsql
- STABLE
- SET search_path TO 'public'
-AS $function$
-begin
-  return (
-  with
-    params as (
-      select least(greatest(coalesce(input_limit, 120), 1), 500)::integer as limit_value
-    ),
-    raw_rows as (
-      select client, input_task_id as task_id, time, (values_json ->> input_task_id::text)::integer as value
-      from ping_snapshots, params
-      where client = input_client and values_json ? input_task_id::text
-        and (input_cursor is null or time < input_cursor::timestamptz)
-        and (input_start is null or time >= input_start::timestamptz)
-        and (input_end is null or time <= input_end::timestamptz)
-      order by time desc
-      limit (select limit_value + 1 from params)
-    ),
-    numbered as (
-      select raw_rows.*, row_number() over (order by time asc) as rn from raw_rows
-    ),
-    data_rows as (
-      select client, task_id, time, value
-      from numbered, params
-      where not ((select count(*) from raw_rows) > params.limit_value and rn = 1)
-    )
-  select jsonb_strip_nulls(jsonb_build_object(
-    'data', coalesce((select jsonb_agg(to_jsonb(data_rows) order by time asc) from data_rows), '[]'::jsonb),
-    'total', (select count(*) from data_rows)
-      + case when (select count(*) from raw_rows) > params.limit_value then 1 else 0 end,
-    'page', 1,
-    'limit', params.limit_value,
-    'has_more', (select count(*) from raw_rows) > params.limit_value,
-    'next_cursor', case when (select count(*) from raw_rows) > params.limit_value
-      then (select min(time) from data_rows) else null end
-  ))
-  from params
-  );
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_ping_records_for_tasks(input_client text, input_task_ids jsonb, input_limit integer DEFAULT 120, input_cursor text DEFAULT NULL::text)
- RETURNS jsonb
- LANGUAGE plpgsql
- STABLE
- SET search_path TO 'public'
-AS $function$
-declare
-  task_id integer;
-  safe_limit integer := least(greatest(coalesce(input_limit, 120), 1), 1000);
-  result jsonb := '{}'::jsonb;
-begin
-  for task_id in
-    select distinct value::integer
-    from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids) = 'array' then input_task_ids else '[]'::jsonb end) as value
-    where value ~ '^[0-9]+$' and value::integer > 0
-  loop
-    result := result || jsonb_build_object(
-      task_id::text,
-      coalesce((
-        select jsonb_agg(to_jsonb(row_data) order by time asc)
-        from (
-          select client, task_id as task_id, time, (values_json ->> task_id::text)::integer as value
-          from ping_snapshots
-          where client = input_client and values_json ? task_id::text
-            and (input_cursor is null or time < input_cursor::timestamptz)
-          order by time desc
-          limit safe_limit
-        ) row_data
-      ), '[]'::jsonb)
-    );
-  end loop;
-  return result;
 end;
 $function$;
 
@@ -1957,18 +1562,6 @@ begin
   -- where 为假时一行都不返回，claimed 会被置为 null，那代表「没抢到」。
   return coalesce(claimed, false);
 end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_rotate_user_session(input_uuid text)
- RETURNS jsonb
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  update users
-  set session_version = session_version + 1,
-      updated_at = now()
-  where uuid = input_uuid
-  returning to_jsonb(users);
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_update_user_username_rotate_session(input_uuid text, input_username text)
@@ -2191,151 +1784,6 @@ begin
   end if;
 
   return to_jsonb(recovered);
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_set_offline_notifications(input_items jsonb)
- RETURNS integer
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  with parsed as (
-    select distinct on (client)
-      client,
-      case when lower(coalesce(item->>'enable', 'false')) in ('true', '1') then 1 else 0 end as enable,
-      -- 与前端 DEFAULT_GRACE_PERIOD_SEC 及列默认值一致（360）。
-      coalesce(nullif(item->>'grace_period', '')::integer, 360) as grace_period,
-      ord
-    from jsonb_array_elements(coalesce(input_items, '[]'::jsonb)) with ordinality as value(item, ord)
-    cross join lateral (select trim(item->>'client') as client) normalized
-    where client <> ''
-    order by client, ord desc
-  ),
-  upserted as (
-    insert into offline_notifications (client, enable, grace_period)
-    select client, enable, grace_period
-    from parsed
-    on conflict (client) do update set
-      enable = excluded.enable,
-      grace_period = excluded.grace_period,
-      last_notified = case
-        when excluded.enable = 0 then null
-        else offline_notifications.last_notified
-      end,
-      offline_since = case
-        when excluded.enable = 0 then null
-        else offline_notifications.offline_since
-      end
-    where offline_notifications.enable is distinct from excluded.enable
-       or offline_notifications.grace_period is distinct from excluded.grace_period
-       or (excluded.enable = 0 and (
-            offline_notifications.last_notified is not null
-            or offline_notifications.offline_since is not null
-          ))
-    returning client
-  )
-  select count(*)::integer from upserted;
-$function$;
-
--- 记录一次离线/恢复转换，并把「本次离线起点」和「本月累计离线」落到规则行。
-CREATE OR REPLACE FUNCTION public.cfm_record_offline_transition(
-  input_client text,
-  input_phase text,
-  input_time text DEFAULT NULL::text,
-  input_since text DEFAULT NULL::text,
-  input_month_key text DEFAULT NULL::text,
-  input_month_offline_ms bigint DEFAULT NULL::bigint
-)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  if input_phase = 'offline' then
-    update offline_notifications
-       set last_notified = nullif(input_time, '')::timestamptz,
-           offline_since = coalesce(offline_since, nullif(input_since, '')::timestamptz)
-     where client = input_client and enable <> 0 and last_notified is null;
-    return found;
-  end if;
-
-  if input_phase = 'recovery' then
-    update offline_notifications
-       set last_notified = null,
-           offline_since = null,
-           month_key = nullif(input_month_key, ''),
-           month_offline_ms = coalesce(input_month_offline_ms, 0)
-     where client = input_client and enable <> 0 and last_notified is not null;
-    return found;
-  end if;
-
-  return false;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_ip_change_notifications()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by client), '[]'::jsonb)
-  from (
-    select client, enable <> 0 as enable
-    from ip_change_notifications
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_ip_change_notification_enabled(input_uuid text)
- RETURNS boolean
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select exists (
-    select 1
-    from ip_change_notifications
-    where client = input_uuid and enable <> 0
-  );
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_set_ip_change_notifications(input_items jsonb)
- RETURNS integer
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  with parsed as (
-    select distinct on (client)
-      client,
-      case when lower(coalesce(item->>'enable', 'false')) in ('true', '1') then 1 else 0 end as enable,
-      ord
-    from jsonb_array_elements(coalesce(input_items, '[]'::jsonb)) with ordinality as value(item, ord)
-    cross join lateral (select trim(item->>'client') as client) normalized
-    where client <> ''
-    order by client, ord desc
-  ),
-  upserted as (
-    insert into ip_change_notifications (client, enable)
-    select client, enable
-    from parsed
-    on conflict (client) do update set
-      enable = excluded.enable
-    where ip_change_notifications.enable is distinct from excluded.enable
-    returning client
-  )
-  select count(*)::integer from upserted;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_mark_load_notification_sent(input_id integer, input_client text, input_time text)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  update load_notifications set last_notified = greatest(last_notified, input_time::timestamptz)
-  where id = input_id and (clients = '[]'::jsonb or clients ? input_client)
-    and exists (select 1 from clients where uuid = input_client);
-  return found;
 end;
 $function$;
 
@@ -3738,6 +3186,192 @@ $function$;
 
 
 
+
+
+-- Agent 分层策略覆盖 RPC
+CREATE OR REPLACE FUNCTION public.cfm_agent_policies()
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'public'
+AS $function$
+  select coalesce(jsonb_agg(to_jsonb(row_data) order by scope, scope_id), '[]'::jsonb)
+  from (
+    select scope, scope_id, patch, updated_at
+    from agent_policy
+  ) row_data;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_set_agent_policy(
+  input_scope text,
+  input_scope_id text DEFAULT ''::text,
+  input_patch jsonb DEFAULT '{}'::jsonb
+)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SET search_path TO 'public'
+AS $function$
+declare
+  normalized_scope text := trim(coalesce(input_scope, ''));
+  normalized_id text := case when trim(coalesce(input_scope, '')) = 'global' then '' else trim(coalesce(input_scope_id, '')) end;
+  row_data agent_policy%rowtype;
+begin
+  if normalized_scope not in ('global', 'group', 'server') then
+    raise exception 'invalid policy scope' using errcode = '22023';
+  end if;
+  if normalized_scope <> 'global' and normalized_id = '' then
+    raise exception 'scope_id is required for non-global policy' using errcode = '22023';
+  end if;
+
+  if input_patch is null or jsonb_typeof(input_patch) = 'null'
+     or (jsonb_typeof(input_patch) = 'object' and input_patch = '{}'::jsonb) then
+    delete from agent_policy where scope = normalized_scope and scope_id = normalized_id;
+    return jsonb_build_object('scope', normalized_scope, 'scope_id', normalized_id, 'patch', '{}'::jsonb, 'deleted', true);
+  end if;
+
+  if jsonb_typeof(input_patch) <> 'object' then
+    raise exception 'patch must be a JSON object' using errcode = '22023';
+  end if;
+
+  insert into agent_policy (scope, scope_id, patch, updated_at)
+  values (normalized_scope, normalized_id, input_patch, now())
+  on conflict (scope, scope_id) do update set
+    patch = excluded.patch,
+    updated_at = now()
+  returning * into row_data;
+
+  return to_jsonb(row_data);
+end;
+$function$;
+
+-- 统一告警规则与运行态 RPC
+CREATE OR REPLACE FUNCTION public.cfm_alert_rules()
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'public'
+AS $function$
+  select coalesce(jsonb_agg(to_jsonb(row_data) order by id asc), '[]'::jsonb)
+  from (
+    select id, kind, name, enabled <> 0 as enabled, scope, params, created_at, updated_at
+    from alert_rules
+  ) row_data;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_create_alert_rule(input_rule jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SET search_path TO 'public'
+AS $function$
+declare
+  created alert_rules%rowtype;
+begin
+  insert into alert_rules (kind, name, enabled, scope, params)
+  values (
+    coalesce(input_rule->>'kind', 'offline'),
+    coalesce(input_rule->>'name', ''),
+    case when coalesce((input_rule->>'enabled')::boolean, true) then 1 else 0 end,
+    case when jsonb_typeof(input_rule->'scope') = 'object' then input_rule->'scope' else '{"mode":"all","ids":[]}'::jsonb end,
+    case when jsonb_typeof(input_rule->'params') = 'object' then input_rule->'params' else '{}'::jsonb end
+  )
+  returning * into created;
+
+  return jsonb_build_object(
+    'id', created.id,
+    'kind', created.kind,
+    'name', created.name,
+    'enabled', created.enabled <> 0,
+    'scope', created.scope,
+    'params', created.params,
+    'created_at', created.created_at,
+    'updated_at', created.updated_at
+  );
+end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_update_alert_rule(input_id bigint, input_patch jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SET search_path TO 'public'
+AS $function$
+declare
+  updated alert_rules%rowtype;
+begin
+  update alert_rules
+  set
+    name = case when input_patch ? 'name' then coalesce(input_patch->>'name', '') else name end,
+    enabled = case when input_patch ? 'enabled' then case when coalesce((input_patch->>'enabled')::boolean, false) then 1 else 0 end else enabled end,
+    scope = case when input_patch ? 'scope' and jsonb_typeof(input_patch->'scope') = 'object' then input_patch->'scope' else scope end,
+    params = case when input_patch ? 'params' and jsonb_typeof(input_patch->'params') = 'object' then input_patch->'params' else params end,
+    updated_at = now()
+  where id = input_id
+  returning * into updated;
+
+  if not found then
+    return null;
+  end if;
+
+  return jsonb_build_object(
+    'id', updated.id,
+    'kind', updated.kind,
+    'name', updated.name,
+    'enabled', updated.enabled <> 0,
+    'scope', updated.scope,
+    'params', updated.params,
+    'created_at', updated.created_at,
+    'updated_at', updated.updated_at
+  );
+end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_delete_alert_rule(input_id bigint)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ SET search_path TO 'public'
+AS $function$
+begin
+  delete from alert_rules where id = input_id;
+  return found;
+end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_alert_states(input_rule_id bigint DEFAULT NULL::bigint)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'public'
+AS $function$
+  select coalesce(jsonb_agg(to_jsonb(row_data) order by rule_id asc, client asc), '[]'::jsonb)
+  from (
+    select rule_id, client, last_notified, state, updated_at
+    from alert_state
+    where input_rule_id is null or rule_id = input_rule_id
+  ) row_data;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_upsert_alert_state(
+  input_rule_id bigint,
+  input_client text,
+  input_last_notified text DEFAULT NULL::text,
+  input_state jsonb DEFAULT NULL::jsonb
+)
+ RETURNS void
+ LANGUAGE sql
+ SET search_path TO 'public'
+AS $function$
+  insert into alert_state (rule_id, client, last_notified, state, updated_at)
+  values (
+    input_rule_id,
+    input_client,
+    nullif(input_last_notified, '')::timestamptz,
+    coalesce(input_state, '{}'::jsonb),
+    now()
+  )
+  on conflict (rule_id, client) do update set
+    last_notified = case when input_last_notified is null then alert_state.last_notified else nullif(input_last_notified, '')::timestamptz end,
+    state = case when input_state is null then alert_state.state else input_state end,
+    updated_at = now();
+$function$;
 
 -- 函数权限：public 一律收回，只授权给服务端角色。
 -- 用遍历代替逐函数样板：新增 public RPC 会自动收回 PUBLIC 执行权并授权给

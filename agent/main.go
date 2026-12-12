@@ -165,14 +165,56 @@ var (
 	}
 	publicIPv4ProbeURLsRaw string
 	publicIPv6ProbeURLsRaw string
-	publicIPProbeEnabled   atomic.Bool
-	publicIPCache          = struct {
+	publicIPv4URLsFromCLI  bool
+	publicIPv6URLsFromCLI  bool
+	dynamicReconnectSec    atomic.Int64
+	appliedPolicyVersion   atomic.Value // string
+	publicIPPolicyState    = struct {
+		sync.RWMutex
+		probeMode   string // "auto" | "on" | "off"
+		okTTL       time.Duration
+		retryTTL    time.Duration
+		v4URLs      []string
+		v6URLs      []string
+	}{
+		probeMode: "auto",
+		okTTL:     basicInfoRefreshInterval,
+		retryTTL:  5 * time.Minute,
+		v4URLs:    append([]string(nil), publicIPv4ProbeURLs...),
+		v6URLs:    append([]string(nil), publicIPv6ProbeURLs...),
+	}
+	publicIPCache = struct {
 		sync.Mutex
-		ipv4      string
-		ipv6      string
-		expiresAt time.Time
+		v4 publicIPStackCache
+		v6 publicIPStackCache
+	}{}
+	lastPublicIPProbeStatus = struct {
+		sync.RWMutex
+		status *PublicIPProbeStatus
 	}{}
 )
+
+type publicIPStackCache struct {
+	ip        string
+	ok        bool
+	err       string
+	probedAt  int64
+	expiresAt time.Time
+}
+
+type PublicIPProbeStackStatus struct {
+	OK       bool   `json:"ok"`
+	IP       string `json:"ip,omitempty"`
+	Source   string `json:"source,omitempty"`
+	Error    string `json:"error,omitempty"`
+	ProbedAt int64  `json:"probed_at,omitempty"`
+}
+
+type PublicIPProbeStatus struct {
+	Mode string                   `json:"mode"`
+	IPv4 PublicIPProbeStackStatus `json:"ipv4"`
+	IPv6 PublicIPProbeStackStatus `json:"ipv6"`
+}
 
 type BasicInfo struct {
 	CPUName        string `json:"cpu_name"`
@@ -227,11 +269,13 @@ type Report struct {
 	Name           string         `json:"name,omitempty"`
 	ReportInterval int            `json:"report_interval,omitempty"`
 	Timestamp      int64          `json:"timestamp,omitempty"`
-	IPv4           string         `json:"ipv4,omitempty"`
-	IPv6           string         `json:"ipv6,omitempty"`
-	GPUs           []GPUInfo      `json:"gpus,omitempty"`
-	BasicInfo      *BasicInfo     `json:"basic_info,omitempty"`
-	PingResults    []PingResult   `json:"ping_results,omitempty"`
+	IPv4                 string               `json:"ipv4,omitempty"`
+	IPv6                 string               `json:"ipv6,omitempty"`
+	AppliedPolicyVersion string               `json:"applied_policy_version,omitempty"`
+	PublicIPProbeStatus  *PublicIPProbeStatus `json:"public_ip_probe_status,omitempty"`
+	GPUs                 []GPUInfo            `json:"gpus,omitempty"`
+	BasicInfo            *BasicInfo           `json:"basic_info,omitempty"`
+	PingResults          []PingResult         `json:"ping_results,omitempty"`
 
 	hasRawNetTotals bool
 	rawNetTotalUp   int64
@@ -357,38 +401,6 @@ func pingTaskInterval(task PingTask) time.Duration {
 	return time.Duration(interval) * time.Second
 }
 
-func (s *pingTaskScheduler) dueTasks(tasks []PingTask, now time.Time, blocked ...map[int]bool) []PingTask {
-	if s.lastRunByTaskID == nil {
-		s.lastRunByTaskID = make(map[int]time.Time)
-	}
-
-	seen := make(map[int]struct{}, len(tasks))
-	due := make([]PingTask, 0, len(tasks))
-	for _, task := range tasks {
-		if task.ID <= 0 {
-			continue
-		}
-		seen[task.ID] = struct{}{}
-		if len(blocked) > 0 && blocked[0][task.ID] {
-			continue
-		}
-		lastRun, ok := s.lastRunByTaskID[task.ID]
-		if ok && now.Sub(lastRun) < pingTaskInterval(task) {
-			continue
-		}
-
-		s.lastRunByTaskID[task.ID] = now
-		due = append(due, task)
-	}
-
-	for taskID := range s.lastRunByTaskID {
-		if _, ok := seen[taskID]; !ok {
-			delete(s.lastRunByTaskID, taskID)
-		}
-	}
-
-	return due
-}
 
 type reportEnvelope struct {
 	Type string `json:"type"`
@@ -413,7 +425,19 @@ type serverMessage struct {
 	ReportNow         bool       `json:"report_now,omitempty"`
 	PolicyTTL         int        `json:"policy_ttl_sec,omitempty"`
 	IdlePolicyTTL     int        `json:"idle_policy_ttl_sec,omitempty"`
+	PolicyVersion     string     `json:"policy_version,omitempty"`
 	PublicIPProbe     bool       `json:"public_ip_probe,omitempty"`
+	PublicIP          *struct {
+		Probe       string   `json:"probe,omitempty"`
+		OkTTLSec    int      `json:"ok_ttl_sec,omitempty"`
+		RetryTTLSec int      `json:"retry_ttl_sec,omitempty"`
+		V4URLs      []string `json:"v4_urls,omitempty"`
+		V6URLs      []string `json:"v6_urls,omitempty"`
+	} `json:"public_ip,omitempty"`
+	Runtime *struct {
+		ReconnectSec int    `json:"reconnect_sec,omitempty"`
+		LogLevel     string `json:"log_level,omitempty"`
+	} `json:"runtime,omitempty"`
 }
 
 type agentPolicy = serverMessage
@@ -749,9 +773,17 @@ func parseProbeURLList(raw string) []string {
 func applyPublicIPProbeURLs() {
 	if urls := parseProbeURLList(publicIPv4ProbeURLsRaw); len(urls) > 0 {
 		publicIPv4ProbeURLs = urls
+		publicIPv4URLsFromCLI = true
+		publicIPPolicyState.Lock()
+		publicIPPolicyState.v4URLs = append([]string(nil), urls...)
+		publicIPPolicyState.Unlock()
 	}
 	if urls := parseProbeURLList(publicIPv6ProbeURLsRaw); len(urls) > 0 {
 		publicIPv6ProbeURLs = urls
+		publicIPv6URLsFromCLI = true
+		publicIPPolicyState.Lock()
+		publicIPPolicyState.v6URLs = append([]string(nil), urls...)
+		publicIPPolicyState.Unlock()
 	}
 }
 
@@ -1337,9 +1369,6 @@ func executeTCPProbeWithContext(parent context.Context, target string, timeout t
 	return float64(elapsed) / float64(time.Millisecond), nil
 }
 
-func executeHTTPPing(target string) float64 {
-	return executeHTTPPingWithContext(context.Background(), target, defaultPingTimeoutMS)
-}
 
 func executeHTTPPingWithContext(parent context.Context, target string, timeoutMS int) float64 {
 	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
@@ -1471,7 +1500,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 				}
 				policyExpiresAt = time.Now().Add(time.Duration(ttl) * time.Second)
 				pingState.applyPolicy(policy)
-				applyPublicIPProbePolicy(policy, preparer)
+				applyAgentPolicyMeta(policy, preparer)
 				nextSampleInterval, nextUploadInterval := policyDurations(policy, currentSampleInterval)
 				if nextSampleInterval != currentSampleInterval || nextUploadInterval != currentUploadInterval {
 					currentSampleInterval = nextSampleInterval
@@ -1637,6 +1666,9 @@ func webSocketReconnectDelay(err error) time.Duration {
 	if err != nil && (strings.HasPrefix(err.Error(), "401 ") || strings.HasPrefix(err.Error(), "403 ")) {
 		return 10 * time.Minute
 	}
+	if sec := dynamicReconnectSec.Load(); sec > 0 {
+		return time.Duration(sec) * time.Second
+	}
 	return time.Duration(reconnectInterval) * time.Second
 }
 
@@ -1789,7 +1821,7 @@ func runWebSocketSession(
 				continue
 			}
 			pingState.applyPolicy(policy)
-			probeEnabledNow := applyPublicIPProbePolicy(policy, preparer)
+			probeEnabledNow := applyAgentPolicyMeta(policy, preparer)
 			triggerImmediateReport := policy.ReportNow || probeEnabledNow
 			nextInterval, nextUploadInterval := policyDurations(policy, currentInterval)
 			now := time.Now()
@@ -1973,65 +2005,116 @@ func extractPublicIP(body string, wantIPv6 bool) string {
 	return ""
 }
 
-func fetchPublicIPFromURLs(ctx context.Context, client *http.Client, urls []string, wantIPv6 bool) string {
+func isPublicIPString(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	ip := net.ParseIP(trimmed)
+	return ip != nil && !isBlockedTargetIP(ip)
+}
+
+func fetchPublicIPFromURLs(client *http.Client, urls []string, wantIPv6 bool) (string, string) {
+	lastErr := ""
 	for _, rawURL := range urls {
+		// 每个探测 URL 独立分配超时预算，避免首个地址超时耗尽后续备用源。
+		ctx, cancel := context.WithTimeout(context.Background(), publicIPProbeTimeout)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
+			cancel()
+			lastErr = err.Error()
 			continue
 		}
 		setAgentRequestHeaders(req)
 		resp, err := client.Do(req)
 		if err != nil {
+			cancel()
+			lastErr = err.Error()
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, publicIPProbeBodyLimit))
 		_ = resp.Body.Close()
-		if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		cancel()
+		if readErr != nil {
+			lastErr = readErr.Error()
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Sprintf("http %d", resp.StatusCode)
 			continue
 		}
 		if ip := extractPublicIP(string(body), wantIPv6); ip != "" {
-			return ip
+			return ip, ""
 		}
+		lastErr = "invalid ip response"
 	}
-	return ""
-}
-
-func publicIPAddresses() (string, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), publicIPProbeTimeout)
-	defer cancel()
-
-	var ipv4, ipv6 string
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		ipv4 = fetchPublicIPFromURLs(ctx, publicIPHTTPClient("tcp4"), publicIPv4ProbeURLs, false)
-	}()
-	go func() {
-		defer wg.Done()
-		ipv6 = fetchPublicIPFromURLs(ctx, publicIPHTTPClient("tcp6"), publicIPv6ProbeURLs, true)
-	}()
-	wg.Wait()
-	return ipv4, ipv6
+	if lastErr == "" {
+		lastErr = "no probe urls configured"
+	}
+	return "", lastErr
 }
 
 func resetPublicIPCache() {
 	publicIPCache.Lock()
-	publicIPCache.ipv4 = ""
-	publicIPCache.ipv6 = ""
-	publicIPCache.expiresAt = time.Time{}
+	publicIPCache.v4 = publicIPStackCache{}
+	publicIPCache.v6 = publicIPStackCache{}
 	publicIPCache.Unlock()
 }
 
-func applyPublicIPProbePolicy(policy agentPolicy, preparer *reportPreparer) bool {
-	prev := publicIPProbeEnabled.Swap(policy.PublicIPProbe)
-	if !policy.PublicIPProbe {
-		if prev {
+func applyAgentPolicyMeta(policy agentPolicy, preparer *reportPreparer) bool {
+	if ver := strings.TrimSpace(policy.PolicyVersion); ver != "" {
+		appliedPolicyVersion.Store(ver)
+	} else if ver := strings.TrimSpace(policy.PingPolicyVersion); ver != "" {
+		appliedPolicyVersion.Store(ver)
+	}
+
+	if policy.Runtime != nil {
+		if policy.Runtime.ReconnectSec > 0 {
+			dynamicReconnectSec.Store(int64(policy.Runtime.ReconnectSec))
+		}
+		if lvlName := strings.TrimSpace(policy.Runtime.LogLevel); lvlName != "" {
+			if lvl, err := parseLogLevel(lvlName); err == nil {
+				currentLogLevel.Store(lvl)
+			}
+		}
+	}
+
+	nextMode := "auto"
+	if policy.PublicIP != nil {
+		switch strings.ToLower(strings.TrimSpace(policy.PublicIP.Probe)) {
+		case "on", "off", "auto":
+			nextMode = strings.ToLower(strings.TrimSpace(policy.PublicIP.Probe))
+		}
+	} else if policy.PublicIPProbe {
+		nextMode = "on"
+	}
+
+	publicIPPolicyState.Lock()
+	prevMode := publicIPPolicyState.probeMode
+	publicIPPolicyState.probeMode = nextMode
+	if policy.PublicIP != nil {
+		if policy.PublicIP.OkTTLSec > 0 {
+			publicIPPolicyState.okTTL = time.Duration(policy.PublicIP.OkTTLSec) * time.Second
+		}
+		if policy.PublicIP.RetryTTLSec > 0 {
+			publicIPPolicyState.retryTTL = time.Duration(policy.PublicIP.RetryTTLSec) * time.Second
+		}
+		if !publicIPv4URLsFromCLI && len(policy.PublicIP.V4URLs) > 0 {
+			publicIPPolicyState.v4URLs = append([]string(nil), policy.PublicIP.V4URLs...)
+		}
+		if !publicIPv6URLsFromCLI && len(policy.PublicIP.V6URLs) > 0 {
+			publicIPPolicyState.v6URLs = append([]string(nil), policy.PublicIP.V6URLs...)
+		}
+	}
+	publicIPPolicyState.Unlock()
+
+	if nextMode == "off" {
+		if prevMode != "off" {
 			resetPublicIPCache()
 		}
 		return false
 	}
-	if !prev {
+	if prevMode != nextMode && nextMode == "on" {
 		resetPublicIPCache()
 		if preparer != nil {
 			preparer.lastBasicInfoAt = time.Time{}
@@ -2041,59 +2124,159 @@ func applyPublicIPProbePolicy(policy agentPolicy, preparer *reportPreparer) bool
 	return false
 }
 
-func cachedPublicIPAddresses() (string, string) {
-	if !publicIPProbeEnabled.Load() {
-		return "", ""
+func currentPublicIPConfig() (mode string, okTTL, retryTTL time.Duration, v4URLs, v6URLs []string) {
+	publicIPPolicyState.RLock()
+	defer publicIPPolicyState.RUnlock()
+	mode = publicIPPolicyState.probeMode
+	if mode == "" {
+		mode = "auto"
 	}
+	okTTL = publicIPPolicyState.okTTL
+	if okTTL <= 0 {
+		okTTL = basicInfoRefreshInterval
+	}
+	retryTTL = publicIPPolicyState.retryTTL
+	if retryTTL <= 0 {
+		retryTTL = 5 * time.Minute
+	}
+	v4URLs = append([]string(nil), publicIPPolicyState.v4URLs...)
+	v6URLs = append([]string(nil), publicIPPolicyState.v6URLs...)
+	return
+}
+
+func cachedPublicIPStack(wantIPv6 bool, okTTL, retryTTL time.Duration, urls []string) publicIPStackCache {
 	now := time.Now()
 	publicIPCache.Lock()
-	if now.Before(publicIPCache.expiresAt) {
-		ipv4, ipv6 := publicIPCache.ipv4, publicIPCache.ipv6
+	entry := publicIPCache.v4
+	if wantIPv6 {
+		entry = publicIPCache.v6
+	}
+	if now.Before(entry.expiresAt) {
 		publicIPCache.Unlock()
-		return ipv4, ipv6
+		return entry
 	}
 	publicIPCache.Unlock()
 
-	ipv4, ipv6 := publicIPAddresses()
-	ttl := basicInfoRefreshInterval
-	if ipv4 == "" && ipv6 == "" {
-		ttl = 5 * time.Minute
+	network := "tcp4"
+	if wantIPv6 {
+		network = "tcp6"
+	}
+	ip, errStr := fetchPublicIPFromURLs(publicIPHTTPClient(network), urls, wantIPv6)
+	probedAt := time.Now().UnixMilli()
+	ttl := okTTL
+	if ip == "" {
+		ttl = retryTTL
+	}
+	next := publicIPStackCache{
+		ip:        ip,
+		ok:        ip != "",
+		err:       errStr,
+		probedAt:  probedAt,
+		expiresAt: time.Now().Add(ttl),
 	}
 	publicIPCache.Lock()
-	publicIPCache.ipv4 = ipv4
-	publicIPCache.ipv6 = ipv6
-	publicIPCache.expiresAt = time.Now().Add(ttl)
+	if wantIPv6 {
+		publicIPCache.v6 = next
+	} else {
+		publicIPCache.v4 = next
+	}
 	publicIPCache.Unlock()
-	return ipv4, ipv6
+	return next
 }
 
 func localIPAddresses() (string, string) {
-	var ipv4, ipv6 string
-	if publicIPProbeEnabled.Load() {
-		ipv4, ipv6 = cachedPublicIPAddresses()
-		if ipv4 != "" && ipv6 != "" {
-			return ipv4, ipv6
+	mode, okTTL, retryTTL, v4URLs, v6URLs := currentPublicIPConfig()
+
+	outV4 := outboundIP("udp4", "1.1.1.1:80")
+	srcV4 := "outbound"
+	if outV4 == "" {
+		srcV4 = ""
+	}
+	outV6 := outboundIP("udp6", "[2606:4700:4700::1111]:80")
+	srcV6 := "outbound"
+	if outV6 == "" {
+		srcV6 = ""
+	}
+	if outV4 == "" || outV6 == "" {
+		fbV4, fbV6 := fallbackInterfaceIPs()
+		if outV4 == "" && fbV4 != "" {
+			outV4 = fbV4
+			srcV4 = "interface"
+		}
+		if outV6 == "" && fbV6 != "" {
+			outV6 = fbV6
+			srcV6 = "interface"
 		}
 	}
 
-	if ipv4 == "" {
-		ipv4 = outboundIP("udp4", "1.1.1.1:80")
+	needV4 := mode == "on" || (mode == "auto" && !isPublicIPString(outV4))
+	needV6 := mode == "on" || (mode == "auto" && !isPublicIPString(outV6))
+
+	var probeV4, probeV6 publicIPStackCache
+	var wg sync.WaitGroup
+	if needV4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			probeV4 = cachedPublicIPStack(false, okTTL, retryTTL, v4URLs)
+		}()
 	}
-	if ipv6 == "" {
-		ipv6 = outboundIP("udp6", "[2606:4700:4700::1111]:80")
+	if needV6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			probeV6 = cachedPublicIPStack(true, okTTL, retryTTL, v6URLs)
+		}()
 	}
-	if ipv4 != "" && ipv6 != "" {
-		return ipv4, ipv6
+	wg.Wait()
+
+	status := &PublicIPProbeStatus{Mode: mode}
+
+	finalV4 := outV4
+	if needV4 {
+		status.IPv4 = PublicIPProbeStackStatus{
+			OK:       probeV4.ok,
+			IP:       probeV4.ip,
+			Source:   "probe",
+			Error:    probeV4.err,
+			ProbedAt: probeV4.probedAt,
+		}
+		if probeV4.ip != "" {
+			finalV4 = probeV4.ip
+		}
+	} else {
+		status.IPv4 = PublicIPProbeStackStatus{
+			OK:     isPublicIPString(outV4),
+			IP:     outV4,
+			Source: srcV4,
+		}
 	}
 
-	fallbackIPv4, fallbackIPv6 := fallbackInterfaceIPs()
-	if ipv4 == "" {
-		ipv4 = fallbackIPv4
+	finalV6 := outV6
+	if needV6 {
+		status.IPv6 = PublicIPProbeStackStatus{
+			OK:       probeV6.ok,
+			IP:       probeV6.ip,
+			Source:   "probe",
+			Error:    probeV6.err,
+			ProbedAt: probeV6.probedAt,
+		}
+		if probeV6.ip != "" {
+			finalV6 = probeV6.ip
+		}
+	} else {
+		status.IPv6 = PublicIPProbeStackStatus{
+			OK:     isPublicIPString(outV6),
+			IP:     outV6,
+			Source: srcV6,
+		}
 	}
-	if ipv6 == "" {
-		ipv6 = fallbackIPv6
-	}
-	return ipv4, ipv6
+
+	lastPublicIPProbeStatus.Lock()
+	lastPublicIPProbeStatus.status = status
+	lastPublicIPProbeStatus.Unlock()
+
+	return finalV4, finalV6
 }
 
 func getBasicInfo() BasicInfo {
@@ -3248,6 +3431,15 @@ func collectReportWithInterval(intervalSec int) Report {
 	r := Report{Version: Version, ReportInterval: intervalSec, Timestamp: now.UnixMilli()}
 	r.GPU = new(float64)
 	r.IPv4, r.IPv6 = localIPAddresses()
+	if v, ok := appliedPolicyVersion.Load().(string); ok && v != "" {
+		r.AppliedPolicyVersion = v
+	}
+	lastPublicIPProbeStatus.RLock()
+	if lastPublicIPProbeStatus.status != nil {
+		copyStatus := *lastPublicIPProbeStatus.status
+		r.PublicIPProbeStatus = &copyStatus
+	}
+	lastPublicIPProbeStatus.RUnlock()
 
 	r.CPU = sampledCPUPercent()
 	if memory := readMemorySnapshot(); memory.hasRAM {
@@ -3325,13 +3517,6 @@ func prepareReportsWithPing(preparer *reportPreparer, pingState *pingReportState
 	return pingState.appendPendingReports(first)
 }
 
-func (p *reportPreparer) prepareReport(report Report) Report {
-	intervalSec := report.ReportInterval
-	if intervalSec < 1 {
-		intervalSec = reportInterval
-	}
-	return p.prepareReportForInterval(report, intervalSec)
-}
 
 func (p *reportPreparer) prepareReportForInterval(report Report, intervalSec int) Report {
 	if intervalSec < 1 {
@@ -3425,9 +3610,6 @@ func (p *reportPreparer) attachBasicInfoIfDue(report *Report, now time.Time) {
 	}
 }
 
-func sendHTTPReports(ctx context.Context, reports []Report) error {
-	return sendHTTPReportsWithRaw(ctx, reports, nil)
-}
 
 func buildJSONArrayEnvelope(prefix string, rawItems [][]byte, suffix string) []byte {
 	total := len(prefix) + len(suffix)
@@ -3539,9 +3721,6 @@ func fetchAgentPolicy(ctx context.Context) (agentPolicy, error) {
 	return policy, nil
 }
 
-func sendWebSocketReports(conn *safeWebSocketConn, reports []Report) error {
-	return sendWebSocketReportsWithRaw(conn, reports, nil)
-}
 
 func sendWebSocketReportsWithRaw(conn *safeWebSocketConn, reports []Report, rawItems [][]byte) error {
 	if len(reports) == 0 {
@@ -3589,11 +3768,6 @@ func formatMemoryBytes(value int64) string {
 	return fmt.Sprintf("%.1fGiB", float64(value)/1024/1024/1024)
 }
 
-func postJSON(endpoint string, data interface{}, bearerToken string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return postJSONWithContext(ctx, endpoint, data, bearerToken)
-}
 
 func postJSONWithContext(ctx context.Context, endpoint string, data interface{}, bearerToken string) error {
 	resp, err := postJSONResponse(ctx, endpoint, data, bearerToken)
@@ -3702,26 +3876,6 @@ func webSocketEndpoint(server string, _ string) (string, error) {
 	return parsed.String(), nil
 }
 
-func redactURLSecret(rawURL string, keys ...string) string {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return rawURL
-	}
-
-	query := parsed.Query()
-	changed := false
-	for _, key := range keys {
-		if query.Has(key) {
-			query.Set(key, "REDACTED")
-			changed = true
-		}
-	}
-	if !changed {
-		return rawURL
-	}
-	parsed.RawQuery = query.Encode()
-	return parsed.String()
-}
 
 func connectWebSocket(endpoint string, agentToken string) (*safeWebSocketConn, error) {
 	dialer := websocket.Dialer{

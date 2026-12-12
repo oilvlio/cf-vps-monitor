@@ -184,20 +184,6 @@ function Write-AgentInstallMarker {
   $marker | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallDir '.cf-vps-monitor-instance.json') -Encoding UTF8
 }
 
-function Assert-AgentLegacyService {
-  param([string]$Directory, [string]$TaskName)
-  $service = Get-Service -Name $TaskName -ErrorAction SilentlyContinue
-  if (-not $service) { return }
-  $definitions = @(Get-CimInstance -ClassName Win32_Service -ErrorAction Stop | Where-Object { $_.Name -ceq $TaskName })
-  if ($definitions.Count -ne 1) { throw "Cannot prove ownership of existing service: $TaskName" }
-  $command = ([string]$definitions[0].PathName).Trim()
-  $executable = if ($command -match '^"([^"]+)"(?:\s|$)') { $Matches[1] }
-    elseif ($command -match '^([^\s"]+)(?:\s|$)') { $Matches[1] } else { '' }
-  $expected = Join-Path $Directory 'cf-vps-monitor-agent.exe'
-  if (-not [string]::Equals($executable, $expected, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Existing service belongs to another application: $TaskName"
-  }
-}
 
 function Assert-AgentSystemResources {
   param([string]$Directory, [string]$Id, [string]$TaskName)
@@ -212,7 +198,6 @@ function Assert-AgentSystemResources {
   }
   if (Get-Service -Name $TaskName -ErrorAction SilentlyContinue) {
     $null = Assert-AgentInstallDirectory -Directory $Directory -Id $Id -TaskName $TaskName -RequireOwnership
-    Assert-AgentLegacyService -Directory $Directory -TaskName $TaskName
   }
 }
 
@@ -442,24 +427,6 @@ function Remove-AgentTask {
   return $true
 }
 
-function Remove-LegacyService {
-  param([string]$Name, [string]$Directory = $InstallDir)
-  $existing = Get-Service -Name $Name -ErrorAction SilentlyContinue
-  if (-not $existing) {
-    return $false
-  }
-  Assert-AgentLegacyService -Directory $Directory -TaskName $Name
-  if ($existing.Status -ne "Stopped") {
-    Invoke-Step "Stop-Service -Name `"$Name`" -Force" {
-      Stop-Service -Name $Name -Force
-    }
-  }
-  Invoke-Step "sc.exe delete `"$Name`"" {
-    sc.exe delete $Name | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Failed to remove legacy service: $Name (exit $LASTEXITCODE)" }
-  }
-  return $true
-}
 
 function Get-AgentInstanceProcesses {
   param([string]$Executable)
@@ -556,8 +523,6 @@ function Install-AgentInstance {
     $registered = $true
     Start-ScheduledTask -TaskName $ServiceName -TaskPath '\' -ErrorAction Stop
     Wait-AgentInstanceStarted
-    # Keep the legacy service definition until the replacement has actually started.
-    [void](Remove-LegacyService $ServiceName)
     $canCleanStage = $true
   } catch {
     $installFailure = $_
@@ -646,7 +611,6 @@ function Uninstall-AllAgents {
     try {
       Assert-AgentSystemResources -Directory $plan.Directory -Id $plan.Id -TaskName $plan.TaskName
       [void](Remove-AgentTask $plan.TaskName)
-      [void](Remove-LegacyService -Name $plan.TaskName -Directory $plan.Directory)
       if (-not $KeepFiles) {
         $removeDir = $plan.Directory
         Invoke-Step "Remove owned instance directory `"$removeDir`"" { Remove-Item -LiteralPath $removeDir -Recurse -Force }
@@ -686,9 +650,8 @@ $AgentLogPath = Join-Path $StateDir "agent.log"
 
 if ($Uninstall) {
   $removedTask = Remove-AgentTask $ServiceName
-  $removedService = Remove-LegacyService $ServiceName
-  if (-not $removedTask -and -not $removedService) {
-    Write-Host "Task/service not found: $ServiceName"
+  if (-not $removedTask) {
+    Write-Host "Task not found: $ServiceName"
   }
 
   if (-not $KeepFiles) {

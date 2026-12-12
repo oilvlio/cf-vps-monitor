@@ -27,8 +27,6 @@ import { toPublicClient, type PublicClient } from '../utils/public-client';
 // 后台把保留时间调低时 history_days 仍报这个值（与保留上限对齐，不随设置动态变化）。
 export const MONITOR_HISTORY_DAYS = RECORD_RETENTION_MAX_HOURS / 24;
 export const MONITOR_MAX_HOURS = MONITOR_HISTORY_DAYS * 24;
-// hub 的 DETAIL_DAYS：窗口超过它使用 30 分钟 rollup；再按整小时倍数合并，保持 monitorStep 的契约。
-export const MONITOR_DETAIL_DAYS = 7;
 export const MONITOR_POINTS_MIN = 60;
 export const MONITOR_POINTS_MAX = 1440;
 export const MONITOR_POINTS_DEFAULT = 1440;
@@ -332,13 +330,6 @@ export function buildMonitorMe(args: {
     site_name: args.siteName,
   };
 }
-
-export type MonitorProfile = {
-  siteName: string;
-  siteUrl: string;
-  /** 站点公开时区偏移（秒），用于把「今天」对齐到站长本地日。缺省 0。 */
-  utcOffsetSec: number;
-};
 
 export type MonitorTraffic = {
   month_rx: number;
@@ -923,8 +914,6 @@ export function buildMonitorPingRows(
   }
   return { ping, loss };
 }
-
-export type MonitorProbe = { id: number; name: string };
 
 /** 只保留分配给该节点的任务，并沿用后台维护的显示顺序。 */
 export function monitorTasksForClient<T extends Pick<PingTask, 'id' | 'clients' | 'all_clients' | 'sort_order'>>(

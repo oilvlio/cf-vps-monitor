@@ -121,34 +121,11 @@ function getTaskColor(task: PingTask, index: number) {
   return pingSeriesColors[colorIndex % pingSeriesColors.length];
 }
 
-function toClients(value: PingTask['clients']): string[] {
-  if (Array.isArray(value)) return value;
-  if (typeof value !== 'string' || !value.trim()) return [];
 
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return value.split(',').map((item) => item.trim()).filter(Boolean);
-  }
-}
-
-function isAllClients(value: PingTask['all_clients']) {
-  return value === true || value === 1 || value === '1' || value === 'true';
-}
 
 function hasValidPingTaskId(task: PingTask) {
   const id = Number(task.id);
   return Number.isFinite(id) && id > 0;
-}
-
-export function pingTaskAppliesToClient(task: unknown, uuid: string) {
-  const record = asRecord(task);
-  if (!record) return false;
-  const pingTask = pingTaskFromRecord(record);
-  if (!hasValidPingTaskId(pingTask)) return false;
-  const clients = toClients(pingTask.clients);
-  return isAllClients(pingTask.all_clients) || clients.length === 0 || clients.includes(uuid);
 }
 
 export function normalizePingTask(task: unknown, index: number): NormalizedPingTask | null {
@@ -303,29 +280,13 @@ function getLatestPingTimestamp(series: PingTaskSeries[]) {
   return timestamps.length ? Math.max(...timestamps) : null;
 }
 
-export function limitPingSeriesToRecentRange(series: PingTaskSeries[], rangeHours?: number) {
-  if (!rangeHours || rangeHours <= 0) return series;
-
-  const latest = getLatestPingTimestamp(series);
-  if (!latest) return series;
-
-  const cutoff = latest - rangeHours * 3600000;
-  return series.map((item) => ({
-    ...item,
-    records: item.records.filter((record) => {
-      const timestamp = new Date(record.time).getTime();
-      return Number.isFinite(timestamp) && timestamp >= cutoff && timestamp <= latest;
-    }),
-  }));
-}
-
 export function getPingTimeDomain(series: PingTaskSeries[], rangeHours?: number): [number | string, number | string] {
   const latest = getLatestPingTimestamp(series);
   if (!latest || !rangeHours || rangeHours <= 0) return ['dataMin', 'dataMax'];
   return [latest - rangeHours * 3600000, latest];
 }
 
-export function getPingValues(series: PingTaskSeries[]) {
+function getPingValues(series: PingTaskSeries[]) {
   return series.flatMap((item) =>
     item.records
       .map((record) => pingPlotValue(record))
@@ -354,16 +315,6 @@ export function getPingYAxisDomain(series: PingTaskSeries[]): [number, number] {
   }
 
   return [lower, upper];
-}
-
-export function getPingSeriesAverage(records: PingRecord[]): number | null {
-  const chronological = records
-    .map((record) => pingPlotValue(record))
-    .filter((value) => Number.isFinite(value) && value >= 0);
-  if (chronological.length === 0) return null;
-
-  const sum = chronological.reduce((total, value) => total + value, 0);
-  return sum / chronological.length;
 }
 
 export function getPingSeriesP75(records: PingRecord[]): number | null {

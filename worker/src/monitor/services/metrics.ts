@@ -59,11 +59,11 @@ const DEFAULT_RECORD_SAMPLE_SEC = 120;
 const MIN_RECORD_SAMPLE_SEC = 3;
 const MAX_RECORD_SAMPLE_SEC = 3600;
 
-type HistorySettings = { sampleSec: number; hostHours: number; pingHours: number; pingLegacyUntil: number };
+type HistorySettings = { sampleSec: number; hostHours: number; pingHours: number };
 
 async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistorySettings> {
   try {
-    const settings = await db.getSettingsByKeys(database, [RECORD_SAMPLE_SETTING_KEY, 'record_preserve_time', 'ping_record_preserve_time', 'ping_rollup_legacy_until']);
+    const settings = await db.getSettingsByKeys(database, [RECORD_SAMPLE_SETTING_KEY, 'record_preserve_time', 'ping_record_preserve_time']);
     const value = Number(settings[RECORD_SAMPLE_SETTING_KEY]);
     const hours = (key: string) => {
       const value = Number(settings[key]);
@@ -74,7 +74,6 @@ async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistoryS
     return {
       sampleSec: Number.isFinite(value) ? Math.min(MAX_RECORD_SAMPLE_SEC, Math.max(MIN_RECORD_SAMPLE_SEC, Math.floor(value))) : DEFAULT_RECORD_SAMPLE_SEC,
       hostHours: hours('record_preserve_time'), pingHours: hours('ping_record_preserve_time'),
-      pingLegacyUntil: Date.parse(settings.ping_rollup_legacy_until || '') || 0,
     };
   } catch {
     throw new ReadUnavailableError();
@@ -165,8 +164,7 @@ export async function loadMonitorMetrics(
   const sampleSec = sampleResult.value.sampleSec;
   const rangeMs = args.rangeMs ?? Date.parse(end) - Date.parse(start);
   const endMs = Date.parse(end);
-  const legacyPing = Date.parse(start) < sampleResult.value.pingLegacyUntil;
-  const pingPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.pingHours, endMs, Date.now(), legacyPing ? 1800 : 360).plan;
+  const pingPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.pingHours, endMs, Date.now(), 360).plan;
   const hostPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.hostHours, endMs, Date.now(), 1800).plan;
   let step = Math.max(args.step,
     series === 'metrics' ? hostPlan.stepSec : series === 'ping' ? pingPlan.stepSec
@@ -181,7 +179,7 @@ export async function loadMonitorMetrics(
     requestedStepSec: step,
     rangeStartMs: Date.parse(queryStart),
     rawRetentionHours: sampleResult.value.pingHours,
-    rollupBucketSec: legacyPing ? 1800 : 360,
+    rollupBucketSec: 360,
     nowMs: Date.now(),
   });
   step = Math.max(step, pingQueryPlan.stepSec);

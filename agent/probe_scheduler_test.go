@@ -402,8 +402,10 @@ func TestAUD23BasicReportsContinueWhileTwentyProbesTimeOut(t *testing.T) {
 func basicInfoDeliveryFixture(t *testing.T) (*reportPreparer, *pingReportState) {
 	t.Helper()
 	publicIPCache.Lock()
-	old4, old6, oldExpiry := publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt
-	publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt = "192.0.2.10", "2001:db8::10", time.Now().Add(time.Hour)
+	old4, old6 := publicIPCache.v4, publicIPCache.v6
+	exp := time.Now().Add(time.Hour)
+	publicIPCache.v4 = publicIPStackCache{ip: "192.0.2.10", ok: true, expiresAt: exp}
+	publicIPCache.v6 = publicIPStackCache{ip: "2001:db8::10", ok: true, expiresAt: exp}
 	publicIPCache.Unlock()
 	oldName := clientName
 	clientName = "synthetic-basic-info"
@@ -412,7 +414,7 @@ func basicInfoDeliveryFixture(t *testing.T) (*reportPreparer, *pingReportState) 
 	gpuDetailsMu.Unlock()
 	t.Cleanup(func() {
 		publicIPCache.Lock()
-		publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt = old4, old6, oldExpiry
+		publicIPCache.v4, publicIPCache.v6 = old4, old6
 		publicIPCache.Unlock()
 		clientName = oldName
 		gpuDetailsMu.Lock()
@@ -512,49 +514,59 @@ func TestPingResultsKeepActualProbeTimes(t *testing.T) {
 }
 
 func TestPublicIPProbePolicySwitch(t *testing.T) {
-	oldEnabled := publicIPProbeEnabled.Load()
+	publicIPPolicyState.Lock()
+	oldMode := publicIPPolicyState.probeMode
+	publicIPPolicyState.Unlock()
 	publicIPCache.Lock()
-	old4, old6, oldExpiry := publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt
-	publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt = "192.0.2.99", "2001:db8::99", time.Now().Add(time.Hour)
+	old4, old6 := publicIPCache.v4, publicIPCache.v6
 	publicIPCache.Unlock()
 	t.Cleanup(func() {
-		publicIPProbeEnabled.Store(oldEnabled)
+		publicIPPolicyState.Lock()
+		publicIPPolicyState.probeMode = oldMode
+		publicIPPolicyState.Unlock()
 		publicIPCache.Lock()
-		publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt = old4, old6, oldExpiry
+		publicIPCache.v4, publicIPCache.v6 = old4, old6
 		publicIPCache.Unlock()
 	})
 
-	publicIPProbeEnabled.Store(false)
-	if v4, v6 := cachedPublicIPAddresses(); v4 != "" || v6 != "" {
-		t.Fatalf("disabled probe returned (%q, %q), want empty", v4, v6)
-	}
-
 	preparer := &reportPreparer{lastBasicInfoAt: time.Now()}
-	if !applyPublicIPProbePolicy(agentPolicy{PublicIPProbe: true}, preparer) {
-		t.Fatal("expected false -> true transition to report enabled")
+	if !applyAgentPolicyMeta(agentPolicy{PublicIPProbe: true}, preparer) {
+		t.Fatal("expected auto -> on transition to report enabled")
 	}
-	if !publicIPProbeEnabled.Load() {
-		t.Fatal("expected publicIPProbeEnabled to be true")
+	mode, _, _, _, _ := currentPublicIPConfig()
+	if mode != "on" {
+		t.Fatalf("probeMode = %q, want on", mode)
 	}
 	if !preparer.lastBasicInfoAt.IsZero() {
-		t.Fatal("expected lastBasicInfoAt to reset on false -> true transition")
+		t.Fatal("expected lastBasicInfoAt to reset on transition to on")
 	}
-	if applyPublicIPProbePolicy(agentPolicy{PublicIPProbe: true}, preparer) {
-		t.Fatal("expected steady true -> true not to trigger transition")
+	if applyAgentPolicyMeta(agentPolicy{PublicIPProbe: true}, preparer) {
+		t.Fatal("expected steady on -> on not to trigger transition")
 	}
 
 	publicIPCache.Lock()
-	publicIPCache.ipv4, publicIPCache.ipv6, publicIPCache.expiresAt = "192.0.2.99", "2001:db8::99", time.Now().Add(time.Hour)
+	exp := time.Now().Add(time.Hour)
+	publicIPCache.v4 = publicIPStackCache{ip: "192.0.2.99", ok: true, expiresAt: exp}
+	publicIPCache.v6 = publicIPStackCache{ip: "2001:db8::99", ok: true, expiresAt: exp}
 	publicIPCache.Unlock()
-	if applyPublicIPProbePolicy(agentPolicy{PublicIPProbe: false}, preparer) {
-		t.Fatal("expected true -> false transition not to trigger immediate probe")
+	if applyAgentPolicyMeta(agentPolicy{
+		PublicIP: &struct {
+			Probe       string   `json:"probe,omitempty"`
+			OkTTLSec    int      `json:"ok_ttl_sec,omitempty"`
+			RetryTTLSec int      `json:"retry_ttl_sec,omitempty"`
+			V4URLs      []string `json:"v4_urls,omitempty"`
+			V6URLs      []string `json:"v6_urls,omitempty"`
+		}{Probe: "off"},
+	}, preparer) {
+		t.Fatal("expected on -> off transition not to trigger immediate probe")
 	}
-	if publicIPProbeEnabled.Load() {
-		t.Fatal("expected publicIPProbeEnabled to be false")
+	mode, _, _, _, _ = currentPublicIPConfig()
+	if mode != "off" {
+		t.Fatalf("probeMode = %q, want off", mode)
 	}
 	publicIPCache.Lock()
 	defer publicIPCache.Unlock()
-	if publicIPCache.ipv4 != "" || publicIPCache.ipv6 != "" || !publicIPCache.expiresAt.IsZero() {
+	if publicIPCache.v4.ip != "" || publicIPCache.v6.ip != "" || !publicIPCache.v4.expiresAt.IsZero() || !publicIPCache.v6.expiresAt.IsZero() {
 		t.Fatal("expected publicIPCache to be cleared when disabled")
 	}
 }

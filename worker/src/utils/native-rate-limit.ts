@@ -21,8 +21,6 @@ export type NativeRateLimitCheck =
   | { outcome: 'limited' }
   | { outcome: 'unavailable' };
 
-export const NATIVE_RATE_LIMIT_MAX = 120;
-
 export function nativeRateLimiter(env: Bindings): NativeRateLimiter | null {
   const candidate = (env as unknown as Record<string, unknown>).RATE_LIMIT_120;
   return candidate && typeof (candidate as NativeRateLimiter).limit === 'function'

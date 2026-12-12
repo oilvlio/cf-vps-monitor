@@ -1,0 +1,190 @@
+import { useCallback, useEffect, useState } from 'react';
+import { toast } from 'sonner';
+import { Info, Save } from 'lucide-react';
+import { apiFetch } from '../../utils/api';
+import { Button, Card, CardHeader, Notice, Switch } from '../../components/ui/minimal';
+
+function HintIcon({ text }: { text: string }) {
+  return (
+    <span
+      title={text}
+      aria-label={text}
+      style={{ display: 'inline-flex', alignItems: 'center', opacity: 0.55, cursor: 'help' }}
+    >
+      <Info size={13} />
+    </span>
+  );
+}
+
+const CELL_STYLE = {
+  display: 'flex',
+  flexDirection: 'column' as const,
+  gap: 6,
+  padding: '10px 12px',
+  border: '1px solid var(--sa-border, #e2e8f0)',
+  borderRadius: 8,
+};
+
+export default function SiteDataPage() {
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [form, setForm] = useState<Record<string, string>>({});
+
+  const loadSettings = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await apiFetch<Record<string, string>>('/admin/settings?scope=general');
+      setForm(res || {});
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '加载数据保留设置失败');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSettings();
+  }, [loadSettings]);
+
+  const update = (key: string, value: string) => {
+    setForm(prev => ({ ...prev, [key]: value }));
+  };
+
+  const handleSave = async () => {
+    const rawMax = Math.max(
+      Number(form.record_preserve_time || 720),
+      Number(form.ping_record_preserve_time || 168),
+    );
+    const rollupHours = Number(form.rollup_preserve_time || 750);
+    if (rollupHours <= rawMax + 2) {
+      toast.error(`汇总保留期必须大于原始保留期最大值加 2 小时（至少 ${rawMax + 3} 小时）`);
+      return;
+    }
+    setSaving(true);
+    try {
+      await apiFetch('/admin/settings', {
+        method: 'POST',
+        body: JSON.stringify({
+          record_enabled: form.record_enabled ?? 'true',
+          record_persist_interval_sec: form.record_persist_interval_sec ?? '120',
+          record_preserve_time: form.record_preserve_time ?? '720',
+          ping_record_preserve_time: form.ping_record_preserve_time ?? '168',
+          rollup_preserve_time: form.rollup_preserve_time ?? '750',
+          audit_log_preserve_time: form.audit_log_preserve_time ?? '750',
+        }),
+      });
+      toast.success('数据保留设置已保存');
+      await loadSettings();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="sa-page">
+      <div className="sa-page-head">
+        <div>
+          <h1 className="sa-page-title">数据保留与持久化</h1>
+          <p className="sa-page-desc">
+            控制监控历史、延迟快照、汇总表与审计日志的落库与保留周期（说明悬停 <code style={{ fontSize: 12 }}>ⓘ</code> 查看）。
+          </p>
+        </div>
+        <Button size="sm" onClick={() => void handleSave()} disabled={saving || loading}>
+          <Save size={14} /> {saving ? '保存中…' : '保存'}
+        </Button>
+      </div>
+
+      <Notice>
+        汇总层保留时长（rollup_preserve_time）必须严格大于主机原始数据与延迟原始数据的保留时长最大值加 2 小时。
+      </Notice>
+
+      <Card>
+        <CardHeader title="持久化开关与节流" />
+        <div style={{ padding: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 12 }}>
+          <div style={{ ...CELL_STYLE, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
+              <span>启用历史记录持久化</span>
+              <HintIcon text="关闭后仅保留实时内存看板，不向数据库写入历史记录。" />
+            </div>
+            <Switch
+              checked={form.record_enabled !== 'false'}
+              onCheckedChange={(checked) => update('record_enabled', checked ? 'true' : 'false')}
+            />
+          </div>
+
+          <div style={CELL_STYLE}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
+              <span>历史落库最小间隔（秒）</span>
+              <HintIcon text="范围 3 ~ 3600 秒，默认 120 秒。" />
+            </div>
+            <input
+              type="number"
+              className="sa-input"
+              value={form.record_persist_interval_sec || '120'}
+              onChange={(e) => update('record_persist_interval_sec', e.target.value)}
+            />
+          </div>
+        </div>
+      </Card>
+
+      <Card>
+        <CardHeader title="保留时长（小时）" />
+        <div style={{ padding: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 12 }}>
+          <div style={CELL_STYLE}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
+              <span>主机监控原始记录 (record_preserve_time)</span>
+              <HintIcon text="48 ~ 720 小时，默认 720 小时（30 天）。" />
+            </div>
+            <input
+              type="number"
+              className="sa-input"
+              value={form.record_preserve_time || '720'}
+              onChange={(e) => update('record_preserve_time', e.target.value)}
+            />
+          </div>
+
+          <div style={CELL_STYLE}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
+              <span>延迟探测原始记录 (ping_record_preserve_time)</span>
+              <HintIcon text="48 ~ 720 小时，默认 168 小时（7 天）。" />
+            </div>
+            <input
+              type="number"
+              className="sa-input"
+              value={form.ping_record_preserve_time || '168'}
+              onChange={(e) => update('ping_record_preserve_time', e.target.value)}
+            />
+          </div>
+
+          <div style={CELL_STYLE}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
+              <span>汇总数据保留 (rollup_preserve_time)</span>
+              <HintIcon text="168 ~ 750 小时，默认 750 小时。" />
+            </div>
+            <input
+              type="number"
+              className="sa-input"
+              value={form.rollup_preserve_time || '750'}
+              onChange={(e) => update('rollup_preserve_time', e.target.value)}
+            />
+          </div>
+
+          <div style={CELL_STYLE}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
+              <span>审计日志保留 (audit_log_preserve_time)</span>
+              <HintIcon text="24 ~ 750 小时，默认 750 小时。" />
+            </div>
+            <input
+              type="number"
+              className="sa-input"
+              value={form.audit_log_preserve_time || '750'}
+              onChange={(e) => update('audit_log_preserve_time', e.target.value)}
+            />
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+}

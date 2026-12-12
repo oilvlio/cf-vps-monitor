@@ -51,15 +51,6 @@ export function buildApiRequest(path: string, options: RequestInit = {}): { url:
   };
 }
 
-export function normalizeListResponse<T = unknown>(payload: unknown): T[] {
-  if (Array.isArray(payload)) return payload as T[];
-  if (payload && typeof payload === 'object') {
-    const data = (payload as { data?: unknown }).data;
-    if (Array.isArray(data)) return data as T[];
-  }
-  return [];
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => globalThis.setTimeout(resolve, ms));
 }

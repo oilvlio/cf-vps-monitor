@@ -15,20 +15,3 @@ export function agentPingTasksForClient(
   }));
 }
 
-export async function pingPolicyVersion(tasks: PingTask[], intervalSec: number): Promise<string> {
-  const digestInput = JSON.stringify({
-    interval_sec: intervalSec,
-    tasks: tasks.map(task => ({
-      id: task.id,
-      name: task.name,
-      type: task.type,
-      target: task.target,
-      interval_sec: task.interval_sec,
-      timeout_ms: task.timeout_ms,
-      all_clients: task.all_clients,
-      clients: [...task.clients].sort(),
-    })),
-  });
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(digestInput));
-  return Array.from(new Uint8Array(digest)).slice(0, 8).map(byte => byte.toString(16).padStart(2, '0')).join('');
-}

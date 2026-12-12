@@ -74,8 +74,6 @@ Options:
   --install-mode MODE       auto, system, or user. Default: auto.
   --install-dir DIR         Install directory. Default depends on mode.
   --service-name NAME       system service name, default: cf-vps-monitor-agent.
-  --install-service-name NAME
-                            Legacy alias for --service-name.
   --binary PATH             Existing agent binary.
   --binary-url URL          Download a prebuilt agent binary from this URL.
   --binary-base-url URL     Base URL containing architecture-specific prebuilt binaries.
@@ -255,7 +253,6 @@ sanitize_instance_id() {
   printf '%s' "$cleaned" | cut -c 1-48
 }
 
-# Keep this block identical in the standalone legacy installer. No marker is executed.
 agent_safety_helpers() {
   cat <<'CF_AGENT_SAFETY'
 shell_quote() {
@@ -489,76 +486,9 @@ agent_root_path_safe() (
   done
 )
 
-agent_disk_service_paths() {
-  DISK_SERVICE_NAME="$SERVICE_NAME-disk-usage"
-  DISK_CACHE_DIR="/run/cf-vps-monitor-disk/$SERVICE_NAME"
-  case "$SERVICE_MODE" in
-    systemd) DISK_SERVICE_FILE="${UNIT_FILE%.service}-disk-usage.service" ;;
-    openrc) DISK_SERVICE_FILE="$INIT_FILE-disk-usage" ;;
-    *) DISK_SERVICE_FILE='' ;;
-  esac
-}
-
-agent_disk_service_owned() {
-  [ -f "$DISK_SERVICE_FILE" ] && agent_root_path_safe "$DISK_SERVICE_FILE" &&
-    [ "$(stat -c %h "$DISK_SERVICE_FILE")" = 1 ] &&
-    grep -Fqx '# cf-vps-monitor-disk-usage:1' "$DISK_SERVICE_FILE" &&
-    grep -Fqx "# service: $SERVICE_NAME" "$DISK_SERVICE_FILE" &&
-    grep -Fqx "# install: $INSTALL_DIR" "$DISK_SERVICE_FILE"
-}
-
-agent_stop_disk_collector() {
-  agent_disk_service_paths
-  DISK_COLLECTOR_BLOCKED=0
-  [ -n "$DISK_SERVICE_FILE" ] || return 0
-  if [ -e "$DISK_SERVICE_FILE" ] || [ -L "$DISK_SERVICE_FILE" ]; then
-    if ! agent_disk_service_owned; then
-      printf '%s\n' "Disk collector disabled: unowned service $DISK_SERVICE_NAME was left unchanged." >&2
-      DISK_COLLECTOR_BLOCKED=1
-      return 0
-    fi
-    case "$SERVICE_MODE" in
-      systemd) run systemctl disable --now "$DISK_SERVICE_NAME" || return 1 ;;
-      openrc)
-        run rc-service "$DISK_SERVICE_NAME" stop || return 1
-        disk_default_services="$(run rc-update show default)" || return 1
-        if printf '%s\n' "$disk_default_services" | awk -v service="$DISK_SERVICE_NAME" '$1 == service { found=1 } END { exit !found }'; then
-          run rc-update del "$DISK_SERVICE_NAME" default || return 1
-        fi ;;
-    esac
-  fi
-}
-
-agent_remove_disk_collector() {
-  [ "${OS_NAME:-${PLATFORM_OS:-}}" = linux ] && [ "$(id -u)" = 0 ] || return 0
-  agent_stop_disk_collector || return 1
-  [ -n "$DISK_SERVICE_FILE" ] && [ "${DISK_COLLECTOR_BLOCKED:-0}" = 0 ] || return 0
-  if [ -e "$DISK_SERVICE_FILE" ]; then run rm -f "$DISK_SERVICE_FILE" || return 1; fi
-  if [ -e "$DISK_CACHE_DIR" ] || [ -L "$DISK_CACHE_DIR" ]; then
-    if [ ! -d "$DISK_CACHE_DIR" ] || ! agent_root_path_safe "$DISK_CACHE_DIR"; then
-      printf '%s\n' 'Disk collector cache was left unchanged: unsafe cache directory.' >&2
-      return 0
-    fi
-    for disk_cache_file in "$DISK_CACHE_DIR/usage.json" "$DISK_CACHE_DIR/scan.lock" "$DISK_CACHE_DIR"/.usage-*.tmp; do
-      [ -e "$disk_cache_file" ] || [ -L "$disk_cache_file" ] || continue
-      case "${disk_cache_file##*/}" in
-        usage.json|scan.lock) ;;
-        *) printf '%s\n' "${disk_cache_file##*/}" | LC_ALL=C grep -Eq '^\.usage-[0-9a-f]{24}\.tmp$' || continue ;;
-      esac
-      if [ ! -f "$disk_cache_file" ] || [ "$(stat -c %h "$disk_cache_file")" != 1 ] || ! agent_root_path_safe "$disk_cache_file"; then
-        printf '%s\n' "Disk collector cache file was left unchanged: $disk_cache_file" >&2
-        continue
-      fi
-      run rm -f "$disk_cache_file" || return 1
-    done
-    # Unknown files and other instances are retained, never recursively deleted.
-    run rmdir "$DISK_CACHE_DIR" 2>/dev/null || :
-  fi
-}
 
 agent_remove_owned_system() {
   agent_assert_instance 1 || return 1
-  agent_remove_disk_collector || return 1
   case "$SERVICE_MODE" in
     systemd)
       run systemctl disable --now "$SERVICE_NAME" || return 1
@@ -954,7 +884,6 @@ prepare_binary() {
 
 install_systemd() {
   agent_assert_instance 0 || return 1
-  agent_remove_disk_collector || return 1
   ensure_agent_user
   (
     umask 022
@@ -1006,7 +935,6 @@ EOF
 
 install_openrc() {
   agent_assert_instance 0 || return 1
-  agent_remove_disk_collector || return 1
   ensure_agent_user
   (
     umask 022
@@ -1455,7 +1383,7 @@ while [ "$#" -gt 0 ]; do
     -i|--instance-id) INSTANCE_ID="${2:-}"; shift 2 ;;
     --install-mode) INSTALL_MODE="${2:-}"; shift 2 ;;
     --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
-    --service-name|--install-service-name) SERVICE_NAME="${2:-}"; shift 2 ;;
+    --service-name) SERVICE_NAME="${2:-}"; shift 2 ;;
     --build-from-source) BUILD_FROM_SOURCE="1"; shift ;;
     --source-url) SOURCE_URL="${2:-}"; shift 2 ;;
     --binary) BINARY="${2:-}"; shift 2 ;;

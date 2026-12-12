@@ -18,6 +18,8 @@ function fixture({ failBatch = false } = {}) {
       getSettingsByKeys: async () => ({ record_enabled: 'true', record_persist_interval_sec: '120' }),
       getSetting: async () => null,
       setSetting: async () => {},
+      listAgentPolicies: async () => [],
+      listAlertRules: async () => [],
       listPingTasks: async () => [],
       listPingTaskClientTimeouts: async () => [],
       insertAuditLog: async () => {},

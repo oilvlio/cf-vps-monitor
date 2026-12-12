@@ -15,9 +15,6 @@ export function enrollClient(database: QueryDatabase, code: string, tokenHash: s
   return sba.enrollSupabaseClient(database.env, code, tokenHash);
 }
 
-export function promotePendingClientToken(database: QueryDatabase, uuid: string, token: string): Promise<boolean> {
-  return sba.promoteSupabasePendingToken(database.env, uuid, token);
-}
 
 function filterSettings(settings: Record<string, string>, keys: string[]): Record<string, string> {
   return Object.fromEntries(keys.flatMap(key => key in settings ? [[key, settings[key]]] : []));
@@ -312,6 +309,15 @@ export function setClientPingAssignment(
   return sba.setSupabaseClientPingAssignment(database.env, client, desired, base, timeouts);
 }
 
+export function setPingTaskClientTimeout(
+  database: QueryDatabase,
+  taskId: number,
+  client: string,
+  timeoutMs: number | null,
+): Promise<t.PingTaskClientTimeout | null> {
+  return sba.setSupabasePingTaskClientTimeout(database.env, taskId, client, timeoutMs);
+}
+
 export async function createPingTask(database: QueryDatabase, task: t.PingTask): Promise<t.PingTask> {
   return sba.createSupabasePingTask(database.env, task);
 }
@@ -328,21 +334,10 @@ export async function deletePingTask(database: QueryDatabase, id: number): Promi
   return sba.deleteSupabasePingTask(database.env, id);
 }
 
-export async function insertRecord(database: QueryDatabase, record: t.MonitorRecord): Promise<void> {
-  return sba.insertSupabaseMonitorRecord(database.env, record);
-}
-
 export type PersistClientReportPingRound = sba.PersistClientReportPingRound;
 export type PersistClientReportInput = sba.PersistClientReportInput;
 export type PersistClientReportResult = sba.PersistClientReportResult;
 export type PersistClientReportsBatchItemResult = sba.PersistClientReportsBatchItemResult;
-
-export async function persistClientReport(
-  database: QueryDatabase,
-  input: PersistClientReportInput,
-): Promise<PersistClientReportResult> {
-  return sba.persistSupabaseClientReport(database.env, input);
-}
 
 export async function persistClientReportsBatch(
   database: QueryDatabase,
@@ -634,66 +629,51 @@ export async function getHistoryMaintenanceStatus(database: QueryDatabase): Prom
   return sba.getSupabaseHistoryMaintenanceStatus(database.env);
 }
 
-export async function listOfflineNotifications(database: QueryDatabase, _fresh = false): Promise<t.OfflineNotification[]> {
-  return sba.listSupabaseOfflineNotifications(database.env);
+export async function listAgentPolicies(database: QueryDatabase): Promise<t.AgentPolicyRow[]> {
+  return sba.listSupabaseAgentPolicies(database.env);
 }
 
-export async function setOfflineNotifications(database: QueryDatabase, items: t.OfflineNotificationUpdate[]): Promise<number> {
-  return sba.setSupabaseOfflineNotifications(database.env, items);
+export async function setAgentPolicy(
+  database: QueryDatabase,
+  scope: t.PolicyScope,
+  scopeId: string,
+  patch: Record<string, unknown> | null,
+): Promise<t.AgentPolicyRow & { deleted?: boolean }> {
+  return sba.setSupabaseAgentPolicy(database.env, scope, scopeId, patch);
 }
 
-export async function recordOfflineTransition(database: QueryDatabase, client: string, transition: t.OfflineTransition): Promise<boolean> {
-  return sba.recordSupabaseOfflineTransition(database.env, client, transition);
+export async function listAlertRules(database: QueryDatabase): Promise<t.AlertRule[]> {
+  return sba.listSupabaseAlertRules(database.env);
 }
 
-export async function listIpChangeNotifications(database: QueryDatabase, _fresh = false): Promise<t.IpChangeNotification[]> {
-  return sba.listSupabaseIpChangeNotifications(database.env);
+export async function createAlertRule(database: QueryDatabase, rule: t.AlertRuleInput): Promise<t.AlertRule> {
+  return sba.createSupabaseAlertRule(database.env, rule);
 }
 
-export async function isIpChangeNotificationEnabled(database: QueryDatabase, client: string): Promise<boolean> {
-  return sba.ipChangeNotificationEnabled(database.env, client);
+export async function updateAlertRule(
+  database: QueryDatabase,
+  id: number,
+  patch: t.AlertRuleInput,
+): Promise<t.AlertRule | null> {
+  return sba.updateSupabaseAlertRule(database.env, id, patch);
 }
 
-export async function setIpChangeNotifications(database: QueryDatabase, items: t.IpChangeNotification[]): Promise<number> {
-  return sba.setSupabaseIpChangeNotifications(database.env, items);
+export async function deleteAlertRule(database: QueryDatabase, id: number): Promise<boolean> {
+  return sba.deleteSupabaseAlertRule(database.env, id);
 }
 
-export async function listExpiryNotifications(database: QueryDatabase, _fresh = false): Promise<t.ExpiryNotification[]> {
-  return sba.listSupabaseExpiryNotifications(database.env);
+export async function listAlertStates(database: QueryDatabase, ruleId?: number): Promise<t.AlertState[]> {
+  return sba.listSupabaseAlertStates(database.env, ruleId);
 }
 
-export async function setExpiryNotifications(database: QueryDatabase, items: t.ExpiryNotificationUpdate[]): Promise<number> {
-  return sba.setSupabaseExpiryNotifications(database.env, items);
-}
-
-export async function markExpiryNotificationSent(database: QueryDatabase, client: string, time: string): Promise<boolean> {
-  return sba.markSupabaseExpiryNotificationSent(database.env, client, time);
-}
-
-export async function markLoadNotificationSent(
-  database: QueryDatabase, id: number, client: string, time: string,
-): Promise<boolean> {
-  return sba.markSupabaseLoadNotificationSent(database.env, id, client, time);
-}
-
-export async function listLoadNotifications(database: QueryDatabase, _fresh = false): Promise<t.LoadNotification[]> {
-  return sba.listSupabaseLoadNotifications(database.env);
-}
-
-export async function getLoadNotification(database: QueryDatabase, id: number, _fresh = false): Promise<t.LoadNotification | null> {
-  return sba.getSupabaseLoadNotification(database.env, id);
-}
-
-export async function createLoadNotification(database: QueryDatabase, data: t.LoadNotificationInput): Promise<void> {
-  return sba.createSupabaseLoadNotification(database.env, data);
-}
-
-export async function updateLoadNotification(database: QueryDatabase, id: number, data: t.LoadNotificationInput): Promise<boolean> {
-  return sba.updateSupabaseLoadNotification(database.env, id, data);
-}
-
-export async function deleteLoadNotification(database: QueryDatabase, id: number): Promise<void> {
-  return sba.deleteSupabaseLoadNotification(database.env, id);
+export async function upsertAlertState(
+  database: QueryDatabase,
+  ruleId: number,
+  client: string,
+  lastNotified?: string | null,
+  state?: Record<string, unknown> | null,
+): Promise<void> {
+  return sba.upsertSupabaseAlertState(database.env, ruleId, client, lastNotified, state);
 }
 
 export async function pruneClientReferences(database: QueryDatabase, uuid: string): Promise<t.ClientReferenceCleanupResult> {

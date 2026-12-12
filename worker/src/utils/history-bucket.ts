@@ -63,11 +63,6 @@ export function resolveHistoryPlan(
   return { source, stepSec: Math.max(unit, Math.ceil(step / unit) * unit) };
 }
 
-/** Keep the raw/rollup boundary shared by the built-in API and Monitor adapter. */
-export function resolvePingHistoryPlan(rangeMs: number, requestedStepSec = PING_ROLLUP_BUCKET_SEC): PingHistoryPlan {
-  return resolveHistoryPlan(rangeMs, { requestedStepSec });
-}
-
 /**
  * Legacy endpoints keep their short-window raw display. Coarser requests align
  * upward to complete six-minute summaries; the window endpoint uses an explicit

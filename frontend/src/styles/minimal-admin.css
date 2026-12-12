@@ -628,7 +628,7 @@
 .admin-main-content {
   position: relative;
   width: 100%;
-  max-width: 1400px;
+  max-width: 1080px;
   margin: 0 auto;
 }
 
@@ -816,33 +816,7 @@
   }
 }
 
-/* ---------- SettingCard 系列（站点设置 / 通知管理共用） ---------- */
-.sa-card-toggle {
-  all: unset;
-  box-sizing: border-box;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  padding: 10px 16px;
-  cursor: pointer;
-  color: var(--sa-foreground);
-}
-
-.sa-card-toggle:focus-visible {
-  box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--sa-ring) 60%, transparent);
-}
-
-.sa-card-toggle[aria-expanded='true'] {
-  border-bottom: 1px solid var(--sa-border);
-}
-
-.sa-card-toggle .sa-card-title,
-.sa-card-toggle .sa-card-description {
-  display: inline;
-}
-
+/* ---------- 通用卡片容器 ---------- */
 .sa-card-body {
   display: flex;
   flex-direction: column;
@@ -856,11 +830,6 @@
   margin: 12px 16px;
 }
 
-.sa-row-stack {
-  grid-template-columns: minmax(0, 1fr);
-  align-items: stretch;
-  gap: 8px;
-}
 
 .sa-textarea {
   height: auto;
@@ -1154,9 +1123,9 @@
 }
 
 .sa-td-name {
-  width: 100%;
-  min-width: 160px;
-  max-width: 0;
+  width: 22%;
+  min-width: 140px;
+  max-width: 240px;
 }
 
 .sa-name-cell {
@@ -1541,7 +1510,8 @@
 }
 
 .admin-ping-target {
-  max-width: 340px;
+  display: block;
+  max-width: 100%;
 }
 
 .sa-table td.sa-col-md {
@@ -1577,8 +1547,7 @@
   }
 
   .admin-ping-task-row > td:nth-child(4),
-  .admin-ping-task-row > td:nth-child(5),
-  .admin-ping-task-row > td:nth-child(6) {
+  .admin-ping-task-row > td:nth-child(5) {
     display: none;
   }
 
@@ -1820,6 +1789,7 @@
 /* ---------- 只读代码块 / 详情键值 ---------- */
 .sa-code-block {
   min-width: 0;
+  user-select: all;
   max-height: 240px;
   margin: 0;
   padding: 10px 12px;
@@ -2412,32 +2382,8 @@
   gap: 4px;
 }
 
-.sa-chip-btn {
-  all: unset;
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 28px;
-  height: 26px;
-  padding: 0 6px;
-  border: 1px solid var(--sa-border);
-  border-radius: calc(var(--sa-radius) - 4px);
-  color: var(--sa-muted-foreground);
-  font-size: 13px;
-  cursor: pointer;
-  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
-}
 
-.sa-chip-btn:hover {
-  border-color: var(--sa-input);
-  background: var(--sa-accent);
-  color: var(--sa-foreground);
-}
 
-.sa-chip-btn:focus-visible {
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--sa-ring) 50%, transparent);
-}
 
 .sa-box {
   display: flex;
@@ -2617,23 +2563,229 @@
 }
 
 /* 流量限制：方式 / 额度 / 单位 / 口径排成一行，窄屏自动换行 */
-.sa-traffic-controls {
-  display: grid;
-  grid-template-columns: minmax(110px, 1.2fr) repeat(auto-fit, minmax(80px, 1fr));
-  gap: 8px;
-}
 
-.sa-traffic-controls > .sa-select {
-  width: 100%;
-}
 
-@media (max-width: 640px) {
-  .sa-traffic-controls {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
 
 /* 弹窗内容超长时由 .sa-modal-body 自身滚动，直接子元素不收缩（否则代码块会被压成一行） */
 .sa-modal-body > * {
   flex-shrink: 0;
+}
+
+
+/* ---------- 防止 UI 标签与框架文本拖动选中越界 ---------- */
+.sa-scope .sa-page-head,
+.sa-scope .sa-page-title,
+.sa-scope .sa-page-desc,
+.sa-scope .admin-parent-title-row,
+.sa-scope .sa-card-header,
+.sa-scope .sa-card-title,
+.sa-scope .sa-card-description,
+.sa-scope .sa-collapsible-summary,
+.sa-scope .sa-row-label,
+.sa-scope .sa-label,
+.sa-scope .sa-aside,
+.sa-scope .sa-form-label,
+.sa-scope .sa-form-hint,
+.sa-scope .sa-hint,
+.sa-scope .sa-btn,
+.sa-scope .sa-badge,
+.sa-scope .sa-segmented,
+.sa-scope .sa-switch,
+.sa-scope .sa-checkbox,
+.sa-scope .sa-info,
+.sa-scope .admin-row-drag-handle,
+.sa-scope .admin-icon-button,
+.sa-scope .sa-table th,
+.sa-scope .sa-table-footer,
+.sa-scope .sa-empty,
+.sa-scope .sa-empty-block,
+.sa-scope .sa-stat-label,
+.sa-scope .sa-stat-detail,
+.sa-scope .sa-stat-card,
+.sa-scope .sa-dialog-header,
+.sa-scope .sa-dialog-title,
+.sa-scope .sa-dialog-description,
+.sa-scope .sa-modal-header,
+.sa-scope .sa-modal-title,
+.sa-scope .sa-modal-footer,
+.sa-scope .sa-kv-label,
+.sa-scope .sa-policy-head,
+.sa-scope .sa-install-hint,
+.sa-scope .sa-install-cell-label,
+.admin-sidebar,
+.admin-topbar,
+.admin-nav,
+.admin-breadcrumbs,
+.sa-tabs {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.sa-scope input,
+.sa-scope textarea,
+.sa-scope select,
+.sa-scope [contenteditable],
+.sa-scope .sa-table td,
+.sa-scope .sa-table td .sa-muted,
+.sa-scope .sa-kv-value,
+.sa-scope .sa-alert,
+.sa-scope .sa-notice,
+.sa-scope .sa-tooltip,
+.sa-scope .sa-selectable {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.sa-scope .sa-code-block {
+  -webkit-user-select: all;
+  user-select: all;
+}
+
+/* ---------- 卡片内表单与网格容器 ---------- */
+.sa-card-body {
+  padding: 16px;
+}
+
+/* ---------- 服务器表格列宽 ---------- */
+.admin-servers-table th.col-check,
+.admin-servers-table td.col-check {
+  width: 40px;
+  padding-right: 0;
+}
+
+.admin-servers-table th.col-name,
+.admin-servers-table td.col-name {
+  width: 24%;
+  min-width: 150px;
+  max-width: 240px;
+}
+
+.admin-servers-table th.col-status,
+.admin-servers-table td.col-status {
+  width: 84px;
+  white-space: nowrap;
+}
+
+.admin-servers-table th.col-ip,
+.admin-servers-table td.col-ip {
+  width: 250px;
+  min-width: 180px;
+}
+
+.admin-servers-table th.col-version,
+.admin-servers-table td.col-version {
+  width: 88px;
+  white-space: nowrap;
+}
+
+.sa-ip-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.sa-ip-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.sa-ip-copy-btn:hover {
+  background: color-mix(in oklab, var(--sa-muted) 80%, transparent);
+  color: var(--sa-foreground);
+}
+
+.sa-ip-copy-icon {
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 0.15s;
+}
+
+.sa-ip-copy-btn:hover .sa-ip-copy-icon,
+.sa-ip-copy-btn:focus-visible .sa-ip-copy-icon {
+  opacity: 0.7;
+}
+
+/* ---------- 探测运行策略布局 ---------- */
+.sa-policy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+  padding: 14px;
+  align-items: start;
+}
+
+.sa-policy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--sa-border);
+  border-radius: var(--sa-radius);
+  background: var(--sa-surface, transparent);
+}
+
+.sa-policy-card.is-wide {
+  grid-column: span 2;
+}
+
+@media (max-width: 640px) {
+  .sa-policy-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sa-policy-card.is-wide {
+    grid-column: span 1;
+  }
+}
+
+/* ---------- 按功能分排的运行策略网格 ---------- */
+.sa-policy-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+}
+
+.sa-policy-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.sa-policy-row-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .sa-policy-row-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .sa-policy-row-3,
+  .sa-policy-row-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.admin-ping-interval-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }

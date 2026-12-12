@@ -2,11 +2,7 @@ import { CF_MONITOR_AGENT_REPOSITORY } from './projectLinks';
 
 export type AgentInstallPlatform = 'unix' | 'windows';
 
-export type AgentLogLevel = 'debug' | 'info' | 'warn' | 'error';
-export const agentLogLevels: AgentLogLevel[] = ['debug', 'info', 'warn', 'error'];
-
 export type AgentInstallOptions = {
-  ghproxy: string;
   downloadProxy: string;
   installMode: 'auto' | 'system' | 'user';
   dir: string;
@@ -25,18 +21,10 @@ export type AgentInstallOptions = {
   hostCpuCores: string;
   // 默认关闭：开启后 Agent 才探测并上报 GPU（执行 nvidia-smi / rocm-smi）。
   enableGpu: boolean;
-  // Agent 日志等级；常规的上报 / ack 行属于 debug，默认 info 不会写入。
-  logLevel: AgentLogLevel;
   reportMode: 'websocket' | 'http';
-  reportInterval: string;
-  pingInterval: string;
-  reconnectInterval: string;
-  publicIpv4Urls: string;
-  publicIpv6Urls: string;
 };
 
 export const defaultAgentInstallOptions: AgentInstallOptions = {
-  ghproxy: '',
   downloadProxy: '',
   installMode: 'auto',
   dir: '',
@@ -52,20 +40,12 @@ export const defaultAgentInstallOptions: AgentInstallOptions = {
   allowHostLoad: true,
   hostCpuCores: '',
   enableGpu: false,
-  logLevel: 'info',
   reportMode: 'websocket',
-  reportInterval: '',
-  pingInterval: '',
-  reconnectInterval: '',
-  publicIpv4Urls: '',
-  publicIpv6Urls: '',
 };
 
 export const CF_MONITOR_BRANCH = 'main';
 export const CF_MONITOR_AGENT_SCRIPT_REF = `refs/heads/${CF_MONITOR_BRANCH}`;
 export const CF_MONITOR_RELEASE_BASE = `https://github.com/${CF_MONITOR_AGENT_REPOSITORY}/releases/latest/download`;
-export const CF_MONITOR_AGENT_SCRIPT_BASE = `https://raw.githubusercontent.com/${CF_MONITOR_AGENT_REPOSITORY}/${CF_MONITOR_AGENT_SCRIPT_REF}/agent`;
-
 function isLocalHttpHost(hostname: string) {
   const host = hostname.toLowerCase();
   return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
@@ -130,25 +110,13 @@ export function normalizeProxyUrl(value: string, allowPath = true) {
   return '';
 }
 
-export function proxiedUrl(url: string, ghproxy = '') {
-  const proxy = normalizeProxyUrl(ghproxy);
-  if (!proxy) return url;
-  return `${proxy}/${url}`;
-}
-
 function normalizeScriptRef(scriptRef?: string | null) {
   const match = scriptRef?.trim().match(/^[a-f0-9]{7,40}$/i);
   return match ? match[0].toLowerCase() : CF_MONITOR_AGENT_SCRIPT_REF;
 }
 
-export function cfMonitorAgentScriptRefFromRevision(revision?: string | null) {
-  const scriptRef = normalizeScriptRef(revision);
-  return scriptRef === CF_MONITOR_AGENT_SCRIPT_REF ? '' : scriptRef;
-}
-
 export function cfMonitorAgentScriptUrl(
   scriptFile: 'install.sh' | 'install-windows.ps1',
-  ghproxy = '',
   releaseTag = '',
   scriptRef = '',
 ) {
@@ -159,14 +127,7 @@ export function cfMonitorAgentScriptUrl(
       : scriptRef?.trim() && ref !== CF_MONITOR_AGENT_SCRIPT_REF
         ? `https://raw.githubusercontent.com/${CF_MONITOR_AGENT_REPOSITORY}/${ref}/agent`
         : CF_MONITOR_RELEASE_BASE;
-  return proxiedUrl(`${base}/${scriptFile}`, ghproxy);
-}
-
-export function cfMonitorAgentBinaryUrl(platform: AgentInstallPlatform, ghproxy = '') {
-  const file = platform === 'windows'
-    ? 'cf-vps-monitor-agent-windows-amd64.exe'
-    : 'cf-vps-monitor-agent-linux-amd64';
-  return proxiedUrl(`${CF_MONITOR_RELEASE_BASE}/${file}`, ghproxy);
+  return `${base}/${scriptFile}`;
 }
 
 function shellQuote(value: string) {
@@ -184,10 +145,6 @@ function powershellCommand(script: string): string {
     bytes += String.fromCharCode(codeUnit & 0xff, codeUnit >>> 8);
   }
   return `powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${btoa(bytes)}`;
-}
-
-function normalizeLogLevel(value: string | undefined): AgentLogLevel {
-  return agentLogLevels.includes(value as AgentLogLevel) ? (value as AgentLogLevel) : 'info';
 }
 
 function normalizeHostCpuCores(value: string) {
@@ -212,7 +169,6 @@ function shPipe(downloadCommand: string, args: string[]) {
 export function buildAgentInstallCommand({
   platform,
   serverUrl,
-  token,
   enrollment,
   options,
   instanceId,
@@ -220,13 +176,11 @@ export function buildAgentInstallCommand({
 }: {
   platform: AgentInstallPlatform;
   serverUrl: string;
-  token?: string;
   enrollment?: string;
   options: AgentInstallOptions;
   instanceId?: string;
   nodeName?: string;
 }) {
-  const ghproxy = normalizeProxyUrl(options.ghproxy);
   const downloadProxy = normalizeProxyUrl(options.downloadProxy, false);
   const { binaryUrl, checksumUrl } = customAgentDownloadUrls(options.binaryUrl, options.checksumUrl);
   const releaseTag = normalizeReleaseTag(options.releaseTag);
@@ -243,30 +197,17 @@ export function buildAgentInstallCommand({
   const allowHostLoad = Boolean(options.allowHostLoad);
   const hostCpuCores = allowHostLoad ? normalizeHostCpuCores(options.hostCpuCores || '') : '';
   const enableGpu = Boolean(options.enableGpu);
-  const logLevel = normalizeLogLevel(options.logLevel);
   const reportMode = options.reportMode === 'http' ? 'http' : 'websocket';
-  const parsePositiveInt = (raw?: string) => {
-    const trimmed = (raw || '').trim();
-    if (!/^\d+$/.test(trimmed)) return '';
-    const num = Number(trimmed);
-    return Number.isSafeInteger(num) && num > 0 ? String(num) : '';
-  };
-  const reportInterval = parsePositiveInt(options.reportInterval);
-  const pingInterval = parsePositiveInt(options.pingInterval);
-  const reconnectInterval = parsePositiveInt(options.reconnectInterval);
-  const publicIpv4Urls = (options.publicIpv4Urls || '').trim();
-  const publicIpv6Urls = (options.publicIpv6Urls || '').trim();
 
   switch (platform) {
     case 'unix': {
-      const args = ['-s', serverUrl, enrollment !== undefined ? '--enrollment' : '-t', enrollment ?? token ?? '<ENROLLMENT>', '--repository', CF_MONITOR_AGENT_REPOSITORY];
+      const args = ['-s', serverUrl, '--enrollment', enrollment ?? '<ENROLLMENT>', '--repository', CF_MONITOR_AGENT_REPOSITORY];
       if (effectiveNodeName) args.push('-n', effectiveNodeName);
       args.push('-i', effectiveInstanceId);
       if (installMode) args.push('--install-mode', installMode);
       if (binaryUrl) args.push('--binary-url', binaryUrl);
       if (checksumUrl) args.push('--checksum-url', checksumUrl);
       if (releaseTag && !binaryUrl) args.push('--release-tag', releaseTag);
-      if (ghproxy) args.push('--install-ghproxy', ghproxy);
       if (downloadProxy) args.push('--proxy', downloadProxy);
       if (dir) args.push('--install-dir', dir);
       if (serviceName) args.push('--service-name', serviceName);
@@ -276,27 +217,20 @@ export function buildAgentInstallCommand({
       if (nicExclude) args.push('--nic-exclude', nicExclude);
       if (!allowHostLoad) args.push('--no-host-load');
       if (hostCpuCores) args.push('--host-cpu-cores', hostCpuCores);
-      if (reportInterval) args.push('--interval', reportInterval);
-      if (pingInterval) args.push('--ping-interval', pingInterval);
-      if (reconnectInterval) args.push('--reconnect-interval', reconnectInterval);
-      if (publicIpv4Urls) args.push('--public-ipv4-urls', publicIpv4Urls);
-      if (publicIpv6Urls) args.push('--public-ipv6-urls', publicIpv6Urls);
-      if (logLevel !== 'info') args.push('--log-level', logLevel);
       if (reportMode === 'http') args.push('--mode', 'http');
       if (enableGpu) args.push('--enable-gpu');
       return shPipe(
-        `wget -qO- ${shellQuote(cfMonitorAgentScriptUrl('install.sh', ghproxy, releaseTag, scriptRef))}`,
+        `wget -qO- ${shellQuote(cfMonitorAgentScriptUrl('install.sh', releaseTag, scriptRef))}`,
         args,
       );
     }
     case 'windows': {
-      const args = ['-s', serverUrl, enrollment !== undefined ? '-Enrollment' : '-t', enrollment ?? token ?? '<ENROLLMENT>', '-Repository', CF_MONITOR_AGENT_REPOSITORY];
+      const args = ['-s', serverUrl, '-Enrollment', enrollment ?? '<ENROLLMENT>', '-Repository', CF_MONITOR_AGENT_REPOSITORY];
       if (effectiveNodeName) args.push('-n', effectiveNodeName);
       args.push('-i', effectiveInstanceId);
       if (binaryUrl) args.push('-BinaryUrl', binaryUrl);
       if (checksumUrl) args.push('-ChecksumUrl', checksumUrl);
       if (releaseTag && !binaryUrl) args.push('-ReleaseTag', releaseTag);
-      if (ghproxy) args.push('-InstallGhproxy', ghproxy);
       if (downloadProxy) args.push('-Proxy', downloadProxy);
       if (dir) args.push('-InstallDir', dir);
       if (serviceName) args.push('-ServiceName', serviceName);
@@ -304,46 +238,35 @@ export function buildAgentInstallCommand({
       if (mountExclude) args.push('-MountExclude', mountExclude);
       if (nicInclude) args.push('-NicInclude', nicInclude);
       if (nicExclude) args.push('-NicExclude', nicExclude);
-      if (reportInterval) args.push('-Interval', reportInterval);
-      if (pingInterval) args.push('-PingInterval', pingInterval);
-      if (reconnectInterval) args.push('-ReconnectInterval', reconnectInterval);
-      if (publicIpv4Urls) args.push('-PublicIpv4Urls', publicIpv4Urls);
-      if (publicIpv6Urls) args.push('-PublicIpv6Urls', publicIpv6Urls);
-      if (logLevel !== 'info') args.push('-LogLevel', logLevel);
       if (reportMode === 'http') args.push('-Mode', 'http');
       // 开关参数必须排在最后：下面按奇偶位置给取值加引号。
       if (enableGpu) args.push('-EnableGpu');
       return powershellCommand(
-        `iwr ${psQuote(cfMonitorAgentScriptUrl('install-windows.ps1', ghproxy, releaseTag, scriptRef))} -UseBasicParsing -OutFile 'install-windows.ps1'; & '.\\install-windows.ps1' ${args.map((arg, index) => index % 2 === 0 ? arg : psQuote(arg)).join(' ')}`,
+        `iwr ${psQuote(cfMonitorAgentScriptUrl('install-windows.ps1', releaseTag, scriptRef))} -UseBasicParsing -OutFile 'install-windows.ps1'; & '.\\install-windows.ps1' ${args.map((arg, index) => index % 2 === 0 ? arg : psQuote(arg)).join(' ')}`,
       );
     }
     default:
       return '';
   }
 }
-export function buildAgentUninstallAllCommand({
-  platform,
-  ghproxy = '',
-  scriptRef = '',
-}: {
-  platform: AgentInstallPlatform;
-  serverUrl?: string;
-  ghproxy?: string;
-  scriptRef?: string;
-}) {
-  const proxy = normalizeProxyUrl(ghproxy);
-  const scriptUrl = (file: 'install.sh' | 'install-windows.ps1') =>
-    cfMonitorAgentScriptUrl(file, proxy, '', scriptRef);
-  switch (platform) {
-    case 'windows':
-      return powershellCommand(
-        `iwr ${psQuote(scriptUrl('install-windows.ps1'))} -UseBasicParsing -OutFile 'install-windows.ps1'; & '.\\install-windows.ps1' -UninstallAll -Yes`,
-      );
-    case 'unix':
-    default:
-      return shPipe(
-        `wget -qO- ${shellQuote(scriptUrl('install.sh'))}`,
-        ['--uninstall-all', '--yes', ...(proxy ? ['--install-ghproxy', proxy] : [])],
-      );
+
+export const INSTALL_DEFAULTS_STORAGE_KEY = 'cf_vps_monitor_install_defaults_v2';
+
+export function loadSavedInstallDefaults(): AgentInstallOptions {
+  try {
+    const raw = localStorage.getItem(INSTALL_DEFAULTS_STORAGE_KEY);
+    if (!raw) return { ...defaultAgentInstallOptions };
+    return { ...defaultAgentInstallOptions, ...JSON.parse(raw) };
+  } catch {
+    return { ...defaultAgentInstallOptions };
   }
+}
+
+export function saveInstallDefaults(options: AgentInstallOptions): void {
+  localStorage.setItem(INSTALL_DEFAULTS_STORAGE_KEY, JSON.stringify(options));
+}
+
+export function resetInstallDefaults(): AgentInstallOptions {
+  localStorage.removeItem(INSTALL_DEFAULTS_STORAGE_KEY);
+  return { ...defaultAgentInstallOptions };
 }

@@ -110,13 +110,3 @@ export function formatAuditLogRawDetailText(detail: unknown) {
   return formatAuditLogJsonText(getAuditLogRawDetailText(detail));
 }
 
-export function getAuditLogDetailSearchText(detail: unknown) {
-  if (typeof detail !== 'string') return '';
-  const display = getAuditLogDetailText(detail);
-  return display === detail ? detail : `${display} ${detail}`;
-}
-
-export function formatAuditLogDetailPreview(detail: unknown, maxLength = 120) {
-  const text = getAuditLogDetailText(detail);
-  return text.length > maxLength ? `${text.slice(0, maxLength)}...` : text;
-}

@@ -33,20 +33,10 @@ export async function encryptSetting(name: string, value: string, env: SettingsS
   return `${PREFIX}${encode(iv)}:${encode(new Uint8Array(ciphertext))}`;
 }
 
-export async function readSecretSettings(stored: Record<string, string>, env: SettingsSecretEnv,
-  migrate: (name: string, previous: string, encrypted: string) => Promise<void>): Promise<Record<string, string>> {
+export async function readSecretSettings(stored: Record<string, string>, env: SettingsSecretEnv): Promise<Record<string, string>> {
   const result = { ...stored };
   for (const [name, value] of Object.entries(stored)) {
-    if (!SECRET_KEYS.has(name) || !value) continue;
-    if (!value.startsWith(PREFIX)) {
-      // Conditional replacement cannot overwrite a simultaneous admin edit.
-      try {
-        await migrate(name, value, await encryptSetting(name, value, env));
-      } catch (error) {
-        if (env.SETTINGS_ENCRYPTION_KEY) throw error;
-      }
-      continue;
-    }
+    if (!SECRET_KEYS.has(name) || !value || !value.startsWith(PREFIX)) continue;
     try {
       const [ivText, dataText, extra] = value.slice(PREFIX.length).split(':');
       const iv = decode(ivText);

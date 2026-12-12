@@ -1,4 +1,7 @@
-const LOAD_NOTIFICATION_METRICS = new Set(['cpu', 'ram', 'load', 'disk', 'temp']);
+import type { AlertKind, AlertRuleInput, AlertScope } from '../db/types.ts';
+
+const ALERT_KINDS = new Set<AlertKind>(['offline', 'expiry', 'load', 'ip_change']);
+const LOAD_METRICS = new Set(['cpu', 'ram', 'load', 'disk', 'temp']);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -16,183 +19,158 @@ function integerField(value: unknown): number {
   return Math.floor(numberField(value));
 }
 
-export function validateOfflineNotificationInput(
-  input: unknown,
-  allowedClientIds: Set<string>,
-): { ok: true; item: { client: string; enable: boolean; grace_period: number } } | { ok: false; errors: string[] } {
-  const errors: string[] = [];
-  if (!isPlainObject(input)) {
-    return { ok: false, errors: ['离线通知必须是对象'] };
+function validateAlertScope(
+  rawScope: unknown,
+  allowedClientIds?: Set<string>,
+): { ok: true; scope: AlertScope } | { ok: false; errors: string[] } {
+  if (!isPlainObject(rawScope)) {
+    return { ok: false, errors: ['scope 必须是对象'] };
   }
-
-  const client = stringField(input.client);
-  if (!client || !allowedClientIds.has(client)) {
-    errors.push('客户端不存在或不可用');
+  const mode = stringField(rawScope.mode || 'all');
+  if (mode !== 'all' && mode !== 'groups' && mode !== 'servers') {
+    return { ok: false, errors: ['scope.mode 必须是 all、groups 或 servers'] };
   }
-
-  if (typeof input.enable !== 'boolean') {
-    errors.push('enable 必须是布尔值');
+  const rawIds = Array.isArray(rawScope.ids) ? rawScope.ids : [];
+  const ids = [...new Set(
+    rawIds
+      .filter((id): id is string => typeof id === 'string')
+      .map(id => id.trim())
+      .filter(Boolean),
+  )];
+  if (mode === 'all') {
+    return { ok: true, scope: { mode: 'all', ids: [] } };
   }
-
-  const gracePeriod = integerField(input.grace_period ?? 180);
-  if (!Number.isInteger(gracePeriod) || gracePeriod < 30 || gracePeriod > 86400) {
-    errors.push('grace_period 必须是 30 到 86400 秒之间的整数');
+  if (ids.length === 0) {
+    return { ok: false, errors: [mode === 'groups' ? '请选择至少一个分组' : '请选择至少一个节点'] };
   }
-
-  if (errors.length > 0) return { ok: false, errors };
-  return {
-    ok: true,
-    item: {
-      client,
-      enable: Boolean(input.enable),
-      grace_period: gracePeriod,
-    },
-  };
+  if (ids.length > 200) {
+    return { ok: false, errors: ['作用范围数量不能超过 200'] };
+  }
+  if (mode === 'servers' && allowedClientIds && ids.some(id => !allowedClientIds.has(id))) {
+    return { ok: false, errors: ['作用范围包含不存在的节点'] };
+  }
+  return { ok: true, scope: { mode, ids } };
 }
 
-export function validateExpiryNotificationInput(
-  input: unknown,
-  allowedClientIds: Set<string>,
-): { ok: true; item: { client: string; enable: boolean; advance_days: number } } | { ok: false; errors: string[] } {
+function validateAlertParams(
+  kind: AlertKind,
+  rawParams: unknown,
+): { ok: true; params: Record<string, unknown> } | { ok: false; errors: string[] } {
+  const paramsObj = isPlainObject(rawParams) ? rawParams : {};
   const errors: string[] = [];
-  if (!isPlainObject(input)) {
-    return { ok: false, errors: ['到期通知必须是对象'] };
+
+  if (kind === 'offline') {
+    const gracePeriodSec = integerField(paramsObj.grace_period_sec ?? 360);
+    if (!Number.isInteger(gracePeriodSec) || gracePeriodSec < 30 || gracePeriodSec > 86400) {
+      errors.push('grace_period_sec 必须是 30 到 86400 秒之间的整数');
+    }
+    const confirmRounds = integerField(paramsObj.confirm_rounds ?? 3);
+    if (!Number.isInteger(confirmRounds) || confirmRounds < 1 || confirmRounds > 10) {
+      errors.push('confirm_rounds 必须是 1 到 10 之间的整数');
+    }
+    const notifyNeverReported = paramsObj.notify_never_reported === undefined
+      ? true
+      : Boolean(paramsObj.notify_never_reported);
+    if (errors.length > 0) return { ok: false, errors };
+    return {
+      ok: true,
+      params: {
+        grace_period_sec: gracePeriodSec,
+        confirm_rounds: confirmRounds,
+        notify_never_reported: notifyNeverReported,
+      },
+    };
   }
 
-  const client = stringField(input.client);
-  if (!client || !allowedClientIds.has(client)) {
-    errors.push('客户端不存在或不可用');
+  if (kind === 'expiry') {
+    const advanceDays = integerField(paramsObj.advance_days ?? 7);
+    if (!Number.isInteger(advanceDays) || advanceDays < 1 || advanceDays > 365) {
+      errors.push('advance_days 必须是 1 到 365 天之间的整数');
+    }
+    if (errors.length > 0) return { ok: false, errors };
+    return { ok: true, params: { advance_days: advanceDays } };
   }
 
-  if (typeof input.enable !== 'boolean') {
-    errors.push('enable 必须是布尔值');
+  if (kind === 'load') {
+    const metric = stringField(paramsObj.metric || 'cpu');
+    if (!LOAD_METRICS.has(metric)) {
+      errors.push('metric 必须是 cpu、ram、load、disk 或 temp');
+    }
+    const threshold = numberField(paramsObj.threshold ?? 80);
+    const maxThreshold = ['cpu', 'ram', 'disk'].includes(metric) ? 100 : 100000;
+    if (!Number.isFinite(threshold) || threshold < 0 || threshold > maxThreshold) {
+      errors.push(`threshold 必须是 0 到 ${maxThreshold} 之间的数字`);
+    }
+    const ratio = numberField(paramsObj.ratio ?? 0.8);
+    if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) {
+      errors.push('ratio 必须是 0 到 1 之间的数字');
+    }
+    const intervalMin = integerField(paramsObj.interval_min ?? 15);
+    if (!Number.isInteger(intervalMin) || intervalMin < 1 || intervalMin > 10080) {
+      errors.push('interval_min 必须是 1 到 10080 分钟之间的整数');
+    }
+    if (errors.length > 0) return { ok: false, errors };
+    return {
+      ok: true,
+      params: {
+        metric,
+        threshold,
+        ratio,
+        interval_min: intervalMin,
+      },
+    };
   }
 
-  const advanceDays = integerField(input.advance_days ?? 7);
-  if (!Number.isInteger(advanceDays) || advanceDays < 1 || advanceDays > 365) {
-    errors.push('advance_days 必须是 1 到 365 天之间的整数');
-  }
-
-  if (errors.length > 0) return { ok: false, errors };
-  return {
-    ok: true,
-    item: {
-      client,
-      enable: Boolean(input.enable),
-      advance_days: advanceDays,
-    },
-  };
+  // ip_change
+  return { ok: true, params: {} };
 }
 
-export function validateIpChangeNotificationInput(
+export function validateAlertRuleInput(
   input: unknown,
-  allowedClientIds: Set<string>,
-): { ok: true; item: { client: string; enable: boolean } } | { ok: false; errors: string[] } {
-  const errors: string[] = [];
+  options: { isUpdate?: boolean; existingKind?: AlertKind; allowedClientIds?: Set<string> } = {},
+): { ok: true; rule: AlertRuleInput } | { ok: false; errors: string[] } {
   if (!isPlainObject(input)) {
-    return { ok: false, errors: ['IP 变更通知必须是对象'] };
+    return { ok: false, errors: ['告警规则必须是对象'] };
   }
 
-  const client = stringField(input.client);
-  if (!client || !allowedClientIds.has(client)) {
-    errors.push('客户端不存在或不可用');
+  const errors: string[] = [];
+  const kindRaw = stringField(input.kind || options.existingKind || '');
+  if (!options.isUpdate && !ALERT_KINDS.has(kindRaw as AlertKind)) {
+    errors.push('kind 必须是 offline、expiry、load 或 ip_change');
+  }
+  const effectiveKind = (ALERT_KINDS.has(kindRaw as AlertKind) ? kindRaw : options.existingKind) as AlertKind | undefined;
+
+  const out: AlertRuleInput = {};
+  if (!options.isUpdate && effectiveKind) {
+    out.kind = effectiveKind;
   }
 
-  if (typeof input.enable !== 'boolean') {
-    errors.push('enable 必须是布尔值');
+  if (!options.isUpdate || 'name' in input) {
+    const name = stringField(input.name).slice(0, 128);
+    if (!name) errors.push('规则名称不能为空');
+    else out.name = name;
+  }
+
+  if (!options.isUpdate || 'enabled' in input) {
+    if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
+      errors.push('enabled 必须是布尔值');
+    } else {
+      out.enabled = input.enabled === undefined ? true : Boolean(input.enabled);
+    }
+  }
+
+  if (!options.isUpdate || 'scope' in input) {
+    const scopeRes = validateAlertScope(input.scope ?? { mode: 'all', ids: [] }, options.allowedClientIds);
+    if (!scopeRes.ok) errors.push(...scopeRes.errors);
+    else out.scope = scopeRes.scope;
+  }
+
+  if (effectiveKind && (!options.isUpdate || 'params' in input)) {
+    const paramsRes = validateAlertParams(effectiveKind, input.params ?? {});
+    if (!paramsRes.ok) errors.push(...paramsRes.errors);
+    else out.params = paramsRes.params;
   }
 
   if (errors.length > 0) return { ok: false, errors };
-  return {
-    ok: true,
-    item: {
-      client,
-      enable: Boolean(input.enable),
-    },
-  };
-}
-
-export function validateLoadNotificationInput(
-  input: unknown,
-  allowedClientIds: Set<string>,
-  options: { requireId?: boolean } = {},
-): {
-  ok: true;
-  item: {
-    id?: number;
-    name: string;
-    clients: string[];
-    metric: string;
-    threshold: number;
-    ratio: number;
-    interval_min: number;
-  };
-} | { ok: false; errors: string[] } {
-  const errors: string[] = [];
-  if (!isPlainObject(input)) {
-    return { ok: false, errors: ['负载通知必须是对象'] };
-  }
-
-  const id = integerField(input.id);
-  if (options.requireId && (!Number.isInteger(id) || id <= 0)) {
-    errors.push('通知规则 ID 无效');
-  }
-
-  const name = stringField(input.name).slice(0, 128);
-  if (!name) {
-    errors.push('规则名称不能为空');
-  }
-
-  const rawClients = Array.isArray(input.clients) ? input.clients : [];
-  const clients = rawClients
-    .filter((client): client is string => typeof client === 'string')
-    .map(client => client.trim())
-    .filter(Boolean);
-  if (input.all_clients !== undefined && typeof input.all_clients !== 'boolean') {
-    errors.push('all_clients 必须是布尔值');
-  }
-  if (input.all_clients === false && clients.length === 0) {
-    errors.push('非全局规则必须选择至少一个节点');
-  }
-  if (clients.length > 200) {
-    errors.push('客户端数量不能超过 200 个');
-  }
-  if (clients.some(client => !allowedClientIds.has(client))) {
-    errors.push('客户端列表包含不存在的节点');
-  }
-
-  const metric = stringField(input.metric || 'cpu');
-  if (!LOAD_NOTIFICATION_METRICS.has(metric)) {
-    errors.push('metric 必须是 cpu、ram、load、disk 或 temp');
-  }
-
-  const threshold = numberField(input.threshold ?? 80);
-  const maxThreshold = ['cpu', 'ram', 'disk'].includes(metric) ? 100 : 100000;
-  if (!Number.isFinite(threshold) || threshold < 0 || threshold > maxThreshold) {
-    errors.push(`threshold 必须是 0 到 ${maxThreshold} 之间的数字`);
-  }
-
-  const ratio = numberField(input.ratio ?? 0.8);
-  if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) {
-    errors.push('ratio 必须是 0 到 1 之间的数字');
-  }
-
-  const intervalMin = integerField(input.interval_min ?? 15);
-  if (!Number.isInteger(intervalMin) || intervalMin < 1 || intervalMin > 10080) {
-    errors.push('interval_min 必须是 1 到 10080 分钟之间的整数');
-  }
-
-  if (errors.length > 0) return { ok: false, errors };
-  return {
-    ok: true,
-    item: {
-      ...(options.requireId ? { id } : {}),
-      name,
-      clients,
-      metric,
-      threshold,
-      ratio,
-      interval_min: intervalMin,
-    },
-  };
+  return { ok: true, rule: out };
 }

@@ -74,13 +74,3 @@ export function getLongTermDateValue(): string {
   return futureDate.toISOString().slice(0, 10);
 }
 
-export function toDateInputValue(value?: string | null): string {
-  if (!value) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  return date.toISOString().slice(0, 10);
-}
-
-export function isValidDisplayPrice(price: number): boolean {
-  return Number.isFinite(price) && (price >= 0 || price === -1);
-}

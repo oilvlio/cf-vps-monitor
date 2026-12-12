@@ -1239,11 +1239,11 @@ func TestFetchPublicIPFromURLsKeepsOnlyRequestedPublicFamily(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if got := fetchPublicIPFromURLs(context.Background(), server.Client(), []string{server.URL}, false); got != "8.8.8.8" {
-		t.Fatalf("fetchPublicIPFromURLs(v4) = %q, want 8.8.8.8", got)
+	if got, err := fetchPublicIPFromURLs(server.Client(), []string{server.URL}, false); got != "8.8.8.8" || err != "" {
+		t.Fatalf("fetchPublicIPFromURLs(v4) = (%q, %q), want (8.8.8.8, empty)", got, err)
 	}
-	if got := fetchPublicIPFromURLs(context.Background(), server.Client(), []string{server.URL}, true); got != "2606:4700:4700::1111" {
-		t.Fatalf("fetchPublicIPFromURLs(v6) = %q, want 2606:4700:4700::1111", got)
+	if got, err := fetchPublicIPFromURLs(server.Client(), []string{server.URL}, true); got != "2606:4700:4700::1111" || err != "" {
+		t.Fatalf("fetchPublicIPFromURLs(v6) = (%q, %q), want (2606:4700:4700::1111, empty)", got, err)
 	}
 }
 

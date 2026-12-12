@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Outlet, Link, useNavigate, useLocation } from "react-router-dom";
 import { Flex, Text, Theme } from "@radix-ui/themes";
-import { Activity, LogOut, Menu, X, Home, Github, Sun, Moon, Laptop } from "lucide-react";
+import { Activity, LogOut, Menu, X, Home, Github, Sun, Moon, Laptop, ChevronRight } from "lucide-react";
 import { Button } from "../../components/ui/minimal";
 import { useAuth } from "../../contexts/AuthContext";
 import { useTheme } from "../../contexts/ThemeContext";
 import { CF_MONITOR_GITHUB_URL } from "../../utils/projectLinks";
 import { formatAppVersion } from "../../utils/version";
 import {
-  adminMenuItems,
-  isAdminMenuPathActive,
-} from "./adminMenu";
+  adminSections,
+  findActiveAdminSection,
+  getAdminBreadcrumbs,
+  getAdminPageTitle,
+  preloadAdminRouteChunks,
+} from "../../adminRoutes";
 
 export default function AdminLayout() {
   const { isAuthenticated, authLoading, logout } = useAuth();
@@ -42,6 +45,11 @@ export default function AdminLayout() {
   }, [authLoading, isAuthenticated, location.pathname, location.search, navigate]);
 
   useEffect(() => {
+    const title = getAdminPageTitle(location.pathname);
+    document.title = `${title} · CF VPS Monitor`;
+  }, [location.pathname]);
+
+  useEffect(() => {
     fetch("/api/version")
       .then((r) => r.json())
       .then((data) => {
@@ -52,21 +60,15 @@ export default function AdminLayout() {
 
   useEffect(() => {
     if (!isAuthenticated) return;
-    const preloadSettings = () => {
-      void import("./SettingsLayout");
-      void import("./SettingsSite");
-      void import("./SettingsGeneral");
-    };
     const idleId = window.requestIdleCallback
-      ? window.requestIdleCallback(preloadSettings)
-      : window.setTimeout(preloadSettings, 0);
+      ? window.requestIdleCallback(() => preloadAdminRouteChunks())
+      : window.setTimeout(() => preloadAdminRouteChunks(), 0);
     return () => {
       if (window.cancelIdleCallback) window.cancelIdleCallback(idleId);
       else window.clearTimeout(idleId);
     };
   }, [isAuthenticated]);
 
-  // responsive sidebar
   useEffect(() => {
     const media = window.matchMedia('(max-width: 768px)');
     const handleResize = () => {
@@ -156,15 +158,16 @@ export default function AdminLayout() {
   const nextThemeLabel =
     theme === "light" ? "切换成深色模式" : theme === "dark" ? "切换成跟随系统" : "切换成浅色模式";
 
+  const activeSection = findActiveAdminSection(location.pathname);
+  const breadcrumbs = getAdminBreadcrumbs(location.pathname);
+
   return (
     <Theme accentColor="gray" grayColor="slate" radius="medium" panelBackground="solid" className="sa-scope sa-shell">
     <div className="admin-shell">
-      {/* Mobile overlay */}
       {sidebarOpen && isMobile && (
         <div className="mobile-sidebar-overlay" onClick={closeSidebar} />
       )}
 
-      {/* Mobile toggle button */}
       <button
         type="button"
         ref={sidebarToggleRef}
@@ -178,7 +181,6 @@ export default function AdminLayout() {
         {sidebarOpen ? <X size={20} /> : <Menu size={20} />}
       </button>
 
-      {/* Sidebar */}
       <aside ref={sidebarRef} id="admin-sidebar" className={`admin-sidebar ${sidebarOpen ? "open" : ""}`}
         {...(isMobile && !sidebarOpen ? { inert: '' } : {})}
         aria-hidden={isMobile && !sidebarOpen || undefined}
@@ -200,37 +202,18 @@ export default function AdminLayout() {
         </div>
 
         <nav className="admin-sidebar-nav">
-          {adminMenuItems.map((item) => {
-            const active = isAdminMenuPathActive(item.path, location.pathname);
-            const content = (
-              <>
-                {item.icon}
-                <span>{item.label}</span>
-              </>
-            );
-            if (item.external) {
-              return (
-                <a
-                  key={item.path}
-                  href={item.path}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={closeSidebar}
-                  className="admin-menu-item"
-                >
-                  {content}
-                </a>
-              );
-            }
+          {adminSections.map((section) => {
+            const active = activeSection?.key === section.key;
             return (
               <Link
-                key={item.path}
-                to={item.path}
+                key={section.key}
+                to={section.path}
                 onClick={closeSidebar}
                 className={`admin-menu-item${active ? " active" : ""}`}
                 aria-current={active ? "page" : undefined}
               >
-                {content}
+                {section.icon}
+                <span>{section.label}</span>
               </Link>
             );
           })}
@@ -243,7 +226,7 @@ export default function AdminLayout() {
           <Button variant="outline" size="sm" className="admin-sidebar-action admin-sidebar-logout" onClick={() => void handleLogout()} disabled={loggingOut}>
             <LogOut size={14} /> {loggingOut ? '退出中…' : '退出登录'}
           </Button>
-          <button type="button" className="admin-sidebar-version" onClick={() => { closeSidebar(); void navigate("/admin/about"); }}>
+          <button type="button" className="admin-sidebar-version" onClick={() => { closeSidebar(); void navigate("/admin/site/about"); }}>
             {version}
           </button>
         </div>
@@ -281,6 +264,47 @@ export default function AdminLayout() {
               <Home size={18} />
             </button>
           </div>
+
+          {breadcrumbs.length > 1 && (
+            <nav aria-label="面包屑" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--gray-10)', marginBottom: 12 }}>
+              {breadcrumbs.map((crumb, idx) => (
+                <span key={`${crumb.label}-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  {idx > 0 && <ChevronRight size={12} />}
+                  {crumb.path ? (
+                    <Link to={crumb.path} style={{ color: 'inherit', textDecoration: 'none' }}>{crumb.label}</Link>
+                  ) : (
+                    <span style={{ color: 'var(--gray-12)', fontWeight: 500 }}>{crumb.label}</span>
+                  )}
+                </span>
+              ))}
+            </nav>
+          )}
+
+          {activeSection?.children && activeSection.children.length > 0 && (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 18, borderBottom: '1px solid var(--gray-4)', paddingBottom: 10 }}>
+              {activeSection.children.map((sub) => {
+                const subActive = location.pathname === sub.path || location.pathname.startsWith(`${sub.path}/`);
+                return (
+                  <Link
+                    key={sub.path}
+                    to={sub.path}
+                    style={{
+                      padding: '6px 12px',
+                      borderRadius: 6,
+                      fontSize: 13,
+                      fontWeight: subActive ? 600 : 400,
+                      textDecoration: 'none',
+                      background: subActive ? 'var(--gray-4)' : 'transparent',
+                      color: subActive ? 'var(--gray-12)' : 'var(--gray-10)',
+                    }}
+                  >
+                    {sub.label}
+                  </Link>
+                );
+              })}
+            </div>
+          )}
+
           {logoutError && <div className="sa-alert admin-logout-error" role="alert">
             <span>{logoutError}</span>
             <Button variant="outline" size="sm" disabled={loggingOut} onClick={() => void handleLogout()}>重试退出</Button>

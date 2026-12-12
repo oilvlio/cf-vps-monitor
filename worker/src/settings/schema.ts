@@ -32,34 +32,6 @@ interface SettingDefinition {
   minLengthWhenSet?: number;
 }
 
-export const REMOVED_SETTING_KEYS = new Set([
-  'allow_cors',
-  'private_site',
-  'private_site_password',
-  'tempory_share_token',
-  'tempory_share_token_expire_at',
-  'temporary_share_token',
-  'temporary_share_token_expire_at',
-  'custom_head',
-  'custom_body',
-  'custom_footer_html',
-  'agent_auto_discovery_key',
-  'update_mode',
-  'record_high_watermark_bytes',
-  'record_high_watermark_rows',
-  'capacity_daily_view_minutes',
-  // SMTP 邮件通知已整体移除；旧页面或旧客户端回传这些键时按「已移除」忽略，而不是报错。
-  'email_smtp_host',
-  'email_smtp_port',
-  'email_smtp_security',
-  'email_smtp_username',
-  'email_smtp_password',
-  'email_smtp_from_address',
-  'email_smtp_from_name',
-  'email_smtp_recipients',
-  'email_smtp_auth_method',
-]);
-
 export const SETTING_SCHEMA = {
   turnstile_enabled: { type: 'boolean', defaultValue: 'false', public: true },
   turnstile_site_key: { type: 'string', defaultValue: '', public: true, maxLength: 128 },
@@ -152,41 +124,12 @@ export const SETTING_SCHEMA = {
     min: 3,
     max: 3600,
   },
-  ping_record_persist_interval_sec: {
-    type: 'integer',
-    defaultValue: '120',
-    public: true,
-    min: 60,
-    max: 3600,
-  },
   audit_log_preserve_time: {
     type: 'integer',
     defaultValue: '750',
     public: false,
     min: 24,
     max: 750,
-  },
-  live_poll_active_interval_sec: {
-    type: 'integer',
-    defaultValue: '3',
-    public: true,
-    min: 2,
-    max: 300,
-  },
-  live_poll_idle_interval_sec: {
-    type: 'integer',
-    defaultValue: '120',
-    public: true,
-    min: 60,
-    max: 3600,
-  },
-  live_poll_active_max_duration_sec: {
-    type: 'integer',
-    // 最后一个观看连接离开后的快速上报宽限期，不是观看 WS 的最大连接时长。
-    defaultValue: '120',
-    public: true,
-    min: 60,
-    max: 3600,
   },
   notification_method: {
     type: 'enum',
@@ -272,34 +215,6 @@ export const SETTING_SCHEMA = {
     public: false,
     min: 1,
     max: 3,
-  },
-  enable_ip_change_notification: {
-    type: 'boolean',
-    defaultValue: 'false',
-    public: false,
-  },
-  geoip_lookup_enabled: {
-    type: 'boolean',
-    defaultValue: 'true',
-    public: false,
-  },
-  geoip_lookup_url: {
-    type: 'string',
-    defaultValue: 'https://get.geojs.io/v1/ip/geo/{ip}.json',
-    public: false,
-    maxLength: 512,
-  },
-  offline_notify_never_reported: {
-    type: 'boolean',
-    defaultValue: 'true',
-    public: false,
-  },
-  offline_confirm_rounds: {
-    type: 'integer',
-    defaultValue: '3',
-    public: false,
-    min: 1,
-    max: 10,
   },
   theme_bg_desktop: {
     type: 'string',
@@ -473,27 +388,6 @@ export function normalizeSettingValue(
         }
         normalized = text;
       }
-      else if (key === 'geoip_lookup_url') {
-        if (value === '' || value === null || value === undefined) {
-          normalized = '';
-        } else if (typeof value !== 'string') {
-          normalized = null;
-        } else {
-          const trimmed = value.trim();
-          if (!trimmed) {
-            normalized = '';
-          } else {
-            try {
-              const parsed = new URL(trimmed.replace(/\{ip\}/g, '1.1.1.1'));
-              normalized = (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password && parsed.hostname
-                ? trimmed
-                : null;
-            } catch {
-              normalized = null;
-            }
-          }
-        }
-      }
       else if (key === 'webhook_content_type') normalized = normalizeWebhookContentType(value);
       else if (key === 'webhook_headers_json') normalized = normalizeWebhookHeadersJson(value);
       else normalized = settingToString(value);
@@ -521,22 +415,16 @@ export function normalizeSettingValue(
 
 export function sanitizeSettingsForStorage(
   input: unknown,
-  options: { ignoreRemoved?: boolean; selfHost?: string } = {},
+  options: { selfHost?: string } = {},
 ): { ok: boolean; settings: Record<string, string>; errors: string[]; ignoredKeys: string[] } {
-  const ignoreRemoved = options.ignoreRemoved ?? true;
   if (!isPlainObject(input)) {
     return { ok: false, settings: {}, errors: ['设置必须是对象'], ignoredKeys: [] };
   }
 
   const settings: Record<string, string> = {};
   const errors: string[] = [];
-  const ignoredKeys: string[] = [];
 
   for (const [key, value] of Object.entries(input)) {
-    if (REMOVED_SETTING_KEYS.has(key) && ignoreRemoved) {
-      ignoredKeys.push(key);
-      continue;
-    }
     const normalized = normalizeSettingValue(key, value, options.selfHost);
     if (!normalized.ok) {
       errors.push(normalized.error);
@@ -545,7 +433,7 @@ export function sanitizeSettingsForStorage(
     settings[key] = normalized.value;
   }
 
-  return { ok: errors.length === 0, settings, errors, ignoredKeys };
+  return { ok: errors.length === 0, settings, errors, ignoredKeys: [] };
 }
 
 export function buildAdminSettings(stored: Record<string, string>): Record<string, string> {
@@ -581,7 +469,17 @@ export type PublicSettings = Record<string, string | PublicThemeSettings> & {
   theme_settings: PublicThemeSettings;
 };
 
-export function buildPublicSettings(stored: Record<string, string>): PublicSettings {
+export interface PublicPolicyProjection {
+  'report.activeIntervalSec': number;
+  'report.idleIntervalSec': number;
+  'viewer.holdSec': number;
+  'ping.intervalSec': number;
+}
+
+export function buildPublicSettings(
+  stored: Record<string, string>,
+  globalPolicy?: PublicPolicyProjection,
+): PublicSettings {
   const adminSettings = buildAdminSettings(stored);
   const publicSettings: Record<string, string | PublicThemeSettings> = {};
 
@@ -589,6 +487,11 @@ export function buildPublicSettings(stored: Record<string, string>): PublicSetti
     if (!SETTING_SCHEMA[key].public || key.startsWith('theme_')) continue;
     publicSettings[key] = adminSettings[key];
   }
+
+  publicSettings.live_poll_active_interval_sec = String(globalPolicy?.['report.activeIntervalSec'] ?? 3);
+  publicSettings.live_poll_idle_interval_sec = String(globalPolicy?.['report.idleIntervalSec'] ?? 120);
+  publicSettings.live_poll_active_max_duration_sec = String(globalPolicy?.['viewer.holdSec'] ?? 120);
+  publicSettings.ping_record_persist_interval_sec = String(globalPolicy?.['ping.intervalSec'] ?? 120);
 
   publicSettings.theme_settings = {
     backgroundImageUrlDesktop: adminSettings.theme_bg_desktop,

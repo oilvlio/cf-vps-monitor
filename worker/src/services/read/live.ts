@@ -23,19 +23,6 @@ export function liveSnapshotRequest(includeHidden: boolean): Request {
   return new Request(`https://do/live${includeHidden ? '?include_hidden=1' : ''}`, { method: 'GET' });
 }
 
-/**
- * 把 Worker 收到的原始请求改写成 DO 的 `/live` 请求。
- *
- * 代理路径（`/api/live`、`/ws/live` 的非升级 GET）需要保留原始 query 与头，
- * 只覆盖 include_hidden，避免匿名请求借用 header/query 冒充管理员视角。
- */
-export function liveSnapshotProxyRequest(request: Request, includeHidden: boolean): Request {
-  const url = new URL(request.url);
-  if (includeHidden) url.searchParams.set('include_hidden', '1');
-  else url.searchParams.delete('include_hidden');
-  return new Request(url.toString(), request);
-}
-
 /** 读一份解析后的实时快照；故障不能伪装成所有节点离线。 */
 export async function loadLiveSnapshot(
   env: LiveReadEnv,

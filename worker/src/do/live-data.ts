@@ -33,7 +33,8 @@ import { notifyReportedIpChange } from '../utils/ip-change';
 import { compactLiveReport, serializedBytes } from '../utils/live-report-state';
 import { buildMonitorNodeFromStatic, buildMonitorStaticNodesFromClients, monitorNaturalMonthWindow, monitorTrafficWithTotals, type MonitorNodeStatic } from '../monitor/contract';
 import { gzipSync, strToU8 } from 'fflate';
-import { agentPingTasksForClient, pingPolicyVersion } from '../utils/agent-ping-policy';
+import { buildAgentPolicyWirePayload, resolvePolicy } from '../policy/resolve';
+import { POLICY_DEFAULTS } from '../policy/schema';
 import { verifyAdminToken } from '../auth/jwt';
 import { validateAdminSession } from '../auth/admin-session';
 
@@ -73,30 +74,17 @@ const LIVE_VIEWER_WS_PROTOCOL = 'cf-monitor-viewer';
 const HOT_PATH_HEALTH_OK_THROTTLE_MS = 60 * 60 * 1000;
 const POLICY_SETTING_CACHE_MS = 10 * 60_000;
 const PING_TASK_CACHE_MS = 10 * 60_000;
-const IP_CHANGE_NOTIFY_CACHE_MS = 10 * 60_000;
 const DO_SETTINGS_CACHE_KEY = 'do:settings-cache:v1';
 const DO_PING_TASKS_CACHE_KEY = 'do:ping-tasks-cache:v1';
-const DO_IP_CHANGE_CACHE_KEY = 'do:ip-change-cache:v1';
+const DO_POLICIES_CACHE_KEY = 'do:policies-cache:v1';
 const DO_MANUAL_NETWORK_OVERRIDES_KEY = 'do:manual-network-overrides:v1';
-const DEFAULT_GEOIP_LOOKUP_URL = 'https://get.geojs.io/v1/ip/geo/{ip}.json';
-const AGENT_POLICY_SETTING_KEYS = [
-  'live_poll_active_interval_sec',
-  'live_poll_idle_interval_sec',
-  'live_poll_active_max_duration_sec',
-  'ping_record_persist_interval_sec',
-  'enable_ip_change_notification',
-];
+const DEFAULT_GEOIP_LOOKUP_URL = POLICY_DEFAULTS['geoip.url'];
 const RECORD_PERSISTENCE_SETTING_KEYS = [
   'record_enabled',
   'record_persist_interval_sec',
-  'ping_record_persist_interval_sec',
   'ping_record_preserve_time',
 ];
-const GEOIP_SETTING_KEYS = [
-  'geoip_lookup_enabled',
-  'geoip_lookup_url',
-];
-const DO_SETTING_KEYS = [...new Set([...AGENT_POLICY_SETTING_KEYS, ...RECORD_PERSISTENCE_SETTING_KEYS, ...GEOIP_SETTING_KEYS])];
+const DO_SETTING_KEYS = [...RECORD_PERSISTENCE_SETTING_KEYS];
 const HTTP_CLIENT_MIN_TTL_MS = 30_000;
 const HTTP_CLIENT_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const HTTP_CLIENT_REPORT_MAX_BODY_BYTES = 512 * 1024;
@@ -192,23 +180,11 @@ interface AgentPolicySettings {
   idleIntervalSec: number;
   viewerHoldSec: number;
   pingIntervalSec: number;
-  enableIpChangeNotification: boolean;
 }
 
-interface AgentPolicyMessage {
-  type: 'policy';
-  mode: AgentPolicyMode;
-  sample_interval_sec: number;
-  report_interval_sec: number;
-  report_now: boolean;
-  ping_interval_sec: number;
-  ping_policy_version: string;
-  ping_tasks: db.PingTask[];
-  policy_ttl_sec: number;
-  idle_policy_ttl_sec: number;
-  public_ip_probe: boolean;
+type AgentPolicyMessage = ReturnType<typeof buildAgentPolicyWirePayload> & {
   timestamp: number;
-}
+};
 
 function isObjectPayload(value: unknown): value is JsonObject {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -328,7 +304,6 @@ interface SessionAttachment {
    * 客户端最近一次续租后的失活期限，不是连接最大寿命。
    */
   viewerExpiresAt?: number;
-  viewerLeaseVersion?: number;
   viewerLastRenewAt?: number;
   /** 防止同一连接的 close/error 回调重复开启宽限期，也用于休眠恢复。 */
   viewerDisconnected?: boolean;
@@ -388,11 +363,10 @@ export class LiveDataDO {
   private batchPersistFailures = 0;
   private persistBatchFlushInFlight: Promise<void> | null = null;
   private policySettings: AgentPolicySettings = {
-    activeIntervalSec: 3,
-    idleIntervalSec: 120,
-    viewerHoldSec: 120,
-    pingIntervalSec: 120,
-    enableIpChangeNotification: false,
+    activeIntervalSec: POLICY_DEFAULTS['report.activeIntervalSec'],
+    idleIntervalSec: POLICY_DEFAULTS['report.idleIntervalSec'],
+    viewerHoldSec: POLICY_DEFAULTS['viewer.holdSec'],
+    pingIntervalSec: POLICY_DEFAULTS['ping.intervalSec'],
   };
   private policySettingsCheckedAt: number = 0;
   private policySettingsPending: Promise<AgentPolicySettings> | null = null;
@@ -400,8 +374,9 @@ export class LiveDataDO {
   private pingTasksCache: { value: db.PingTask[]; expiresAt: number } | null = null;
   private pingTasksPending: Promise<db.PingTask[]> | null = null;
   private pingTaskTimeouts: db.PingTaskClientTimeout[] = [];
-  private ipChangeNotifyCache: { enabledClients: Set<string>; expiresAt: number } | null = null;
-  private ipChangeNotifyPending: Promise<Set<string>> | null = null;
+  private agentPoliciesCache: { policies: db.AgentPolicyRow[]; alertRules: db.AlertRule[]; expiresAt: number } | null = null;
+  private agentPoliciesPending: Promise<{ policies: db.AgentPolicyRow[]; alertRules: db.AlertRule[] }> | null = null;
+  private clientRuntimeTelemetry = new Map<string, { appliedPolicyVersion: string | null; publicIpProbeStatus: unknown; updatedAt: number }>();
   private adminClientsUpdatedAt: number | null = null;
   private adminClientsSnapshot: AdminClientsSnapshot | null = null;
   private adminClientMetadata = new Map<string, JsonObject>();
@@ -457,26 +432,33 @@ export class LiveDataDO {
     this.stateReady = this.hydrateStoredState();
   }
 
-  private applyStoredDoSettings(rawSettings: Record<string, string>, checkedAt: number): void {
-    const settings = buildAdminSettings(rawSettings);
+  private applyGlobalPolicySettings(policies: db.AgentPolicyRow[], checkedAt: number): void {
+    const globalPatch = policies.find(row => row.scope === 'global' && row.scope_id === '')?.patch ?? {};
+    const activeIntervalSec = this.boundIntegerSetting(String(globalPatch['report.activeIntervalSec'] ?? ''), POLICY_DEFAULTS['report.activeIntervalSec'], 2, 300);
+    const idleIntervalSec = this.boundIntegerSetting(String(globalPatch['report.idleIntervalSec'] ?? ''), POLICY_DEFAULTS['report.idleIntervalSec'], 60, 3600);
+    const viewerHoldSec = this.boundIntegerSetting(String(globalPatch['viewer.holdSec'] ?? ''), POLICY_DEFAULTS['viewer.holdSec'], 60, 3600);
+    const pingIntervalSec = this.boundIntegerSetting(String(globalPatch['ping.intervalSec'] ?? ''), POLICY_DEFAULTS['ping.intervalSec'], 60, 3600);
+
     this.policySettings = {
-      activeIntervalSec: this.boundIntegerSetting(settings.live_poll_active_interval_sec, 3, 2, 300),
-      idleIntervalSec: this.boundIntegerSetting(settings.live_poll_idle_interval_sec, 120, 60, 3600),
-      viewerHoldSec: this.boundIntegerSetting(settings.live_poll_active_max_duration_sec, 120, 60, 3600),
-      pingIntervalSec: this.boundIntegerSetting(settings.ping_record_persist_interval_sec, 120, 60, 3600),
-      enableIpChangeNotification: settings.enable_ip_change_notification === 'true',
+      activeIntervalSec,
+      idleIntervalSec,
+      viewerHoldSec,
+      pingIntervalSec,
     };
     this.policySettingsCheckedAt = checkedAt;
 
-    this.geoipLookupEnabled = settings.geoip_lookup_enabled !== 'false';
-    const nextGeoipUrl = typeof settings.geoip_lookup_url === 'string'
-      ? settings.geoip_lookup_url.trim()
+    this.geoipLookupEnabled = globalPatch['geoip.enabled'] !== false;
+    const nextGeoipUrl = typeof globalPatch['geoip.url'] === 'string'
+      ? globalPatch['geoip.url'].trim()
       : DEFAULT_GEOIP_LOOKUP_URL;
     if (nextGeoipUrl !== this.geoipLookupUrl) {
       this.geoRegionCache.clear();
       this.geoipLookupUrl = nextGeoipUrl;
     }
+  }
 
+  private applyStoredDoSettings(rawSettings: Record<string, string>, checkedAt: number): void {
+    const settings = buildAdminSettings(rawSettings);
     this.recordPersistenceEnabled = normalizeRecordPersistenceEnabled(settings);
     const intervalSec = Number(settings.record_persist_interval_sec);
     const boundedIntervalSec = Number.isFinite(intervalSec)
@@ -495,11 +477,11 @@ export class LiveDataDO {
   }
 
   private async hydrateStoredState(): Promise<void> {
-    const [lastLeftAt, cachedSettings, cachedPingTasks, cachedIpChange, storedOverrides] = await Promise.all([
+    const [lastLeftAt, cachedSettings, cachedPingTasks, cachedPolicies, storedOverrides] = await Promise.all([
       this.state.storage.get<number>(VIEWER_LAST_LEFT_AT_KEY),
       this.state.storage.get<{ settings?: Record<string, string>; checkedAt?: number }>(DO_SETTINGS_CACHE_KEY),
       this.state.storage.get<{ tasks?: db.PingTask[]; timeouts?: db.PingTaskClientTimeout[]; checkedAt?: number }>(DO_PING_TASKS_CACHE_KEY),
-      this.state.storage.get<{ clients?: string[]; checkedAt?: number }>(DO_IP_CHANGE_CACHE_KEY),
+      this.state.storage.get<{ policies?: db.AgentPolicyRow[]; alertRules?: db.AlertRule[]; checkedAt?: number }>(DO_POLICIES_CACHE_KEY),
       this.state.storage.get<Record<string, Partial<Record<'ipv4' | 'ipv6' | 'region', string>>>>(DO_MANUAL_NETWORK_OVERRIDES_KEY),
     ]);
     if (storedOverrides && isObjectPayload(storedOverrides)) {
@@ -540,16 +522,19 @@ export class LiveDataDO {
       };
     }
     if (
-      cachedIpChange &&
-      Array.isArray(cachedIpChange.clients) &&
-      typeof cachedIpChange.checkedAt === 'number' &&
-      Number.isFinite(cachedIpChange.checkedAt) &&
-      cachedIpChange.checkedAt > 0
+      cachedPolicies &&
+      Array.isArray(cachedPolicies.policies) &&
+      Array.isArray(cachedPolicies.alertRules) &&
+      typeof cachedPolicies.checkedAt === 'number' &&
+      Number.isFinite(cachedPolicies.checkedAt) &&
+      cachedPolicies.checkedAt > 0
     ) {
-      this.ipChangeNotifyCache = {
-        enabledClients: new Set(cachedIpChange.clients.map(String)),
-        expiresAt: cachedIpChange.checkedAt + IP_CHANGE_NOTIFY_CACHE_MS,
+      this.agentPoliciesCache = {
+        policies: cachedPolicies.policies,
+        alertRules: cachedPolicies.alertRules,
+        expiresAt: cachedPolicies.checkedAt + POLICY_SETTING_CACHE_MS,
       };
+      this.applyGlobalPolicySettings(cachedPolicies.policies, cachedPolicies.checkedAt);
     }
     await this.readAdminClientsSnapshot();
     await this.loadLastSeen();
@@ -645,7 +630,6 @@ export class LiveDataDO {
       viewerExpiresAt: typeof value.viewerExpiresAt === 'number' && Number.isFinite(value.viewerExpiresAt)
         ? value.viewerExpiresAt
         : undefined,
-      viewerLeaseVersion: value.viewerLeaseVersion === 1 ? 1 : undefined,
       viewerLastRenewAt: typeof value.viewerLastRenewAt === 'number' && Number.isFinite(value.viewerLastRenewAt)
         ? value.viewerLastRenewAt
         : undefined,
@@ -672,19 +656,10 @@ export class LiveDataDO {
   private registerSession(ws: WebSocket, attachment: SessionAttachment): void {
     // 内置与第三方主题都使用可续租协议；休眠恢复保留最近一次客户端续租的期限。
     let session = attachment;
-    if (
-      (attachment.role === 'viewer' || attachment.role === 'monitor') &&
-      (attachment.viewerLeaseVersion !== 1 || !attachment.viewerExpiresAt || !Number.isFinite(attachment.viewerExpiresAt))
-    ) {
-      // During rollout, do not shorten an already-established legacy socket.
-      // A visible new client renews it before the preserved deadline; a newly
-      // accepted socket without a deadline gets the normal inactivity lease.
+    if ((attachment.role === 'viewer' || attachment.role === 'monitor') && (!attachment.viewerExpiresAt || !Number.isFinite(attachment.viewerExpiresAt))) {
       session = {
         ...attachment,
-        viewerLeaseVersion: 1,
-        viewerExpiresAt: attachment.viewerExpiresAt && Number.isFinite(attachment.viewerExpiresAt)
-          ? attachment.viewerExpiresAt
-          : Date.now() + VIEWER_LEASE_TIMEOUT_MS,
+        viewerExpiresAt: Date.now() + VIEWER_LEASE_TIMEOUT_MS,
       };
     }
     ws.serializeAttachment(session);
@@ -1219,6 +1194,19 @@ export class LiveDataDO {
     }
     const control = await this.resolveReportClientControl(clientId, clientName, hidden);
     this.assertReportCurrent(lifecycle);
+    if (isObjectPayload(data)) {
+      const appliedVersion = typeof data.applied_policy_version === 'string' && data.applied_policy_version.trim() !== ''
+        ? data.applied_policy_version.trim()
+        : (this.clientRuntimeTelemetry.get(clientId)?.appliedPolicyVersion ?? null);
+      const probeStatus = isObjectPayload(data.public_ip_probe_status)
+        ? data.public_ip_probe_status
+        : (this.clientRuntimeTelemetry.get(clientId)?.publicIpProbeStatus ?? null);
+      this.clientRuntimeTelemetry.set(clientId, {
+        appliedPolicyVersion: appliedVersion,
+        publicIpProbeStatus: probeStatus,
+        updatedAt: now,
+      });
+    }
     const next: ClientState = { uuid: clientId, ...control, lastReportTime: now, lastReport: report, expiresAt };
 
     this.lastKnownClients.set(clientId, { ...next, lastReport: compactLiveReport(next.lastReport) });
@@ -1282,7 +1270,7 @@ export class LiveDataDO {
       if (client) this.broadcastMetadataChanged({ clients: { upsert: [client] } });
       // Only Agent-reported addresses trigger notifications; inferred transport
       // addresses may alternate between IPv4 and IPv6 on dual-stack nodes.
-      await notifyReportedIpChange(database, clientId, _clientName, previousClient, reported).catch(error =>
+      await notifyReportedIpChange(database, clientId, _clientName, String(previousClient.group || ''), previousClient, reported).catch(error =>
         bestEffortRecordHealthEvent(database, 'do_live_network_metadata', 'error', errorDetail(error)));
     });
   }
@@ -1408,6 +1396,57 @@ export class LiveDataDO {
     return Math.min(Math.max(parsed, min), max);
   }
 
+  private async getPolicyBundle(
+    now: number,
+    forceRefresh = false,
+  ): Promise<{ policies: db.AgentPolicyRow[]; alertRules: db.AlertRule[] }> {
+    const database = this.getQueryDatabase();
+    if (!database) {
+      return {
+        policies: this.agentPoliciesCache?.policies ?? [],
+        alertRules: this.agentPoliciesCache?.alertRules ?? [],
+      };
+    }
+    if (!forceRefresh && this.agentPoliciesCache && this.agentPoliciesCache.expiresAt > now) {
+      return {
+        policies: this.agentPoliciesCache.policies,
+        alertRules: this.agentPoliciesCache.alertRules,
+      };
+    }
+    if (!forceRefresh && this.agentPoliciesPending) return this.agentPoliciesPending;
+
+    const pending = Promise.all([
+      db.listAgentPolicies(database),
+      db.listAlertRules(database),
+    ]).then(async ([policies, alertRules]) => {
+      const previousIntervalSec = this.policySettings.activeIntervalSec;
+      this.agentPoliciesCache = {
+        policies,
+        alertRules,
+        expiresAt: now + POLICY_SETTING_CACHE_MS,
+      };
+      this.applyGlobalPolicySettings(policies, now);
+      await this.state.storage.put(DO_POLICIES_CACHE_KEY, { policies, alertRules, checkedAt: now }).catch(() => undefined);
+      if (previousIntervalSec !== this.policySettings.activeIntervalSec && this.hasOpenMonitorSubscriber()) {
+        if (this.monitorFramePendingAt) {
+          this.monitorFramePendingAt = this.monitorFrameAt + this.policySettings.activeIntervalSec * 1000;
+        }
+        this.state.waitUntil(this.scheduleExpiryAlarm(Date.now()));
+      }
+      return { policies, alertRules };
+    }).catch(() => ({
+      policies: this.agentPoliciesCache?.policies ?? [],
+      alertRules: this.agentPoliciesCache?.alertRules ?? [],
+    }));
+
+    this.agentPoliciesPending = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.agentPoliciesPending === pending) this.agentPoliciesPending = null;
+    }
+  }
+
   private async refreshDoSettings(now: number, forceRefresh = false): Promise<void> {
     const database = this.getQueryDatabase();
     if (!database) return;
@@ -1421,17 +1460,12 @@ export class LiveDataDO {
     if (!forceRefresh && this.doSettingsPending) return this.doSettingsPending;
 
     const pending = (async () => {
-      const rawSettings = await db.getSettingsByKeys(database, DO_SETTING_KEYS, forceRefresh);
-      const previousIntervalSec = this.policySettings.activeIntervalSec;
+      const [rawSettings] = await Promise.all([
+        db.getSettingsByKeys(database, DO_SETTING_KEYS, forceRefresh),
+        this.getPolicyBundle(now, forceRefresh),
+      ]);
       this.applyStoredDoSettings(rawSettings, now);
       await this.state.storage.put(DO_SETTINGS_CACHE_KEY, { settings: rawSettings, checkedAt: now }).catch(() => undefined);
-      if (previousIntervalSec !== this.policySettings.activeIntervalSec && this.hasOpenMonitorSubscriber()) {
-        // 尾帧与保活都只存在内存里，改间隔只需重排下一次闹钟。
-        if (this.monitorFramePendingAt) {
-          this.monitorFramePendingAt = this.monitorFrameAt + this.policySettings.activeIntervalSec * 1000;
-        }
-        this.state.waitUntil(this.scheduleExpiryAlarm(Date.now()));
-      }
     })();
     this.doSettingsPending = pending;
     try {
@@ -1499,52 +1533,25 @@ export class LiveDataDO {
     }
   }
 
-  private pingTasksForClient(tasks: db.PingTask[], clientId?: string): db.PingTask[] {
-    if (!clientId) return [];
-    return agentPingTasksForClient(tasks, this.pingTaskTimeouts, clientId, this.policySettings.pingIntervalSec);
-  }
-
   private invalidatePingTasksCache(): void {
     this.pingTasksCache = null;
     this.pingTasksPending = null;
     this.state.waitUntil(this.state.storage.delete(DO_PING_TASKS_CACHE_KEY).catch(() => undefined));
   }
 
-  private async getIpChangeEnabledClients(now: number, forceRefresh = false): Promise<Set<string>> {
-    const database = this.getQueryDatabase();
-    if (!database) return this.ipChangeNotifyCache?.enabledClients ?? new Set();
-    if (!forceRefresh && this.ipChangeNotifyCache && this.ipChangeNotifyCache.expiresAt > now) {
-      return this.ipChangeNotifyCache.enabledClients;
-    }
-    if (!forceRefresh && this.ipChangeNotifyPending) return this.ipChangeNotifyPending;
-
-    const pending = db.listIpChangeNotifications(database, true).then(async (rows) => {
-      const enabledClients = new Set<string>();
-      for (const row of rows) {
-        if (row.enable && row.client) enabledClients.add(row.client);
-      }
-      this.ipChangeNotifyCache = {
-        enabledClients,
-        expiresAt: now + IP_CHANGE_NOTIFY_CACHE_MS,
-      };
-      await this.state.storage.put(DO_IP_CHANGE_CACHE_KEY, {
-        clients: [...enabledClients],
-        checkedAt: now,
-      }).catch(() => undefined);
-      return enabledClients;
-    }).catch(() => this.ipChangeNotifyCache?.enabledClients ?? new Set<string>());
-    this.ipChangeNotifyPending = pending;
-    try {
-      return await pending;
-    } finally {
-      if (this.ipChangeNotifyPending === pending) this.ipChangeNotifyPending = null;
-    }
+  private invalidatePolicyBundleCache(): void {
+    this.agentPoliciesCache = null;
+    this.agentPoliciesPending = null;
+    this.policySettingsCheckedAt = 0;
+    this.state.waitUntil(this.state.storage.delete(DO_POLICIES_CACHE_KEY).catch(() => undefined));
   }
 
-  private invalidateIpChangeNotifyCache(): void {
-    this.ipChangeNotifyCache = null;
-    this.ipChangeNotifyPending = null;
-    this.state.waitUntil(this.state.storage.delete(DO_IP_CHANGE_CACHE_KEY).catch(() => undefined));
+  private clientGroupFor(clientId?: string): string {
+    if (!clientId) return '';
+    const meta = this.adminClientMetadata.get(clientId);
+    if (meta && typeof meta.group === 'string') return meta.group.trim();
+    const snap = this.adminClientsSnapshot?.clients?.find(c => String(c.uuid) === clientId);
+    return snap && typeof snap.group === 'string' ? snap.group.trim() : '';
   }
 
   private activeViewerCount(now = Date.now()): number {
@@ -1714,30 +1721,28 @@ export class LiveDataDO {
     forceRefreshSettings = false,
     clientId?: string,
   ): Promise<AgentPolicyMessage> {
-    const settings = await this.getAgentPolicySettings(now, forceRefreshSettings);
-    const pingTasks = this.pingTasksForClient(await this.getPingTasks(now), clientId);
-    const version = await pingPolicyVersion(pingTasks, settings.pingIntervalSec);
-    const publicIpProbe = Boolean(
-      settings.enableIpChangeNotification &&
-      clientId &&
-      (await this.getIpChangeEnabledClients(now, forceRefreshSettings)).has(clientId),
-    );
-    // 外部查询可能跨过宽限期终点；下发时按当前观看状态决定模式。
+    const [{ policies, alertRules }, pingTasks] = await Promise.all([
+      this.getPolicyBundle(now, forceRefreshSettings),
+      this.getPingTasks(now, forceRefreshSettings),
+    ]);
+    const resolved = await resolvePolicy({
+      policies,
+      clientUuid: clientId,
+      clientGroup: this.clientGroupFor(clientId),
+      pingTasks,
+      pingTimeouts: this.pingTaskTimeouts,
+      alertRules,
+    });
     now = Date.now();
     const viewerCount = this.activeViewerCount();
     const mode: AgentPolicyMode = viewerCount > 0 || now < this.viewerHoldDeadline() ? 'active' : 'idle';
-    return {
-      type: 'policy',
+    const wire = buildAgentPolicyWirePayload({
+      resolved,
       mode,
-      sample_interval_sec: mode === 'active' ? settings.activeIntervalSec : settings.idleIntervalSec,
-      report_interval_sec: mode === 'active' ? settings.activeIntervalSec : settings.idleIntervalSec,
-      report_now: mode === 'active' && reportNow,
-      ping_interval_sec: settings.pingIntervalSec,
-      ping_policy_version: version,
-      ping_tasks: pingTasks,
-      policy_ttl_sec: mode === 'active' ? 30 : 120,
-      idle_policy_ttl_sec: 120,
-      public_ip_probe: publicIpProbe,
+      reportNow: mode === 'active' && reportNow,
+    });
+    return {
+      ...wire,
       timestamp: now,
     };
   }
@@ -1768,10 +1773,9 @@ export class LiveDataDO {
     forceRefreshSettings = false,
   ): Promise<void> {
     if (forceRefreshSettings) {
-      const settings = await this.getAgentPolicySettings(now, true);
       await Promise.all([
+        this.getPolicyBundle(now, true),
         this.getPingTasks(now, true),
-        settings.enableIpChangeNotification ? this.getIpChangeEnabledClients(now, true) : Promise.resolve(),
       ]);
     }
     for (const [id, session] of this.sessions) {
@@ -2492,7 +2496,7 @@ export class LiveDataDO {
         const clientPatch = await this.upsertAdminClientSnapshot({ uuid: clientId, ...patch }, true);
         this.basicInfoSignatures.set(clientId, signature);
         if (clientPatch) this.broadcastMetadataChanged({ clients: { upsert: [clientPatch] } });
-        await notifyReportedIpChange(database, clientId, _clientName, previousClient, basicInfo).catch(error =>
+        await notifyReportedIpChange(database, clientId, _clientName, String(previousClient.group || ''), previousClient, basicInfo).catch(error =>
           bestEffortRecordHealthEvent(database, 'do_basic_info_sync', 'error', errorDetail(error)));
       });
     } catch (error) {
@@ -2540,28 +2544,57 @@ export class LiveDataDO {
     }
 
     if (request.method === 'POST' && url.pathname === '/policy-refresh') {
-      // 即使当前没有 WS Agent，也要加载设置并更新宽限期 alarm，供 HTTP Agent 使用。
-      await this.getAgentPolicySettings(Date.now(), true);
-      await this.broadcastAgentPolicy(Date.now(), false);
+      this.invalidatePolicyBundleCache();
+      this.invalidatePingTasksCache();
+      await this.refreshDoSettings(Date.now(), true);
+      await this.broadcastAgentPolicy(Date.now(), false, true);
       await this.scheduleExpiryAlarm(Date.now());
       return Response.json({ success: true });
     }
 
-    if (request.method === 'POST' && url.pathname === '/record-settings-refresh') {
-      await this.isRecordPersistenceEnabled(Date.now(), true);
-      return Response.json({ success: true });
-    }
-
-    if (request.method === 'POST' && url.pathname === '/ping-tasks-refresh') {
+    if (request.method === 'POST' && url.pathname === '/push-policy') {
+      const parsed = await parseJsonRequestWithLimit(request, HTTP_CLIENT_META_MAX_BODY_BYTES);
+      if ('response' in parsed) return parsed.response;
+      const uuid = typeof parsed.body.uuid === 'string' ? parsed.body.uuid.trim() : '';
+      if (!uuid) return Response.json({ error: 'Missing uuid' }, { status: 400 });
+      this.invalidatePolicyBundleCache();
       this.invalidatePingTasksCache();
-      await this.broadcastAgentPolicy(Date.now(), false, true);
-      return Response.json({ success: true });
+      await this.refreshDoSettings(Date.now(), true);
+      const session = this.sessions.get(uuid);
+      const online = Boolean(session && this.sessionRoles.get(uuid) === 'agent' && session.readyState === WebSocket.READY_STATE_OPEN);
+      if (online && session) {
+        await this.sendCurrentPolicyToAgent(session, Date.now(), Boolean(parsed.body.report_now), false, uuid);
+      }
+      return Response.json({ success: true, online, pushed: online });
     }
 
-    if (request.method === 'POST' && url.pathname === '/ip-change-notifications-refresh') {
-      this.invalidateIpChangeNotifyCache();
-      await this.broadcastAgentPolicy(Date.now(), false, true);
-      return Response.json({ success: true });
+    if (request.method === 'POST' && url.pathname === '/report-now') {
+      const parsed = await parseJsonRequestWithLimit(request, HTTP_CLIENT_META_MAX_BODY_BYTES);
+      if ('response' in parsed) return parsed.response;
+      const uuid = typeof parsed.body.uuid === 'string' ? parsed.body.uuid.trim() : '';
+      if (!uuid) return Response.json({ error: 'Missing uuid' }, { status: 400 });
+      const session = this.sessions.get(uuid);
+      const online = Boolean(session && this.sessionRoles.get(uuid) === 'agent' && session.readyState === WebSocket.READY_STATE_OPEN);
+      if (online && session) {
+        await this.sendCurrentPolicyToAgent(session, Date.now(), true, false, uuid);
+      }
+      return Response.json({ success: true, online, sent: online });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/client-runtime-status') {
+      const uuid = (url.searchParams.get('uuid') || '').trim();
+      if (!uuid) return Response.json({ error: 'Missing uuid' }, { status: 400 });
+      const session = this.sessions.get(uuid);
+      const wsOnline = Boolean(session && this.sessionRoles.get(uuid) === 'agent' && session.readyState === WebSocket.READY_STATE_OPEN);
+      const clientState = this.clients.get(uuid) ?? this.lastKnownClients.get(uuid);
+      const telemetry = this.clientRuntimeTelemetry.get(uuid);
+      return Response.json({
+        online: wsOnline || Boolean(this.clients.has(uuid)),
+        ws_online: wsOnline,
+        last_report_time: clientState?.lastReportTime ?? null,
+        applied_policy_version: telemetry?.appliedPolicyVersion ?? null,
+        public_ip_probe_status: telemetry?.publicIpProbeStatus ?? null,
+      });
     }
 
     if (request.method === 'POST' && url.pathname === '/metadata-refresh') {
@@ -2587,10 +2620,6 @@ export class LiveDataDO {
       }
       this.broadcastMetadataChanged(detail, target);
       return Response.json({ success: true });
-    }
-
-    if (request.method === 'GET' && url.pathname === '/policy') {
-      return Response.json(await this.buildAgentPolicy(Date.now(), false));
     }
 
     // WebSocket 升级
@@ -2790,7 +2819,7 @@ export class LiveDataDO {
         return;
       }
       const expiresAt = Date.now() + VIEWER_LEASE_TIMEOUT_MS;
-      ws.serializeAttachment({ ...current, viewerLeaseVersion: 1, viewerExpiresAt: expiresAt });
+      ws.serializeAttachment({ ...current, viewerExpiresAt: expiresAt });
       this.viewerExpiresAt.set(current.clientId, expiresAt);
       await this.scheduleExpiryAlarm(Date.now());
       return;

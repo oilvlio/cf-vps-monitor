@@ -22,7 +22,9 @@ import {
   validatePingTaskInput,
 } from '../utils/ping-task';
 import { generateAgentToken, validateClientCreateInput, validateClientUpdateInput } from '../utils/client';
-import { validateExpiryNotificationInput, validateIpChangeNotificationInput, validateLoadNotificationInput, validateOfflineNotificationInput } from '../utils/notification';
+import { validateAlertRuleInput } from '../utils/notification';
+import { POLICY_DEFAULTS, POLICY_SCHEMA, validatePolicyPatch } from '../policy/schema';
+import { resolvePolicy } from '../policy/resolve';
 import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification, pickNotificationSettingOverrides, notificationTestSettings } from '../utils/notification-dispatch';
 import { isMaskedSecretPreview } from '../utils/secret-preview';
 import { redactAdminSettings } from '../settings/response';
@@ -80,18 +82,9 @@ const ADMIN_PING_TASKS_EDGE_CACHE_SECONDS = 15;
 const ADMIN_SETTINGS_SCOPE_CACHE_MS = 10_000;
 const HEALTH_CACHE_MS = 30_000;
 const ALLOWED_CLIENT_IDS_CACHE_MS = 30_000;
-const LIVE_POLICY_SETTING_KEYS = new Set([
-  'live_poll_active_interval_sec',
-  'live_poll_idle_interval_sec',
-  'live_poll_active_max_duration_sec',
-  'enable_ip_change_notification',
-  'geoip_lookup_enabled',
-  'geoip_lookup_url',
-]);
 const RECORD_PERSISTENCE_SETTING_KEYS = new Set([
   'record_enabled',
   'record_persist_interval_sec',
-  'ping_record_persist_interval_sec',
   'ping_record_preserve_time',
 ]);
 const HISTORY_RETENTION_SETTING_KEYS = new Set(['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time']);
@@ -110,14 +103,8 @@ const SETTINGS_SCOPE_KEYS = {
     'record_preserve_time',
     'ping_record_preserve_time',
     'rollup_preserve_time',
-    'live_poll_active_interval_sec',
-    'live_poll_idle_interval_sec',
-    'live_poll_active_max_duration_sec',
     'record_persist_interval_sec',
-    'ping_record_persist_interval_sec',
-    'offline_confirm_rounds',
-    'geoip_lookup_enabled',
-    'geoip_lookup_url',
+    'audit_log_preserve_time',
   ],
   notification: [
     'notification_method',
@@ -133,8 +120,6 @@ const SETTINGS_SCOPE_KEYS = {
     'webhook_username',
     'webhook_password',
     'webhook_retry_count',
-    'enable_ip_change_notification',
-    'offline_notify_never_reported',
   ],
 } as const satisfies Record<string, readonly (keyof typeof SETTING_SCHEMA)[]>;
 const MAINTENANCE_CLEANUP_SETTING_KEYS = [
@@ -170,9 +155,6 @@ type HealthCheckCacheEntry = {
 };
 type JsonObjectBodyResult =
   | { ok: true; body: Record<string, unknown> }
-  | { ok: false; response: Response };
-type JsonObjectOrArrayBodyResult =
-  | { ok: true; body: Record<string, unknown> | Record<string, unknown>[] }
   | { ok: false; response: Response };
 type AdminJsonBodyMessages = {
   invalidJson: string;
@@ -228,10 +210,6 @@ function detectSiteLogoType(bytes: Uint8Array): string | null {
   return null;
 }
 
-function isJsonObjectArrayBody(value: unknown): value is Record<string, unknown>[] {
-  return Array.isArray(value) && value.every(isJsonObjectBody);
-}
-
 async function readAdminJsonBody<T>(
   c: AdminContext,
   messages: AdminJsonBodyMessages,
@@ -257,16 +235,6 @@ async function readAdminJsonObject(c: AdminContext): Promise<JsonObjectBodyResul
     c,
     { invalidJson: '请求 JSON 格式错误', invalidShape: '请求内容必须是 JSON 对象' },
     isJsonObjectBody,
-  );
-  return result.ok ? { ok: true, body: result.body } : result;
-}
-
-async function readAdminJsonObjectOrArray(c: AdminContext): Promise<JsonObjectOrArrayBodyResult> {
-  const result = await readAdminJsonBody(
-    c,
-    { invalidJson: '请求 JSON 格式错误', invalidShape: '请求内容必须是 JSON 对象或对象数组' },
-    (body): body is Record<string, unknown> | Record<string, unknown>[] =>
-      isJsonObjectBody(body) || isJsonObjectArrayBody(body),
   );
   return result.ok ? { ok: true, body: result.body } : result;
 }
@@ -413,7 +381,6 @@ async function listAdminClientsCached(database: db.QueryDatabase, force = false)
   return clients;
 }
 
-/** 把节点级超时覆盖挂到任务上，供管理界面直接读取。 */
 function withPingTaskClientTimeouts(
   tasks: db.PingTask[],
   rows: db.PingTaskClientTimeout[],
@@ -431,6 +398,30 @@ function withPingTaskClientTimeouts(
     ...task,
     client_timeouts: typeof task.id === 'number' ? (byTask.get(task.id) ?? {}) : {},
   }));
+}
+
+function parsePingTaskClientTimeoutsInput(
+  value: unknown,
+  allowedClients?: Set<string>,
+): Array<{ client: string; timeoutMs: number | null }> | null {
+  if (value === undefined) return [];
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  const entries: Array<{ client: string; timeoutMs: number | null }> = [];
+  for (const [rawClient, rawTimeout] of Object.entries(value as Record<string, unknown>)) {
+    const client = rawClient.trim();
+    if (!client) return null;
+    if (allowedClients && !allowedClients.has(client)) continue;
+    if (rawTimeout === null) {
+      entries.push({ client, timeoutMs: null });
+      continue;
+    }
+    const timeoutMs = Number(rawTimeout);
+    if (!Number.isInteger(timeoutMs) || timeoutMs < MIN_PING_TIMEOUT_MS || timeoutMs > MAX_PING_TIMEOUT_MS) {
+      return null;
+    }
+    entries.push({ client, timeoutMs });
+  }
+  return entries;
 }
 
 async function listAdminPingTasksCached(database: db.QueryDatabase, force = false): Promise<db.PingTask[]> {
@@ -533,7 +524,7 @@ async function postLiveDataRefreshWithRetry(stub: DurableObjectStub, path: strin
 async function refreshLivePingTasks(c: AdminContext): Promise<void> {
   try {
     const stub = liveDataObjectStub(c.env.LIVE_DATA);
-    await postLiveDataRefreshWithRetry(stub, '/ping-tasks-refresh');
+    await postLiveDataRefreshWithRetry(stub, '/policy-refresh');
   } catch {
     // Admin writes should not fail if refresh signalling is unavailable.
   }
@@ -624,12 +615,6 @@ function pingTaskReferencesSpecificClients(input: unknown): boolean {
   return !readAdminBoolean(body.all_clients) && hasNonEmptyStringList(body.clients);
 }
 
-function loadNotificationReferencesSpecificClients(input: unknown): boolean {
-  return !!input &&
-    typeof input === 'object' &&
-    !Array.isArray(input) &&
-    hasNonEmptyStringList((input as Record<string, unknown>).clients);
-}
 
 export async function getAllowedClientIdsForPingTask(
   database: db.QueryDatabase,
@@ -640,14 +625,6 @@ export async function getAllowedClientIdsForPingTask(
     : undefined;
 }
 
-export async function getAllowedClientIdsForLoadNotification(
-  database: db.QueryDatabase,
-  input: unknown,
-): Promise<Set<string>> {
-  return loadNotificationReferencesSpecificClients(input)
-    ? getAllowedClientIds(database)
-    : new Set();
-}
 
 function healthEvent(
   component: string,
@@ -936,7 +913,7 @@ adminRoutes.post('/clients/add', async (c) => {
       return c.json({ error: '客户端校验失败', details: validated.errors }, 400);
     }
 
-    const { uuid, token, name } = validated.client;
+    const { uuid, token, name, group } = validated.client;
     const database = getDatabase(c.env);
     let createdClient: db.Client;
     try {
@@ -945,6 +922,9 @@ adminRoutes.post('/clients/add', async (c) => {
         token,
         name,
       }));
+      if (group) {
+        createdClient = (await timed(metrics, 'db_update_group', () => db.updateClientAndReturn(database, uuid, { group }))) || createdClient;
+      }
     } catch (error) {
       if (isClientUniqueConflict(error)) return c.json({ error: '客户端 UUID 或 Token 已存在' }, 409);
       throw error;
@@ -1073,8 +1053,6 @@ adminRoutes.post('/clients/:uuid/remove', async (c) => {
   const metrics: TimingMetric[] = [];
   const uuid = c.req.param('uuid');
   try {
-    const parsed = await timed(metrics, 'parse_body', () => readAdminJsonObject(c));
-    if (!parsed.ok) return parsed.response;
     const database = getDatabase(c.env);
     const result = await timed(metrics, 'db_delete', () => db.deleteClient(database, uuid));
     if (result.removed === 0) {
@@ -1206,14 +1184,22 @@ adminRoutes.post('/clients/batch-hide', async (c) => {
     if (!uuidList.ok) return c.json({ error: uuidList.error }, 400);
     const uuids = uuidList.values;
 
+    let targetHidden = true;
+    if (body.hidden !== undefined) {
+      if (typeof body.hidden !== 'boolean') {
+        return c.json({ error: 'hidden 必须是布尔值' }, 400);
+      }
+      targetHidden = body.hidden;
+    }
+
     const database = getDatabase(c.env);
     const clients = await db.getClientsByIds(database, uuids);
     const existingByUuid = new Map(clients.map(client => [client.uuid, client]));
     const missing = uuids.filter(uuid => !existingByUuid.has(uuid));
-    const visibleClients = clients.filter(client => !Boolean(client.hidden));
-    const changed = await db.updateClientsHidden(database, visibleClients.map(client => client.uuid), true);
+    const targetClients = clients.filter(client => Boolean(client.hidden) !== targetHidden);
+    const changed = await db.updateClientsHidden(database, targetClients.map(client => client.uuid), targetHidden);
     for (const client of clients) {
-      await syncLiveClientMeta(c, { ...client, hidden: true });
+      await syncLiveClientMeta(c, { ...client, hidden: targetHidden });
       invalidateAgentClientAuthCache(client);
     }
 
@@ -1223,10 +1209,11 @@ adminRoutes.post('/clients/batch-hide', async (c) => {
       await purgeAdminClientsEdgeCache(c);
       invalidateAdminPublicMetadata(c).catch(() => undefined);
     }
-    await db.insertAuditLog(database, c.get('username')!, 'client_batch_hide', `批量隐藏客户端: ${uuids.join(',')}; updated=${updated}; missing=${missing.join(',')}`);
+    const actionLabel = targetHidden ? '批量隐藏客户端' : '批量显示客户端';
+    await db.insertAuditLog(database, c.get('username')!, 'client_batch_hide', `${actionLabel}: ${uuids.join(',')}; updated=${updated}; missing=${missing.join(',')}`);
     return c.json({ success: true, updated, changed, missing });
   } catch {
-    return c.json({ error: '批量隐藏失败' }, 500);
+    return c.json({ error: '批量更新可见性失败' }, 500);
   }
 });
 
@@ -1309,7 +1296,25 @@ adminRoutes.post('/ping/add', async (c) => {
       return c.json({ error: 'Ping 任务校验失败', details: validated.errors }, 400);
     }
 
-    const task = await timed(metrics, 'db_create_ping', () => db.createPingTask(database, validated.task));
+    const validTimeoutClients = candidate.client_timeouts !== undefined
+      ? (allowedClientIds ?? await timed(metrics, 'db_allowed_clients', () => getAllowedClientIds(database)))
+      : undefined;
+    const clientTimeoutsInput = parsePingTaskClientTimeoutsInput(candidate.client_timeouts, validTimeoutClients);
+    if (!clientTimeoutsInput) {
+      return c.json({ error: '节点超时覆写格式不对' }, 400);
+    }
+
+    const createdTask = await timed(metrics, 'db_create_ping', () => db.createPingTask(database, validated.task));
+    const clientTimeoutsMap: Record<string, number> = {};
+    if (typeof createdTask.id === 'number' && clientTimeoutsInput.length > 0) {
+      const nonNullTimeouts = clientTimeoutsInput.filter((item): item is { client: string; timeoutMs: number } => item.timeoutMs !== null);
+      await Promise.all(nonNullTimeouts.map(item => db.setPingTaskClientTimeout(database, createdTask.id!, item.client, item.timeoutMs)));
+      for (const item of nonNullTimeouts) {
+        clientTimeoutsMap[item.client] = item.timeoutMs;
+      }
+    }
+    const task: db.PingTask = { ...createdTask, client_timeouts: clientTimeoutsMap };
+
     invalidateAdminPingTasksCache();
     purgeAdminPingTasksEdgeCache(c);
     invalidateAdminPublicMetadata(c).catch(() => undefined);
@@ -1342,8 +1347,24 @@ adminRoutes.post('/ping/edit', async (c) => {
       return c.json({ error: 'Ping 任务校验失败', details: validated.errors }, 400);
     }
 
-    const task = await timed(metrics, 'db_update_ping', () => db.updatePingTaskAndReturn(database, id, validated.task));
-    if (!task) return c.json({ error: 'Ping 任务不存在' }, 404);
+    const validTimeoutClients = candidate.client_timeouts !== undefined
+      ? (allowedClientIds ?? await timed(metrics, 'db_allowed_clients', () => getAllowedClientIds(database)))
+      : undefined;
+    const clientTimeoutsInput = parsePingTaskClientTimeoutsInput(candidate.client_timeouts, validTimeoutClients);
+    if (!clientTimeoutsInput) {
+      return c.json({ error: '节点超时覆写格式不对' }, 400);
+    }
+
+    const updatedTask = await timed(metrics, 'db_update_ping', () => db.updatePingTaskAndReturn(database, id, validated.task));
+    if (!updatedTask) return c.json({ error: 'Ping 任务不存在' }, 404);
+    if (clientTimeoutsInput.length > 0) {
+      await Promise.all(clientTimeoutsInput.map(item => db.setPingTaskClientTimeout(database, id, item.client, item.timeoutMs)));
+    }
+    const allTimeouts = typeof db.listPingTaskClientTimeouts === 'function'
+      ? await db.listPingTaskClientTimeouts(database)
+      : [];
+    const [task] = withPingTaskClientTimeouts([updatedTask], allTimeouts);
+
     invalidateAdminPingTasksCache();
     purgeAdminPingTasksEdgeCache(c);
     invalidateAdminPublicMetadata(c).catch(() => undefined);
@@ -1386,7 +1407,6 @@ adminRoutes.post('/ping/assign', async (c) => {
     const base = readIds(body.base);
     if (!desired || !base) return c.json({ error: '任务列表格式不对' }, 400);
 
-    // 节点级超时覆盖：只提交改动项；timeout_ms 为 null 表示删除覆盖、回退任务默认值。
     const readTimeouts = (value: unknown): Array<{ taskId: number; timeoutMs: number | null }> | null => {
       if (value === undefined) return [];
       if (!Array.isArray(value)) return null;
@@ -1679,21 +1699,11 @@ adminRoutes.post('/settings', async (c) => {
       clearMetricsMetaCache();
       clearMonitorHistoryCache();
     }
-    const livePolicySettingsChanged =
-      changedKeys.some((key) => LIVE_POLICY_SETTING_KEYS.has(key));
     const recordPersistenceSettingsChanged =
       changedKeys.some((key) => RECORD_PERSISTENCE_SETTING_KEYS.has(key));
-    if (
-      livePolicySettingsChanged ||
-      recordPersistenceSettingsChanged
-    ) {
+    if (recordPersistenceSettingsChanged) {
       const stub = liveDataObjectStub(c.env.LIVE_DATA);
-      if (livePolicySettingsChanged) {
-        invalidateLiveViewerSettingsCache();
-        background.push(postLiveDataRefreshWithRetry(stub, '/policy-refresh'));
-      } else if (recordPersistenceSettingsChanged) {
-        background.push(postLiveDataRefreshWithRetry(stub, '/record-settings-refresh'));
-      }
+      background.push(postLiveDataRefreshWithRetry(stub, '/policy-refresh'));
     }
     background.push(db.insertAuditLog(database, c.get('username')!, 'settings_edit', `修改系统设置: ${changedKeys.join(',')}`));
     if (background.length > 0) {
@@ -1707,205 +1717,315 @@ adminRoutes.post('/settings', async (c) => {
   }
 });
 
-// ============ 通知设置 ============
+// ============ Agent 策略与单节点控制 ============
 
-// 离线通知列表
-adminRoutes.get('/notification/offline', async (c) => {
-  const database = getDatabase(c.env);
-  const notifications = await db.listOfflineNotifications(database, true);
-  return c.json(notifications);
-});
-
-// 编辑离线通知 (支持单个和批量)
-adminRoutes.post('/notification/offline/edit', async (c) => {
-  try {
-    const parsed = await readAdminJsonObjectOrArray(c);
-    if (!parsed.ok) return parsed.response;
-    const body = parsed.body;
-    const database = getDatabase(c.env);
-    const allowedClientIds = await getAllowedClientIds(database);
-    // 支持批量编辑：数组形式
-    const items = Array.isArray(body) ? body : [body];
-    const normalized = [];
-    const errors: string[] = [];
-    for (const [index, item] of items.entries()) {
-      const validated = validateOfflineNotificationInput(item, allowedClientIds);
-      if (!validated.ok) {
-        errors.push(...validated.errors.map(error => `${index}: ${error}`));
-      } else {
-        normalized.push(validated.item);
-      }
-    }
-    if (errors.length > 0) {
-      return c.json({ error: '离线通知校验失败', details: errors }, 400);
-    }
-    const changed = await db.setOfflineNotifications(database, normalized);
-    return c.json({ success: true, updated: normalized.length, changed, noop: changed === 0 });
-  } catch {
-    return c.json({ error: '保存失败' }, 500);
-  }
-});
-
-// 公网 IP 变更通知（服务器层级开关）列表
-adminRoutes.get('/notification/ipchange', async (c) => {
-  const database = getDatabase(c.env);
-  const notifications = await db.listIpChangeNotifications(database, true);
-  return c.json(notifications);
-});
-
-// 编辑公网 IP 变更通知（支持单个和批量）
-adminRoutes.post('/notification/ipchange/edit', async (c) => {
-  try {
-    const parsed = await readAdminJsonObjectOrArray(c);
-    if (!parsed.ok) return parsed.response;
-    const body = parsed.body;
-    const database = getDatabase(c.env);
-    const allowedClientIds = await getAllowedClientIds(database);
-    const items = Array.isArray(body) ? body : [body];
-    const normalized = [];
-    const errors: string[] = [];
-    for (const [index, item] of items.entries()) {
-      const validated = validateIpChangeNotificationInput(item, allowedClientIds);
-      if (!validated.ok) {
-        errors.push(...validated.errors.map(error => `${index}: ${error}`));
-      } else {
-        normalized.push(validated.item);
-      }
-    }
-    if (errors.length > 0) {
-      return c.json({ error: 'IP 变更通知校验失败', details: errors }, 400);
-    }
-    const changed = await db.setIpChangeNotifications(database, normalized);
-    if (changed > 0) {
-      const stub = liveDataObjectStub(c.env.LIVE_DATA);
-      c.executionCtx?.waitUntil(
-        postLiveDataRefreshWithRetry(stub, '/ip-change-notifications-refresh').catch((error) => {
-          console.error('[ipchange] post-save refresh failed:', errorDetail(error));
-        }),
-      );
-    }
-    return c.json({ success: true, updated: normalized.length, changed, noop: changed === 0 });
-  } catch {
-    return c.json({ error: '保存失败' }, 500);
-  }
-});
-
-// 到期通知列表
-adminRoutes.get('/notification/expiry', async (c) => {  const database = getDatabase(c.env);
-  const notifications = await db.listExpiryNotifications(database, true);
-  return c.json(notifications);
-});
-
-// 编辑到期通知 (支持单个和批量)
-adminRoutes.post('/notification/expiry/edit', async (c) => {
-  try {
-    const parsed = await readAdminJsonObjectOrArray(c);
-    if (!parsed.ok) return parsed.response;
-    const body = parsed.body;
-    const database = getDatabase(c.env);
-    const allowedClientIds = await getAllowedClientIds(database);
-    const items = Array.isArray(body) ? body : [body];
-    const normalized = [];
-    const errors: string[] = [];
-    for (const [index, item] of items.entries()) {
-      const validated = validateExpiryNotificationInput(item, allowedClientIds);
-      if (!validated.ok) {
-        errors.push(...validated.errors.map(error => `${index}: ${error}`));
-      } else {
-        normalized.push(validated.item);
-      }
-    }
-    if (errors.length > 0) {
-      return c.json({ error: '到期通知校验失败', details: errors }, 400);
-    }
-    const changed = await db.setExpiryNotifications(database, normalized);
-    return c.json({ success: true, updated: normalized.length, changed, noop: changed === 0 });
-  } catch {
-    return c.json({ error: '保存失败' }, 500);
-  }
-});
-
-// 负载通知列表
-adminRoutes.get('/notification/load', async (c) => {
-  const database = getDatabase(c.env);
-  const notifications = await db.listLoadNotifications(database, true);
-  return c.json(notifications);
-});
-
-// 添加负载通知
-adminRoutes.post('/notification/load/add', async (c) => {
-  try {
-    const parsed = await readAdminJsonObject(c);
-    if (!parsed.ok) return parsed.response;
-    const body = parsed.body;
-    const database = getDatabase(c.env);
-    const validated = validateLoadNotificationInput(body, await getAllowedClientIdsForLoadNotification(database, body));
-    if (!validated.ok) {
-      return c.json({ error: '负载通知校验失败', details: validated.errors }, 400);
-    }
-    await db.createLoadNotification(database, validated.item);
-    return c.json({ success: true });
-  } catch {
-    return c.json({ error: '添加失败' }, 500);
-  }
-});
-
-// 负载通知更新/删除的核心实现：新版路径参数与旧版 body 兼容入口都转发到这里，
-// 兼容路径只负责把 id 从 body 里取出来，不再各存一份校验/落库逻辑。
-function validLoadNotificationId(value: unknown): number | null {
-  const id = typeof value === 'number' ? value : Number(value);
-  return Number.isInteger(id) && id > 0 ? id : null;
-}
-
-async function deleteLoadNotificationById(c: AdminContext, id: number): Promise<Response> {
-  const database = getDatabase(c.env);
-  await db.deleteLoadNotification(database, id);
-  return c.json({ success: true });
-}
-
-async function updateLoadNotificationById(
+async function computePolicyImpact(
   c: AdminContext,
-  id: number,
-  body: Record<string, unknown>,
-): Promise<Response> {
-  const database = getDatabase(c.env);
-  const validated = validateLoadNotificationInput(
-    { ...body, id },
-    await getAllowedClientIdsForLoadNotification(database, body),
-    { requireId: true },
-  );
-  if (!validated.ok) {
-    return c.json({ error: '负载通知校验失败', details: validated.errors }, 400);
+  database: db.QueryDatabase,
+  scope: db.PolicyScope,
+  scopeId: string,
+): Promise<{ total: number; offline: number }> {
+  const clients = await listAdminClientsCached(database);
+  const affected = clients.filter(client => {
+    if (scope === 'global') return true;
+    return client.uuid === scopeId;
+  });
+  if (affected.length === 0) return { total: 0, offline: 0 };
+  let offline = 0;
+  try {
+    const stub = liveDataObjectStub(c.env.LIVE_DATA);
+    const resp = await stub.fetch('https://do/offline-evaluate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clients: affected.map(client => ({ uuid: client.uuid, graceMs: 180_000, fallbackLastSeen: 0 })),
+      }),
+    });
+    if (resp.ok) {
+      const data = await resp.json() as { clients?: Record<string, { lastSeen: number | null; offline: boolean }> };
+      const map = data?.clients ?? {};
+      for (const client of affected) {
+        const entry = map[client.uuid];
+        if (!entry || entry.offline || !entry.lastSeen) offline += 1;
+      }
+    }
+  } catch {
+    // DO 不可用时不阻塞保存
   }
-  const { id: _id, ...data } = validated.item;
-  const existing = await db.getLoadNotification(database, id, true);
-  if (!existing) return c.json({ error: '负载通知不存在' }, 404);
-  const changed = await db.updateLoadNotification(database, id, data);
-  return c.json({ success: true, changed: changed ? 1 : 0, noop: !changed });
+  return { total: affected.length, offline };
 }
 
-// 删除负载通知 (DELETE /:id)
-adminRoutes.delete('/notification/load/:id', async (c) => {
-  const id = validLoadNotificationId(c.req.param('id'));
-  if (id === null) {
-    return c.json({ error: '负载通知 ID 无效' }, 400);
+async function handleGetAgentPolicy(c: AdminContext, scope: db.PolicyScope, scopeId: string): Promise<Response> {
+  const database = getDatabase(c.env);
+  const rows = await db.listAgentPolicies(database);
+  const row = rows.find(item => item.scope === scope && item.scope_id === scopeId);
+  return c.json({
+    scope,
+    scope_id: scopeId,
+    patch: row?.patch ?? {},
+    updated_at: row?.updated_at ?? null,
+  });
+}
+
+async function handlePutAgentPolicy(c: AdminContext, scope: db.PolicyScope, scopeId: string): Promise<Response> {
+  const database = getDatabase(c.env);
+  const rawBody = await c.req.text();
+  let parsedBody: unknown = null;
+  if (rawBody.trim() !== '') {
+    try {
+      parsedBody = JSON.parse(rawBody);
+    } catch {
+      return c.json({ error: '请求体必须是合法 JSON' }, 400);
+    }
   }
-  return deleteLoadNotificationById(c, id);
+
+  if (scope === 'server') {
+    const allowed = await getAllowedClientIds(database);
+    if (!allowed.has(scopeId)) {
+      return c.json({ error: '节点不存在' }, 404);
+    }
+  }
+
+  const existingRows = await db.listAgentPolicies(database);
+  const existing = existingRows.find(item => item.scope === scope && item.scope_id === scopeId);
+  const validated = validatePolicyPatch(parsedBody, scope, parsedBody === null ? {} : (existing?.patch ?? {}));
+  if (!validated.ok) {
+    return c.json({ error: '策略校验失败', details: validated.errors }, 400);
+  }
+
+  const nextPatch = parsedBody === null || Object.keys(validated.patch).length === 0 ? null : validated.patch;
+  const saved = await db.setAgentPolicy(database, scope, scopeId, nextPatch);
+  invalidateLiveViewerSettingsCache();
+  if (scope === 'global') {
+    invalidateAdminPublicMetadata(c).catch(() => undefined);
+  }
+  const stub = liveDataObjectStub(c.env.LIVE_DATA);
+  c.executionCtx?.waitUntil(
+    Promise.all([
+      postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch((error) => {
+        console.error('[policy] post-save refresh failed:', errorDetail(error));
+      }),
+      db.insertAuditLog(
+        database,
+        c.get('username')!,
+        'agent_policy_edit',
+        `更新策略 ${scope}${scopeId ? `:${scopeId}` : ''}${nextPatch ? '' : ' (清除覆盖)'}`,
+      ).catch(() => undefined),
+    ]),
+  );
+  const impact = await computePolicyImpact(c, database, scope, scopeId);
+  return c.json({ success: true, policy: saved, impact });
+}
+
+adminRoutes.get('/agent-policy', async (c) => {
+  const database = getDatabase(c.env);
+  const policies = await db.listAgentPolicies(database);
+  return c.json({
+    policies,
+    schema: POLICY_SCHEMA,
+    defaults: POLICY_DEFAULTS,
+  });
 });
 
-// 编辑负载通知 (POST /:id)
-adminRoutes.post('/notification/load/:id', async (c) => {
+adminRoutes.get('/agent-policy/global', (c) => handleGetAgentPolicy(c, 'global', ''));
+adminRoutes.put('/agent-policy/global', (c) => handlePutAgentPolicy(c, 'global', ''));
+
+adminRoutes.get('/agent-policy/servers/:uuid', (c) => {
+  const uuid = (c.req.param('uuid') || '').trim();
+  if (!uuid) return c.json({ error: 'UUID 不能为空' }, 400);
+  return handleGetAgentPolicy(c, 'server', uuid);
+});
+adminRoutes.put('/agent-policy/servers/:uuid', (c) => {
+  const uuid = (c.req.param('uuid') || '').trim();
+  if (!uuid) return c.json({ error: 'UUID 不能为空' }, 400);
+  return handlePutAgentPolicy(c, 'server', uuid);
+});
+
+adminRoutes.get('/servers/:uuid/effective-policy', async (c) => {
+  const uuid = (c.req.param('uuid') || '').trim();
+  if (!uuid) return c.json({ error: 'UUID 不能为空' }, 400);
+  const database = getDatabase(c.env);
+  const client = await db.getClient(database, uuid);
+  if (!client) return c.json({ error: '节点不存在' }, 404);
+
+  const [policies, alertRules, pingTasks, pingTimeouts] = await Promise.all([
+    db.listAgentPolicies(database),
+    db.listAlertRules(database),
+    listAdminPingTasksCached(database),
+    db.listPingTaskClientTimeouts(database),
+  ]);
+  const resolved = await resolvePolicy({
+    policies,
+    clientUuid: uuid,
+    clientGroup: client.group || '',
+    pingTasks,
+    pingTimeouts,
+    alertRules,
+  });
+
+  let runtimeStatus: Record<string, unknown> = {
+    online: false,
+    ws_online: false,
+    last_report_time: null,
+    applied_policy_version: null,
+    public_ip_probe_status: null,
+  };
   try {
-    const id = validLoadNotificationId(c.req.param('id'));
-    if (id === null) {
-      return c.json({ error: '负载通知 ID 无效' }, 400);
+    const stub = liveDataObjectStub(c.env.LIVE_DATA);
+    const resp = await stub.fetch(`https://do/client-runtime-status?uuid=${encodeURIComponent(uuid)}`);
+    if (resp.ok) {
+      runtimeStatus = await resp.json() as Record<string, unknown>;
+    }
+  } catch {
+    // 忽略 DO 状态查询失败
+  }
+
+  return c.json({
+    uuid,
+    group: client.group || '',
+    effective: resolved.effective,
+    sources: resolved.sources,
+    forced_public_ip_probe: resolved.forcedPublicIpProbe,
+    effective_probe_mode: resolved.effectiveProbeMode,
+    version: resolved.version,
+    ping_tasks: resolved.pingTasks,
+    runtime: runtimeStatus,
+  });
+});
+
+adminRoutes.post('/servers/:uuid/actions/push-policy', async (c) => {
+  const uuid = (c.req.param('uuid') || '').trim();
+  if (!uuid) return c.json({ error: 'UUID 不能为空' }, 400);
+  const database = getDatabase(c.env);
+  const allowed = await getAllowedClientIds(database);
+  if (!allowed.has(uuid)) return c.json({ error: '节点不存在' }, 404);
+  const stub = liveDataObjectStub(c.env.LIVE_DATA);
+  const resp = await stub.fetch('https://do/push-policy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ uuid }),
+  });
+  if (!resp.ok) return c.json({ error: '下发策略失败' }, 502);
+  return c.json(await resp.json());
+});
+
+adminRoutes.post('/servers/:uuid/actions/report-now', async (c) => {
+  const uuid = (c.req.param('uuid') || '').trim();
+  if (!uuid) return c.json({ error: 'UUID 不能为空' }, 400);
+  const database = getDatabase(c.env);
+  const allowed = await getAllowedClientIds(database);
+  if (!allowed.has(uuid)) return c.json({ error: '节点不存在' }, 404);
+  const stub = liveDataObjectStub(c.env.LIVE_DATA);
+  const resp = await stub.fetch('https://do/report-now', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ uuid }),
+  });
+  if (!resp.ok) return c.json({ error: '请求上报失败' }, 502);
+  return c.json(await resp.json());
+});
+
+// ============ 统一告警规则 ============
+
+adminRoutes.get('/alert-rules', async (c) => {
+  const database = getDatabase(c.env);
+  const rules = await db.listAlertRules(database);
+  return c.json(rules);
+});
+
+adminRoutes.post('/alert-rules', async (c) => {
+  try {
+    const parsed = await readAdminJsonObject(c);
+    if (!parsed.ok) return parsed.response;
+    const database = getDatabase(c.env);
+    const allowedClientIds = await getAllowedClientIds(database);
+    const validated = validateAlertRuleInput(parsed.body, { allowedClientIds });
+    if (!validated.ok) {
+      return c.json({ error: '告警规则校验失败', details: validated.errors }, 400);
+    }
+    const created = await db.createAlertRule(database, validated.rule);
+    if (created.kind === 'ip_change') {
+      const stub = liveDataObjectStub(c.env.LIVE_DATA);
+      c.executionCtx?.waitUntil(postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch(() => undefined));
+    }
+    return c.json(created, 201);
+  } catch {
+    return c.json({ error: '创建告警规则失败' }, 500);
+  }
+});
+
+adminRoutes.put('/alert-rules/:id', async (c) => {
+  try {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: '告警规则 ID 无效' }, 400);
     }
     const parsed = await readAdminJsonObject(c);
     if (!parsed.ok) return parsed.response;
-    return await updateLoadNotificationById(c, id, parsed.body);
+    const database = getDatabase(c.env);
+    const existingList = await db.listAlertRules(database);
+    const existing = existingList.find(rule => rule.id === id);
+    if (!existing) return c.json({ error: '告警规则不存在' }, 404);
+
+    const allowedClientIds = await getAllowedClientIds(database);
+    const validated = validateAlertRuleInput(parsed.body, {
+      isUpdate: true,
+      existingKind: existing.kind,
+      allowedClientIds,
+    });
+    if (!validated.ok) {
+      return c.json({ error: '告警规则校验失败', details: validated.errors }, 400);
+    }
+    const updated = await db.updateAlertRule(database, id, validated.rule);
+    if (!updated) return c.json({ error: '告警规则不存在' }, 404);
+    if (updated.kind === 'ip_change') {
+      const stub = liveDataObjectStub(c.env.LIVE_DATA);
+      c.executionCtx?.waitUntil(postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch(() => undefined));
+    }
+    return c.json(updated);
   } catch {
-    return c.json({ error: '编辑失败' }, 500);
+    return c.json({ error: '更新告警规则失败' }, 500);
   }
+});
+
+adminRoutes.delete('/alert-rules/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) {
+    return c.json({ error: '告警规则 ID 无效' }, 400);
+  }
+  const database = getDatabase(c.env);
+  const existingList = await db.listAlertRules(database);
+  const existing = existingList.find(rule => rule.id === id);
+  const deleted = await db.deleteAlertRule(database, id);
+  if (!deleted) return c.json({ error: '告警规则不存在' }, 404);
+  if (existing?.kind === 'ip_change') {
+    const stub = liveDataObjectStub(c.env.LIVE_DATA);
+    c.executionCtx?.waitUntil(postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch(() => undefined));
+  }
+  return c.json({ success: true });
+});
+
+adminRoutes.get('/alert-channels', async (c) => {
+  const database = getDatabase(c.env);
+  const raw = await db.getSettingsByKeys(database, [...SETTINGS_SCOPE_KEYS.notification], true);
+  return c.json(redactAdminSettings(buildAdminSettings(raw)));
+});
+
+adminRoutes.put('/alert-channels', async (c) => {
+  const parsed = await readAdminJsonObject(c);
+  if (!parsed.ok) return parsed.response;
+  const filtered: Record<string, unknown> = {};
+  for (const key of SETTINGS_SCOPE_KEYS.notification) {
+    if (key in parsed.body) filtered[key] = parsed.body[key];
+  }
+  const normalized = sanitizeSettingsForStorage(filtered, { selfHost: new URL(c.req.url).host });
+  if (!normalized.ok) {
+    return c.json({ error: '渠道设置校验失败', details: normalized.errors }, 400);
+  }
+  const database = getDatabase(c.env);
+  await db.setSettings(database, normalized.settings);
+  invalidateAdminSettingsCache();
+  return c.json({ success: true, changed: Object.keys(normalized.settings).length });
 });
 
 // ============ 账户管理 ============

@@ -15,10 +15,6 @@ function asFiniteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-export function emptyLiveDataResponse(now = Date.now()): LiveDataResponse {
-  return { online: [], clients: [], data: {}, last_known: {}, count: 0, timestamp: now };
-}
-
 const lastKnownMetrics = ['cpu', 'gpu', 'ram', 'ram_total', 'swap', 'swap_total', 'disk', 'disk_total',
   'net_in', 'net_out', 'net_total_up', 'net_total_down', 'load', 'load5', 'load15', 'temp', 'uptime', 'process_count', 'connections', 'connections_udp'] as const;
 const nullableMetrics = new Set<string>(['gpu', 'disk', 'disk_total', 'load', 'load5', 'load15', 'temp', 'uptime']);

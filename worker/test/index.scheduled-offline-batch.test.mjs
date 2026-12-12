@@ -4,6 +4,7 @@ import * as sba from '../src/db/supabase-api/client.ts';
 import * as dispatch from '../src/utils/notification-dispatch.ts';
 import * as offline from '../src/utils/offline-notification.ts';
 import * as templates from '../src/utils/notification-templates.ts';
+import { doesAlertScopeMatchClient } from '../src/policy/resolve.ts';
 import { buildAdminSettings } from '../src/settings/schema.ts';
 import { liveDataStub } from '../src/utils/live-data-object.ts';
 import { createTestDatabase, rpc } from '../../scripts/test-support/postgres.mjs';
@@ -69,19 +70,20 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
 
   try {
     await database.query(
-      "insert into settings(key,value) values ('maintenance_last_cleanup_at',$1),('notification_method','webhook'),('webhook_url','https://notify.example.com/hook'),('webhook_retry_count','1'),('offline_confirm_rounds','1') on conflict(key) do update set value=excluded.value",
+      "insert into settings(key,value) values ('maintenance_last_cleanup_at',$1),('notification_method','webhook'),('webhook_url','https://notify.example.com/hook'),('webhook_retry_count','1') on conflict(key) do update set value=excluded.value",
       [new Date(base).toISOString()],
     );
     await database.exec(`
       insert into clients(uuid,name,created_at)
         select 'node-'||n,'Node '||n,'2026-01-01' from generate_series(1,10) n;
-      insert into offline_notifications(client,enable,grace_period)
-        select uuid,1,30 from clients;
+      insert into alert_rules(kind,name,enabled,scope,params)
+        values ('offline','Batch Offline',1,'{"mode":"all","ids":[]}'::jsonb,'{"grace_period_sec":30,"confirm_rounds":1,"notify_never_reported":true}'::jsonb);
     `);
     const functions = await loadTypeScriptFunctions(new URL('../src/index.ts', import.meta.url), null, {
       ...dispatch,
       ...offline,
       ...templates,
+      doesAlertScopeMatchClient,
       Date: ClockDate,
       db: queries,
       getDatabase: () => connection,
@@ -94,7 +96,6 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
         'maintenance_last_cleanup_at',
         'record_preserve_time',
         'ping_record_preserve_time',
-        'offline_confirm_rounds',
       ],
       RECORD_CLEANUP_LAST_RUN_KEY: 'maintenance_last_cleanup_at',
       RECORD_CLEANUP_INTERVAL_MS: 86_400_000,
@@ -104,9 +105,9 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
 
     assert.equal(attempted.size, 10, 'all 10 offline nodes must be notified in one runScheduled call');
     const notifiedCount = (await database.query(
-      'select count(*)::integer as count from offline_notifications where last_notified is not null',
+      'select count(*)::integer as count from alert_state where last_notified is not null',
     )).rows[0].count;
-    assert.equal(notifiedCount, 10, 'all 10 offline_notifications rows must advance last_notified');
+    assert.equal(notifiedCount, 10, 'all 10 alert_state rows must advance last_notified');
   } finally {
     globalThis.fetch = originalFetch;
     await database.close();

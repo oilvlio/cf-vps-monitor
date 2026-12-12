@@ -23,6 +23,7 @@ import {
   setAdminSessionCookie,
   verifyAdminCsrfToken,
 } from '../auth/session';
+import { resolvePolicy } from '../policy/resolve';
 import {
   PUBLIC_SETTING_KEYS,
   PING_RAW_RETENTION_DEFAULT_HOURS,
@@ -353,7 +354,12 @@ export async function getPublicSettings(database: db.QueryDatabase, force = fals
   const now = Date.now();
   if (!force && cacheIsFresh(publicSettingsCache, now)) return publicSettingsCache!.value;
 
-  const settings = buildPublicSettings(await db.getSettingsByKeys(database, PUBLIC_SETTING_KEYS, force));
+  const [rawSettings, policies] = await Promise.all([
+    db.getSettingsByKeys(database, PUBLIC_SETTING_KEYS, force),
+    db.listAgentPolicies(database),
+  ]);
+  const globalResolved = await resolvePolicy({ policies });
+  const settings = buildPublicSettings(rawSettings, globalResolved.effective);
   publicSettingsCache = { value: settings, expiresAt: now + PUBLIC_METADATA_CACHE_MS };
   return settings;
 }
@@ -871,16 +877,8 @@ export async function cleanupExpiredLoginRateLimits(database: db.QueryDatabase, 
   return true;
 }
 
-export function resetLoginRateLimitCleanupForTests(): void {
-  lastLoginRateLimitCleanupAt = 0;
-}
-
 function loginFailureAuditThrottleKey(username: string, ip: string, reason: string): string {
   return `${reason}:${ip}:${normalizeLoginUsername(username)}`;
-}
-
-export function resetLoginFailureAuditThrottleForTests(): void {
-  loginFailureAuditThrottle.clear();
 }
 
 export async function auditLoginFailure(
@@ -1440,10 +1438,7 @@ publicRoutes.get('/records/ping/window', async (c) => {
     database, 'ping_record_preserve_time', PING_RAW_RETENTION_DEFAULT_HOURS, PING_RAW_RETENTION_MAX_HOURS,
   );
   const historyNow = Date.now();
-  const legacySettings = await db.getSettingsByKeys(database, ['ping_rollup_legacy_until']);
-  const legacyUntil = Date.parse(legacySettings.ping_rollup_legacy_until || '') || 0;
-  const rollupBucketSec = historyNow - hours * 3_600_000 < legacyUntil ? 1800 : 360;
-  const { start, end, plan } = resolveHistoryWindow(hours * 3_600_000, requestedStep, retentionHours, historyNow, historyNow, rollupBucketSec);
+  const { start, end, plan } = resolveHistoryWindow(hours * 3_600_000, requestedStep, retentionHours, historyNow, historyNow, 360);
   const prepared = await preparePublicHistoryRequest(c, database, uuid, 'records-ping-window', `${retentionHours}|${start}`);
   if (prepared.response) return prepared.response;
   if (!prepared.visible) return publicHistoryResult(c, prepared, { tasks: [], records: {}, stats: {}, start, end, step: plan.stepSec });

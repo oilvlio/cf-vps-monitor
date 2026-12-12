@@ -21,7 +21,7 @@ import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-obje
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
 import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-request';
 import { invalidatePublicMetadataCache } from './public';
-import { agentPingTasksForClient, pingPolicyVersion } from '../utils/agent-ping-policy';
+import { buildAgentPolicyWirePayload, doesAlertScopeMatchClient, resolvePolicy } from '../policy/resolve';
 
 const clientRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
@@ -98,15 +98,7 @@ const AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX = 3000;
 const AGENT_AUTH_FAILURE_RATE_LIMIT_MAX = 6;
 const AGENT_REPORT_RATE_LIMIT_MAX = 120;
 const IP_CHANGE_NOTIFICATION_SETTING_KEYS = [
-  'enable_ip_change_notification',
   ...NOTIFICATION_DISPATCH_SETTING_KEYS,
-];
-const AGENT_POLICY_SETTING_KEYS = [
-  'live_poll_active_interval_sec',
-  'live_poll_idle_interval_sec',
-  'live_poll_active_max_duration_sec',
-  'ping_record_persist_interval_sec',
-  'enable_ip_change_notification',
 ];
 
 type AgentAuthCacheEntry<T> = { value: T | null; expiresAt: number };
@@ -234,19 +226,6 @@ export async function getAgentClientByToken(
     else await tokenUsageTask;
     return cachedClient;
   } else {
-    const pending = await db.getClientIdentityByToken(database, token, true);
-    if (pending && await db.promotePendingClientToken(database, pending.uuid, token)) {
-      invalidateAgentClientAuthCache({ uuid: pending.uuid });
-      const promoted = await db.getClientByToken(database, token, true);
-      if (promoted) {
-        const cachedClient = stripCachedAgentToken(promoted);
-        setAgentAuthCache(agentAuthCache, cacheKey, cachedClient, AGENT_AUTH_CACHE_MS, now);
-        onAuthSource?.('db');
-        const tokenUsageTask = markAgentTokenUsedIfDue(database, promoted, cacheKey, ip, now);
-        if (deferBackground) deferBackground(tokenUsageTask); else await tokenUsageTask;
-        return cachedClient;
-      }
-    }
     setAgentAuthCache(agentAuthCache, cacheKey, null, AGENT_AUTH_NEGATIVE_CACHE_MS, now);
   }
   onAuthSource?.('miss');
@@ -278,19 +257,6 @@ export async function getAgentClientIdentityByToken(
     else await tokenUsageTask;
     return cachedClient;
   } else {
-    const activeClient = await db.getClientByToken(database, token, true);
-    if (activeClient && await db.promotePendingClientToken(database, activeClient.uuid, token)) {
-      invalidateAgentClientAuthCache({ uuid: activeClient.uuid });
-      const identity = await db.getClientIdentityByToken(database, token, true);
-      if (identity) {
-        const cachedClient = stripCachedAgentToken(identity);
-        setAgentAuthCache(agentIdentityAuthCache, cacheKey, cachedClient, AGENT_AUTH_CACHE_MS, now);
-        onAuthSource?.('db');
-        const task = markAgentTokenUsedIfDue(database, identity, cacheKey, ip, now);
-        if (deferBackground) deferBackground(task); else await task;
-        return cachedClient;
-      }
-    }
     setAgentAuthCache(agentIdentityAuthCache, cacheKey, null, AGENT_AUTH_NEGATIVE_CACHE_MS, now);
   }
   onAuthSource?.('miss');
@@ -464,23 +430,28 @@ async function recordIpChangeIfEnabled(
   database: db.QueryDatabase,
   uuid: string,
   clientName: string,
+  clientGroup: string,
   parts: string[],
 ): Promise<void> {
   if (parts.length === 0) return;
 
-  // 服务器层级开关：通知管理 → IP 变更通知 → 按节点开关。
-  // 未开启的节点直接跳过，连全局设置都不必读。
-  const perServerEnabled = await db.isIpChangeNotificationEnabled(database, uuid).catch(() => false);
-  if (!perServerEnabled) return;
+  const rules = await db.listAlertRules(database).catch(() => []);
+  const matchedRules = rules.filter(
+    rule => rule.enabled && rule.kind === 'ip_change' && doesAlertScopeMatchClient(rule.scope, uuid, clientGroup),
+  );
+  if (matchedRules.length === 0) return;
 
   const settings = await db.getSettingsByKeys(database, IP_CHANGE_NOTIFICATION_SETTING_KEYS);
-  if (settings['enable_ip_change_notification'] !== 'true') return;
-
   const notification = buildIpChangeNotification({ nodeName: clientName, parts });
   const adminSettings = buildAdminSettings(settings);
   await dispatchNotification(database, adminSettings, notification, {
     deps: { recordHealth: bestEffortRecordHealthEvent },
   });
+
+  const nowIso = new Date().toISOString();
+  await Promise.allSettled(
+    matchedRules.map(rule => db.upsertAlertState(database, rule.id, uuid, nowIso, { parts })),
+  );
 
   await db.insertAuditLog(database, 'system', 'ip_change',
     `IP 变更: ${clientName} ${parts.join(', ')}`);
@@ -525,7 +496,7 @@ async function syncClientIpsFromReport(
     reportedIpv4,
     reportedIpv6,
   );
-  await recordIpChangeIfEnabled(database, uuid, clientName, parts);
+  await recordIpChangeIfEnabled(database, uuid, clientName, oldClient?.group || '', parts);
   Object.assign(oldClient, updates);
 }
 
@@ -696,42 +667,24 @@ async function getPolicyPingTimeouts(database: db.QueryDatabase): Promise<db.Pin
     : [];
 }
 
-async function getPolicyPingIntervalSec(database: db.QueryDatabase): Promise<number> {
-  const settings = buildAdminSettings(await db.getSettingsByKeys(database, ['ping_record_persist_interval_sec']));
-  const configured = Number(settings.ping_record_persist_interval_sec);
-  return Number.isFinite(configured) ? Math.min(Math.max(Math.floor(configured), 60), 3600) : 120;
-}
-
-async function fallbackAgentPolicy(database: db.QueryDatabase, uuid?: string) {
-  const settings = buildAdminSettings(await db.getSettingsByKeys(database, AGENT_POLICY_SETTING_KEYS));
-  const reportIntervalSec = Math.min(Math.max(Number(settings.live_poll_idle_interval_sec || 120), 60), 3600);
-  const pingIntervalSec = await getPolicyPingIntervalSec(database);
-  const pingTasks = uuid
-    ? agentPingTasksForClient(
-      await getPolicyPingTasks(database),
-      await getPolicyPingTimeouts(database),
-      uuid,
-      Math.floor(pingIntervalSec),
-    )
-    : [];
-  const enableIpChangeNotification = settings.enable_ip_change_notification === 'true';
-  const publicIpProbe = Boolean(
-    enableIpChangeNotification &&
-    uuid &&
-    (await db.isIpChangeNotificationEnabled(database, uuid).catch(() => false)),
-  );
+async function resolveAgentPolicy(database: db.QueryDatabase, uuid?: string) {
+  const [policies, alertRules, pingTasks, pingTimeouts, client] = await Promise.all([
+    db.listAgentPolicies(database),
+    db.listAlertRules(database),
+    uuid ? getPolicyPingTasks(database) : Promise.resolve([]),
+    uuid ? getPolicyPingTimeouts(database) : Promise.resolve([]),
+    uuid ? db.getClient(database, uuid).catch(() => null) : Promise.resolve(null),
+  ]);
+  const resolved = await resolvePolicy({
+    policies,
+    clientUuid: uuid,
+    clientGroup: client?.group || '',
+    pingTasks,
+    pingTimeouts,
+    alertRules,
+  });
   return {
-    type: 'policy',
-    mode: 'idle',
-    sample_interval_sec: Math.floor(reportIntervalSec),
-    report_interval_sec: Math.floor(reportIntervalSec),
-    ping_interval_sec: Math.floor(pingIntervalSec),
-    ping_policy_version: await pingPolicyVersion(pingTasks, Math.floor(pingIntervalSec)),
-    ping_tasks: pingTasks,
-    report_now: false,
-    policy_ttl_sec: 120,
-    idle_policy_ttl_sec: 120,
-    public_ip_probe: publicIpProbe,
+    ...buildAgentPolicyWirePayload({ resolved, mode: 'idle', reportNow: false }),
     timestamp: Date.now(),
   };
 }
@@ -1007,27 +960,22 @@ clientRoutes.get('/report', clientIdentityAuth, async (c) => {
 // 获取 Agent 动态上报策略（HTTP 模式使用）
 clientRoutes.get('/policy', clientIdentityAuth, async (c) => {
   try {
-    return c.json(await fallbackAgentPolicy(getDatabase(c.env), c.get('clientUuid')));
+    return c.json(await resolveAgentPolicy(getDatabase(c.env), c.get('clientUuid')));
   } catch (error) {
     console.warn('[agent] policy lookup failed:', c.get('clientUuid'), errorDetail(error));
-    try {
-      return c.json(await fallbackAgentPolicy(getDatabase(c.env), c.get('clientUuid')));
-    } catch (error) {
-      console.warn('[agent] policy fallback failed:', c.get('clientUuid'), errorDetail(error));
-      return c.json({
-        type: 'policy',
-        mode: 'idle',
-        sample_interval_sec: 120,
-        report_interval_sec: 120,
-        ping_interval_sec: 120,
-        ping_policy_version: 'fallback',
-        ping_tasks: [],
-        report_now: false,
-        policy_ttl_sec: 120,
-        idle_policy_ttl_sec: 120,
-        timestamp: Date.now(),
-      });
-    }
+    return c.json({
+      type: 'policy',
+      mode: 'idle',
+      sample_interval_sec: 120,
+      report_interval_sec: 120,
+      ping_interval_sec: 120,
+      ping_policy_version: 'fallback',
+      ping_tasks: [],
+      report_now: false,
+      policy_ttl_sec: 120,
+      idle_policy_ttl_sec: 120,
+      timestamp: Date.now(),
+    });
   }
 });
 

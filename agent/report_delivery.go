@@ -126,9 +126,6 @@ func (s *pingReportState) appendPendingReports(first Report) []Report {
 }
 
 // A stalled upload schedule may drop old reports; there is no delivery backlog.
-func boundReportBuffer(reports []Report) []Report {
-	return appendBounded([]Report(nil), reports, maxReportsPerEnvelope)
-}
 
 func deliverHTTPReports(reports []Report) error {
 	return deliverHTTPReportsContext(context.Background(), reports)

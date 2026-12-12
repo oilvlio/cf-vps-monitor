@@ -11,17 +11,8 @@ import type { MonitorMetricsBucket, MonitorRecord, PingHistoryRecord, PingTaskSt
 import { ReadUnavailableError } from './failure';
 import {
   historyBucketSec,
-  resolveHistoryPlan,
   type PingHistoryPlan,
 } from '../../utils/history-bucket';
-
-/** 原生 Ping 历史的分桶计划（与 monitor 共用 resolveHistoryPlan）。 */
-export function pingHistoryPlan(
-  rangeMs: number,
-  options: Parameters<typeof resolveHistoryPlan>[1],
-): PingHistoryPlan {
-  return resolveHistoryPlan(rangeMs, options);
-}
 
 export type PingHistoryQuery = {
   uuid: string;

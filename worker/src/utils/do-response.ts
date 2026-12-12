@@ -81,13 +81,6 @@ export async function readClientReportResult(response: Response): Promise<Client
   return { persisted: value.persisted };
 }
 
-export async function readAcceptedCount(response: Response): Promise<number | null> {
-  const value = await readJsonObject(response);
-  if (!value) return null;
-  const accepted = Number(value.accepted);
-  return Number.isFinite(accepted) && accepted >= 0 ? Math.floor(accepted) : null;
-}
-
 export async function readRateLimitResult(
   response: Response,
   defaults: RateLimitDefaults,

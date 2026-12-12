@@ -49,6 +49,11 @@ Thumbs.db
 .vscode/
 .claude/
 
+# Windows 下载残留标记与补丁文件
+*.Identifier
+*.diff
+*.patch
+
 # Generated binaries
 *.exe
 agent/cf-monitor-agent.exe

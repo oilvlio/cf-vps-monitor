@@ -27,10 +27,6 @@ export class DatabaseConfigurationError extends Error {
 
 const requestDb = new AsyncLocalStorage<AppDatabase>();
 
-export function resolveDatabaseProvider(_env: DatabaseProviderEnv): DatabaseProvider {
-  return 'supabase-api';
-}
-
 export function getDatabase(env: DatabaseProviderEnv): AppDatabase {
   const existing = requestDb.getStore();
   if (existing) return existing;
@@ -51,6 +47,3 @@ export async function withDatabase<T>(
   return requestDb.run(database, () => fn(database));
 }
 
-export async function ensureDatabase(env: DatabaseProviderEnv): Promise<AppDatabase> {
-  return getDatabase(env);
-}

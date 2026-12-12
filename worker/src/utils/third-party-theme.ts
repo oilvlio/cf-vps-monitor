@@ -105,11 +105,6 @@ export function isSupportedTheme(theme: ParsedTheme): boolean {
   return theme.repository;
 }
 
-/** @deprecated 保留导出以兼容旧调用；现在 latest 也受支持。 */
-export function isPinnedTheme(theme: ParsedTheme): boolean {
-  return isSupportedTheme(theme);
-}
-
 export function normalizeThemeUrl(value: unknown): string {
   const raw = String(value ?? '').trim();
   if (!raw) return '';

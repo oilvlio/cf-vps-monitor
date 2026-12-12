@@ -447,33 +447,6 @@ export function FormInput({
   );
 }
 
-/** 弹窗里自定义控件的字段容器：标签（可带 ⓘ）+ 任意内容。 */
-export function FormField({
-  label,
-  tip,
-  hint,
-  children,
-  span,
-}: {
-  label: string;
-  tip?: string;
-  hint?: string;
-  children: React.ReactNode;
-  span?: boolean;
-}) {
-  const id = useId();
-  return (
-    <div className={cx('sa-scope sa-form-field', span && 'sa-form-span')} role="group" aria-labelledby={`${id}-label`}>
-      <div className="sa-form-label-row is-tip">
-        <span id={`${id}-label`} className="sa-form-label">{label}</span>
-        {tip && <InfoTip text={tip} />}
-      </div>
-      {children}
-      {hint && <span className="sa-form-hint">{hint}</span>}
-    </div>
-  );
-}
-
 /* ========== FormSelect（弹窗里的下拉：标签在上，下拉占满整行） ========== */
 export function FormSelect<T extends string>({
   label,

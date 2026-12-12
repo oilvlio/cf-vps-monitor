@@ -1,18 +1,3 @@
-import type { PingRecord } from './pingChart.ts';
-
-// 单条记录的丢包率（0-100）。分桶聚合数据带 sample_count / loss_count；
-// 原始数据只有 value，负值即丢包。
-export function pingRecordLossPercent(record: PingRecord): number | null {
-  const samples = Number(record.sample_count);
-  const lost = Number(record.loss_count);
-  if (Number.isFinite(samples) && samples > 0 && Number.isFinite(lost)) {
-    return Math.min(100, Math.max(0, (lost / samples) * 100));
-  }
-  const value = Number(record.value);
-  if (!Number.isFinite(value)) return null;
-  return value < 0 ? 100 : 0;
-}
-
 // 延迟档位色：与 LuminaPlus 同一套离散阶梯，一眼分得出 53ms 和 91ms。
 export function latencyHeatColor(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return 'var(--lp-text-3)';

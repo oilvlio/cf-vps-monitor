@@ -13,11 +13,6 @@ const maxBufferedPingResultsPerTask = 60
 const maxReportsPerEnvelope = 300
 const maxReportEnvelopeBytes = 480 * 1024
 
-func reportBatch(reports []Report) ([]Report, int, error) {
-	batch, _, count, err := reportBatchWithRaw(reports)
-	return batch, count, err
-}
-
 func reportBatchWithRaw(reports []Report) ([]Report, [][]byte, int, error) {
 	prepared := append([]Report(nil), reports[:min(len(reports), maxReportsPerEnvelope)]...)
 	// Count UTF-8 JSON bytes once per sample, including envelope and commas.
@@ -126,10 +121,6 @@ func (s *pingReportState) appendPendingReports(first Report) []Report {
 }
 
 // A stalled upload schedule may drop old reports; there is no delivery backlog.
-
-func deliverHTTPReports(reports []Report) error {
-	return deliverHTTPReportsContext(context.Background(), reports)
-}
 
 func deliverHTTPReportsContext(ctx context.Context, reports []Report) error {
 	delivered := false

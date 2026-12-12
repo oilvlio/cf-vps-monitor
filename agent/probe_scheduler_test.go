@@ -161,7 +161,7 @@ func TestHTTPFailedPingBatchIsNotReplayed(t *testing.T) {
 			oldURL, oldToken := serverURL, token
 			serverURL, token = server.URL, "fixture-token"
 			defer func() { serverURL, token = oldURL, oldToken }()
-			if err := deliverHTTPReports(reports); err == nil {
+			if err := deliverHTTPReportsContext(context.Background(), reports); err == nil {
 				t.Fatal("expected HTTP failure")
 			}
 			state.mu.Lock()
@@ -174,7 +174,7 @@ func TestHTTPFailedPingBatchIsNotReplayed(t *testing.T) {
 				return Report{Timestamp: time.Now().UnixMilli(), ReportInterval: interval}
 			}}
 			fresh := prepareReportsWithPing(preparer, state, 3*time.Second)
-			if err := deliverHTTPReports(fresh); err != nil {
+			if err := deliverHTTPReportsContext(context.Background(), fresh); err != nil {
 				t.Fatal(err)
 			}
 			if len(received) != 2 {

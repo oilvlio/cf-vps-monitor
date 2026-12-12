@@ -51,7 +51,6 @@ export type PublicClientRow = Pick<Client,
 >;
 
 export type ScheduledClientRow = Pick<Client, 'uuid' | 'name' | 'created_at' | 'expired_at' | 'group'>;
-export type ClientTokenMeta = Pick<Client, 'uuid' | 'token' | 'token_hash' | 'name'>;
 export type ClientIdentity = Pick<Client, 'uuid' | 'token' | 'token_last_used_ip' | 'token_rotated_at' | 'created_at' | 'name' | 'hidden'>;
 
 export interface MonitorRecord {
@@ -310,11 +309,6 @@ export interface ClientReferenceCleanupResult {
   ping_tasks_updated: number;
   alert_rules_updated: number;
   agent_policy_deleted: number;
-}
-
-export interface OrphanClientDataCleanupResult extends ClientReferenceCleanupResult {
-  host_rollup_deleted: number;
-  ping_rollup_deleted: number;
 }
 
 export interface HistoryMaintenanceStatus {

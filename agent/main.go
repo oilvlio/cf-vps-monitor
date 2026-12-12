@@ -1263,10 +1263,6 @@ func normalizePingTimeout(timeoutMS int) time.Duration {
 	return time.Duration(timeoutMS) * time.Millisecond
 }
 
-func executeICMPPing(target string) float64 {
-	return executeICMPPingWithContext(context.Background(), target, defaultPingTimeoutMS)
-}
-
 var icmpRTTPattern = regexp.MustCompile(`(?i)(?:time|时间|temps|zeit|tiempo|zaman|tempo)[=<]\s*([0-9]+(?:[.,][0-9]+)?)\s*ms`)
 
 // parseICMPRTTMillis 从 ping 输出里解析单包往返时间。
@@ -1321,10 +1317,6 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 	// 单次探测超时是每轮例行的可自愈失败；按 DEBUG 记录，避免刷屏。
 	logDebugf("[probe] ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, lastErr, strings.TrimSpace(string(lastOutput)))
 	return -1
-}
-
-func executeTCPPing(target string) float64 {
-	return executeTCPPingWithContext(context.Background(), target, defaultPingTimeoutMS)
 }
 
 // executeTCPPingWithContext 是调度器实际使用的 TCP 延迟测量。
@@ -3482,10 +3474,6 @@ func collectReportWithInterval(intervalSec int) Report {
 	gpuDetailsMu.Unlock()
 
 	return r
-}
-
-func collectReport() Report {
-	return collectReportWithInterval(reportInterval)
 }
 
 func (p *reportPreparer) prepare() Report {

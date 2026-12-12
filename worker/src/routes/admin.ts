@@ -23,7 +23,7 @@ import {
 } from '../utils/ping-task';
 import { generateAgentToken, validateClientCreateInput, validateClientUpdateInput } from '../utils/client';
 import { validateAlertRuleInput } from '../utils/notification';
-import { POLICY_DEFAULTS, POLICY_SCHEMA, validatePolicyPatch } from '../policy/schema';
+import { validatePolicyPatch } from '../policy/schema';
 import { resolvePolicy } from '../policy/resolve';
 import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification, pickNotificationSettingOverrides, notificationTestSettings } from '../utils/notification-dispatch';
 import { isMaskedSecretPreview } from '../utils/secret-preview';
@@ -451,16 +451,6 @@ async function removeLiveClient(c: AdminContext, uuid: string): Promise<void> {
   }));
 }
 
-async function disconnectLiveClient(c: AdminContext, uuid: string): Promise<void> {
-  const stub = liveDataStub(c);
-  const response = await stub.fetch(new Request('https://do/client-remove', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ uuid, keepMetadata: true }),
-  }));
-  if (!response.ok) throw new Error('Agent disconnect was not acknowledged');
-}
-
 export async function getClientCreateConflict(database: db.QueryDatabase, uuid: string, token: string): Promise<'uuid' | 'token' | null> {
   return db.getClientCreateConflict(database, uuid, token);
 }
@@ -468,19 +458,6 @@ export async function getClientCreateConflict(database: db.QueryDatabase, uuid: 
 function isClientUniqueConflict(error: unknown): boolean {
   return /23505|duplicate key|unique constraint|clients_pkey|clients_token/i.test(String(error));
 }
-
-export async function generateUniqueClientToken(
-  database: db.QueryDatabase,
-  randomToken: () => string = generateAgentToken,
-): Promise<string | null> {
-  let token = randomToken();
-  for (let attempt = 0; attempt < 5 && await db.clientTokenExists(database, token); attempt += 1) {
-    token = randomToken();
-  }
-  if (await db.clientTokenExists(database, token)) return null;
-  return token;
-}
-
 
 async function postLiveDataRefreshWithRetry(stub: DurableObjectStub, path: string): Promise<void> {
   let lastError: unknown;
@@ -1048,37 +1025,6 @@ adminRoutes.post('/clients/:uuid/enrollment', async (c) => {
   }
   c.header('Cache-Control', 'no-store');
   return c.json({ enrollment, expires_in: 600 });
-});
-
-adminRoutes.post('/clients/:uuid/token/rotate', async (c) => {
-  const uuid = c.req.param('uuid');
-  try {
-    const parsed = await readAdminJsonObject(c);
-    if (!parsed.ok) return parsed.response;
-    const database = getDatabase(c.env);
-    const client = await db.getClientTokenMeta(database, uuid);
-    if (!client) {
-      return c.json({ error: '客户端不存在' }, 404);
-    }
-
-    const token = await generateUniqueClientToken(database);
-    if (!token) {
-      return c.json({ error: '生成新 Token 失败，请重试' }, 500);
-    }
-
-    await db.rotateClientToken(database, uuid, token);
-    invalidateAdminClientsCache();
-    invalidateAdminPublicMetadata(c).catch(() => undefined);
-    invalidateAgentClientAuthCache(client);
-    invalidateAgentClientAuthCache({ uuid, token });
-    await disconnectLiveClient(c, uuid);
-    await purgeAdminClientsEdgeCache(c);
-    await db.insertAuditLog(database, c.get('username')!, 'client_token_rotate', `重置客户端 Token: ${client.name || uuid}`);
-    return c.json({ success: true, token });
-  } catch (error) {
-    console.error('[admin] client token rotation failed:', uuid, errorDetail(error));
-    return c.json({ error: '重置客户端 Token 失败' }, 500);
-  }
 });
 
 adminRoutes.post('/clients/reorder', async (c) => {
@@ -1715,16 +1661,6 @@ async function handlePutAgentPolicy(c: AdminContext, scope: db.PolicyScope, scop
   const impact = await computePolicyImpact(c, database, scope, scopeId);
   return c.json({ success: true, policy: saved, impact });
 }
-
-adminRoutes.get('/agent-policy', async (c) => {
-  const database = getDatabase(c.env);
-  const policies = await db.listAgentPolicies(database);
-  return c.json({
-    policies,
-    schema: POLICY_SCHEMA,
-    defaults: POLICY_DEFAULTS,
-  });
-});
 
 adminRoutes.get('/agent-policy/global', (c) => handleGetAgentPolicy(c, 'global', ''));
 adminRoutes.put('/agent-policy/global', (c) => handlePutAgentPolicy(c, 'global', ''));

@@ -24,10 +24,6 @@ export async function getClient(database: QueryDatabase, uuid: string): Promise<
   return sba.getSupabaseClient(database.env, uuid);
 }
 
-export async function getClientTokenMeta(database: QueryDatabase, uuid: string): Promise<t.ClientTokenMeta | null> {
-  return sba.getSupabaseClientTokenMeta(database.env, uuid);
-}
-
 export async function getClientsByIds(database: QueryDatabase, uuids: string[]): Promise<t.Client[]> {
   return sba.getSupabaseClientsByIds(database.env, uuids);
 }
@@ -38,10 +34,6 @@ export async function getClientByToken(database: QueryDatabase, token: string, _
 
 export async function getClientIdentityByToken(database: QueryDatabase, token: string, _fresh = false): Promise<t.ClientIdentity | null> {
   return sba.getSupabaseClientIdentityByToken(database.env, token);
-}
-
-export async function clientTokenExists(database: QueryDatabase, token: string): Promise<boolean> {
-  return sba.supabaseClientTokenExists(database.env, token);
 }
 
 export async function getClientCreateConflict(database: QueryDatabase, uuid: string, token: string): Promise<'uuid' | 'token' | null> {
@@ -78,10 +70,6 @@ export async function updateClient(database: QueryDatabase, uuid: string, data: 
 
 export async function updateClientAndReturn(database: QueryDatabase, uuid: string, data: Partial<t.Client> | Record<string, unknown>): Promise<t.Client | null> {
   return sba.updateSupabaseClientAndReturn(database.env, uuid, data);
-}
-
-export async function rotateClientToken(database: QueryDatabase, uuid: string, token: string): Promise<t.Client | null> {
-  return sba.rotateSupabaseClientToken(database.env, uuid, token);
 }
 
 export async function markClientTokenUsed(database: QueryDatabase, uuid: string, ip = ''): Promise<sba.MarkClientTokenUsedResult> {
@@ -682,10 +670,6 @@ export async function pruneClientReferences(database: QueryDatabase, uuid: strin
 
 export async function pruneClientReferencesForClients(database: QueryDatabase, uuids: string[]): Promise<t.ClientReferenceCleanupResult> {
   return sba.pruneSupabaseClientReferencesForClients(database.env, uuids);
-}
-
-export async function cleanupOrphanClientData(database: QueryDatabase): Promise<t.OrphanClientDataCleanupResult> {
-  return sba.cleanupSupabaseOrphanClientData(database.env);
 }
 
 export async function listAuditLogsPaged(

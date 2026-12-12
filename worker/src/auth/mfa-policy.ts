@@ -16,7 +16,7 @@ const EXACT_PROTECTED_PATHS = new Set([
   '/api/admin/third-party-theme/refresh',
 ]);
 
-const CLIENT_SECRET_PATH = /^\/api\/admin\/clients\/[^/]+\/(?:edit|home-ping|remove|enrollment|token\/rotate)$/;
+const CLIENT_SECRET_PATH = /^\/api\/admin\/clients\/[^/]+\/(?:edit|home-ping|remove|enrollment)$/;
 const SERVER_ACTION_PATH = /^\/api\/admin\/servers\/[^/]+\/actions\/(?:push-policy|report-now)$/;
 const PING_WRITE_PATH = /^\/api\/admin\/ping\/(?:add|edit|assign|reorder|delete)$/;
 const ALERT_RULE_ITEM_PATH = /^\/api\/admin\/alert-rules\/[^/]+$/;

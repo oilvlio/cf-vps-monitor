@@ -66,7 +66,6 @@ import { sign } from 'hono/jwt';
     ['PUT', '/api/admin/agent-policy/servers/node-1'],
     ['POST', '/api/admin/servers/node-1/actions/push-policy'],
     ['POST', '/api/admin/servers/node-1/actions/report-now'],
-    ['POST', '/api/admin/clients/node-1/token/rotate'],
     ['POST', '/api/admin/account/mfa/setup'],
     ['POST', '/api/admin/account/mfa/enable'],
     ['POST', '/api/admin/account/mfa/recovery-codes'],

@@ -70,7 +70,6 @@ const PUBLIC_HISTORY_CACHE_SECONDS = 10;
 // 后台视角的客户端快照用更短的 TTL：同一 isolate 里的管理员改动立即失效，
 // 跨 isolate 最长也只有这么久的旧数据。
 const PUBLIC_ADMIN_SNAPSHOT_CACHE_SECONDS = 5;
-const PUBLIC_LIVE_CACHE_SECONDS = 2;
 const PUBLIC_HISTORY_MAX_PAGE = 1000;
 const PUBLIC_HISTORY_MAX_OFFSET_ROWS = 5000;
 const PUBLIC_METADATA_CACHE_MS = PUBLIC_METADATA_CACHE_SECONDS * 1000;
@@ -1428,21 +1427,6 @@ publicRoutes.get('/records/ping/window', async (c) => {
   return publicHistoryResult(c, prepared, { tasks, records, stats, start, end, step: plan.stepSec });
 });
 
-// 获取 Ping 任务列表（公开）
-publicRoutes.get('/task/ping', async (c) => {
-  const fresh = await isFreshPublicMetadataRequest(c);
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const limited = includeHidden ? null : await guardPublicMetadata(c, 'ping-tasks');
-  if (limited) return limited;
-  const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
-  if (cached) return cached;
-  const database = getDatabase(c.env);
-  const snapshot = await getPublicClientsSnapshot(c, database, fresh, includeHidden);
-  const settings = await getPublicSettings(database, fresh);
-  const tasks = await getPublicPingTasks(database, snapshot.publicClientIds, boundedPublicPingIntervalSec(settings), fresh);
-  return includeHidden ? privateJsonResponse(tasks) : setPublicMetadataResponse(c, tasks);
-});
-
 // 首页节点卡片的延迟色块：只返回每个节点「首页探测点」那一个任务最新的 N 次原始采样（不聚合），
 // 一次请求覆盖所有节点，避免首页给每张卡片各发一轮 ping 查询。
 publicRoutes.get('/ping/home', async (c) => {
@@ -1470,15 +1454,6 @@ publicRoutes.get('/ping/home', async (c) => {
   }
   const summary = buildHomePingSummary(sources, nowMs);
   return includeHidden ? privateJsonResponse(summary) : setPublicMetadataResponse(c, summary);
-});
-
-// 实时数据 - 代理到 Durable Object
-publicRoutes.get('/live', async (c) => {
-  const limited = await guardPublicLive(c);
-  if (limited) return limited;
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const snapshot = await loadLiveSnapshot(c.env, includeHidden);
-  return includeHidden ? privateJsonResponse(snapshot) : publicJsonResponse(c, snapshot, PUBLIC_LIVE_CACHE_SECONDS, 'miss');
 });
 
 export { publicRoutes, generateToken, hashPassword, verifyPassword };

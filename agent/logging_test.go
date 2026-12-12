@@ -34,7 +34,7 @@ func TestLogLevelsFilterAndRoute(t *testing.T) {
 	logDebugf("routine %d", 1)
 	logInfof("started")
 	logWarnf("slow")
-	logErrorf("broken")
+	logAt(logLevelError, "broken")
 	if got := out.String(); got != "INFO started\n" {
 		t.Fatalf("stdout = %q; want only the INFO line", got)
 	}
@@ -54,7 +54,7 @@ func TestLogLevelsFilterAndRoute(t *testing.T) {
 	currentLogLevel.Store(logLevelError)
 	logInfof("hidden")
 	logWarnf("hidden")
-	logErrorf("shown")
+	logAt(logLevelError, "shown")
 	if out.Len() != 0 || errOut.String() != "ERROR shown\n" {
 		t.Fatalf("error level leaked lines: stdout=%q stderr=%q", out.String(), errOut.String())
 	}

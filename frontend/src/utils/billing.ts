@@ -1,28 +1,3 @@
-export const COMMON_CURRENCIES = [
-  { symbol: '¥', name: '人民币' },
-  { symbol: '$', name: '美元' },
-  { symbol: '€', name: '欧元' },
-  { symbol: '£', name: '英镑' },
-  { symbol: '₩', name: '韩元' },
-  { symbol: '₽', name: '卢布' },
-  { symbol: '₣', name: '法郎' },
-  { symbol: '₹', name: '印度卢比' },
-  { symbol: '₫', name: '越南盾' },
-  { symbol: '฿', name: '泰铢' },
-  { symbol: '₺', name: '土耳其里拉' },
-] as const;
-
-export const BILLING_CYCLE_OPTIONS = [
-  { label: '天', value: 1 },
-  { label: '周', value: 7 },
-  { label: '月', value: 30 },
-  { label: '季', value: 92 },
-  { label: '半年', value: 184 },
-  { label: '年', value: 365 },
-  { label: '三年', value: 1095 },
-  { label: '一次性', value: -1 },
-] as const;
-
 export function formatBillingCycle(cycle?: number): string {
   const value = Number(cycle);
   if (!Number.isFinite(value) || value === 0) return '';
@@ -66,11 +41,5 @@ export function getExpiryRemaining(expired_at?: string | number | null, nowMs = 
   if (diffDays > 30) return { value, color: 'green' };
   if (diffDays >= 7) return { value, color: 'yellow' };
   return { value, color: 'red' };
-}
-
-export function getLongTermDateValue(): string {
-  const futureDate = new Date();
-  futureDate.setFullYear(futureDate.getFullYear() + 200);
-  return futureDate.toISOString().slice(0, 10);
 }
 

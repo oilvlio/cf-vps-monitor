@@ -2,8 +2,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { isSupabaseApiConfigured, type SupabaseApiEnv } from './supabase-api/client';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 
-export type DatabaseProvider = 'supabase-api';
-
 export interface SupabaseApiAppDatabase {
   provider: 'supabase-api';
   env: SupabaseApiEnv;

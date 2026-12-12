@@ -1098,7 +1098,7 @@ func TestExecuteICMPPingUsesResolvedPublicIP(t *testing.T) {
 	t.Setenv("PING_ARGS_FILE", argsFile)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if elapsed := executeICMPPing("[2606:4700:4700::1111]"); elapsed < 0 {
+	if elapsed := executeICMPPingWithContext(context.Background(), "[2606:4700:4700::1111]", defaultPingTimeoutMS); elapsed < 0 {
 		t.Fatalf("executeICMPPing() = %v, want successful fake ping", elapsed)
 	}
 	raw, err := os.ReadFile(argsFile)
@@ -1199,7 +1199,7 @@ func TestExecuteTCPPingExcludesDNSResolutionTime(t *testing.T) {
 	}
 	t.Cleanup(func() { resolvePublicIPsForPing = oldResolve })
 
-	elapsed := executeTCPPing(net.JoinHostPort("example.test", port))
+	elapsed := executeTCPPingWithContext(context.Background(), net.JoinHostPort("example.test", port), defaultPingTimeoutMS)
 	if elapsed < 0 {
 		t.Fatalf("executeTCPPing() = %v, want successful TCP ping", elapsed)
 	}

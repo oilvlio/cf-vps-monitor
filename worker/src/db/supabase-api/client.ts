@@ -1,5 +1,5 @@
-import type { AgentPolicyRow, AlertRule, AlertRuleInput, AlertState, AuditLogsFilter, AuditLogsPage, Client, ClientIdentity, ClientReferenceCleanupResult, ClientTokenMeta, DeleteClientsResult, DeleteOldRowsOptions, HistoryMaintenanceResult, HistoryMaintenanceStatus,
-  LoadMetricWindowStats, LoadNotificationMetric, LoginRateLimit, MonitorMetricsBucket, MonitorRecord, MonitorTrafficMonth, MonitorTrafficTotals, OrphanClientDataCleanupResult, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskClientTimeout, PingTaskStats, PolicyScope, PublicClientRow, ScheduledClientRow, User } from '../types.ts';
+import type { AgentPolicyRow, AlertRule, AlertRuleInput, AlertState, AuditLogsFilter, AuditLogsPage, Client, ClientIdentity, ClientReferenceCleanupResult, DeleteClientsResult, DeleteOldRowsOptions, HistoryMaintenanceResult, HistoryMaintenanceStatus,
+  LoadMetricWindowStats, LoadNotificationMetric, LoginRateLimit, MonitorMetricsBucket, MonitorRecord, MonitorTrafficMonth, MonitorTrafficTotals, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskClientTimeout, PingTaskStats, PolicyScope, PublicClientRow, ScheduledClientRow, User } from '../types.ts';
 import type { ClientPingAssignmentResult } from '../types.ts';
 import { redactDatabaseSecrets } from '../../utils/setup-diagnostics.ts';
 import { generateAgentToken, hashAgentToken } from '../../utils/client.ts';
@@ -310,10 +310,6 @@ export function getSupabaseScheduledClientRowsByIds(env: SupabaseApiEnv, uuids: 
   return callSupabaseRpc<ScheduledClientRow[]>(env, 'cfm_scheduled_clients_by_ids', { input_uuids: uuids });
 }
 
-export function getSupabaseClientTokenMeta(env: SupabaseApiEnv, uuid: string): Promise<ClientTokenMeta | null> {
-  return callSupabaseRpc<ClientTokenMeta | null>(env, 'cfm_client_token_meta', { input_uuid: uuid });
-}
-
 export function getSupabaseClientsByIds(env: SupabaseApiEnv, uuids: string[]): Promise<Client[]> {
   return callSupabaseRpc<Client[]>(env, 'cfm_clients_by_ids', { input_uuids: uuids }).then(normalizeClientList);
 }
@@ -348,13 +344,6 @@ export async function getSupabaseClientIdentityByToken(env: SupabaseApiEnv, toke
   }).then(normalizeClientBooleans);
 }
 
-export async function supabaseClientTokenExists(env: SupabaseApiEnv, token: string): Promise<boolean> {
-  const tokenHash = await hashAgentToken(token);
-  return callSupabaseRpc<boolean>(env, 'cfm_client_token_exists', {
-    input_token_hash: tokenHash,
-  });
-}
-
 export async function getSupabaseClientCreateConflict(env: SupabaseApiEnv, uuid: string, token: string): Promise<'uuid' | 'token' | null> {
   const tokenHash = await hashAgentToken(token);
   return callSupabaseRpc<'uuid' | 'token' | null>(env, 'cfm_client_create_conflict', {
@@ -387,13 +376,6 @@ export function markSupabaseClientTokenUsed(env: SupabaseApiEnv, uuid: string, i
   });
 }
 
-export async function rotateSupabaseClientToken(env: SupabaseApiEnv, uuid: string, token: string): Promise<Client | null> {
-  return callSupabaseRpc<Client | null>(env, 'cfm_rotate_client_token', {
-    input_uuid: uuid,
-    input_token_hash: await hashAgentToken(token),
-  }).then(normalizeClientBooleans);
-}
-
 export function updateSupabaseClient(env: SupabaseApiEnv, uuid: string, data: Partial<Client> | Record<string, unknown>): Promise<boolean> {
   return callSupabaseRpc<boolean>(env, 'cfm_update_client', {
     input_uuid: uuid,
@@ -418,10 +400,6 @@ export function pruneSupabaseClientReferences(env: SupabaseApiEnv, uuid: string)
 
 export function pruneSupabaseClientReferencesForClients(env: SupabaseApiEnv, uuids: string[]): Promise<ClientReferenceCleanupResult> {
   return callSupabaseRpc<ClientReferenceCleanupResult>(env, 'cfm_prune_client_references', { input_uuids: uuids });
-}
-
-export function cleanupSupabaseOrphanClientData(env: SupabaseApiEnv): Promise<OrphanClientDataCleanupResult> {
-  return callSupabaseRpc<OrphanClientDataCleanupResult>(env, 'cfm_cleanup_orphan_client_data');
 }
 
 export function updateSupabaseClientsHidden(env: SupabaseApiEnv, uuids: string[], hidden: boolean): Promise<number> {

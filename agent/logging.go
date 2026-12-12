@@ -63,7 +63,6 @@ func logAt(level int32, format string, args ...any) {
 func logDebugf(format string, args ...any) { logAt(logLevelDebug, format, args...) }
 func logInfof(format string, args ...any)  { logAt(logLevelInfo, format, args...) }
 func logWarnf(format string, args ...any)  { logAt(logLevelWarn, format, args...) }
-func logErrorf(format string, args ...any) { logAt(logLevelError, format, args...) }
 
 // logWarnThrottled 把同一个 key 的告警限制为每 5 分钟最多一条。
 // 轮询型采集（GPU、CPU 温度等）失败时每个采样周期都会走同一条路径，

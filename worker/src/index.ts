@@ -163,9 +163,7 @@ function canServeWithoutDatabaseStartup(pathname: string): boolean {
     pathname === '/api/nodes' ||
     pathname === '/api/public' ||
     pathname === '/api/public/bootstrap' ||
-    pathname === '/api/task/ping' ||
     pathname.startsWith('/api/records/') ||
-    pathname === '/api/live' ||
     pathname === '/api/live/clients' ||
     pathname === '/api/ws/live' ||
     pathname === '/api/ws/live-token' ||

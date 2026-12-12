@@ -89,7 +89,7 @@ func TestReportBatchUsesEncodedBytes(t *testing.T) {
 		reports[i].BasicInfo = &BasicInfo{OS: strings.Repeat("中", 20000)}
 	}
 	for len(reports) > 0 {
-		batch, count, err := reportBatch(reports)
+		batch, _, count, err := reportBatchWithRaw(reports)
 		if err != nil {
 			t.Fatal(err)
 		}

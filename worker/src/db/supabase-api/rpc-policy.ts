@@ -32,7 +32,6 @@ const READ_RPC_NAMES = new Set([
   'cfm_login_rate_limits',
   'cfm_login_user',
   'cfm_ping_task_client_timeouts',
-  'cfm_public_settings',
   'cfm_recent_records',
   'cfm_scheduled_clients',
   'cfm_scheduled_clients_by_ids',

@@ -4,15 +4,6 @@ import { getNodeStatus } from './nodeMetrics';
 
 export type OfflinePosition = 'first' | 'keep' | 'last';
 export type NodeStatusFilter = 'all' | 'online' | 'offline';
-export type AdminSortKey =
-  | 'manual'
-  | 'name'
-  | 'status'
-  | 'cpu'
-  | 'memory'
-  | 'disk'
-  | 'network'
-  | 'traffic';
 
 export interface NodeStatsSummary {
   onlineCount: number;
@@ -29,11 +20,6 @@ export interface MonitorFilterOptions {
   selectedGroup?: string;
   statusFilter?: NodeStatusFilter;
   offlinePosition?: OfflinePosition;
-}
-
-export interface AdminFilterOptions extends MonitorFilterOptions {
-  sortKey?: AdminSortKey;
-  sortDir?: 'asc' | 'desc';
 }
 
 

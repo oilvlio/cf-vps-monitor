@@ -231,7 +231,8 @@ export function useApiResponse() {
 
 export function useApi() {
   const apiResponseFetch = useApiResponse();
-  return useCallback(async (path: string, options: RequestInit = {}) => {
-    return readJson(await apiResponseFetch(path, options));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- callers opt into a response type; the default stays permissive for untyped endpoints
+  return useCallback(async <T = any>(path: string, options: RequestInit = {}): Promise<T> => {
+    return readJson(await apiResponseFetch(path, options)) as Promise<T>;
   }, [apiResponseFetch]);
 }

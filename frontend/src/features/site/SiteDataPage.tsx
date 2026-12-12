@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { Info, Save } from 'lucide-react';
-import { apiFetch } from '../../utils/api';
+import { useApi } from '../../contexts/AuthContext';
 import { Button, Card, CardHeader, Notice, Switch } from '../../components/ui/minimal';
 
 function HintIcon({ text }: { text: string }) {
@@ -26,6 +26,7 @@ const CELL_STYLE = {
 };
 
 export default function SiteDataPage() {
+  const apiFetch = useApi();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<Record<string, string>>({});
@@ -40,7 +41,7 @@ export default function SiteDataPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [apiFetch]);
 
   useEffect(() => {
     void loadSettings();

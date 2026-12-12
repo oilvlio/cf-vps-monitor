@@ -44,7 +44,6 @@ param(
   [switch]$EnableGpu,
   [ValidateSet("debug", "info", "warn", "error")]
   [string]$LogLevel = "info",
-  [string]$InstallGhproxy = "",
   [switch]$DryRun,
   [switch]$Uninstall,
   [switch]$UninstallAll,
@@ -233,14 +232,6 @@ function ConvertTo-PowerShellLiteral {
   return "'" + ($Value -replace "'", "''") + "'"
 }
 
-function Join-GitHubProxy {
-  param([string]$Url)
-  if ([string]::IsNullOrWhiteSpace($InstallGhproxy)) {
-    return $Url
-  }
-  return $InstallGhproxy.TrimEnd("/") + "/" + $Url
-}
-
 function Assert-HttpsUrl {
   param(
     [Parameter(Mandatory = $true)]
@@ -320,7 +311,6 @@ function Resolve-BuildDirectory {
   } else {
     $SourceUrl
   }
-  $archiveUrl = Join-GitHubProxy $archiveUrl
   $sourceWorkDir = New-AgentTemporaryDirectory
   $archivePath = Join-Path $sourceWorkDir 'source.zip'
   $extractDir = Join-Path $sourceWorkDir 'source'
@@ -357,7 +347,7 @@ function Get-DefaultBinaryUrl {
   if (-not [string]::IsNullOrWhiteSpace($BinaryBaseUrl)) {
     return $url
   }
-  return Join-GitHubProxy $url
+  return $url
 }
 
 function Get-DefaultChecksumUrl {
@@ -365,7 +355,7 @@ function Get-DefaultChecksumUrl {
   if (-not [string]::IsNullOrWhiteSpace($BinaryBaseUrl)) {
     return $url
   }
-  return Join-GitHubProxy $url
+  return $url
 }
 
 function Get-AgentAssetBase {
@@ -692,7 +682,6 @@ Assert-HttpsUrl -Name "-BinaryBaseUrl" -Url $BinaryBaseUrl
 Assert-HttpsUrl -Name "-ChecksumUrl" -Url $ChecksumUrl
 Assert-HttpsUrl -Name "-SourceUrl" -Url $SourceUrl
 $Proxy = Normalize-HttpUrl -Name "-Proxy" -Url $Proxy -AllowPath $false
-$InstallGhproxy = Normalize-HttpUrl -Name "-InstallGhproxy" -Url $InstallGhproxy
 
 if ($BinaryPath -eq "" -and $BinaryUrl -eq "" -and -not $BuildFromSource) {
   $BinaryUrl = Get-DefaultBinaryUrl

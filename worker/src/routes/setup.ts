@@ -106,8 +106,28 @@ function supabaseProjectRef(env: Bindings): string | null {
   return url.match(/^https:\/\/([a-z0-9-]+)\.supabase\.co$/i)?.[1] || null;
 }
 
+function sqlString(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
 function redactSetupInitError(value: unknown): string {
   return sanitizeSetupDiagnosticDetail(String(value ?? '').replace(/\bsbp_[A-Za-z0-9_]+/g, 'sbp_[REDACTED]'));
+}
+
+function extractQueryRows(payload: unknown): Record<string, unknown>[] {
+  if (Array.isArray(payload)) return payload.filter(row => row && typeof row === 'object') as Record<string, unknown>[];
+  if (!payload || typeof payload !== 'object') return [];
+  const body = payload as Record<string, unknown>;
+  for (const key of ['data', 'result', 'rows']) {
+    const value = body[key];
+    if (Array.isArray(value)) return value.filter(row => row && typeof row === 'object') as Record<string, unknown>[];
+  }
+  const nestedRows = body.result && typeof body.result === 'object'
+    ? (body.result as Record<string, unknown>).rows
+    : null;
+  return Array.isArray(nestedRows)
+    ? nestedRows.filter(row => row && typeof row === 'object') as Record<string, unknown>[]
+    : [];
 }
 
 async function runSupabaseQuery(projectRef: string, accessToken: string, query: string): Promise<unknown> {
@@ -135,6 +155,36 @@ async function runSupabaseQuery(projectRef: string, accessToken: string, query: 
   return body;
 }
 
+async function ensureSetupMigrationTable(projectRef: string, accessToken: string): Promise<void> {
+  await runSupabaseQuery(projectRef, accessToken, `
+create schema if not exists cfm_internal;
+create table if not exists cfm_internal.setup_migrations (
+  version text primary key,
+  name text not null,
+  checksum text not null,
+  applied_at timestamptz not null default now()
+);
+`);
+}
+
+type AppliedMigration = {
+  version: string;
+  checksum: string;
+};
+
+async function listAppliedMigrations(projectRef: string, accessToken: string): Promise<Map<string, AppliedMigration>> {
+  const payload = await runSupabaseQuery(projectRef, accessToken, 'select version, checksum from cfm_internal.setup_migrations order by version;');
+  return new Map(
+    extractQueryRows(payload)
+      .map(row => ({
+        version: typeof row.version === 'string' ? row.version : '',
+        checksum: typeof row.checksum === 'string' ? row.checksum : '',
+      }))
+      .filter(item => item.version)
+      .map(item => [item.version, item]),
+  );
+}
+
 function migrationQuery(migration: BundledMigration): string {
   return `
 begin;
@@ -142,26 +192,46 @@ select pg_advisory_xact_lock(86421025);
 
 ${migration.sql}
 
+insert into cfm_internal.setup_migrations (version, name, checksum)
+values (${sqlString(migration.version)}, ${sqlString(migration.name)}, ${sqlString(migration.checksum)})
+on conflict (version) do update
+set name = excluded.name,
+    checksum = excluded.checksum,
+    applied_at = now();
+
 commit;
 `;
 }
 
 async function applyBundledMigrations(projectRef: string, accessToken: string) {
-  const results: Array<{ version: string; name: string; status: 'applied' }> = [];
+  await ensureSetupMigrationTable(projectRef, accessToken);
+  const applied = await listAppliedMigrations(projectRef, accessToken);
+  const results: Array<{ version: string; name: string; status: 'applied' | 'skipped' }> = [];
 
   for (const migration of BUNDLED_SUPABASE_MIGRATIONS) {
+    if (applied.get(migration.version)?.checksum === migration.checksum) {
+      results.push({ version: migration.version, name: migration.name, status: 'skipped' });
+      continue;
+    }
     try {
       await runSupabaseQuery(projectRef, accessToken, migrationQuery(migration));
+      applied.set(migration.version, migration);
       results.push({ version: migration.version, name: migration.name, status: 'applied' });
     } catch (error) {
+      const afterFailure = await listAppliedMigrations(projectRef, accessToken).catch(() => applied);
+      if (afterFailure.get(migration.version)?.checksum === migration.checksum) {
+        applied.set(migration.version, migration);
+        results.push({ version: migration.version, name: migration.name, status: 'skipped' });
+        continue;
+      }
       throw new Error(`${migration.version}: ${redactSetupInitError(error)}`);
     }
   }
 
   return {
     total: BUNDLED_SUPABASE_MIGRATIONS.length,
-    applied: results.length,
-    skipped: 0,
+    applied: results.filter(item => item.status === 'applied').length,
+    skipped: results.filter(item => item.status === 'skipped').length,
     results,
   };
 }
@@ -170,6 +240,7 @@ setupRoutes.get('/database/init', (c) => {
   const projectRef = supabaseProjectRef(c.env);
   return c.json({
     ok: Boolean(projectRef),
+    project_ref: projectRef,
     migration_count: BUNDLED_SUPABASE_MIGRATIONS.length,
   }, projectRef ? 200 : 503);
 });

@@ -25,7 +25,6 @@ UNINSTALL="0"
 UNINSTALL_ALL="0"
 YES="0"
 KEEP_FILES="0"
-INSTALL_GHPROXY=""
 PROXY=""
 CF_MONITOR_REPOSITORY="${CF_MONITOR_REPOSITORY:-oilvlio/cf-vps-monitor}"
 CF_MONITOR_BRANCH="main"
@@ -92,7 +91,6 @@ Options:
   --host-cpu-cores N        Host CPU core count; scales host load to this container's cores (0 = no scaling).
   --enable-gpu              Probe and report GPUs via nvidia-smi / rocm-smi (off by default).
   --log-level LEVEL         Agent log level: debug, info, warn or error. Default: info.
-  --install-ghproxy URL     GitHub proxy used for default GitHub downloads.
   --dry-run                 Print actions without changing the system.
   --uninstall               Stop and remove this agent.
   --uninstall-all           Remove all system/user mode CF VPS Monitor agents.
@@ -153,15 +151,6 @@ require_https_url() {
   esac
   if [ -n "$url" ] && printf '%s' "$url" | grep -Eq '[[:space:]@?#]'; then
     die "${name} must not contain credentials, query, fragment, or whitespace."
-  fi
-}
-
-with_github_proxy() {
-  url="$1"
-  if [ -n "$INSTALL_GHPROXY" ]; then
-    printf '%s/%s' "$INSTALL_GHPROXY" "$url"
-  else
-    printf '%s' "$url"
   fi
 }
 
@@ -713,7 +702,6 @@ resolve_build_dir() {
   SOURCE_ARCHIVE="$source_archive"
   SOURCE_DIR="$source_dir"
   source_url="${SOURCE_URL:-https://github.com/${CF_MONITOR_REPOSITORY}/archive/refs/heads/${CF_MONITOR_BRANCH}.tar.gz}"
-  source_url="$(with_github_proxy "$source_url")"
   download_file "$source_url" "$source_archive" >&2
   if [ "$DRY_RUN" = "1" ]; then
     echo "[dry-run] tar -xzf ${source_archive} -C ${source_dir}" >&2
@@ -839,8 +827,8 @@ prepare_binary() {
       BINARY_URL="$DEFAULT_BINARY_URL"
       CHECKSUM_URL="${CHECKSUM_URL:-$(default_checksum_url)}"
     else
-      BINARY_URL="$(with_github_proxy "$DEFAULT_BINARY_URL")"
-      CHECKSUM_URL="$(with_github_proxy "$(default_checksum_url)")"
+      BINARY_URL="$DEFAULT_BINARY_URL"
+      CHECKSUM_URL="$(default_checksum_url)"
     fi
     AUTO_BINARY_URL="1"
   fi
@@ -1402,7 +1390,6 @@ while [ "$#" -gt 0 ]; do
     --enable-gpu) ENABLE_GPU="1"; shift ;;
     --log-level) LOG_LEVEL="${2:-}"; shift 2 ;;
     --host-cpu-cores) HOST_CPU_CORES="${2:-}"; shift 2 ;;
-    --install-ghproxy) INSTALL_GHPROXY="${2:-}"; shift 2 ;;
     --dry-run) DRY_RUN="1"; shift ;;
     --uninstall) UNINSTALL="1"; shift ;;
     --uninstall-all) UNINSTALL_ALL="1"; shift ;;
@@ -1415,7 +1402,6 @@ done
 
 set_release_base
 PROXY="$(normalize_proxy_url "--proxy" "$PROXY")"
-INSTALL_GHPROXY="$(normalize_proxy_url "--install-ghproxy" "$INSTALL_GHPROXY")"
 printf '%s\n' "$CF_MONITOR_REPOSITORY" | grep -Eq '^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$' || die "--repository must be owner/repo"
 SERVICE_MODE="$(detect_service_mode)"
 apply_defaults

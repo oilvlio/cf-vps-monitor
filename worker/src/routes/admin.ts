@@ -32,10 +32,9 @@ import { TELEGRAM_MESSAGE_MAX_CHARS } from '../utils/telegram';
 import { WEBHOOK_MESSAGE_MAX_CHARS } from '../utils/webhook';
 import { sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
 import { readLiveSnapshot } from '../utils/do-response';
-import { readJsonWithLimit, readRequestBytesWithLimit } from '../utils/request-body';
+import { readJsonWithLimit } from '../utils/request-body';
 import { liveDataStub as liveDataObjectStub } from '../utils/live-data-object';
 import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
-import { bytesToBase64 } from '../utils/base64';
 import {
   auditLoginFailure,
   clearLoginFailures,
@@ -95,7 +94,6 @@ const SETTINGS_SCOPE_KEYS = {
     'site_description',
     'language',
     'script_domain',
-    'site_logo_url',
   ],
   general: [
     'turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key',
@@ -122,15 +120,10 @@ const SETTINGS_SCOPE_KEYS = {
     'webhook_retry_count',
   ],
 } as const satisfies Record<string, readonly (keyof typeof SETTING_SCHEMA)[]>;
-const MAINTENANCE_CLEANUP_SETTING_KEYS = [
-  'audit_log_preserve_time',
-  'record_preserve_time',
-];
 const AGENT_TOKEN_ROTATION_WARNING_MS = 180 * 24 * 60 * 60 * 1000;
 const AGENT_TOKEN_UNUSED_WARNING_MS = 7 * 24 * 60 * 60 * 1000;
 const AGENT_TOKEN_STALE_USE_WARNING_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_ADMIN_JSON_BYTES = 256 * 1024;
-const MAX_SITE_LOGO_BYTES = 1024 * 1024;
 
 type LiveClientMeta = Partial<Omit<db.Client, 'token' | 'token_hash'>> & Pick<db.Client, 'uuid'>;
 type AdminClientsSnapshot = {
@@ -193,21 +186,6 @@ function runAdminBackground(c: AdminContext, task: Promise<unknown>): void {
 
 function isJsonObjectBody(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isUploadedFile(value: unknown): value is { arrayBuffer(): Promise<ArrayBuffer>; type?: string } {
-  return !!value && typeof value === 'object' && 'arrayBuffer' in value && typeof value.arrayBuffer === 'function';
-}
-
-function detectSiteLogoType(bytes: Uint8Array): string | null {
-  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
-    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
-  ) return 'image/webp';
-  return null;
 }
 
 async function readAdminJsonBody<T>(
@@ -831,36 +809,6 @@ function parseUniqueStringList(value: unknown, maxItems = 100): { ok: true; valu
   return { ok: true, values };
 }
 
-async function runMaintenanceCleanup(database: db.QueryDatabase, username: string, now = new Date()) {
-  const settings = buildAdminSettings(await db.getSettingsByKeys(database, MAINTENANCE_CLEANUP_SETTING_KEYS));
-  const auditHours = Math.min(750, Math.max(24, Number(settings.audit_log_preserve_time || 750)));
-  const before = {
-    audit_logs: new Date(now.getTime() - auditHours * 60 * 60 * 1000).toISOString(),
-  };
-  const rolledUp: Record<string, unknown> = {};
-  for (const family of ['host', 'ping'] as const) {
-
-    rolledUp[family] = await db.buildRollup(database, family, new Date(now.getTime() - 2 * 60 * 1000).toISOString(), 96);
-  }
-  const cleanupOptions = { maxBatches: 200 };
-  const maintenance = await db.maintainHistory(database, now.toISOString());
-  const { has_more: auditMore, ...auditDeleted } = await db.deleteOldAuditLogs(database, before.audit_logs, cleanupOptions);
-  const hasMore = auditMore;
-  const deleted = auditDeleted;
-  const orphanCleanup = await db.cleanupOrphanClientData(database);
-  const result = {
-    success: true,
-    has_more: hasMore,
-    before,
-    rolled_up: rolledUp,
-    cleanup_options: cleanupOptions,
-    deleted,
-    orphan_cleanup: orphanCleanup,
-    history_maintenance: maintenance,
-  };
-  await db.insertAuditLog(database, username, 'maintenance_cleanup', `手动维护清理${hasMore ? '已处理一批，仍有过期记录' : '完成'}: ${JSON.stringify(result)}`);
-  return result;
-}
 
 // ============ 客户端管理 ============
 
@@ -1517,55 +1465,6 @@ adminRoutes.post('/ping/delete', async (c) => {
 });
 
 // ============ 系统设置 ============
-
-// 站点 Logo
-adminRoutes.post('/site-logo', async (c) => {
-  const body = await readRequestBytesWithLimit(c.req.raw, MAX_SITE_LOGO_BYTES + 4096);
-  if (!body.ok) return c.json({ error: `Logo 不能超过 ${MAX_SITE_LOGO_BYTES} 字节` }, 413);
-
-  let form: FormData;
-  try {
-    form = await new Response(body.bytes, {
-      headers: { 'Content-Type': c.req.header('Content-Type') || '' },
-    }).formData();
-  } catch {
-    return c.json({ error: 'Logo 表单格式错误' }, 400);
-  }
-
-  const file = form.get('file');
-  if (!isUploadedFile(file)) return c.json({ error: '请上传 Logo 图片' }, 400);
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  if (bytes.byteLength > MAX_SITE_LOGO_BYTES) return c.json({ error: `Logo 不能超过 ${MAX_SITE_LOGO_BYTES} 字节` }, 413);
-
-  const contentType = detectSiteLogoType(bytes);
-  if (!contentType) return c.json({ error: 'Logo 只支持 PNG、JPG、WebP' }, 400);
-
-  const database = getDatabase(c.env);
-  const version = String(Date.now());
-  const siteLogoUrl = `/api/site-logo?v=${version}`;
-  await db.setSettings(database, {
-    site_logo_data: bytesToBase64(bytes),
-    site_logo_type: contentType,
-    site_logo_url: siteLogoUrl,
-  });
-  invalidateAdminSettingsCache();
-  await invalidateAdminPublicMetadata(c);
-  await db.insertAuditLog(database, c.get('username')!, 'settings_save', '上传站点 Logo');
-  return c.json({ success: true, site_logo_url: siteLogoUrl });
-});
-
-adminRoutes.post('/site-logo/reset', async (c) => {
-  const database = getDatabase(c.env);
-  await db.setSettings(database, {
-    site_logo_data: '',
-    site_logo_type: '',
-    site_logo_url: '',
-  });
-  invalidateAdminSettingsCache();
-  await invalidateAdminPublicMetadata(c);
-  await db.insertAuditLog(database, c.get('username')!, 'settings_save', '恢复默认站点 Logo');
-  return c.json({ success: true, site_logo_url: '' });
-});
 
 // 获取所有设置
 adminRoutes.get('/settings', async (c) => {
@@ -2440,19 +2339,6 @@ adminRoutes.get('/health', async (c) => {
   return c.json(result.body, result.status);
 });
 
-adminRoutes.post('/maintenance/cleanup', async (c) => {
-  try {
-    const database = getDatabase(c.env);
-    const parsed = await readAdminJsonObject(c);
-    if (!parsed.ok) return parsed.response;
-    const result = await runMaintenanceCleanup(database, c.get('username')!);
-    return c.json(result);
-  } catch (error) {
-    const database = getDatabase(c.env);
-    await db.insertAuditLog(database, c.get('username')!, 'maintenance_cleanup_error', `手动维护清理失败: ${errorDetail(error)}`, 'error');
-    return c.json({ error: '维护清理失败' }, 500);
-  }
-});
 
 // ============ 测试 ============
 

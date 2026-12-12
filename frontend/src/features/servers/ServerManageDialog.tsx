@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 import { ChevronDown, ChevronRight, Info, RefreshCw, Save, Trash2, Zap } from 'lucide-react';
-import { apiFetch } from '../../utils/api';
+import { useApi } from '../../contexts/AuthContext';
 import type { ClientInfo } from '../../types';
 import {
   createTrafficLimitFormValue,
@@ -80,6 +80,7 @@ export function ServerManageDialog({
   onUpdated: () => void;
   onDeleted: () => void;
 }) {
+  const apiFetch = useApi();
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
@@ -149,7 +150,7 @@ export function ServerManageDialog({
     } finally {
       setLoadingAdvanced(false);
     }
-  }, [client]);
+  }, [apiFetch, client]);
 
   useEffect(() => {
     if (open && advancedOpen && client && !effectivePolicy && !loadingAdvanced) {

@@ -23,19 +23,6 @@ function safeBackgroundUrl(value: unknown) {
   return "";
 }
 
-function safeLogoUrl(value: unknown) {
-  const raw = typeof value === "string" ? value.trim() : "";
-  if (!raw) return "";
-  if (raw.startsWith("/") && !raw.startsWith("//")) return raw;
-  try {
-    const url = new URL(raw, window.location.origin);
-    if (url.origin === window.location.origin || url.protocol === "https:") return url.toString();
-  } catch {
-    return "";
-  }
-  return "";
-}
-
 export default function Layout() {
   const isMobile = useIsMobile();
   const { theme, setTheme } = useTheme();
@@ -43,7 +30,6 @@ export default function Layout() {
   const githubUrl = CF_MONITOR_GITHUB_URL;
   const [siteTitle, setSiteTitle] = useState("CF VPS Monitor");
   const [siteSubtitle, setSiteSubtitle] = useState<string | null>(null);
-  const [siteLogoUrl, setSiteLogoUrl] = useState("");
   const [bgUrlDesktop, setBgUrlDesktop] = useState("");
   const [bgUrlMobile, setBgUrlMobile] = useState("");
   const [mainContentWidth, setMainContentWidth] = useState(100);
@@ -61,7 +47,6 @@ export default function Layout() {
           document.title = data.site_title;
         }
         setSiteSubtitle(typeof data.site_subtitle === "string" && data.site_subtitle.trim() ? data.site_subtitle : null);
-        setSiteLogoUrl(safeLogoUrl(data.site_logo_url));
         setBgUrlDesktop(safeBackgroundUrl(data.theme_settings?.backgroundImageUrlDesktop));
         setBgUrlMobile(safeBackgroundUrl(data.theme_settings?.backgroundImageUrlMobile));
         if (data.theme_settings?.mainContentWidth)
@@ -113,7 +98,7 @@ export default function Layout() {
           <div className="nav-brand">
             <Link to="/" className="nav-brand-link">
               <span className="nav-logo-mark" aria-hidden="true">
-                <img src={siteLogoUrl || "/app-icon.webp"} alt="" />
+                <img src="/app-icon.webp" alt="" />
               </span>
               <span className="nav-brand-title">{siteTitle}</span>
             </Link>

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { ChevronDown, ChevronRight, Copy, Info, KeyRound, RotateCcw, Save } from 'lucide-react';
-import { apiFetch } from '../../utils/api';
+import { useApi } from '../../contexts/AuthContext';
 import type { ClientInfo } from '../../types';
 import {
   buildAgentInstallCommand,
@@ -44,6 +44,7 @@ export function ServerInstallDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const apiFetch = useApi();
   const [platform, setPlatform] = useState<AgentInstallPlatform>('unix');
   const [scriptDomain, setScriptDomain] = useState('');
   const [generating, setGenerating] = useState(false);
@@ -81,7 +82,7 @@ export function ServerInstallDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, clientUuid]);
+  }, [apiFetch, open, clientUuid]);
 
   const updateOption = <K extends keyof AgentInstallOptions>(key: K, value: AgentInstallOptions[K]) => {
     setOptions(prev => ({ ...prev, [key]: value }));
@@ -113,7 +114,7 @@ export function ServerInstallDialog({
     } finally {
       setGenerating(false);
     }
-  }, [clientUuid]);
+  }, [apiFetch, clientUuid]);
 
   const handleSaveDefaults = () => {
     try {

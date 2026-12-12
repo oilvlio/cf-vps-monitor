@@ -8,7 +8,7 @@ export function redactAdminSettings(settings: Record<string, string>): Record<st
     if (!('sensitive' in definition) || !definition.sensitive || !Object.hasOwn(settings, key)) continue;
     result[`${key}_set`] = settings[key] ? 'true' : 'false';
     // URLs, arbitrary header JSON and binary uploads must not reveal secret fragments.
-    if (!['webhook_url', 'webhook_headers_json', 'site_logo_data'].includes(key)) {
+    if (!['webhook_url', 'webhook_headers_json'].includes(key)) {
       result[`${key}_preview`] = maskSecretPreview(settings[key]);
     }
     delete result[key];

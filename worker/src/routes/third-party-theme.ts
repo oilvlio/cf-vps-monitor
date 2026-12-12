@@ -208,13 +208,12 @@ async function serveRoot(c: ThemeContext, settingsOverride?: ThirdPartyThemeSett
   const title = typeof publicSettings?.site_title === 'string' && publicSettings.site_title
     ? publicSettings.site_title
     : 'CF VPS Monitor';
-  const favicon = typeof publicSettings?.site_logo_url === 'string' ? publicSettings.site_logo_url : '';
   const backgroundDesktop = publicSettings?.theme_settings?.backgroundImageUrlDesktop || '';
   const backgroundMobile = publicSettings?.theme_settings?.backgroundImageUrlMobile || '';
 
   const response = await themeHtmlResponse(html, {
     siteTitle: title,
-    favicon,
+    favicon: '',
     backgroundDesktop,
     backgroundMobile,
   }, THIRD_PARTY_THEME_HTML_CACHE_SECONDS);

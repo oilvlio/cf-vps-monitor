@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { Save } from 'lucide-react';
-import { apiFetch } from '../../utils/api';
+import { useApi } from '../../contexts/AuthContext';
 import { Button, Card, CardHeader, InfoTip, Rows, SwitchRow } from '../../components/ui/minimal';
 
 export default function SiteGeneralPage() {
+  const apiFetch = useApi();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<Record<string, string>>({});
@@ -22,7 +23,7 @@ export default function SiteGeneralPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [apiFetch]);
 
   useEffect(() => {
     void loadSettings();

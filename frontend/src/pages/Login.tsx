@@ -16,18 +16,6 @@ type RecoveryStatus = {
   recoverable: boolean;
 };
 
-function safeLogoUrl(value: unknown) {
-  const raw = typeof value === 'string' ? value.trim() : '';
-  if (!raw) return '';
-  if (raw.startsWith('/') && !raw.startsWith('//')) return raw;
-  try {
-    const url = new URL(raw, window.location.origin);
-    if (url.origin === window.location.origin || url.protocol === 'https:') return url.toString();
-  } catch {
-    return '';
-  }
-  return '';
-}
 
 export default function Login() {
   const { login, completeMfaLogin, isAuthenticated, authLoading } = useAuth();
@@ -46,7 +34,6 @@ export default function Login() {
   const [mfaMethod, setMfaMethod] = useState<MfaMethod>('totp');
   const [mfaCode, setMfaCode] = useState('');
   const [version, setVersion] = useState('dev');
-  const [siteLogoUrl, setSiteLogoUrl] = useState('');
   const [recoveryStatus, setRecoveryStatus] = useState<RecoveryStatus | null>(null);
   const [recoveryMode, setRecoveryMode] = useState(false);
   const [recoveryKey, setRecoveryKey] = useState('');
@@ -71,7 +58,6 @@ export default function Login() {
   React.useEffect(() => {
     fetchPublicSettings({ force: true })
       .then((data) => {
-        setSiteLogoUrl(safeLogoUrl(data.site_logo_url));
         setTurnstileSiteKey(data.turnstile_enabled === 'true' ? data.turnstile_site_key : '');
       })
       .catch(() => {});
@@ -195,7 +181,7 @@ export default function Login() {
       <Card className="login-card" style={{ padding: '36px 32px' }}>
         <Flex direction="column" align="center" gap="2" mb="5">
           <Box className="login-logo">
-            <img src={siteLogoUrl || '/app-icon.webp'} alt="" />
+            <img src="/app-icon.webp" alt="" />
           </Box>
           <Heading size="6" style={{ fontSize: '1.5rem', letterSpacing: '-0.02em', fontWeight: 700 }}>
             CF VPS Monitor

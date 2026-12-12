@@ -66,25 +66,6 @@ export const SETTING_SCHEMA = {
     public: true,
     maxLength: 256,
   },
-  site_logo_url: {
-    type: 'string',
-    defaultValue: '',
-    public: true,
-    maxLength: 256,
-  },
-  site_logo_data: {
-    type: 'string',
-    defaultValue: '',
-    public: false,
-    sensitive: true,
-    maxLength: 1500000,
-  },
-  site_logo_type: {
-    type: 'string',
-    defaultValue: '',
-    public: false,
-    maxLength: 64,
-  },
   record_enabled: {
     type: 'boolean',
     defaultValue: 'true',
@@ -295,12 +276,6 @@ function normalizeScriptDomain(value: unknown): string | null {
   }
 }
 
-function normalizeSiteLogoUrl(value: unknown): string | null {
-  if (value === '' || value === null || value === undefined) return '';
-  if (typeof value !== 'string') return null;
-  const raw = value.trim();
-  return /^\/api\/site-logo(?:\?v=\d+)?$/.test(raw) ? raw : null;
-}
 
 /**
  * 「填了本站地址」要单独回一句人话——落到通用的「类型或取值无效」上，
@@ -373,7 +348,6 @@ export function normalizeSettingValue(
     }
     case 'string':
       if (key === 'script_domain') normalized = normalizeScriptDomain(value);
-      else if (key === 'site_logo_url') normalized = normalizeSiteLogoUrl(value);
       else if (key === 'webhook_url') {
         // 不传 selfHost 时 normalizeWebhookUrl 的行为与改动前完全一致；
         // 这里走详细版只为把 self_host 的提示带出去。

@@ -94,15 +94,14 @@ function normalizeReleaseTag(value?: string | null) {
   return /^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(raw) ? raw : '';
 }
 
-export function normalizeProxyUrl(value: string, allowPath = true) {
+export function normalizeProxyUrl(value: string) {
   const raw = value.trim();
   if (!raw) return '';
   const withScheme = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
   try {
     const url = new URL(withScheme);
     if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password && url.hostname && !url.search && !url.hash) {
-      const path = allowPath && url.pathname !== '/' ? url.pathname.replace(/\/+$/g, '') : '';
-      return `${url.origin}${path}`;
+      return url.origin;
     }
   } catch {
     return '';
@@ -181,7 +180,7 @@ export function buildAgentInstallCommand({
   instanceId?: string;
   nodeName?: string;
 }) {
-  const downloadProxy = normalizeProxyUrl(options.downloadProxy, false);
+  const downloadProxy = normalizeProxyUrl(options.downloadProxy);
   const { binaryUrl, checksumUrl } = customAgentDownloadUrls(options.binaryUrl, options.checksumUrl);
   const releaseTag = normalizeReleaseTag(options.releaseTag);
   const scriptRef = options.scriptRef?.trim();

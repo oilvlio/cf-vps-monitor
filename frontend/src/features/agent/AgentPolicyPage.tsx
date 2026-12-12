@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { RefreshCw, Save } from 'lucide-react';
-import { apiFetch } from '../../utils/api';
+import { useApi } from '../../contexts/AuthContext';
 import { Button, Card, CardHeader, Notice } from '../../components/ui/minimal';
 import { PolicyField } from '../../components/admin/PolicyField';
 import { POLICY_FIELDS, type PolicyFieldMeta, type PolicyKey, type PolicySource } from './policySchema';
@@ -51,6 +51,7 @@ function pickFields(keys: PolicyKey[]): PolicyFieldMeta[] {
 }
 
 export default function AgentPolicyPage() {
+  const apiFetch = useApi();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -71,7 +72,7 @@ export default function AgentPolicyPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [apiFetch]);
 
   useEffect(() => {
     void loadPolicy();

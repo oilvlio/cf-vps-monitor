@@ -1,9 +1,27 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  arrayMove,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import { toast } from 'sonner';
-import { Copy, Eye, EyeOff, Plus, RefreshCw, Search, Server, Settings2, Terminal, Trash2 } from 'lucide-react';
-import { apiFetch } from '../../utils/api';
+import { Copy, Eye, EyeOff, GripVertical, Plus, RefreshCw, Search, Server, Settings2, Terminal, Trash2 } from 'lucide-react';
+import { useApi } from '../../contexts/AuthContext';
 import { useLiveData } from '../../contexts/LiveDataContext';
 import type { ClientInfo } from '../../types';
+import { lockXClampYToBounds, type DragBounds } from '../../utils/dragModifiers';
 import {
   Badge,
   Button,
@@ -18,7 +36,151 @@ import {
 import { ServerInstallDialog } from './ServerInstallDialog';
 import { ServerManageDialog } from './ServerManageDialog';
 
+function SortableServerRow({
+  client,
+  online,
+  checked,
+  canReorder,
+  onToggleSelect,
+  onCopyIp,
+  onInstall,
+  onManage,
+}: {
+  client: ClientInfo;
+  online: boolean;
+  checked: boolean;
+  canReorder: boolean;
+  onToggleSelect: (uuid: string) => void;
+  onCopyIp: (ip: string) => void;
+  onInstall: (client: ClientInfo) => void;
+  onManage: (client: ClientInfo) => void;
+}) {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id: client.uuid, disabled: !canReorder });
+
+  const rowStyle: CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    position: 'relative',
+    zIndex: isDragging ? 2 : undefined,
+    opacity: isDragging ? 0.85 : 1,
+    background: isDragging ? 'var(--sa-surface-elevated, #f8fafc)' : undefined,
+  };
+
+  return (
+    <tr ref={setNodeRef} style={rowStyle} className="sa-tr">
+      <td className="col-drag" style={{ width: 32, paddingRight: 0 }}>
+        <button
+          type="button"
+          aria-label={`拖动排序 ${client.name || client.uuid}`}
+          title={canReorder ? '拖动调整排序' : '清空搜索与分组筛选后可拖动排序'}
+          disabled={!canReorder}
+          {...(canReorder ? attributes : {})}
+          {...(canReorder ? listeners : {})}
+          style={{
+            background: 'none',
+            border: 'none',
+            padding: 4,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            color: 'inherit',
+            opacity: canReorder ? 0.55 : 0.2,
+            cursor: canReorder ? (isDragging ? 'grabbing' : 'grab') : 'not-allowed',
+            touchAction: 'none',
+          }}
+        >
+          <GripVertical size={14} />
+        </button>
+      </td>
+      <td className="col-check">
+        <Checkbox
+          checked={checked}
+          onCheckedChange={() => onToggleSelect(client.uuid)}
+        />
+      </td>
+      <td className="col-name">
+        <button
+          type="button"
+          onClick={() => onManage(client)}
+          style={{
+            fontWeight: 600,
+            color: 'inherit',
+            background: 'none',
+            border: 'none',
+            padding: 0,
+            cursor: 'pointer',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+          }}
+        >
+          <Server size={14} />
+          <span>{client.name || client.uuid}</span>
+        </button>
+        <div style={{ display: 'flex', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+          {client.group && <Badge variant="outline">{client.group}</Badge>}
+          {client.hidden && <Badge variant="secondary">隐藏</Badge>}
+        </div>
+      </td>
+      <td className="col-status">
+        <Badge variant={online ? 'success' : 'secondary'}>
+          {online ? '在线' : '离线'}
+        </Badge>
+      </td>
+      <td className="col-ip sa-mono" style={{ fontSize: 12 }}>
+        <div className="sa-ip-stack">
+          {client.ipv4 ? (
+            <button
+              type="button"
+              className="sa-ip-copy-btn"
+              title={`点击复制 ${client.ipv4}`}
+              onClick={() => onCopyIp(client.ipv4!)}
+            >
+              <span>{client.ipv4}</span>
+              <Copy size={12} className="sa-ip-copy-icon" aria-hidden="true" />
+            </button>
+          ) : (
+            <span>-</span>
+          )}
+          {client.ipv6 && (
+            <button
+              type="button"
+              className="sa-ip-copy-btn sa-muted"
+              title={`点击复制 ${client.ipv6}`}
+              onClick={() => onCopyIp(client.ipv6!)}
+            >
+              <span>{client.ipv6}</span>
+              <Copy size={12} className="sa-ip-copy-icon" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </td>
+      <td className="col-version" style={{ fontSize: 12 }}>
+        {client.version || '-'}
+      </td>
+      <td className="sa-td-actions">
+        <div style={{ display: 'inline-flex', gap: 6 }}>
+          <Button variant="outline" size="sm" onClick={() => onInstall(client)}>
+            <Terminal size={13} /> 安装
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => onManage(client)}>
+            <Settings2 size={13} /> 管理
+          </Button>
+        </div>
+      </td>
+    </tr>
+  );
+}
+
 export default function ServersListPage() {
+  const apiFetch = useApi();
   const { liveData } = useLiveData();
   const [loading, setLoading] = useState(true);
   const [clients, setClients] = useState<ClientInfo[]>([]);
@@ -34,6 +196,20 @@ export default function ServersListPage() {
   const [manageTarget, setManageTarget] = useState<ClientInfo | null>(null);
   const [installTarget, setInstallTarget] = useState<ClientInfo | null>(null);
 
+  const clientListRef = useRef<HTMLTableSectionElement>(null);
+  const clientDragBoundsRef = useRef<DragBounds | null>(null);
+  const clientOrderRef = useRef(0);
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+
+  const dragModifiers = useMemo(
+    () => [lockXClampYToBounds(() => clientDragBoundsRef.current)],
+    [],
+  );
+
   const loadClients = useCallback(async () => {
     setLoading(true);
     try {
@@ -47,7 +223,7 @@ export default function ServersListPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [apiFetch]);
 
   useEffect(() => {
     void loadClients();
@@ -58,6 +234,9 @@ export default function ServersListPage() {
     () => [...new Set(clients.map(c => (c.group || '').trim()).filter(Boolean))].sort(),
     [clients],
   );
+
+  const isFiltered = Boolean(search.trim()) || groupFilter !== '__all__';
+  const canReorder = !isFiltered && clients.length > 1;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -73,6 +252,41 @@ export default function ServersListPage() {
       );
     });
   }, [clients, search, groupFilter]);
+
+  const handleDragStart = () => {
+    const rect = clientListRef.current?.getBoundingClientRect();
+    clientDragBoundsRef.current = rect ? { top: rect.top, bottom: rect.bottom } : null;
+  };
+
+  const handleDragEnd = async (event: DragEndEvent) => {
+    clientDragBoundsRef.current = null;
+    if (!canReorder) return;
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+
+    const oldIndex = clients.findIndex(item => item.uuid === active.id);
+    const newIndex = clients.findIndex(item => item.uuid === over.id);
+    if (oldIndex < 0 || newIndex < 0) return;
+
+    const previousClients = clients;
+    const nextClients = arrayMove(clients, oldIndex, newIndex);
+    const request = ++clientOrderRef.current;
+    setClients(nextClients);
+
+    try {
+      await apiFetch('/admin/clients/reorder', {
+        method: 'POST',
+        body: JSON.stringify({ uuids: nextClients.map(item => item.uuid) }),
+      });
+      if (clientOrderRef.current !== request) return;
+      toast.success('服务器排序已保存');
+    } catch (error) {
+      if (clientOrderRef.current === request) {
+        setClients(previousClients);
+      }
+      toast.error(error instanceof Error ? error.message : '排序保存失败');
+    }
+  };
 
   const toggleSelect = (uuid: string) => {
     setSelected(prev => {
@@ -171,7 +385,7 @@ export default function ServersListPage() {
       <div className="sa-page-head">
         <div>
           <h1 className="sa-page-title">服务器</h1>
-          <p className="sa-page-desc">统一管理服务器节点，支持一键生成接入安装命令或弹窗配置节点与单机策略。</p>
+          <p className="sa-page-desc">统一管理服务器节点，支持一键生成接入安装命令、拖动调整排序或弹窗配置节点与单机策略。</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <Button variant="outline" size="sm" onClick={() => void loadClients()} disabled={loading}>
@@ -245,110 +459,52 @@ export default function ServersListPage() {
             没有匹配的服务器节点。
           </div>
         ) : (
-          <div className="sa-table-scroll">
-            <table className="sa-table admin-servers-table">
-              <thead>
-                <tr>
-                  <th className="col-check">
-                    <Checkbox
-                      checked={filtered.length > 0 && filtered.every(c => selected.has(c.uuid))}
-                      onCheckedChange={toggleSelectAll}
-                    />
-                  </th>
-                  <th className="col-name">名称 / 分组</th>
-                  <th className="col-status">状态</th>
-                  <th className="col-ip">IP 地址</th>
-                  <th className="col-version">版本</th>
-                  <th className="sa-td-actions">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map(client => {
-                  const online = onlineSet.has(client.uuid);
-                  return (
-                    <tr key={client.uuid} className="sa-tr">
-                      <td className="col-check">
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            modifiers={dragModifiers}
+            onDragStart={handleDragStart}
+            onDragCancel={() => { clientDragBoundsRef.current = null; }}
+            onDragEnd={(event) => void handleDragEnd(event)}
+          >
+            <SortableContext items={filtered.map(c => c.uuid)} strategy={verticalListSortingStrategy}>
+              <div className="sa-table-scroll">
+                <table className="sa-table admin-servers-table">
+                  <thead>
+                    <tr>
+                      <th className="col-drag" style={{ width: 32 }} aria-label="排序" />
+                      <th className="col-check">
                         <Checkbox
-                          checked={selected.has(client.uuid)}
-                          onCheckedChange={() => toggleSelect(client.uuid)}
+                          checked={filtered.length > 0 && filtered.every(c => selected.has(c.uuid))}
+                          onCheckedChange={toggleSelectAll}
                         />
-                      </td>
-                      <td className="col-name">
-                        <button
-                          type="button"
-                          onClick={() => setManageTarget(client)}
-                          style={{
-                            fontWeight: 600,
-                            color: 'inherit',
-                            background: 'none',
-                            border: 'none',
-                            padding: 0,
-                            cursor: 'pointer',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 6,
-                          }}
-                        >
-                          <Server size={14} />
-                          <span>{client.name || client.uuid}</span>
-                        </button>
-                        <div style={{ display: 'flex', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
-                          {client.group && <Badge variant="outline">{client.group}</Badge>}
-                          {client.hidden && <Badge variant="secondary">隐藏</Badge>}
-                        </div>
-                      </td>
-                      <td className="col-status">
-                        <Badge variant={online ? 'success' : 'secondary'}>
-                          {online ? '在线' : '离线'}
-                        </Badge>
-                      </td>
-                      <td className="col-ip sa-mono" style={{ fontSize: 12 }}>
-                        <div className="sa-ip-stack">
-                          {client.ipv4 ? (
-                            <button
-                              type="button"
-                              className="sa-ip-copy-btn"
-                              title={`点击复制 ${client.ipv4}`}
-                              onClick={() => void copyIp(client.ipv4!)}
-                            >
-                              <span>{client.ipv4}</span>
-                              <Copy size={12} className="sa-ip-copy-icon" aria-hidden="true" />
-                            </button>
-                          ) : (
-                            <span>-</span>
-                          )}
-                          {client.ipv6 && (
-                            <button
-                              type="button"
-                              className="sa-ip-copy-btn sa-muted"
-                              title={`点击复制 ${client.ipv6}`}
-                              onClick={() => void copyIp(client.ipv6!)}
-                            >
-                              <span>{client.ipv6}</span>
-                              <Copy size={12} className="sa-ip-copy-icon" aria-hidden="true" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                      <td className="col-version" style={{ fontSize: 12 }}>
-                        {client.version || '-'}
-                      </td>
-                      <td className="sa-td-actions">
-                        <div style={{ display: 'inline-flex', gap: 6 }}>
-                          <Button variant="outline" size="sm" onClick={() => setInstallTarget(client)}>
-                            <Terminal size={13} /> 安装
-                          </Button>
-                          <Button variant="outline" size="sm" onClick={() => setManageTarget(client)}>
-                            <Settings2 size={13} /> 管理
-                          </Button>
-                        </div>
-                      </td>
+                      </th>
+                      <th className="col-name">名称 / 分组</th>
+                      <th className="col-status">状态</th>
+                      <th className="col-ip">IP 地址</th>
+                      <th className="col-version">版本</th>
+                      <th className="sa-td-actions">操作</th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                  </thead>
+                  <tbody ref={clientListRef}>
+                    {filtered.map(client => (
+                      <SortableServerRow
+                        key={client.uuid}
+                        client={client}
+                        online={onlineSet.has(client.uuid)}
+                        checked={selected.has(client.uuid)}
+                        canReorder={canReorder}
+                        onToggleSelect={toggleSelect}
+                        onCopyIp={(ip) => void copyIp(ip)}
+                        onInstall={setInstallTarget}
+                        onManage={setManageTarget}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </SortableContext>
+          </DndContext>
         )}
       </Card>
 

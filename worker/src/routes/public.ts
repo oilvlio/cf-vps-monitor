@@ -41,7 +41,6 @@ import { readJsonWithLimit } from '../utils/request-body';
 import { liveDataStub } from '../utils/live-data-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
 import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
-import { base64ToBytes } from '../utils/base64';
 import { historyBucketSec, resolveHistoryWindow } from '../utils/history-bucket';
 import { buildMonitorMe, monitorHours, monitorStep } from '../monitor/contract';
 import { loadLiveSnapshot } from '../services/read/live';
@@ -85,7 +84,6 @@ const LOGOUT_CLEAR_SITE_DATA_HEADER = '"cache"';
 const DUMMY_ADMIN_PASSWORD_HASH = 'pbkdf2_sha256$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
 const MAX_ADMIN_RECOVERY_KEY_LENGTH = 8192;
 const MAX_ADMIN_RECOVERY_USERNAME_BYTES = 64;
-const SITE_LOGO_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 type PublicRateLimitBucket = {
   count: number;
@@ -108,7 +106,6 @@ type AdminClientsSnapshotOverlay = {
 };
 
 let publicSettingsCache: { value: PublicSettings; expiresAt: number } | null = null;
-let siteLogoCache: { response: Response; expiresAt: number } | null = null;
 let publicClientsSnapshotCache: PublicClientsSnapshot | null = null;
 // 后台视角（include_hidden=1）的短缓存：同一 isolate 内连续的后台请求不再每次重拉
 // Supabase 客户端列表 + LIVE_DATA 覆盖层。后台改动数据时通过 invalidatePublicMetadataCache 清掉。
@@ -189,7 +186,6 @@ async function isFreshPublicMetadataRequest(c: PublicContext): Promise<boolean> 
 }
 
 export function invalidatePublicMetadataCache(): void {
-  siteLogoCache = null;
   publicSettingsCache = null;
   publicClientsSnapshotCache = null;
   publicAdminClientsSnapshotCache = null;
@@ -1296,30 +1292,6 @@ publicRoutes.get('/me', async (c) => {
 });
 
 // 获取所有客户端列表（公开）
-publicRoutes.get('/site-logo', async (c) => {
-  const limited = await guardPublicMetadata(c, 'site-logo');
-  if (limited) return limited;
-  if (siteLogoCache && siteLogoCache.expiresAt > Date.now()) return siteLogoCache.response.clone();
-  const settings = await db.getSettingsByKeys(getDatabase(c.env), ['site_logo_data', 'site_logo_type']);
-  const contentBase64 = settings.site_logo_data || '';
-  const contentType = settings.site_logo_type || '';
-  if (!contentBase64 || !SITE_LOGO_TYPES.has(contentType)) {
-    const response = new Response(null, { status: 404, headers: { 'Cache-Control': 'public, max-age=300, s-maxage=300' } });
-    siteLogoCache = { response: response.clone(), expiresAt: Date.now() + 300_000 };
-    return response;
-  }
-
-  const response = new Response(base64ToBytes(contentBase64), {
-    headers: {
-      'Content-Type': contentType,
-      'Cache-Control': 'public, max-age=300, s-maxage=300, stale-while-revalidate=600',
-      'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-    },
-  });
-  siteLogoCache = { response: response.clone(), expiresAt: Date.now() + 300_000 };
-  return response;
-});
 
 publicRoutes.get('/clients', async (c) => {
   const fresh = await isFreshPublicMetadataRequest(c);

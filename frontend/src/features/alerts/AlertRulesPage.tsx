@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import { apiFetch } from '../../utils/api';
+import { useApi } from '../../contexts/AuthContext';
 import {
   Badge,
   Button,
@@ -80,6 +80,7 @@ function formatParamsSummary(rule: AlertRule): string {
 }
 
 export default function AlertRulesPage() {
+  const apiFetch = useApi();
   const [loading, setLoading] = useState(true);
   const [rules, setRules] = useState<AlertRule[]>([]);
   const [clients, setClients] = useState<ClientSummary[]>([]);
@@ -108,7 +109,7 @@ export default function AlertRulesPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [apiFetch]);
 
   useEffect(() => {
     void loadData();

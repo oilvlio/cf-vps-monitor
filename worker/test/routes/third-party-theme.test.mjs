@@ -70,7 +70,7 @@ const loader = createWorkerLoader({
   },
   overrides: {
     'worker/src/routes/public.ts': {
-      getPublicSettings: async () => ({ site_title: '站点名', site_logo_url: '' }),
+      getPublicSettings: async () => ({ site_title: '站点名' }),
     },
   },
   globals: {

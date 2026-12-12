@@ -50,7 +50,7 @@ const stackItems = [
   { icon: Database, title: 'Supabase HTTP API', text: '配置、历史记录与审计日志' },
   { icon: Code2, title: 'Hono + TypeScript', text: 'Worker 后端路由、鉴权与接口校验' },
   { icon: Monitor, title: 'React + Radix UI', text: '后台管理、公开状态页与图表展示' },
-  { icon: Server, title: 'Go Agent', text: 'VPS 端采集、Ping、网站探测与上报' },
+  { icon: Server, title: 'Go Agent', text: 'VPS 端采集、Ping 探测与上报' },
 ];
 
 const coreFeatures = [
@@ -66,7 +66,7 @@ const opsFeatures = [
   'Telegram / Webhook 告警',
   '离线、到期、负载阈值与 IP 变更通知',
   '后台一键安装命令生成',
-  '站点 Logo 上传与第三方主题配置',
+  '第三方主题配置与托管',
   '审计日志、健康检查与双重身份验证',
 ];
 

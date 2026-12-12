@@ -142,7 +142,11 @@ export function normalizeViewerIp(value?: string): string | undefined {
 
 const VIEWER_MAX_TOTAL_SESSIONS = 128;
 const VIEWER_ADMIN_RESERVED_SESSIONS = 8;
+const MONITOR_MAX_ANON_SESSIONS = 64;
 const VIEWER_MAX_SESSIONS_PER_IP = 3;
+const VIEWER_ANON_MAX_LIFETIME_MS = 30 * 60 * 1000;
+const MONITOR_ANON_MAX_LIFETIME_MS = 10 * 60 * 1000;
+const VIEWER_LIMIT_WARN_INTERVAL_MS = 60_000;
 const ADMIN_CLIENTS_SNAPSHOT_KEY = 'admin-clients:snapshot';
 // monitor 主题契约的 /api/ws：按 active 上报间隔合并各节点的最新值。
 // 使用 DO 自己的推帧时钟，不要求不同网络上的 Agent 同时到达。
@@ -304,6 +308,7 @@ interface SessionAttachment {
    * 客户端最近一次续租后的失活期限，不是连接最大寿命。
    */
   viewerExpiresAt?: number;
+  viewerMaxExpiresAt?: number;
   viewerLastRenewAt?: number;
   /** 防止同一连接的 close/error 回调重复开启宽限期，也用于休眠恢复。 */
   viewerDisconnected?: boolean;
@@ -420,6 +425,7 @@ export class LiveDataDO {
   private geoipLookupEnabled = true;
   private geoipLookupUrl = DEFAULT_GEOIP_LOOKUP_URL;
   private manualNetworkOverrides = new Map<string, Partial<Record<'ipv4' | 'ipv6' | 'region', string>>>();
+  private lastViewerLimitWarnAt = 0;
 
   constructor(state: DurableObjectState, env: LiveDataEnv) {
     this.state = state;
@@ -630,6 +636,9 @@ export class LiveDataDO {
       viewerExpiresAt: typeof value.viewerExpiresAt === 'number' && Number.isFinite(value.viewerExpiresAt)
         ? value.viewerExpiresAt
         : undefined,
+      viewerMaxExpiresAt: typeof value.viewerMaxExpiresAt === 'number' && Number.isFinite(value.viewerMaxExpiresAt)
+        ? value.viewerMaxExpiresAt
+        : undefined,
       viewerLastRenewAt: typeof value.viewerLastRenewAt === 'number' && Number.isFinite(value.viewerLastRenewAt)
         ? value.viewerLastRenewAt
         : undefined,
@@ -656,10 +665,22 @@ export class LiveDataDO {
   private registerSession(ws: WebSocket, attachment: SessionAttachment): void {
     // 内置与第三方主题都使用可续租协议；休眠恢复保留最近一次客户端续租的期限。
     let session = attachment;
-    if ((attachment.role === 'viewer' || attachment.role === 'monitor') && (!attachment.viewerExpiresAt || !Number.isFinite(attachment.viewerExpiresAt))) {
+    if (attachment.role === 'viewer' || attachment.role === 'monitor') {
+      const now = Date.now();
+      const isAnon = !attachment.admin && !attachment.includeHidden;
+      const maxLifetimeMs = attachment.role === 'monitor' ? MONITOR_ANON_MAX_LIFETIME_MS : VIEWER_ANON_MAX_LIFETIME_MS;
+      const viewerMaxExpiresAt = isAnon
+        ? (typeof attachment.viewerMaxExpiresAt === 'number' && Number.isFinite(attachment.viewerMaxExpiresAt)
+          ? attachment.viewerMaxExpiresAt
+          : now + maxLifetimeMs)
+        : attachment.viewerMaxExpiresAt;
+      const viewerExpiresAt = attachment.viewerExpiresAt && Number.isFinite(attachment.viewerExpiresAt)
+        ? (viewerMaxExpiresAt ? Math.min(attachment.viewerExpiresAt, viewerMaxExpiresAt) : attachment.viewerExpiresAt)
+        : (viewerMaxExpiresAt ? Math.min(now + VIEWER_LEASE_TIMEOUT_MS, viewerMaxExpiresAt) : now + VIEWER_LEASE_TIMEOUT_MS);
       session = {
         ...attachment,
-        viewerExpiresAt: Date.now() + VIEWER_LEASE_TIMEOUT_MS,
+        viewerExpiresAt,
+        ...(viewerMaxExpiresAt !== undefined ? { viewerMaxExpiresAt } : {}),
       };
     }
     ws.serializeAttachment(session);
@@ -1907,9 +1928,10 @@ export class LiveDataDO {
     }
   }
 
-  private countViewers(viewerIp?: string): { total: number; sameIp: number } {
+  private countViewers(viewerIp?: string): { total: number; sameIp: number; anonMonitor: number } {
     let total = 0;
     let sameIp = 0;
+    let anonMonitor = 0;
     const now = Date.now();
     for (const ws of this.sessions.values()) {
       const attachment = this.getSessionAttachment(ws);
@@ -1917,18 +1939,27 @@ export class LiveDataDO {
       if (ws.readyState !== WebSocket.READY_STATE_OPEN) continue;
       if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= now) continue;
       total += 1;
+      if (attachment.role === 'monitor' && !attachment.admin && !attachment.includeHidden) {
+        anonMonitor += 1;
+      }
       if (viewerIp && normalizeViewerIp(attachment.viewerIp) === viewerIp) {
         sameIp += 1;
       }
     }
-    return { total, sameIp };
+    return { total, sameIp, anonMonitor };
   }
 
-  private enforceViewerConnectionLimit(viewerIp?: string, admin = false): Response | null {
-    this.removeExpiredViewers(Date.now());
+  private warnViewerSlotSaturation(now: number, reason: string, counts: { total: number; anonMonitor: number }): void {
+    if (now - this.lastViewerLimitWarnAt < VIEWER_LIMIT_WARN_INTERVAL_MS) return;
+    this.lastViewerLimitWarnAt = now;
+    console.warn(`[live-data] ${reason}: total=${counts.total}/${VIEWER_MAX_TOTAL_SESSIONS}, anonMonitor=${counts.anonMonitor}/${MONITOR_MAX_ANON_SESSIONS}`);
+  }
+
+  private enforceViewerConnectionLimit(viewerIp?: string, admin = false, role: SessionRole = 'viewer'): Response | null {
+    const now = Date.now();
+    this.removeExpiredViewers(now);
     let counts = this.countViewers(viewerIp);
     if (!admin && viewerIp && counts.sameIp >= VIEWER_MAX_SESSIONS_PER_IP) {
-      const now = Date.now();
       for (const [id, ws] of this.sessions.entries()) {
         const attachment = this.getSessionAttachment(ws);
         if (!attachment || (attachment.role !== 'viewer' && attachment.role !== 'monitor')) continue;
@@ -1944,9 +1975,31 @@ export class LiveDataDO {
         status: 429, headers: { 'Retry-After': '60', 'Cache-Control': 'no-store' },
       });
     }
+    if (!admin && role === 'monitor' && counts.anonMonitor >= MONITOR_MAX_ANON_SESSIONS) {
+      const idleMonitor = [...this.sessions.entries()].filter(([, ws]) => {
+        const attachment = this.getSessionAttachment(ws);
+        return attachment && attachment.role === 'monitor' &&
+          !attachment.admin && !attachment.includeHidden && attachment.viewerExpiresAt &&
+          attachment.viewerExpiresAt <= now + VIEWER_LEASE_TIMEOUT_MS / 2;
+      }).sort((a, b) => (this.getSessionAttachment(a[1])?.viewerExpiresAt || 0) - (this.getSessionAttachment(b[1])?.viewerExpiresAt || 0));
+      if (idleMonitor[0]) {
+        this.expireViewer(idleMonitor[0][0], idleMonitor[0][1], now);
+        counts = this.countViewers(viewerIp);
+      }
+      if (counts.anonMonitor >= MONITOR_MAX_ANON_SESSIONS) {
+        this.warnViewerSlotSaturation(now, 'Anonymous monitor WebSocket budget exhausted', counts);
+        return new Response(JSON.stringify({ error: 'Too many live monitor viewers' }), {
+          status: 429,
+          headers: {
+            'Content-Type': 'application/json',
+            'Retry-After': '60',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+    }
     const maximum = admin ? VIEWER_MAX_TOTAL_SESSIONS : VIEWER_MAX_TOTAL_SESSIONS - VIEWER_ADMIN_RESERVED_SESSIONS;
     if (counts.total >= maximum) {
-      const now = Date.now();
       const idle = [...this.sessions.entries()].filter(([, ws]) => {
         const attachment = this.getSessionAttachment(ws);
         return attachment && (attachment.role === 'viewer' || attachment.role === 'monitor') &&
@@ -1957,6 +2010,7 @@ export class LiveDataDO {
       counts = this.countViewers(viewerIp);
     }
     if (counts.total >= maximum) {
+      this.warnViewerSlotSaturation(now, 'Viewer WebSocket slot budget exhausted', counts);
       return new Response(JSON.stringify({ error: 'Too many live viewers' }), {
         status: 429,
         headers: {
@@ -2652,7 +2706,7 @@ export class LiveDataDO {
       const activeViewersBefore = this.activeViewerCount();
 
       if (role === 'viewer' || role === 'monitor') {
-        const limitResponse = this.enforceViewerConnectionLimit(viewerIp, privateViewer);
+        const limitResponse = this.enforceViewerConnectionLimit(viewerIp, privateViewer, role);
         if (limitResponse) return limitResponse;
         await this.getAgentPolicySettings(now);
         if (role === 'monitor') {
@@ -2665,7 +2719,7 @@ export class LiveDataDO {
         }
         // A settings read can yield to another upgrade; recheck immediately
         // before registering, with no await between admission and registration.
-        const afterSettings = this.enforceViewerConnectionLimit(viewerIp, privateViewer);
+        const afterSettings = this.enforceViewerConnectionLimit(viewerIp, privateViewer, role);
         if (afterSettings) return afterSettings;
       }
 
@@ -2824,16 +2878,20 @@ export class LiveDataDO {
       const current = this.getSessionAttachment(ws);
       if (!current || current.viewerDisconnected || this.sessions.get(current.clientId) !== ws ||
         ws.readyState !== WebSocket.READY_STATE_OPEN) return;
-      if (current.viewerExpiresAt && current.viewerExpiresAt <= Date.now()) {
-        this.expireViewer(current.clientId, ws, Date.now());
-        await this.scheduleExpiryAlarm(Date.now());
-        await this.broadcastAgentPolicy(Date.now(), false);
+      const now = Date.now();
+      if ((current.viewerExpiresAt && current.viewerExpiresAt <= now) ||
+        (current.viewerMaxExpiresAt && current.viewerMaxExpiresAt <= now)) {
+        this.expireViewer(current.clientId, ws, now);
+        await this.scheduleExpiryAlarm(now);
+        await this.broadcastAgentPolicy(now, false);
         return;
       }
-      const expiresAt = Date.now() + VIEWER_LEASE_TIMEOUT_MS;
+      const expiresAt = current.viewerMaxExpiresAt
+        ? Math.min(now + VIEWER_LEASE_TIMEOUT_MS, current.viewerMaxExpiresAt)
+        : now + VIEWER_LEASE_TIMEOUT_MS;
       ws.serializeAttachment({ ...current, viewerExpiresAt: expiresAt });
       this.viewerExpiresAt.set(current.clientId, expiresAt);
-      await this.scheduleExpiryAlarm(Date.now());
+      await this.scheduleExpiryAlarm(now);
       return;
     }
     const messageBytes = typeof message === 'string'

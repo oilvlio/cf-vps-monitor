@@ -53,6 +53,10 @@ export function createAnonEdgeCache(options: AnonEdgeCacheOptions): AnonEdgeCach
     request: Request,
     response: Response,
   ): void {
+    const cacheControl = response.headers.get('Cache-Control') || '';
+    if (response.headers.has('Set-Cookie') || /\b(private|no-store)\b/i.test(cacheControl)) {
+      return;
+    }
     response.headers.set(header, 'miss');
     if (typeof caches === 'undefined') return;
     try {

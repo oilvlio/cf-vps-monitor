@@ -237,8 +237,11 @@ monitorCompatRoutes.get('/ping-tasks', async (c) => {
 });
 
 monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
-  const id = (c.req.param('id') || '').trim();
-  if (!id) return c.json({ error: '缺少节点 id' }, 400);
+  const rawId = (c.req.param('id') || '').trim();
+  if (!rawId) return c.json({ error: '缺少节点 id' }, 400);
+  const parsedId = /^\d+$/.test(rawId) ? Number(rawId) : Number.NaN;
+  const isValidNumericId = Number.isSafeInteger(parsedId) && parsedId > 0;
+  const id = isValidNumericId ? String(parsedId) : '';
 
   const hours = monitorHours(c.req.query('hours'));
   const step = monitorStep(hours, c.req.query('points'));
@@ -246,8 +249,9 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
   const series = requestedSeries === 'ping' || requestedSeries === 'metrics' ? requestedSeries : '';
 
   // 匿名请求先看边缘缓存；管理员会话可能带额外可见性，不读写共享缓存。
+  // 非法数字 id 不进边缘缓存也不查节点快照，防止随机 id 撑爆缓存键空间。
   const anonymous = !(await hasAdminSession(c));
-  const metricsCacheRequest = anonymous
+  const metricsCacheRequest = anonymous && isValidNumericId
     ? anonMetricsCacheRequest(c, id, hours, step, series)
     : null;
   // 管理员响应包含隐藏节点的可见性，绝不能声明成 public 交给共享缓存；
@@ -262,6 +266,14 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
   const limited = await guardMonitorMetrics(c, 'monitor-metrics');
   const rateLimitMs = performance.now() - startedAt;
   if (limited) return limited;
+
+  if (!isValidNumericId) {
+    return jsonWithCache(
+      c,
+      { metrics: [], ping: [], step: 60, probes: {}, loss: {} },
+      anonymous ? 30 : 0,
+    );
+  }
 
   const snapshotAt = performance.now();
   const database = getDatabase(c.env);
@@ -361,7 +373,7 @@ monitorCompatRoutes.get('/themes/:short/config', async (c) => {
     }
     themeConfigCache.set(short, config);
   }
-  const response = jsonWithCache(c, config, 0);
+  const response = jsonWithCache(c, config, isAnon ? 5 : 0);
   if (edgeCacheReq) anonThemeConfigEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
   return response;
 });

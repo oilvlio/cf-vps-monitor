@@ -13,16 +13,19 @@ export type NativeRateLimiter = {
 };
 
 /**
- * 只保留一个固定档位（120 requests / 60s）。未配置（本地 dev / 单测）时返回 unavailable，调用方退回 isolate
- * 本地计数，接口不会因此 500。
+ * 原生限流档位：默认 120 requests / 60s，重型历史读（如 /api/records/load）用 30 requests / 60s。
+ * 未配置（本地 dev / 单测）时返回 unavailable，调用方退回 isolate 本地计数，接口不会因此 500。
  */
+export type NativeRateLimitTier = 120 | 30;
+
 export type NativeRateLimitCheck =
   | { outcome: 'allowed' }
   | { outcome: 'limited' }
   | { outcome: 'unavailable' };
 
-export function nativeRateLimiter(env: Bindings): NativeRateLimiter | null {
-  const candidate = (env as unknown as Record<string, unknown>).RATE_LIMIT_120;
+export function nativeRateLimiter(env: Bindings, tier: NativeRateLimitTier = 120): NativeRateLimiter | null {
+  const bindingName = tier === 30 ? 'RATE_LIMIT_30' : 'RATE_LIMIT_120';
+  const candidate = (env as unknown as Record<string, unknown>)[bindingName];
   return candidate && typeof (candidate as NativeRateLimiter).limit === 'function'
     ? candidate as NativeRateLimiter
     : null;
@@ -32,8 +35,9 @@ export async function checkNativeRateLimit(
   env: Bindings,
   bucket: string,
   key: string,
+  tier: NativeRateLimitTier = 120,
 ): Promise<NativeRateLimitCheck> {
-  const limiter = nativeRateLimiter(env);
+  const limiter = nativeRateLimiter(env, tier);
   if (!limiter) return { outcome: 'unavailable' };
   try {
     const result = await limiter.limit({ key: `${bucket}:${key}` });

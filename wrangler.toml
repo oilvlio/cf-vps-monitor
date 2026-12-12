@@ -36,6 +36,14 @@ namespace_id = "4039121"
   limit = 120
   period = 60
 
+[[ratelimits]]
+name = "RATE_LIMIT_30"
+namespace_id = "4039122"
+
+  [ratelimits.simple]
+  limit = 30
+  period = 60
+
 [[durable_objects.bindings]]
 name = "LIVE_DATA"
 class_name = "LiveDataDO"

@@ -6,14 +6,19 @@ const { checkNativeRateLimit, nativeRateLimiter } =
   createWorkerLoader().load('worker/src/utils/native-rate-limit.ts');
 
 function bindings(overrides = {}) {
-  const env = { RATE_LIMIT_120: { limit: async ({ key }) => ({ success: true, key }) } };
+  const env = {
+    RATE_LIMIT_120: { limit: async ({ key }) => ({ success: true, key }) },
+    RATE_LIMIT_30: { limit: async ({ key }) => ({ success: true, key }) },
+  };
   Object.assign(env, overrides);
   return env;
 }
 
-test('the single configured tier maps to the native binding', () => {
+test('the configured tiers map to their native bindings', () => {
   assert.ok(nativeRateLimiter(bindings()));
+  assert.ok(nativeRateLimiter(bindings(), 30));
   assert.equal(nativeRateLimiter({}), null);
+  assert.equal(nativeRateLimiter({}, 30), null);
 });
 
 test('checks are namespaced by bucket and report the binding outcome', async () => {

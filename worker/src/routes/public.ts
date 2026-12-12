@@ -39,7 +39,7 @@ import { getCloudflareClientIp, getRateLimitClientIp, normalizeRateLimitIp } fro
 import { readRateLimitResult } from '../utils/do-response';
 import { readJsonWithLimit } from '../utils/request-body';
 import { liveDataStub } from '../utils/live-data-object';
-import { checkNativeRateLimit } from '../utils/native-rate-limit';
+import { checkNativeRateLimit, type NativeRateLimitTier } from '../utils/native-rate-limit';
 import { RATE_LIMIT_OBJECT_NAMES, getCachedDoRateLimitBlock, rateLimitStub, setCachedDoRateLimitBlock } from '../utils/rate-limit-object';
 import { historyBucketSec, resolveHistoryWindow } from '../utils/history-bucket';
 import { buildMonitorMe, monitorHours, monitorStep } from '../monitor/contract';
@@ -138,6 +138,26 @@ const anonPingWindowEdgeCache = createAnonEdgeCache({
   seconds: 10,
   header: 'X-CF-VPS-Monitor-Ping-Window-Cache',
   cachedAtHeader: 'X-CF-VPS-Monitor-Ping-Window-Cached-At',
+});
+const anonRecordsLoadEdgeCache = createAnonEdgeCache({
+  seconds: 10,
+  header: 'X-CF-VPS-Monitor-Records-Load-Cache',
+  cachedAtHeader: 'X-CF-VPS-Monitor-Records-Load-Cached-At',
+});
+const anonClientsEdgeCache = createAnonEdgeCache({
+  seconds: PUBLIC_METADATA_CACHE_SECONDS,
+  header: 'X-CF-VPS-Monitor-Clients-Cache',
+  cachedAtHeader: 'X-CF-VPS-Monitor-Clients-Cached-At',
+});
+const anonPublicSettingsEdgeCache = createAnonEdgeCache({
+  seconds: PUBLIC_METADATA_CACHE_SECONDS,
+  header: 'X-CF-VPS-Monitor-Public-Settings-Cache',
+  cachedAtHeader: 'X-CF-VPS-Monitor-Public-Settings-Cached-At',
+});
+const anonPingHomeEdgeCache = createAnonEdgeCache({
+  seconds: PUBLIC_METADATA_CACHE_SECONDS,
+  header: 'X-CF-VPS-Monitor-Ping-Home-Cache',
+  cachedAtHeader: 'X-CF-VPS-Monitor-Ping-Home-Cached-At',
 });
 
 function waitUntilFrom(c: PublicContext): ((task: Promise<unknown>) => void) | undefined {
@@ -616,19 +636,20 @@ function localPublicApiRateLimit(c: PublicContext, bucket: string, maxRequests: 
 async function publicNativeRateLimit(
   c: PublicContext,
   bucket: string,
+  maxRequests: NativeRateLimitTier = 120,
 ): Promise<Response | null> {
   const clientIp = getRateLimitIp(c);
-  const check = await checkNativeRateLimit(c.env, bucket, clientIp);
+  const check = await checkNativeRateLimit(c.env, bucket, clientIp, maxRequests);
   if (check.outcome === 'allowed') return null;
   if (check.outcome === 'limited') {
     const retryAfter = Math.ceil(PUBLIC_RATE_LIMIT_WINDOW_MS / 1000);
-    c.header('X-RateLimit-Limit', '120');
+    c.header('X-RateLimit-Limit', String(maxRequests));
     c.header('X-RateLimit-Remaining', '0');
     c.header('Retry-After', String(retryAfter));
     c.header('Cache-Control', 'no-store');
     return c.json({ error: `公开 API 请求过于频繁，请 ${retryAfter} 秒后再试` }, 429);
   }
-  return localPublicApiRateLimit(c, bucket, 120);
+  return localPublicApiRateLimit(c, bucket, maxRequests);
 }
 
 /**
@@ -697,7 +718,7 @@ export function guardPublicMetadata(c: PublicContext, bucket: string): Promise<R
 }
 
 export function guardPublicHistory(c: PublicContext, bucket: string): Promise<Response | null> {
-  return publicNativeRateLimit(c, `history:${bucket}`);
+  return publicNativeRateLimit(c, `history:${bucket}`, bucket === 'records-load' ? 30 : 120);
 }
 
 /** Themes fan out per-node requests; caching and a 16-query concurrency cap protect the database. */
@@ -1399,22 +1420,49 @@ publicRoutes.get('/me', async (c) => {
 publicRoutes.get('/clients', async (c) => {
   const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
+  const edgeCacheReq = !fresh && !includeHidden
+    ? new Request(new URL('/api/clients', c.req.url).toString(), { method: 'GET' })
+    : null;
+  if (edgeCacheReq) {
+    const edgeCached = await anonClientsEdgeCache.get(edgeCacheReq);
+    if (edgeCached) return edgeCached;
+  }
+
   const limited = includeHidden ? null : await guardPublicMetadata(c, 'clients');
   if (limited) return limited;
   const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
-  if (cached) return cached;
+  if (cached) {
+    if (edgeCacheReq) anonClientsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, cached);
+    return cached;
+  }
   const snapshot = await getPublicClientsSnapshot(c, getDatabase(c.env), fresh, includeHidden);
-  return includeHidden ? privateJsonResponse(snapshot.clients) : setPublicMetadataResponse(c, snapshot.clients);
+  if (includeHidden) return privateJsonResponse(snapshot.clients);
+  const response = setPublicMetadataResponse(c, snapshot.clients);
+  if (edgeCacheReq) anonClientsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
+  return response;
 });
 
 // 获取公开设置
 publicRoutes.get('/public', async (c) => {
   const fresh = await isFreshPublicMetadataRequest(c);
+  const edgeCacheReq = !fresh
+    ? new Request(new URL('/api/public', c.req.url).toString(), { method: 'GET' })
+    : null;
+  if (edgeCacheReq) {
+    const edgeCached = await anonPublicSettingsEdgeCache.get(edgeCacheReq);
+    if (edgeCached) return edgeCached;
+  }
+
   const limited = await guardPublicMetadata(c, 'settings');
   if (limited) return limited;
   const cached = !fresh ? getCachedPublicMetadataResponse(c) : null;
-  if (cached) return cached;
-  return setPublicMetadataResponse(c, await getPublicSettings(getDatabase(c.env), fresh));
+  if (cached) {
+    if (edgeCacheReq) anonPublicSettingsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, cached);
+    return cached;
+  }
+  const response = setPublicMetadataResponse(c, await getPublicSettings(getDatabase(c.env), fresh));
+  if (edgeCacheReq) anonPublicSettingsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
+  return response;
 });
 
 // 公开首屏 bootstrap：合并设置、节点元数据和最近实时快照，减少冷启动串行请求。
@@ -1457,6 +1505,15 @@ publicRoutes.get('/public/bootstrap', async (c) => {
   return response;
 });
 
+function anonRecordsLoadCacheRequest(c: PublicContext): Request {
+  const url = new URL('/api/records/load', c.req.url);
+  const source = new URL(c.req.url);
+  canonicalizePublicHistoryQuery(source);
+  source.searchParams.sort();
+  url.search = source.searchParams.toString();
+  return new Request(url.toString(), { method: 'GET' });
+}
+
 // 获取系统负载历史记录
 publicRoutes.get('/records/load', async (c) => {
   const uuid = c.req.query('uuid');
@@ -1472,16 +1529,35 @@ publicRoutes.get('/records/load', async (c) => {
     if (rangeError) return c.json({ error: rangeError }, 400);
   }
 
+  const isAdminIncludeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
+  const edgeCacheReq = !isAdminIncludeHidden ? anonRecordsLoadCacheRequest(c) : null;
+  if (edgeCacheReq) {
+    const edgeCached = await anonRecordsLoadEdgeCache.get(edgeCacheReq);
+    if (edgeCached) return edgeCached;
+  }
+
   const database = getDatabase(c.env);
   const prepared = await preparePublicHistoryRequest(c, database, uuid, 'records-load');
   if (prepared.response) return prepared.response;
+
+  const isAnon = !prepared.includeHidden;
+  const rawMaxLimit = isAnon ? 200 : 500;
+  const recentDefaultLimit = isAnon ? 100 : 150;
+  const respond = (value: unknown): Response => {
+    const response = publicHistoryResult(c, prepared, value);
+    if (edgeCacheReq && isAnon) {
+      anonRecordsLoadEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
+    }
+    return response;
+  };
+
   if (!prepared.visible) {
     if (wantsPagedResponse(c)) {
-      const params = readPublicHistoryPageParams(c, 100, 500);
+      const params = readPublicHistoryPageParams(c, 100, rawMaxLimit);
       if ('response' in params) return params.response;
-      return publicHistoryResult(c, prepared, emptyPagedResult(params.page, params.limit));
+      return respond(emptyPagedResult(params.page, params.limit));
     }
-    return publicHistoryResult(c, prepared, []);
+    return respond([]);
   }
 
   if (start && end) {
@@ -1490,21 +1566,21 @@ publicRoutes.get('/records/load', async (c) => {
       const cursorParam = readTimeCursorParam(c.req.query('cursor'));
       if (cursorParam.error) return c.json({ error: cursorParam.error }, 400);
       if (cursorParam.cursor) {
-        const limit = readIntParam(limitQuery, 100, 500);
-        return publicHistoryResult(c, prepared, await db.getRecordsByTimeRangeCursor(database, uuid, start, end, cursorParam.cursor, limit));
+        const limit = readIntParam(limitQuery, 100, rawMaxLimit);
+        return respond(await db.getRecordsByTimeRangeCursor(database, uuid, start, end, cursorParam.cursor, limit));
       }
-      const params = readPublicHistoryPageParams(c, 100, 500);
+      const params = readPublicHistoryPageParams(c, 100, rawMaxLimit);
       if ('response' in params) return params.response;
-      return publicHistoryResult(c, prepared, await db.getRecordsByTimeRangePaged(database, uuid, start, end, params.page, params.limit));
+      return respond(await db.getRecordsByTimeRangePaged(database, uuid, start, end, params.page, params.limit));
     }
 
     const limit = readIntParam(limitQuery, 800, 1200);
-    return publicHistoryResult(c, prepared, await loadHostHistory(database, { uuid, start, end, limit }));
+    return respond(await loadHostHistory(database, { uuid, start, end, limit }));
   }
 
-  const recentRecords = await db.getRecentRecords(database, uuid, readIntParam(c.req.query('limit'), 150, 500));
+  const recentRecords = await db.getRecentRecords(database, uuid, readIntParam(c.req.query('limit'), recentDefaultLimit, rawMaxLimit));
   if (wantsPagedResponse(c)) {
-    return publicHistoryResult(c, prepared, {
+    return respond({
       data: recentRecords,
       total: recentRecords.length,
       page: 1,
@@ -1512,7 +1588,7 @@ publicRoutes.get('/records/load', async (c) => {
       has_more: false,
     });
   }
-  return publicHistoryResult(c, prepared, recentRecords);
+  return respond(recentRecords);
 });
 
 // 内置 Ping 图表与 Monitor 共用 hours/points、保留期和最终网格，一次返回曲线与整窗统计。
@@ -1570,10 +1646,21 @@ publicRoutes.get('/records/ping/window', async (c) => {
 publicRoutes.get('/ping/home', async (c) => {
   const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
+  const edgeCacheReq = !fresh && !includeHidden
+    ? new Request(new URL('/api/ping/home', c.req.url).toString(), { method: 'GET' })
+    : null;
+  if (edgeCacheReq) {
+    const edgeCached = await anonPingHomeEdgeCache.get(edgeCacheReq);
+    if (edgeCached) return edgeCached;
+  }
+
   const limited = includeHidden ? null : await guardPublicMetadata(c, 'ping-home');
   if (limited) return limited;
   const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
-  if (cached) return cached;
+  if (cached) {
+    if (edgeCacheReq) anonPingHomeEdgeCache.put(waitUntilFrom(c), edgeCacheReq, cached);
+    return cached;
+  }
   const database = getDatabase(c.env);
   const snapshot = await getPublicClientsSnapshot(c, database, fresh, includeHidden);
   const nowMs = Date.now();
@@ -1591,7 +1678,10 @@ publicRoutes.get('/ping/home', async (c) => {
     if (snapshot.publicClientIds.has(uuid)) sources[uuid] = source;
   }
   const summary = buildHomePingSummary(sources, nowMs);
-  return includeHidden ? privateJsonResponse(summary) : setPublicMetadataResponse(c, summary);
+  if (includeHidden) return privateJsonResponse(summary);
+  const response = setPublicMetadataResponse(c, summary);
+  if (edgeCacheReq) anonPingHomeEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
+  return response;
 });
 
 export { publicRoutes, generateToken, hashPassword, verifyPassword };

@@ -246,6 +246,14 @@ export function normalizeThemeAssetPath(path: string): string {
 }
 
 /** 带 Cache API 的上游抓取；错误响应不缓存。`transform` 用于改写文本资源（CSS 里的绝对路径）。 */
+function mutableCachedResponse(cached: Response): Response {
+  return new Response(cached.body, {
+    status: cached.status,
+    statusText: cached.statusText,
+    headers: new Headers(cached.headers),
+  });
+}
+
 export async function fetchThemeFile(
   rawUrl: string,
   cacheUrl: string,
@@ -262,7 +270,7 @@ export async function fetchThemeFile(
 
   if (cache) {
     const cached = await cache.match(cacheKey).catch(() => undefined);
-    if (cached) return cached;
+    if (cached) return mutableCachedResponse(cached);
   }
 
   const controller = new AbortController();
@@ -731,7 +739,7 @@ export async function fetchPublishedThemeFile(
   const { release } = resolved;
   const key = publishedThemeFileKey(theme, release, relativePath, Boolean(transform));
   const cachedFile = await cache?.match(key).catch(() => undefined);
-  if (cachedFile) return cachedFile;
+  if (cachedFile) return mutableCachedResponse(cachedFile);
   if (isKnownMissingThemeFile(key.url)) return themeFileNotFound();
 
   const manifest = await readThemeArchiveManifest(theme, release, cache);

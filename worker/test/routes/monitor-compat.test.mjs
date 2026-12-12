@@ -481,19 +481,24 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 
 // --- 主题配置读失败：不能伪装成空对象 ---
 {
-  clearThemeConfigCache('HostedTheme');
-  settingFailure = true;
+  hostedThemeEnabled = true;
   try {
-    const failed = await get('/themes/HostedTheme/config');
-    assert.equal(failed.status, 500, '数据库读失败应返回 500，而不是 {}');
-    assert.match(failed.headers.get('Cache-Control') ?? '', /no-store/);
+    clearThemeConfigCache('HostedTheme');
+    settingFailure = true;
+    try {
+      const failed = await get('/themes/HostedTheme/config');
+      assert.equal(failed.status, 500, '数据库读失败应返回 500，而不是 {}');
+      assert.match(failed.headers.get('Cache-Control') ?? '', /no-store/);
+    } finally {
+      settingFailure = false;
+    }
+    // 故障恢复后仍能读回原值，失败不能污染 5 秒缓存。
+    const recovered = await get('/themes/HostedTheme/config');
+    assert.equal(recovered.status, 200);
+    assert.deepEqual(await recovered.json(), { accent: '#000' });
   } finally {
-    settingFailure = false;
+    hostedThemeEnabled = false;
   }
-  // 故障恢复后仍能读回原值，失败不能污染 5 秒缓存。
-  const recovered = await get('/themes/HostedTheme/config');
-  assert.equal(recovered.status, 200);
-  assert.deepEqual(await recovered.json(), { accent: '#000' });
 }
 
 // --- 管理员会话可见隐藏节点（与内置前台一致），访客不可见 ---

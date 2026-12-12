@@ -48,6 +48,7 @@ import { publicNodeList, type PublicNode } from '../services/read/nodes';
 import { loadHostHistory, loadPingHistory, loadPingWindowStats } from '../services/read/history';
 import { readFailureResponse } from '../services/read/failure';
 import { TtlCache } from '../monitor/cache/ttl-cache';
+import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
 
 const publicRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 publicRoutes.onError(readFailureResponse);
@@ -122,6 +123,31 @@ let lastLoginRateLimitCleanupAt = 0;
 const loginFailureAuditThrottle = new Map<string, { expiresAt: number }>();
 const loginLockoutCache = new TtlCache<number>(60_000, 1024);
 const loginUnknownUserDummyHashAttempts = new TtlCache<number>(60_000, 1024);
+const recoveryStatusCache = new TtlCache<{ admin_present: boolean; recoverable: boolean }>(60_000, 4);
+const anonMeEdgeCache = createAnonEdgeCache({
+  seconds: 15,
+  header: 'X-CF-VPS-Monitor-Me-Cache',
+  cachedAtHeader: 'X-CF-VPS-Monitor-Me-Cached-At',
+});
+const anonBootstrapEdgeCache = createAnonEdgeCache({
+  seconds: 10,
+  header: 'X-CF-VPS-Monitor-Bootstrap-Cache',
+  cachedAtHeader: 'X-CF-VPS-Monitor-Bootstrap-Cached-At',
+});
+const anonPingWindowEdgeCache = createAnonEdgeCache({
+  seconds: 10,
+  header: 'X-CF-VPS-Monitor-Ping-Window-Cache',
+  cachedAtHeader: 'X-CF-VPS-Monitor-Ping-Window-Cached-At',
+});
+
+function waitUntilFrom(c: PublicContext): ((task: Promise<unknown>) => void) | undefined {
+  try {
+    const ctx = c.executionCtx;
+    return ctx?.waitUntil ? (task: Promise<unknown>) => ctx.waitUntil(task) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function shouldRunUnknownUserDummyHash(ip: string, turnstileEnabled: boolean): boolean {
   if (turnstileEnabled) return false;
@@ -950,11 +976,15 @@ export async function auditLoginFailure(
 publicRoutes.get('/admin/recovery/status', async (c) => {
   const limited = await guardAdminRecoveryStatus(c);
   if (limited) return limited;
+  const cached = recoveryStatusCache.get('status');
+  if (cached) return c.json(cached, 200, { 'Cache-Control': 'public, max-age=60' });
   const userCount = await db.countUsers(getDatabase(c.env));
-  return c.json({
+  const payload = {
     admin_present: userCount > 0,
     recoverable: userCount <= 1,
-  });
+  };
+  recoveryStatusCache.set('status', payload);
+  return c.json(payload, 200, { 'Cache-Control': 'public, max-age=60' });
 });
 
 publicRoutes.post('/admin/recovery', async (c) => {
@@ -1000,6 +1030,7 @@ publicRoutes.post('/admin/recovery', async (c) => {
   } else {
     user = await db.recoverSingleAdmin(database, candidate);
   }
+  recoveryStatusCache.clear();
   invalidateAdminSessionCache(user.uuid);
   if (user.session_version > 1) {
     await deleteAdminSessionEdgeCache(c, user.uuid, user.session_version - 1);
@@ -1297,7 +1328,19 @@ async function authSessionHeadResponse(c: PublicContext): Promise<Response> {
 //   uuid/username」判登录，不依赖 401 状态码。
 publicRoutes.get('/me', async (c) => {
   if (c.req.method === 'HEAD') return authSessionHeadResponse(c);
-  // 响应随会话变化，不能进共享缓存。
+  const limited = await guardPublicMetadata(c, 'me');
+  if (limited) return limited;
+
+  const isAuthedSession = await hasAdminSession(c);
+  const meEdgeReq = !isAuthedSession
+    ? new Request(new URL('/api/me', c.req.url).toString(), { method: 'GET' })
+    : null;
+  if (meEdgeReq) {
+    const edgeCached = await anonMeEdgeCache.get(meEdgeReq);
+    if (edgeCached) return edgeCached;
+  }
+
+  // 响应随会话变化，不能进共享缓存（匿名缓存分支会显式覆盖为 public）。
   c.header('Cache-Control', 'private, no-store');
 
   let origin = '';
@@ -1316,7 +1359,11 @@ publicRoutes.get('/me', async (c) => {
     // 数据库未就绪：站名退回默认值，不影响公开形状。
   }
   const monitorFields = buildMonitorMe({ siteUrl: origin, siteName: title, authed: false });
-  const anonymous = () => c.json(monitorFields);
+  const anonymous = () => {
+    const response = c.json(monitorFields);
+    if (meEdgeReq) anonMeEdgeCache.put(waitUntilFrom(c), meEdgeReq, response);
+    return response;
+  };
   const authenticated = (uuid: string, username: string) => c.json({
     ...buildMonitorMe({ siteUrl: origin, siteName: title, authed: true }),
     uuid,
@@ -1374,10 +1421,21 @@ publicRoutes.get('/public', async (c) => {
 publicRoutes.get('/public/bootstrap', async (c) => {
   const fresh = await isFreshPublicMetadataRequest(c);
   const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
+  const edgeCacheReq = !fresh && !includeHidden
+    ? new Request(new URL('/api/public/bootstrap', c.req.url).toString(), { method: 'GET' })
+    : null;
+  if (edgeCacheReq) {
+    const edgeCached = await anonBootstrapEdgeCache.get(edgeCacheReq);
+    if (edgeCached) return edgeCached;
+  }
+
   const limited = includeHidden ? null : await guardPublicMetadata(c, 'bootstrap');
   if (limited) return limited;
   const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
-  if (cached) return cached;
+  if (cached) {
+    if (edgeCacheReq) anonBootstrapEdgeCache.put(waitUntilFrom(c), edgeCacheReq, cached);
+    return cached;
+  }
 
   const [settings, snapshot, live] = await Promise.all([
     getPublicSettings(getDatabase(c.env), fresh),
@@ -1393,7 +1451,10 @@ publicRoutes.get('/public/bootstrap', async (c) => {
     snapshot_at: Date.now(),
     server_time: Date.now(),
   };
-  return includeHidden ? privateJsonResponse(payload) : setPublicMetadataResponse(c, payload);
+  if (includeHidden) return privateJsonResponse(payload);
+  const response = setPublicMetadataResponse(c, payload);
+  if (edgeCacheReq) anonBootstrapEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
+  return response;
 });
 
 // 获取系统负载历史记录
@@ -1461,6 +1522,22 @@ publicRoutes.get('/records/ping/window', async (c) => {
   const hours = monitorHours(c.req.query('hours'));
   const requestedStep = monitorStep(hours, c.req.query('points'));
   const maxTasks = readIntParam(c.req.query('max_tasks'), 8, 16);
+  const isAdminIncludeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
+  const edgeCacheUrl = new URL('/api/records/ping/window', c.req.url);
+  edgeCacheUrl.search = new URLSearchParams({
+    uuid,
+    hours: String(hours),
+    points: String(requestedStep),
+    max_tasks: String(maxTasks),
+  }).toString();
+  const edgeCacheReq = !isAdminIncludeHidden
+    ? new Request(edgeCacheUrl.toString(), { method: 'GET' })
+    : null;
+  if (edgeCacheReq) {
+    const edgeCached = await anonPingWindowEdgeCache.get(edgeCacheReq);
+    if (edgeCached) return edgeCached;
+  }
+
   const database = getDatabase(c.env);
   const retentionHours = await publicRawRetentionHours(
     database, 'ping_record_preserve_time', PING_RAW_RETENTION_DEFAULT_HOURS, PING_RAW_RETENTION_MAX_HOURS,
@@ -1481,7 +1558,11 @@ publicRoutes.get('/records/ping/window', async (c) => {
     loadPingHistory(database, { uuid, taskIds, start, end, limit: 2000, plan }),
     loadPingWindowStats(database, { uuid, taskIds, start, end, source: plan.source }),
   ]);
-  return publicHistoryResult(c, prepared, { tasks, records, stats, start, end, step: plan.stepSec });
+  const response = publicHistoryResult(c, prepared, { tasks, records, stats, start, end, step: plan.stepSec });
+  if (edgeCacheReq && !prepared.includeHidden) {
+    anonPingWindowEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
+  }
+  return response;
 });
 
 // 首页节点卡片的延迟色块：只返回每个节点「首页探测点」那一个任务最新的 N 次原始采样（不聚合），

@@ -33,7 +33,7 @@ import { readFailureResponse } from '../services/read/failure';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
 import { getDatabase } from '../db/provider';
-import { getAdminSessionToken, verifyAdminWriteRequest } from '../auth/session';
+import { verifyAdminWriteRequest } from '../auth/session';
 import { readJsonWithLimit } from '../utils/request-body';
 import {
   monitorHours,
@@ -168,7 +168,7 @@ monitorCompatRoutes.get('/nodes', async (c) => {
   const startedAt = performance.now();
   // 只有匿名访客能共享边缘缓存。带管理员会话的请求要保留 admin 位，必须绕过
   // 缓存直达数据层。缓存命中时连限流一起跳过：命中本身不产生 DO/Supabase 成本。
-  const anonymous = !getAdminSessionToken(c);
+  const anonymous = !(await hasAdminSession(c));
   if (anonymous) {
     const cached = await anonNodesEdgeCache.get(anonNodesCacheRequest(c));
     if (cached) return cached;
@@ -336,7 +336,7 @@ monitorCompatRoutes.get('/themes/:short/config', async (c) => {
   const limited = await guardPublicMetadata(c, 'theme-config');
   if (limited) return limited;
 
-  const isAnon = !c.req.header('Cookie');
+  const isAnon = !(await hasAdminSession(c));
   const edgeCacheReq = isAnon ? anonThemeConfigCacheRequest(c, short) : null;
   if (edgeCacheReq) {
     const edgeCached = await anonThemeConfigEdgeCache.get(edgeCacheReq);

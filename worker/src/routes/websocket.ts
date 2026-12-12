@@ -18,6 +18,7 @@ import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-re
 import { loadLiveSnapshot } from '../services/read/live';
 import { readFailureResponse } from '../services/read/failure';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
+import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
 import { getAdminSessionToken } from '../auth/session';
 
 const wsRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
@@ -25,6 +26,20 @@ wsRoutes.onError(readFailureResponse);
 type WsContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 const VIEWER_TOKEN_RATE_LIMIT_WINDOW_MS = 60_000;
 const LIVE_CLIENTS_CACHE_SECONDS = 2;
+const anonLiveClientsEdgeCache = createAnonEdgeCache({
+  seconds: LIVE_CLIENTS_CACHE_SECONDS,
+  header: 'X-CF-VPS-Monitor-Live-Cache',
+  cachedAtHeader: 'X-CF-VPS-Monitor-Live-Cached-At',
+});
+
+function waitUntilFrom(c: Context<{ Bindings: Bindings; Variables: Variables }>): ((task: Promise<unknown>) => void) | undefined {
+  try {
+    const ctx = c.executionCtx;
+    return ctx?.waitUntil ? (task: Promise<unknown>) => ctx.waitUntil(task) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 const MONITOR_WS_RATE_LIMIT_WINDOW_MS = 60_000;
 /**
  * 通行证有效期。刻意与 viewer 窗口解耦并保持很短——它只是"取证 → 建连"
@@ -256,10 +271,18 @@ wsRoutes.get('/ws/live', async (c) => {
 
 wsRoutes.get('/live/clients', async (c) => {
   const startedAt = performance.now();
-  const limited = await guardPublicLive(c);
+  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
+  const edgeCacheReq = !includeHidden
+    ? new Request(new URL('/api/live/clients', c.req.url).toString(), { method: 'GET' })
+    : null;
+  if (edgeCacheReq) {
+    const cached = await anonLiveClientsEdgeCache.get(edgeCacheReq);
+    if (cached) return cached;
+  }
+
+  const limited = includeHidden ? null : await guardPublicLive(c);
   const rateLimitMs = performance.now() - startedAt;
   if (limited) return limited;
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
 
   const liveStarted = performance.now();
   const snapshot = await loadLiveSnapshot(c.env, includeHidden);
@@ -270,7 +293,9 @@ wsRoutes.get('/live/clients', async (c) => {
     `live;dur=${liveMs.toFixed(1)}`,
     `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
   ].join(', '));
-  return c.json(snapshot);
+  const response = c.json(snapshot);
+  if (edgeCacheReq) anonLiveClientsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
+  return response;
 });
 
 export { wsRoutes };

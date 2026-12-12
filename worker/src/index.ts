@@ -28,7 +28,8 @@ import { bestEffortRecordHealthEvent, errorDetail, type StoredHealthComponent } 
 import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification } from './utils/notification-dispatch';
 import { clearScheduledDatabaseStartupFailure, recordScheduledDatabaseStartupFailure } from './utils/scheduled-observability';
 import { sanitizeSetupDiagnosticDetail } from './utils/setup-diagnostics';
-import { getCloudflareClientIp } from './utils/request-ip';
+import { getCloudflareClientIp, getRateLimitClientIp } from './utils/request-ip';
+import { checkNativeRateLimit } from './utils/native-rate-limit';
 import { liveDataStub } from './utils/live-data-object';
 import {
   beijingMonthKey,
@@ -419,7 +420,11 @@ app.route('/api/admin', adminRoutes);
 app.get('/ping', (c) => c.text('pong'));
 
 // 版本信息：面板版本固定为本次部署包内版本，不跟随 GitHub 最新 release 自动变化。
-app.get('/api/version', (c) => {
+app.get('/api/version', async (c) => {
+  const limited = await checkNativeRateLimit(c.env, 'version', getRateLimitClientIp(c));
+  if (limited.outcome === 'limited') {
+    return c.json({ error: 'Too Many Requests' }, 429, { 'Retry-After': '60', 'Cache-Control': 'no-store' });
+  }
   const appVersion = BUNDLED_VERSION;
   const gitCommit = shortGitSha(c.env.CURRENT_GIT_COMMIT);
   return c.json({
@@ -427,6 +432,8 @@ app.get('/api/version', (c) => {
     name: 'CF VPS Monitor',
     hash: gitCommit || 'dev',
     build: gitCommit || `release-${appVersion}`,
+  }, 200, {
+    'Cache-Control': 'public, max-age=60, s-maxage=60',
   });
 });
 

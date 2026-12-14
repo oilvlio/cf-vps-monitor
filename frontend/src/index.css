@@ -2104,7 +2104,6 @@ html[data-theme-appearance='dark'] .lp-info .lp-info-value:not([data-tone='red']
   white-space: nowrap;
 }
 
-/* 底部单条 ping 点阵行 */
 /* ========== 节点详情页（LuminaPlus 版式） ==========
    结构照搬 LuminaPlus：无侧栏的单列页面 → 概览卡（系统 / 资源 / 网络三组）→ 负载|Ping 切换 →
    图表面板。页面容器最宽 1720px 并随视口铺满（原先被限制在 50% + 460px，大屏两边空一大片）。

@@ -64,11 +64,9 @@ export interface LiveDataResponse {
   last_known?: Record<string, LastKnownRecord>;
   count: number;
   timestamp: number;
-  metadata_version?: string;
 }
 
 const LIVE_WS_INITIAL_SNAPSHOT_TIMEOUT_MS = 4_000;
-const EMPTY_REDEEMED_SEQ: Record<string, number> = {};
 
 export function buildLiveWebSocketUrl(origin: string, pathname = '/api/ws'): string {
   const url = new URL(pathname, origin);
@@ -85,7 +83,6 @@ interface LiveDataContextType {
   snapshotReady: boolean;
   clientMetadata: ClientInfo[] | undefined;
   setClientMetadata: React.Dispatch<React.SetStateAction<ClientInfo[] | undefined>>;
-  enrollmentRedeemedSeq: Record<string, number>;
   loading: boolean;
   error: string | null;
   refresh: () => void;
@@ -96,7 +93,6 @@ const LiveDataContext = createContext<LiveDataContextType>({
   snapshotReady: false,
   clientMetadata: undefined,
   setClientMetadata: () => {},
-  enrollmentRedeemedSeq: EMPTY_REDEEMED_SEQ,
   loading: true,
   error: null,
   refresh: () => {},
@@ -568,7 +564,6 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
         snapshotReady,
         clientMetadata,
         setClientMetadata,
-        enrollmentRedeemedSeq: EMPTY_REDEEMED_SEQ,
         loading,
         error,
         refresh: () => { void fetchLiveData('reload'); },

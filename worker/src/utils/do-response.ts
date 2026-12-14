@@ -5,7 +5,6 @@ export type LiveSnapshot = {
   last_known?: Record<string, unknown>;
   count: number;
   timestamp?: number;
-  metadata_version?: string;
 };
 
 export type RateLimitResult = {
@@ -68,9 +67,6 @@ export async function readLiveSnapshot(response: Response): Promise<LiveSnapshot
   }
   if (typeof value.timestamp === 'number' && Number.isFinite(value.timestamp)) {
     snapshot.timestamp = value.timestamp;
-  }
-  if (typeof value.metadata_version === 'string' && value.metadata_version.trim() !== '') {
-    snapshot.metadata_version = value.metadata_version;
   }
   return snapshot;
 }

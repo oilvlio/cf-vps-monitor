@@ -370,8 +370,7 @@ export async function getRecordsByTimeRangeAggregated(
  * 打开页面时只打一次 Supabase。失败不缓存，避免把一次网络抖动放大成 10 秒空值。
  */
 const TRAFFIC_TOTALS_TTL_MS = 10_000;
-// 游客、管理员（含隐藏节点）、/api/ws 会带不同的节点集合；单槽缓存会互相顶掉，
-// 留几条就能覆盖这些常见视角。
+// 不同节点集合会产生不同的查询 key；单槽缓存会互相顶掉，留几条就能覆盖常见视角。
 const TRAFFIC_TOTALS_CACHE_MAX_ENTRIES = 4;
 type TrafficTotals = Record<string, t.MonitorTrafficTotals>;
 type TrafficTotalsCacheEntry = { at: number; value: TrafficTotals };

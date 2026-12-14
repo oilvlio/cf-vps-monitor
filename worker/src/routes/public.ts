@@ -261,17 +261,6 @@ export async function getPublicSettings(database: db.QueryDatabase, force = fals
   return settings;
 }
 
-export function privateJsonResponse(value: unknown, maxAgeSeconds = 0): Response {
-  // 后台视角的响应不能进共享缓存，但允许写入浏览器自己的私有缓存：
-  // 历史记录（旧数据不可变）短缓存可以让「来回切时间档 / 切页签」在浏览器层直接命中。
-  return new Response(JSON.stringify(value), {
-    headers: {
-      'Content-Type': 'application/json; charset=UTF-8',
-      'Cache-Control': maxAgeSeconds > 0 ? `private, max-age=${maxAgeSeconds}` : 'no-store',
-    },
-  });
-}
-
 export async function hasAdminSession(c: PublicContext): Promise<boolean> {
   const token = getAdminSessionToken(c);
   if (!token) return false;
@@ -1175,6 +1164,4 @@ publicRoutes.get('/public', async (c) => {
   return response;
 });
 
-// 首页节点卡片的延迟色块：只返回每个节点「首页探测点」那一个任务最新的 N 次原始采样（不聚合），
-// 一次请求覆盖所有节点，避免首页给每张卡片各发一轮 ping 查询。
 export { publicRoutes, generateToken, hashPassword, verifyPassword };

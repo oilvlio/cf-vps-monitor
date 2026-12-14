@@ -2,8 +2,6 @@
  * 第三方 Monitor 主题运行时辅助：仅保留构建产物 `/` 标题注入所需工具。
  */
 
-export const THIRD_PARTY_THEME_PREFIX = '/mt/';
-
 export function escapeHtml(value: string): string {
   return String(value)
     .replace(/&/g, '&amp;')

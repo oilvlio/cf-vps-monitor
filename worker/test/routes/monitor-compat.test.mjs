@@ -62,6 +62,15 @@ const env = {
       },
     }),
   },
+  ASSETS: {
+    fetch: async (request) => {
+      const url = new URL(typeof request === 'string' ? request : request.url);
+      if (url.pathname === '/mt/theme.json' && hostedThemeEnabled) {
+        return Response.json({ short: 'HostedTheme' });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  },
 };
 
 const recordRow = {
@@ -110,9 +119,6 @@ const loader = createWorkerLoader({
     listClients: async () => clients,
     getSetting: async (_database, key) => {
       if (settingFailure) throw new Error('database unavailable');
-      if (key === 'third_party_theme' && hostedThemeEnabled) {
-        return JSON.stringify({ enabled: true, theme_url: 'https://github.com/example/Monitor-Theme-LuminaPlus' });
-      }
       return monitorThemeConfigs.get(key) ?? null;
     },
     setSetting: async (_database, key, value) => monitorThemeConfigs.set(key, value),
@@ -182,12 +188,6 @@ const loader = createWorkerLoader({
     },
   },
   overrides: {
-    'worker/src/utils/third-party-theme.ts': {
-      THIRD_PARTY_THEME_SETTING_KEY: 'third_party_theme',
-      parseThirdPartyThemeSettings: raw => raw ? JSON.parse(raw) : { enabled: false },
-      parseThemeUrl: () => ({ repository: true }),
-      fetchPublishedThemeFile: async () => Response.json({ short: 'HostedTheme' }),
-    },
     'worker/src/routes/public.ts': {
       getPublicClientsSnapshot: async () => ({
         clients,

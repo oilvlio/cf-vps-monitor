@@ -11,8 +11,6 @@ const EXACT_PROTECTED_PATHS = new Set([
   '/api/admin/account/mfa/recovery-codes',
   '/api/admin/account/mfa/disable',
   '/api/admin/settings',
-  '/api/admin/third-party-theme',
-  '/api/admin/third-party-theme/refresh',
 ]);
 
 const CLIENT_SECRET_PATH = /^\/api\/admin\/clients\/[^/]+\/(?:edit|remove|enrollment|token\/rotate)$/;

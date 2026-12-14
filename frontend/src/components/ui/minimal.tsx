@@ -253,7 +253,7 @@ export function Notice({
   title,
   children,
 }: {
-  tone?: 'default' | 'warning' | 'success';
+  tone?: 'default' | 'info' | 'warning' | 'success';
   title?: string;
   children?: React.ReactNode;
 }) {

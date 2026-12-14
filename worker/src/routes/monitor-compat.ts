@@ -22,7 +22,6 @@ import { loadNodes, type MonitorContext } from '../monitor/services/nodes';
 import { MonitorMetricsQuota } from '../monitor/services/metrics-quota';
 import {
   activeHostedThemeShort,
-  clearActiveHostedThemeShortCache,
   loadThemeConfig,
   isConfigurableTheme,
   THEME_CONFIG_MAX_BYTES,
@@ -69,7 +68,6 @@ function anonThemeConfigCacheRequest(c: MonitorContext, short: string): Request 
 export function clearThemeConfigCache(short?: string): void {
   if (short) themeConfigCache.delete(short);
   else themeConfigCache.clear();
-  clearActiveHostedThemeShortCache();
 }
 
 // 历史桶在 10s 内不会变化（records 按 report.idleIntervalSec 批量落库），
@@ -411,7 +409,7 @@ monitorCompatRoutes.get('/themes/:short/config', async (c) => {
   if (config === undefined) {
     try {
       const database = getDatabase(c.env);
-      if (short !== 'monitor' && short !== await activeHostedThemeShort(database)) {
+      if (short !== 'monitor' && short !== await activeHostedThemeShort(c.env.ASSETS)) {
         const emptyResponse = jsonWithCache(c, {}, 60);
         if (edgeCacheReq) anonThemeConfigEdgeCache.put(waitUntilFrom(c), edgeCacheReq, emptyResponse);
         return emptyResponse;
@@ -438,7 +436,7 @@ monitorCompatRoutes.put('/themes/:short/config', async (c) => {
   if (!THEME_CONFIG_SHORT_REGEX.test(short)) return c.json({ error: '主题 ID 无效' }, 400);
 
   const database = getDatabase(c.env);
-  if (!await isConfigurableTheme(database, short)) {
+  if (!await isConfigurableTheme(c.env.ASSETS, short)) {
     return c.json({ error: '主题未安装或不可配置' }, 404);
   }
 

@@ -1,60 +1,29 @@
 /** 主题配置的读取与校验（/api/themes/:short/config 的数据层）。 */
 import * as db from '../../db/queries';
-import { TtlCache } from '../cache/ttl-cache';
 import { recordOrNull } from './json';
-import {
-  THIRD_PARTY_THEME_SETTING_KEY,
-  parseThirdPartyThemeSettings,
-  parseThemeUrl,
-  fetchPublishedThemeFile,
-} from '../../utils/third-party-theme';
 
 // Keep the native monitor theme-settings budget compatible with the monitor
 // contract route, while applying it both to the wire body and serialized value.
 export const THEME_CONFIG_MAX_BYTES = 64 * 1024;
 export const THEME_CONFIG_SETTING_PREFIX = 'monitor_theme_config:';
 
-const ACTIVE_HOSTED_THEME_CACHE_MS = 60_000;
-const activeHostedThemeShortCache = new TtlCache<string | null>(ACTIVE_HOSTED_THEME_CACHE_MS, 8);
+/** 返回当前打包的第三方托管主题 short；未打包或无 manifest 时返回 null。 */
+export async function activeHostedThemeShort(assets?: Fetcher): Promise<string | null> {
+  if (!assets || typeof assets.fetch !== 'function') return null;
 
-export function clearActiveHostedThemeShortCache(): void {
-  activeHostedThemeShortCache.clear();
-}
-
-/** 返回当前启用的第三方托管主题 short；未启用或无 manifest 时返回 null。 */
-export async function activeHostedThemeShort(database: db.QueryDatabase): Promise<string | null> {
-  const raw = await db.getSetting(database, THIRD_PARTY_THEME_SETTING_KEY);
-  const settings = parseThirdPartyThemeSettings(raw);
-  const theme = settings.enabled ? parseThemeUrl(settings.theme_url, settings.sha256) : null;
-  if (!theme) return null;
-
-  const cacheKey = `${theme.archiveUrl}|${theme.sha256 || ''}`;
-  const cached = activeHostedThemeShortCache.get(cacheKey);
-  if (cached !== undefined) return cached;
-
-  const response = await fetchPublishedThemeFile(theme, 'theme.json', 'application/json', 60);
-  if (response.status === 404) {
-    activeHostedThemeShortCache.set(cacheKey, null);
-    return null;
-  }
+  const response = await assets.fetch(new Request('https://assets.local/mt/theme.json'));
+  if (response.status === 404) return null;
   if (!response.ok) throw new Error('Hosted theme manifest unavailable');
-  const manifest = recordOrNull(await response.json());
-  const short = typeof manifest?.short === 'string' && manifest.short ? manifest.short : null;
-  activeHostedThemeShortCache.set(cacheKey, short);
-  return short;
+  const contentType = response.headers.get('content-type')?.toLowerCase() || '';
+  if (contentType && !contentType.includes('application/json')) return null;
+  const manifest = recordOrNull(await response.json().catch(() => null));
+  return typeof manifest?.short === 'string' && manifest.short ? manifest.short : null;
 }
 
-/** Built-in monitor theme and the enabled hosted Monitor page are configurable. */
-export async function isConfigurableTheme(database: db.QueryDatabase, short: string): Promise<boolean> {
+/** Built-in monitor theme and the bundled hosted Monitor page are configurable. */
+export async function isConfigurableTheme(assets: Fetcher | undefined, short: string): Promise<boolean> {
   if (short === 'monitor') return true;
-  const settings = parseThirdPartyThemeSettings(await db.getSetting(database, THIRD_PARTY_THEME_SETTING_KEY));
-  const theme = settings.enabled ? parseThemeUrl(settings.theme_url, settings.sha256) : null;
-  if (!theme) return false;
-  const response = await fetchPublishedThemeFile(theme, 'theme.json', 'application/json', 60);
-  if (response.status === 404) return false;
-  if (!response.ok) throw new Error('Hosted theme manifest unavailable');
-  const manifest = recordOrNull(await response.json());
-  return manifest?.short === short;
+  return (await activeHostedThemeShort(assets)) === short;
 }
 
 /**

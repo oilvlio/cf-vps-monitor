@@ -7,7 +7,7 @@ const GIB = 1024 ** 3;
 
 const clients = [
   {
-    uuid: 'node-1', name: '东京', sort_order: 1, hidden: false,
+    uuid: 'node-1', name: '东京', sort_order: 1,
     region: 'JP', group: '亚洲', public_remark: '直连',
     os: 'Debian', kernel_version: '6.12.0', arch: 'x86_64', virtualization: 'kvm',
     cpu_name: 'EPYC', cpu_cores: 2,
@@ -17,7 +17,7 @@ const clients = [
     traffic_limit: 1024 * GIB, traffic_limit_type: 'sum', traffic_reset_day: 1,
   },
   {
-    uuid: 'node-2', name: '离线节点', sort_order: 2, hidden: false,
+    uuid: 'node-2', name: '离线节点', sort_order: 2,
     region: 'US', group: '', public_remark: '',
     os: 'Debian', kernel_version: '6.1', arch: 'x86_64', virtualization: 'kvm',
     cpu_name: 'Xeon', cpu_cores: 1,
@@ -50,19 +50,6 @@ const liveBody = {
   timestamp: NOW,
 };
 
-// 隐藏节点：只对管理员会话可见（getPublicClientsSnapshot 的 includeHidden）。
-const hiddenClient = { ...clients[1], uuid: 'node-hidden', name: '隐藏节点', hidden: true, sort_order: 9 };
-// DO 的 /live：只有带 include_hidden 才包含隐藏节点的实时条目（与真实 DO 一致）。
-function liveBodyFor(includeHidden) {
-  if (!includeHidden) return liveBody;
-  return {
-    ...liveBody,
-    online: [...liveBody.online, 'node-hidden'],
-    count: liveBody.count + 1,
-    data: { ...liveBody.data, 'node-hidden': { cpu: 3, timestamp: NOW - 5000, lastReportTime: NOW - 3000 } },
-  };
-}
-
 const liveRequests = [];
 const env = {
   LIVE_DATA: {
@@ -71,7 +58,7 @@ const env = {
       fetch: async (request) => {
         const search = new URL(request.url).search;
         liveRequests.push(search);
-        return new Response(JSON.stringify(liveBodyFor(search.includes('include_hidden=1'))), { headers: { 'Content-Type': 'application/json' } });
+        return new Response(JSON.stringify(liveBody), { headers: { 'Content-Type': 'application/json' } });
       },
     }),
   },
@@ -202,10 +189,11 @@ const loader = createWorkerLoader({
       fetchPublishedThemeFile: async () => Response.json({ short: 'HostedTheme' }),
     },
     'worker/src/routes/public.ts': {
-      getPublicClientsSnapshot: async (_c, _database, _force, includeHidden) => {
-        const list = includeHidden ? [...clients, hiddenClient] : clients;
-        return { clients: list, nodes: [], publicClientIds: new Set(list.map(c => c.uuid)) };
-      },
+      getPublicClientsSnapshot: async () => ({
+        clients,
+        nodes: [],
+        publicClientIds: new Set(clients.map(c => c.uuid)),
+      }),
       guardPublicMetadata: async () => null,
       guardMonitorMetrics: async () => null,
       hasAdminSession: async () => adminAllowed,
@@ -518,16 +506,10 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 
 // --- 管理员会话可见隐藏节点（与内置前台一致），访客不可见 ---
 {
-  const HIDDEN_ID = monitorNumericId('node-hidden');
-
-  // 访客：没有隐藏节点，实时数据请求也不带 include_hidden。
   liveRequests.length = 0;
   const guest = await (await get('/nodes')).json();
   assert.equal(guest.admin, false);
-  assert.equal(guest.nodes.some(n => n.id === HIDDEN_ID), false);
   assert.ok(liveRequests.length > 0 && liveRequests.every(search => !search.includes('include_hidden')));
-  const guestMetrics = await (await get(`/nodes/${HIDDEN_ID}/metrics?hours=1`)).json();
-  assert.deepEqual(guestMetrics.metrics, [], '访客查隐藏节点历史得到空结果');
 
   adminAllowed = true;
   try {
@@ -540,25 +522,15 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
     assert.match(res.headers.get('Cache-Control'), /no-store/, '管理员响应不能进共享缓存');
     const body = await res.json();
     assert.equal(body.admin, true);
-    const hidden = body.nodes.find(n => n.id === HIDDEN_ID);
-    assert.ok(hidden, '管理员应看到隐藏节点');
-    assert.equal(hidden.public, false);
-    assert.equal(hidden.online, true, '隐藏节点的实时数据要带上');
-    assert.equal(hidden.metrics.cpu, 3);
-    // 其余节点与访客视图是同一批；字段集与普通节点一致（不多出私有字段）。
-    assert.deepEqual(body.nodes.filter(n => n.id !== HIDDEN_ID).map(n => n.id), guest.nodes.map(n => n.id));
-    assert.deepEqual(Object.keys(hidden).sort(), Object.keys(body.nodes.find(n => n.id === ID1)).sort());
-    assert.ok(liveRequests.some(search => search.includes('include_hidden=1')), '管理员请求实时数据应带 include_hidden');
+    assert.deepEqual(body.nodes.map(n => n.id), guest.nodes.map(n => n.id));
 
-    // 管理员可以查看隐藏节点的历史；响应必须按私有缓存处理，不能因为
-    // “绕过了边缘缓存”就声明 public。
     recordCalls.length = 0;
-    const metricsResponse = await get(`/nodes/${HIDDEN_ID}/metrics?hours=1`);
+    const metricsResponse = await get(`/nodes/${ID1}/metrics?hours=1`);
     assert.match(metricsResponse.headers.get('Cache-Control') ?? '', /private/);
     assert.doesNotMatch(metricsResponse.headers.get('Cache-Control') ?? '', /public/);
     const metrics = await metricsResponse.json();
-    assert.ok(metrics.metrics.length > 0, '管理员能拿到隐藏节点的历史');
-    assert.ok(recordCalls.includes('node-hidden'));
+    assert.ok(metrics.metrics.length > 0);
+    assert.ok(recordCalls.includes('node-1'));
   } finally {
     adminAllowed = false;
   }

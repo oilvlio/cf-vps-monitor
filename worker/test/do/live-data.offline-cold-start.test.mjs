@@ -34,7 +34,7 @@ function fixture() {
 
 test('disconnected WebSocket reports retain liveness through the 360s grace period and cold restart', async () => {
   const f = fixture();
-  const socket = createSocket({ role: 'agent', clientId: 'node', clientName: 'Node', hidden: false });
+  const socket = createSocket({ role: 'agent', clientId: 'node', clientName: 'Node' });
   f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
   await f.object.webSocketMessage(socket.ws, JSON.stringify({ type: 'report', data: { timestamp: f.now, cpu: 10 } }));
   await f.storage.drain();

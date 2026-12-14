@@ -25,7 +25,7 @@ const GIB = 1024 ** 3;
 
 const clients = [
   {
-    uuid: 'node-1', name: '东京', sort_order: 1, hidden: false,
+    uuid: 'node-1', name: '东京', sort_order: 1,
     region: 'JP', group: '亚洲', public_remark: '直连',
     os: 'Debian', kernel_version: '6.12.0', arch: 'x86_64', virtualization: 'kvm',
     cpu_name: 'EPYC', cpu_cores: 2,
@@ -35,7 +35,7 @@ const clients = [
     traffic_limit: 1024 * GIB, traffic_limit_type: 'sum', traffic_reset_day: 1,
   },
   {
-    uuid: 'node-2', name: '离线节点', sort_order: 2, hidden: false,
+    uuid: 'node-2', name: '离线节点', sort_order: 2,
     region: 'US', group: '', public_remark: '',
     os: 'Debian', kernel_version: '6.1', arch: 'x86_64', virtualization: 'kvm',
     cpu_name: 'Xeon', cpu_cores: 1,

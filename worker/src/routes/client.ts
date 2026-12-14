@@ -207,17 +207,6 @@ function setAgentAuthCache<T>(
   });
 }
 
-function clientBooleanField(source: Record<string, unknown>, key: string): boolean {
-  const value = source[key];
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'number') return value !== 0;
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    return normalized === 'true' || normalized === '1';
-  }
-  return false;
-}
-
 /**
  * 鉴权结果只在当前 isolate 的本地缓存里保留最多 60 秒，不做跨 isolate 失效同步。
  * 因此 Token 轮换/删除最多晚一个 TTL 生效，换来的是每次缓存命中都不需要额外的 DO 往返。
@@ -380,7 +369,7 @@ function isDetailedRegion(region: string): boolean {
 
 async function syncAgentNetworkMetadata(
   c: ClientContext,
-  client: Pick<db.ClientIdentity, 'uuid' | 'name' | 'hidden'>,
+  client: Pick<db.ClientIdentity, 'uuid' | 'name'>,
   patch: Partial<db.Client>,
 ): Promise<void> {
   const safePatch: Record<string, unknown> = { uuid: client.uuid, ...patch };
@@ -398,7 +387,6 @@ async function syncAgentNetworkMetadata(
       source: 'agent',
       uuid: client.uuid,
       name: client.name || client.uuid,
-      hidden: client.hidden,
       client: safePatch,
     }),
   })).catch(() => undefined);
@@ -523,7 +511,6 @@ async function updateLiveReport(
   c: ClientContext,
   uuid: string,
   name: string,
-  hidden: boolean,
   reportOrReports: MonitorReportPayload | MonitorReportPayload[],
   nowMs: number,
 ): Promise<ClientReportResult> {
@@ -544,7 +531,6 @@ async function updateLiveReport(
     body: JSON.stringify({
       uuid,
       name,
-      hidden,
       metadata_external: true,
       source_ip: requestClientIp(c),
       region: requestRegion(c),
@@ -564,14 +550,12 @@ async function updateLiveReport(
 function buildSafeLiveBasicInfoClient(
   uuid: string,
   name: string,
-  hidden: boolean,
   oldClient: db.Client | null | undefined,
   patch: Record<string, unknown>,
 ): Record<string, unknown> {
   const meta: Record<string, unknown> = {
     uuid,
     name: name || oldClient?.name || uuid,
-    hidden,
     cpu_name: oldClient?.cpu_name || '',
     virtualization: oldClient?.virtualization || '',
     arch: oldClient?.arch || '',
@@ -613,7 +597,6 @@ async function syncLiveBasicInfoMetadata(c: ClientContext, client: Record<string
       client,
       uuid,
       name: typeof client.name === 'string' ? client.name : uuid,
-      hidden: clientBooleanField(client, 'hidden'),
     }),
   }));
 }
@@ -623,7 +606,6 @@ async function syncBasicInfoFromReportBatch(
   c: ClientContext,
   uuid: string,
   displayName: string,
-  hidden: boolean,
   oldClient: db.Client | null,
   reports: MonitorReportPayload[],
 ): Promise<void> {
@@ -669,7 +651,7 @@ async function syncBasicInfoFromReportBatch(
   // 这里不再重复发送，避免同一次 IP 变化收到两条通知。
   if (Object.keys(patch).length > 0) {
     await db.updateClient(database, uuid, patch);
-    await syncLiveBasicInfoMetadata(c, buildSafeLiveBasicInfoClient(uuid, displayName, hidden, oldClient, patch)).catch(() => undefined);
+    await syncLiveBasicInfoMetadata(c, buildSafeLiveBasicInfoClient(uuid, displayName, oldClient, patch)).catch(() => undefined);
     if (oldClient) Object.assign(oldClient, patch);
     invalidatePublicMetadataCache();
     invalidateAgentClientAuthCache({ uuid });
@@ -886,7 +868,6 @@ async function clientAuth(c: ClientContext, next: Next) {
 
   c.set('clientUuid', client.uuid);
   c.set('clientName', client.name);
-  c.set('clientHidden', Boolean(client.hidden));
   c.set('clientRecord', client);
   c.set('agentTokenKey', await agentTokenKey(token));
   return next();
@@ -929,7 +910,6 @@ async function clientIdentityAuth(c: ClientContext, next: Next) {
 
   c.set('clientUuid', client.uuid);
   c.set('clientName', client.name);
-  c.set('clientHidden', Boolean(client.hidden));
   c.set('agentTokenKey', await agentTokenKey(token));
   return next();
 }
@@ -938,7 +918,7 @@ async function clientIdentityAuth(c: ClientContext, next: Next) {
 // 归属 Agent 路由模块：调整前端实时通道不会碰这里，反之亦然。
 clientRoutes.get('/report', clientIdentityAuth, async (c) => {
   const database = getDatabase(c.env);
-  const client = { uuid: c.get('clientUuid')!, name: c.get('clientName')!, hidden: Boolean(c.get('clientHidden')) };
+  const client = { uuid: c.get('clientUuid')!, name: c.get('clientName')! };
   const limited = await enforceAgentRateLimit(c, 'agent-ws', 30);
   if (limited) return limited;
   const region = requestRegion(c);
@@ -980,7 +960,6 @@ clientRoutes.get('/report', clientIdentityAuth, async (c) => {
   url.search = '';
   url.searchParams.set('id', client.uuid);
   url.searchParams.set('name', client.name);
-  url.searchParams.set('hidden', client.hidden ? '1' : '0');
   url.searchParams.set('role', 'agent');
   if (sourceIpIsPublic) url.searchParams.set('source_ip', sourceIp);
   if (region) url.searchParams.set('region', region);
@@ -1031,14 +1010,13 @@ clientRoutes.post('/report', clientAuth, async (c) => {
     const reports = rawReports.map((item) => normalizeMonitorReport(item));
     const report = reports[reports.length - 1];
     const liveName = c.get('clientName') || uuid;
-    const hidden = Boolean(c.get('clientHidden'));
     const authClient = c.get('clientRecord') as db.Client | undefined;
     const database = getDatabase(c.env);
 
-    const { persisted } = await updateLiveReport(c, uuid, liveName, hidden, reports.length > 1 ? reports : report, nowMs);
+    const { persisted } = await updateLiveReport(c, uuid, liveName, reports.length > 1 ? reports : report, nowMs);
     runClientBackground(c, (async () => {
       await syncClientIpsFromReport(database, c, uuid, liveName, report, authClient || null);
-      await syncBasicInfoFromReportBatch(database, c, uuid, liveName, hidden, authClient || null, reports);
+      await syncBasicInfoFromReportBatch(database, c, uuid, liveName, authClient || null, reports);
       if (report.version && clientFieldChanged(authClient?.version, report.version)) {
         await db.updateClient(database, uuid, {
           version: report.version,

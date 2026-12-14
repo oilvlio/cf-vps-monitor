@@ -97,7 +97,6 @@ export function ServerManageDialog({
     group: '',
     region: '',
     public_remark: '',
-    hidden: false,
     auto_renewal: false,
     price: '',
     billing_cycle: '30',
@@ -121,7 +120,6 @@ export function ServerManageDialog({
       group: client.group || '',
       region: client.region || '',
       public_remark: client.public_remark || '',
-      hidden: Boolean(client.hidden),
       auto_renewal: Boolean(client.auto_renewal),
       price: client.price !== undefined && client.price !== null ? String(client.price) : '',
       billing_cycle: String(client.billing_cycle ?? 30),
@@ -191,7 +189,6 @@ export function ServerManageDialog({
           group: profileForm.group.trim(),
           region: profileForm.region.trim(),
           public_remark: profileForm.public_remark.trim(),
-          hidden: profileForm.hidden,
           auto_renewal: profileForm.auto_renewal,
           price: profileForm.price ? Number(profileForm.price) : 0,
           billing_cycle: Number(profileForm.billing_cycle) || 0,
@@ -507,16 +504,6 @@ export function ServerManageDialog({
                 />
               </div>
 
-              <div className="sa-dialog-cell-switch">
-                <div className="sa-dialog-cell-label">
-                  <span>在公开首页隐藏</span>
-                  <HintIcon text="开启后仅后台可见。" />
-                </div>
-                <Switch
-                  checked={profileForm.hidden}
-                  onCheckedChange={(checked) => setProfileForm(p => ({ ...p, hidden: checked }))}
-                />
-              </div>
             </div>
 
             <div style={{ borderTop: '1px solid var(--sa-border, #e2e8f0)', paddingTop: 12 }}>

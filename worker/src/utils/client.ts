@@ -10,7 +10,6 @@ const TEXT_LIMITS: Record<string, number> = {
   ipv4: 128,
   ipv6: 128,
   region: 128,
-  remark: 1000,
   public_remark: 1000,
   version: 128,
   currency: 16,
@@ -18,7 +17,7 @@ const TEXT_LIMITS: Record<string, number> = {
   group: 128,
 };
 const TEXT_FIELDS = new Set(Object.keys(TEXT_LIMITS));
-const BOOLEAN_FIELDS = new Set(['auto_renewal', 'hidden']);
+const BOOLEAN_FIELDS = new Set(['auto_renewal']);
 const INTEGER_FIELDS = new Set(['cpu_cores', 'billing_cycle', 'mem_total', 'swap_total', 'disk_total', 'traffic_limit', 'traffic_reset_day', 'sort_order']);
 const NUMBER_FIELDS = new Set(['price']);
 const TRAFFIC_LIMIT_TYPES = new Set(['sum', 'max', 'min', 'up', 'down', 'unlimited']);

@@ -4,7 +4,6 @@ const EXACT_PROTECTED_PATHS = new Set([
   '/api/admin/clients/batch-remove',
   '/api/admin/clients/add',
   '/api/admin/clients/reorder',
-  '/api/admin/clients/batch-hide',
   '/api/admin/alert-rules',
   '/api/admin/test/sendMessage',
   '/api/admin/account/mfa/setup',

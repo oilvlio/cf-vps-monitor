@@ -71,7 +71,6 @@ export type Variables = {
   username: string;
   clientUuid?: string;
   clientName?: string;
-  clientHidden?: boolean;
   clientRecord?: MonitorClient;
   agentTokenKey?: string;
 };
@@ -164,10 +163,6 @@ function canServeWithoutDatabaseStartup(pathname: string): boolean {
     pathname.startsWith('/api/clients/') ||
     pathname === '/api/nodes' ||
     pathname === '/api/public' ||
-    pathname === '/api/public/bootstrap' ||
-    pathname === '/api/live/clients' ||
-    pathname === '/api/ws/live' ||
-    pathname === '/api/ws/live-token' ||
     pathname === '/api/admin' ||
     pathname.startsWith('/api/admin/');
 }

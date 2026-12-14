@@ -61,8 +61,8 @@ function fixture({ failBatch = false } = {}) {
 
 test('batches multiple nodes into a single RPC and retries in memory without DO storage writes', async () => {
   const f = fixture({ failBatch: true });
-  const sockA = createSocket({ role: 'agent', clientId: 'node-a', clientName: 'Node A', hidden: false });
-  const sockB = createSocket({ role: 'agent', clientId: 'node-b', clientName: 'Node B', hidden: false });
+  const sockA = createSocket({ role: 'agent', clientId: 'node-a', clientName: 'Node A' });
+  const sockB = createSocket({ role: 'agent', clientId: 'node-b', clientName: 'Node B' });
   f.object.registerSession(sockA.ws, sockA.ws.deserializeAttachment());
   f.object.registerSession(sockB.ws, sockB.ws.deserializeAttachment());
 
@@ -115,7 +115,7 @@ test('keeps pending batch in memory without DO storage put/delete when Supabase 
     return origDelete(key);
   };
 
-  const sockA = createSocket({ role: 'agent', clientId: 'node-a', clientName: 'Node A', hidden: false });
+  const sockA = createSocket({ role: 'agent', clientId: 'node-a', clientName: 'Node A' });
   f.object.registerSession(sockA.ws, sockA.ws.deserializeAttachment());
   await f.object.webSocketMessage(sockA.ws, JSON.stringify({ type: 'report', data: { timestamp: f.now, cpu: 15 } }));
 
@@ -129,8 +129,8 @@ test('keeps pending batch in memory without DO storage put/delete when Supabase 
 
 test('batches cold-start traffic_sample reports into persistClientReportsBatch without calling applyTrafficSamples', async () => {
   const f = fixture({ failBatch: false });
-  const sockA = createSocket({ role: 'agent', clientId: 'node-a', clientName: 'Node A', hidden: false });
-  const sockB = createSocket({ role: 'agent', clientId: 'node-b', clientName: 'Node B', hidden: false });
+  const sockA = createSocket({ role: 'agent', clientId: 'node-a', clientName: 'Node A' });
+  const sockB = createSocket({ role: 'agent', clientId: 'node-b', clientName: 'Node B' });
   f.object.registerSession(sockA.ws, sockA.ws.deserializeAttachment());
   f.object.registerSession(sockB.ws, sockB.ws.deserializeAttachment());
 

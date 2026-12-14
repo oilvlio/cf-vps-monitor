@@ -62,7 +62,6 @@ export function normalizePublicClient(payload: unknown): ClientInfo | null {
     disk_total: numberField(record, 'disk_total'),
     group: stringField(record, 'group'),
     tags: stringField(record, 'tags'),
-    hidden: booleanField(record, 'hidden'),
     price: numberField(record, 'price'),
     billing_cycle: numberField(record, 'billing_cycle'),
     currency: stringField(record, 'currency'),
@@ -80,10 +79,10 @@ export function normalizePublicClient(payload: unknown): ClientInfo | null {
   };
 }
 
-export function normalizePublicClients(payload: unknown, options: { includeHidden?: boolean } = {}): ClientInfo[] {
+export function normalizePublicClients(payload: unknown): ClientInfo[] {
   return sortPublicClients(listItems(payload).flatMap((item) => {
     const client = normalizePublicClient(item);
-    return client && (options.includeHidden || !client.hidden) ? [client] : [];
+    return client ? [client] : [];
   }));
 }
 
@@ -100,7 +99,6 @@ export function comparePublicClients(a: ClientInfo, b: ClientInfo): number {
 export function mergePublicClientPatch(
   current: ClientInfo[],
   detail?: PublicClientPatchDetail,
-  options: { includeHidden?: boolean } = {},
 ): ClientInfo[] {
   const clientDelta = detail?.clients;
   if (!clientDelta) return current;
@@ -116,14 +114,8 @@ export function mergePublicClientPatch(
     const record = asRecord(raw);
     const uuid = typeof record?.uuid === 'string' ? record.uuid.trim() : '';
     if (!record || !uuid) continue;
-    if (!options.includeHidden && booleanField(record, 'hidden')) {
-      byUuid.delete(uuid);
-      remove.add(uuid);
-      continue;
-    }
-
     const normalized = normalizePublicClient(record);
-    if (!normalized || (!options.includeHidden && normalized.hidden)) continue;
+    if (!normalized) continue;
 
     const existing = byUuid.get(uuid);
     if (!existing) {

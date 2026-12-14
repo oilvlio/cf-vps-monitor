@@ -22,7 +22,7 @@ export function projectClientMetadata(
   administrator: boolean,
 ): Record<string, unknown> {
   const result: Record<string, unknown> = {};
-  const fields: readonly string[] = administrator ? [...PUBLIC_CLIENT_FIELDS, 'ipv4', 'ipv6', 'remark'] : PUBLIC_CLIENT_FIELDS;
+  const fields: readonly string[] = administrator ? [...PUBLIC_CLIENT_FIELDS, 'ipv4', 'ipv6'] : PUBLIC_CLIENT_FIELDS;
   for (const field of fields) {
     const value = client[field];
     if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) result[field] = value;

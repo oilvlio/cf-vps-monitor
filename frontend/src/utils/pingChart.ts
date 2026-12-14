@@ -392,7 +392,7 @@ function fetchPingWindow(url: string, signal?: AbortSignal): Promise<unknown> {
 }
 
 export async function fetchPingTaskWindow(
-  uuid: string,
+  nodeIdOrUuid: number | string,
   {
     points = 1440,
     maxTasks = 8,
@@ -406,7 +406,10 @@ export async function fetchPingTaskWindow(
   } = {},
 ): Promise<{ series: PingTaskSeries[]; stats: Record<string, PingTaskStats> }> {
   const query = new URLSearchParams({ hours: String(hours), points: String(points), series: 'ping' });
-  const data = asRecord(await fetchPingWindow(`/api/nodes/${monitorNumericId(uuid)}/metrics?${query}`, signal));
+  const nodeId = typeof nodeIdOrUuid === 'number' || /^\d+$/.test(String(nodeIdOrUuid))
+    ? String(nodeIdOrUuid)
+    : String(monitorNumericId(String(nodeIdOrUuid)));
+  const data = asRecord(await fetchPingWindow(`/api/nodes/${nodeId}/metrics?${query}`, signal));
   const probes = data ? asRecord(data.probes) : null;
   if (!data || !Array.isArray(data.ping) || !probes) {
     throw new Error('无效的 Ping 窗口响应');

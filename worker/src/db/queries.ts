@@ -92,10 +92,6 @@ export async function deleteClients(database: QueryDatabase, uuids: string[]): P
   return sba.deleteSupabaseClients(database.env, uuids);
 }
 
-export async function updateClientsHidden(database: QueryDatabase, uuids: string[], hidden: boolean): Promise<number> {
-  return sba.updateSupabaseClientsHidden(database.env, uuids, hidden);
-}
-
 export async function reorderClients(database: QueryDatabase, orderedUuids: string[]): Promise<number> {
   return sba.reorderSupabaseClients(database.env, orderedUuids);
 }

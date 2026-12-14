@@ -40,7 +40,6 @@ import {
   mfaRateLimitBuckets,
   recordLoginFailure,
 } from './public';
-import { invalidateLiveViewerSettingsCache } from './websocket';
 import { invalidateAgentClientAuthCache } from './client';
 import {
   THIRD_PARTY_THEME_SETTING_KEY,
@@ -375,10 +374,9 @@ async function syncLiveClientMeta(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      client: { ...client, hidden: Boolean(client.hidden) },
+      client,
       uuid: client.uuid,
       name: client.name,
-      hidden: Boolean(client.hidden),
       ...(networkOverrides && Object.keys(networkOverrides).length > 0 ? { networkOverrides } : {}),
     }),
   }));
@@ -1012,48 +1010,6 @@ adminRoutes.post('/clients/reorder', async (c) => {
   }
 });
 
-adminRoutes.post('/clients/batch-hide', async (c) => {
-  try {
-    const json = await readAdminJsonObject(c);
-    if (!json.ok) return json.response;
-    const body = json.body;
-    const uuidList = parseUniqueStringList(body.uuids);
-    if (!uuidList.ok) return c.json({ error: uuidList.error }, 400);
-    const uuids = uuidList.values;
-
-    let targetHidden = true;
-    if (body.hidden !== undefined) {
-      if (typeof body.hidden !== 'boolean') {
-        return c.json({ error: 'hidden 必须是布尔值' }, 400);
-      }
-      targetHidden = body.hidden;
-    }
-
-    const database = getDatabase(c.env);
-    const clients = await db.getClientsByIds(database, uuids);
-    const existingByUuid = new Map(clients.map(client => [client.uuid, client]));
-    const missing = uuids.filter(uuid => !existingByUuid.has(uuid));
-    const targetClients = clients.filter(client => Boolean(client.hidden) !== targetHidden);
-    const changed = await db.updateClientsHidden(database, targetClients.map(client => client.uuid), targetHidden);
-    for (const client of clients) {
-      await syncLiveClientMeta(c, { ...client, hidden: targetHidden });
-      invalidateAgentClientAuthCache(client);
-    }
-
-    const updated = clients.length;
-    if (updated > 0) {
-      invalidateAdminClientsCache();
-      await purgeAdminClientsEdgeCache(c);
-      invalidateAdminPublicMetadata(c).catch(() => undefined);
-    }
-    const actionLabel = targetHidden ? '批量隐藏客户端' : '批量显示客户端';
-    await db.insertAuditLog(database, c.get('username')!, 'client_batch_hide', `${actionLabel}: ${uuids.join(',')}; updated=${updated}; missing=${missing.join(',')}`);
-    return c.json({ success: true, updated, changed, missing });
-  } catch {
-    return c.json({ error: '批量更新可见性失败' }, 500);
-  }
-});
-
 adminRoutes.post('/clients/batch-remove', async (c) => {
   try {
     const json = await readAdminJsonObject(c);
@@ -1526,7 +1482,6 @@ async function handlePutAgentPolicy(c: AdminContext, scope: db.PolicyScope, scop
 
   const nextPatch = parsedBody === null || Object.keys(validated.patch).length === 0 ? null : validated.patch;
   const saved = await db.setAgentPolicy(database, scope, scopeId, nextPatch);
-  invalidateLiveViewerSettingsCache();
   if (scope === 'global') {
     invalidateAdminPublicMetadata(c).catch(() => undefined);
     clearMetricsMetaCache();

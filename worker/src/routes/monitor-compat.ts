@@ -217,9 +217,8 @@ monitorCompatRoutes.get('/nodes', async (c) => {
     database,
     env: c.env,
     siteUrl: requestOrigin(c),
-    // 管理员会话看得到隐藏节点（与内置前台 include_hidden 一致）；字段仍是
-    // toPublicClient 白名单，不含 hostname / ip / remark 等私有字段。
-    snapshot: includeHidden => getPublicClientsSnapshot(c, database, false, includeHidden),
+    // 字段使用 toPublicClient 白名单，不含 hostname / ip 等私有字段。
+    snapshot: () => getPublicClientsSnapshot(c, database, false),
     adminSession: () => hasAdminSession(c),
   });
   const { admin, nodes } = loaded;
@@ -310,8 +309,6 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
   const metricsCacheRequest = anonymous && isValidNumericId
     ? anonMetricsCacheRequest(c, id, hours, step, series)
     : null;
-  // 管理员响应包含隐藏节点的可见性，绝不能声明成 public 交给共享缓存；
-  // 按 step 吸附的内存缓存只放数据本身，这两个分支各自决定响应头。
   const responseCacheSeconds = anonymous ? anonCacheSeconds : 0;
   if (metricsCacheRequest) {
     const cached = await anonMetricsEdgeCache.get(metricsCacheRequest);
@@ -333,8 +330,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
 
   const snapshotAt = performance.now();
   const database = getDatabase(c.env);
-  // 非匿名即管理员会话：允许查看隐藏节点的历史，否则管理员点进隐藏节点只会得到空图表。
-  const snapshot = await getPublicClientsSnapshot(c, database, false, !anonymous);
+  const snapshot = await getPublicClientsSnapshot(c, database, false);
   const snapshotMs = performance.now() - snapshotAt;
   // 契约里的 id 是整数，DB 主键是 UUID：按同一套哈希映射回来，避免把哈希值当
   // UUID 查库。

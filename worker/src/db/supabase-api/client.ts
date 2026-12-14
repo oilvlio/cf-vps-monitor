@@ -232,17 +232,16 @@ function readRpcBoolean(value: unknown): boolean {
   return false;
 }
 
-function normalizeClientBooleans<T extends { hidden?: unknown; auto_renewal?: unknown } | null>(client: T): T {
+function normalizeClientBooleans<T extends { auto_renewal?: unknown } | null>(client: T): T {
   if (!client || typeof client !== 'object') return client;
   const record = client as Record<string, unknown>;
   return {
     ...client,
-    ...(Object.prototype.hasOwnProperty.call(record, 'hidden') ? { hidden: readRpcBoolean(record.hidden) } : {}),
     ...(Object.prototype.hasOwnProperty.call(record, 'auto_renewal') ? { auto_renewal: readRpcBoolean(record.auto_renewal) } : {}),
   } as T;
 }
 
-function normalizeClientList<T extends { hidden?: unknown; auto_renewal?: unknown }>(clients: T[]): T[] {
+function normalizeClientList<T extends { auto_renewal?: unknown }>(clients: T[]): T[] {
   return clients.map(normalizeClientBooleans);
 }
 
@@ -360,7 +359,7 @@ export async function getSupabaseClientIdentityByToken(env: SupabaseApiEnv, toke
   const tokenHash = await hashAgentToken(token);
   return callSupabaseRpc<ClientIdentity | null>(env, 'cfm_agent_client_identity_by_token', {
     input_token_hash: tokenHash,
-  }).then(normalizeClientBooleans);
+  });
 }
 
 export async function getSupabaseClientCreateConflict(env: SupabaseApiEnv, uuid: string, token: string): Promise<'uuid' | 'token' | null> {
@@ -418,13 +417,6 @@ export function pruneSupabaseClientReferences(env: SupabaseApiEnv, uuid: string)
 
 export function pruneSupabaseClientReferencesForClients(env: SupabaseApiEnv, uuids: string[]): Promise<ClientReferenceCleanupResult> {
   return callSupabaseRpc<ClientReferenceCleanupResult>(env, 'cfm_prune_client_references', { input_uuids: uuids });
-}
-
-export function updateSupabaseClientsHidden(env: SupabaseApiEnv, uuids: string[], hidden: boolean): Promise<number> {
-  return callSupabaseRpc<number>(env, 'cfm_update_clients_hidden', {
-    input_uuids: uuids,
-    input_hidden: hidden,
-  });
 }
 
 export function reorderSupabaseClients(env: SupabaseApiEnv, uuids: string[]): Promise<number> {

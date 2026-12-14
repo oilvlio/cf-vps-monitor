@@ -8,7 +8,7 @@
  *
  * 这里只负责“带上管理员视角去 DO 读、校验形状、失败时明确报错”，
  * 限流、缓存头、Server-Timing 仍留在各路由。路由之间不要再各自拼
- * `https://do/live`，否则 include_hidden 与失败回退的口径很容易漂移。
+ * `https://do/live`，否则失败回退的口径很容易漂移。
  */
 import type { Bindings } from '../../index';
 import { readLiveSnapshot, type LiveSnapshot } from '../../utils/do-response';
@@ -21,18 +21,17 @@ export type LiveReadEnv = {
   DO_LOCATION_HINT?: Bindings['DO_LOCATION_HINT'];
 };
 
-/** `/live` 的 DO 请求；管理员视角才带 include_hidden。 */
-export function liveSnapshotRequest(includeHidden: boolean): Request {
-  return new Request(`https://do/live${includeHidden ? '?include_hidden=1' : ''}`, { method: 'GET' });
+/** `/live` 的 DO 请求。 */
+export function liveSnapshotRequest(): Request {
+  return new Request('https://do/live', { method: 'GET' });
 }
 
 /** 读一份解析后的实时快照；故障不能伪装成所有节点离线。 */
 export async function loadLiveSnapshot(
   env: LiveReadEnv,
-  includeHidden: boolean,
 ): Promise<LiveSnapshot> {
   try {
-    const response = await liveDataStub(env.LIVE_DATA, env.DO_LOCATION_HINT).fetch(liveSnapshotRequest(includeHidden));
+    const response = await liveDataStub(env.LIVE_DATA, env.DO_LOCATION_HINT).fetch(liveSnapshotRequest());
     if (!response.ok) throw new ReadUnavailableError();
     const snapshot = await readLiveSnapshot(response);
     if (!snapshot) throw new ReadUnavailableError();

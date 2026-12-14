@@ -15,7 +15,6 @@ export interface Client {
   ipv4: string;
   ipv6: string;
   region: string;
-  remark: string;
   public_remark: string;
   mem_total: number;
   swap_total: number;
@@ -28,7 +27,6 @@ export interface Client {
   expired_at: string | null;
   group: string;
   tags: string;
-  hidden: boolean;
   /** 流量配额（字节），具体口径见 traffic_limit_type。 */
   traffic_limit: number;
   traffic_limit_type: string;
@@ -44,13 +42,13 @@ export type PublicClientRow = Pick<Client,
   | 'uuid' | 'name' | 'cpu_name' | 'virtualization' | 'arch' | 'cpu_cores' | 'os'
   | 'kernel_version' | 'gpu_name' | 'ipv4' | 'ipv6' | 'region' | 'public_remark'
   | 'mem_total' | 'swap_total' | 'disk_total' | 'version' | 'price' | 'billing_cycle'
-  | 'auto_renewal' | 'currency' | 'expired_at' | 'group' | 'tags' | 'hidden'
+  | 'auto_renewal' | 'currency' | 'expired_at' | 'group' | 'tags'
   | 'traffic_limit' | 'traffic_limit_type' | 'traffic_reset_day' | 'sort_order'
   | 'created_at' | 'updated_at'
 >;
 
 export type ScheduledClientRow = Pick<Client, 'uuid' | 'name' | 'created_at' | 'expired_at' | 'group'>;
-export type ClientIdentity = Pick<Client, 'uuid' | 'token_last_used_ip' | 'token_rotated_at' | 'created_at' | 'name' | 'hidden'>;
+export type ClientIdentity = Pick<Client, 'uuid' | 'token_last_used_ip' | 'token_rotated_at' | 'created_at' | 'name'>;
 
 export interface MonitorRecord {
   client: string;

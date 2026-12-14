@@ -78,7 +78,7 @@ export default function DbInit() {
           </Box>
           <Heading size="6">初始化数据库</Heading>
           <Text size="2" color="gray" align="center">
-            输入 1 小时有效的 Supabase Access Token，一键创建所需表、索引和 RPC。
+            输入 Supabase Access Token（建议最短有效期，并勾选 Database 权限），一键创建所需表、索引和 RPC。
           </Text>
         </Flex>
 
@@ -104,7 +104,7 @@ export default function DbInit() {
                 size="3"
                 type="password"
                 value={token}
-                onChange={(event) => setToken(event.target.value)}
+                onChange={(event) => { setToken(event.target.value); setResult(null); }}
                 placeholder="sbp_xxx"
                 autoComplete="off"
                 disabled={loading}
@@ -145,7 +145,7 @@ export default function DbInit() {
 
         {done && (
           <Button asChild size="3" variant="soft" mt="4" style={{ width: '100%' }}>
-            <Link to="/admin/login">进入后台登录</Link>
+            <Link to="/login">进入后台登录</Link>
           </Button>
         )}
       </Card>

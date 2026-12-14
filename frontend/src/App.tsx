@@ -1,13 +1,15 @@
 import React, { Suspense, lazy } from 'react';
-import { Navigate, Routes, Route, useParams } from 'react-router-dom';
+import { Navigate, Routes, Route } from 'react-router-dom';
 import { Toaster } from 'sonner';
 import { AuthProvider } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
-import { DisplayThemeProvider } from './contexts/DisplayThemeContext';
 import { LiveDataProvider } from './contexts/LiveDataContext';
 import Loading from './components/Loading';
 import ErrorBoundary from './components/ErrorBoundary';
 import { PUBLIC_DATA_READY_EVENT } from './utils/publicDataEvents';
+import { getSessionStorageItem } from './utils/browserStorage';
+import { AUTH_USER_STORAGE_KEY } from './contexts/auth-state';
+import { adminChunkLoaders, preloadAdminRouteChunks } from './adminRoutes';
 
 const loadLayout = () => import('./pages/Layout');
 const loadIndex = () => import('./pages/Index');
@@ -15,10 +17,6 @@ const loadInstance = () => import('./pages/Instance');
 const loadLogin = () => import('./pages/Login');
 const loadDbInit = () => import('./pages/DbInit');
 const loadNotFound = () => import('./pages/NotFound');
-const loadAdminDashboard = () => import('./pages/admin/Dashboard');
-const loadSettingsLayout = () => import('./pages/admin/SettingsLayout');
-const loadSettingsSite = () => import('./pages/admin/SettingsSite');
-const loadSettingsGeneral = () => import('./pages/admin/SettingsGeneral');
 
 const Layout = lazy(loadLayout);
 const Index = lazy(loadIndex);
@@ -27,39 +25,25 @@ const Login = lazy(loadLogin);
 const DbInit = lazy(loadDbInit);
 const NotFound = lazy(loadNotFound);
 
-const AdminLayout = lazy(() => import('./pages/admin/AdminLayout'));
-const AdminDashboard = lazy(loadAdminDashboard);
-const AdminWebsites = lazy(() => import('./pages/admin/Websites'));
-const SettingsLayout = lazy(loadSettingsLayout);
-const SettingsSite = lazy(loadSettingsSite);
-const SettingsGeneral = lazy(loadSettingsGeneral);
-const AdminPingTasks = lazy(() => import('./pages/admin/PingTasks'));
-const AdminNotifications = lazy(() => import('./pages/admin/Notifications'));
-const AdminThemes = lazy(() => import('./pages/admin/Themes'));
-const AdminLogs = lazy(() => import('./pages/admin/AuditLogs'));
-const AdminAccount = lazy(() => import('./pages/admin/Account'));
-const AdminAbout = lazy(() => import('./pages/admin/About'));
+const AdminLayout = lazy(adminChunkLoaders.layout);
+const ServersListPage = lazy(adminChunkLoaders.serversList);
+const AgentTasksPage = lazy(adminChunkLoaders.agentTasks);
+const AgentPolicyPage = lazy(adminChunkLoaders.agentPolicy);
+const AlertRulesPage = lazy(adminChunkLoaders.alertRules);
+const AlertChannelsPage = lazy(adminChunkLoaders.alertChannels);
+const SiteGeneralPage = lazy(adminChunkLoaders.siteGeneral);
+const SiteThemePage = lazy(adminChunkLoaders.themes);
+const SiteDataPage = lazy(adminChunkLoaders.siteData);
+const AdminAccount = lazy(adminChunkLoaders.systemAccount);
+const AdminLogs = lazy(adminChunkLoaders.systemAudit);
+const AdminAbout = lazy(adminChunkLoaders.systemAbout);
 
-function preloadRouteChunks() {
-  // ponytail: preload after first public data; per-route hover prefetch if this grows.
+const LOGIN_PATHS = new Set(['/login']);
+
+function preloadPublicRouteChunks() {
   void loadLayout();
   void loadIndex();
   void loadInstance();
-  void loadLogin();
-  void loadDbInit();
-  void loadNotFound();
-  void import('./pages/admin/AdminLayout');
-  void loadAdminDashboard();
-  void import('./pages/admin/Websites');
-  void loadSettingsLayout();
-  void loadSettingsSite();
-  void loadSettingsGeneral();
-  void import('./pages/admin/PingTasks');
-  void import('./pages/admin/Notifications');
-  void import('./pages/admin/Themes');
-  void import('./pages/admin/AuditLogs');
-  void import('./pages/admin/Account');
-  void import('./pages/admin/About');
 }
 
 function LiveDataRoute({
@@ -76,46 +60,58 @@ function PublicIndexRoute() {
   return <Index />;
 }
 
-function LegacySettingsNotificationRedirect() {
-  const { tab } = useParams<{ tab?: string }>();
-  const allowedTabs = new Set(['settings', 'offline', 'expiry', 'load']);
-  const targetTab = tab && allowedTabs.has(tab) ? tab : 'settings';
-  return <Navigate to={`/admin/notifications/${targetTab}`} replace />;
-}
-
-function LegacyAdminNotificationRedirect() {
-  const { tab } = useParams<{ tab?: string }>();
-  const allowedTabs = new Set(['settings', 'offline', 'expiry', 'load']);
-  const targetTab = tab && allowedTabs.has(tab) ? tab : 'settings';
-  return <Navigate to={`/admin/notifications/${targetTab}`} replace />;
-}
-
 export default function App() {
   React.useEffect(() => {
-    let preloaded = false;
-    let idleId: number | null = null;
-    const schedulePreload = () => {
-      if (preloaded) return;
-      preloaded = true;
-      idleId = window.requestIdleCallback
-        ? window.requestIdleCallback(preloadRouteChunks)
-        : window.setTimeout(preloadRouteChunks, 0);
+    const scheduledTasks: Array<{ cancel: () => void }> = [];
+    let publicPreloaded = false;
+    let adminPreloaded = false;
+
+    const scheduleIdle = (callback: () => void) => {
+      if (window.requestIdleCallback) {
+        const id = window.requestIdleCallback(callback);
+        scheduledTasks.push({ cancel: () => window.cancelIdleCallback(id) });
+      } else {
+        const id = window.setTimeout(callback, 0);
+        scheduledTasks.push({ cancel: () => window.clearTimeout(id) });
+      }
     };
-    const timeoutId = window.setTimeout(schedulePreload, 30_000);
-    window.addEventListener(PUBLIC_DATA_READY_EVENT, schedulePreload, { once: true });
+
+    const schedulePublicPreload = () => {
+      if (publicPreloaded) return;
+      const pathname = window.location.pathname;
+      if (LOGIN_PATHS.has(pathname) || pathname.startsWith('/admin') || pathname === '/db-init') return;
+      publicPreloaded = true;
+      scheduleIdle(preloadPublicRouteChunks);
+    };
+
+    const scheduleAdminPreload = () => {
+      if (adminPreloaded) return;
+      adminPreloaded = true;
+      scheduleIdle(preloadAdminRouteChunks);
+    };
+
+    const timeoutId = window.setTimeout(schedulePublicPreload, 30_000);
+    window.addEventListener(PUBLIC_DATA_READY_EVENT, schedulePublicPreload, { once: true });
+
+    if (getSessionStorageItem(AUTH_USER_STORAGE_KEY)) scheduleAdminPreload();
+
+    const handleLoginInteraction = () => {
+      if (LOGIN_PATHS.has(window.location.pathname)) scheduleAdminPreload();
+    };
+    window.addEventListener('focusin', handleLoginInteraction);
+    window.addEventListener('pointerdown', handleLoginInteraction);
+
     return () => {
       window.clearTimeout(timeoutId);
-      window.removeEventListener(PUBLIC_DATA_READY_EVENT, schedulePreload);
-      if (idleId !== null) {
-        if (window.cancelIdleCallback) window.cancelIdleCallback(idleId);
-        else window.clearTimeout(idleId);
-      }
+      window.removeEventListener(PUBLIC_DATA_READY_EVENT, schedulePublicPreload);
+      window.removeEventListener('focusin', handleLoginInteraction);
+      window.removeEventListener('pointerdown', handleLoginInteraction);
+      for (const task of scheduledTasks) task.cancel();
     };
   }, []);
 
   return (
     <ThemeProvider>
-      <DisplayThemeProvider>
         <AuthProvider>
           <ErrorBoundary>
             <Suspense fallback={<Loading fullScreen />}>
@@ -126,29 +122,28 @@ export default function App() {
                 </Route>
 
                 <Route path="/login" element={<Login />} />
-                <Route path="/admin/login" element={<Login />} />
                 <Route path="/db-init" element={<DbInit />} />
 
                 <Route path="/admin" element={<AdminLayout />}>
-                  <Route index element={<LiveDataRoute><AdminDashboard /></LiveDataRoute>} />
-                  <Route path="clients" element={<Navigate to="/admin" replace />} />
-                  <Route path="websites" element={<AdminWebsites />} />
-                  <Route path="settings" element={<SettingsLayout />}>
-                    <Route index element={<SettingsSite />} />
-                    <Route path="site" element={<SettingsSite />} />
-                    <Route path="notification" element={<Navigate to="/admin/notifications/settings" replace />} />
-                    <Route path="notification/:tab" element={<LegacySettingsNotificationRedirect />} />
-                    <Route path="general" element={<SettingsGeneral />} />
-                  </Route>
-                  <Route path="ping" element={<AdminPingTasks />} />
-                  <Route path="notifications" element={<AdminNotifications />} />
-                  <Route path="notifications/:tab" element={<AdminNotifications />} />
-                  <Route path="notification" element={<Navigate to="/admin/notifications/settings" replace />} />
-                  <Route path="notification/:tab" element={<LegacyAdminNotificationRedirect />} />
-                  <Route path="themes" element={<AdminThemes />} />
-                  <Route path="logs" element={<AdminLogs />} />
+                  <Route index element={<Navigate to="/admin/servers" replace />} />
+                  <Route path="servers" element={<LiveDataRoute><ServersListPage /></LiveDataRoute>} />
+
+                  <Route path="probe" element={<Navigate to="/admin/probe/tasks" replace />} />
+                  <Route path="probe/tasks" element={<AgentTasksPage />} />
+                  <Route path="probe/policy" element={<AgentPolicyPage />} />
+                  <Route path="probe/data" element={<SiteDataPage />} />
+
+                  <Route path="alerts" element={<Navigate to="/admin/alerts/rules" replace />} />
+                  <Route path="alerts/rules" element={<AlertRulesPage />} />
+                  <Route path="alerts/channels" element={<AlertChannelsPage />} />
+
                   <Route path="account" element={<AdminAccount />} />
-                  <Route path="about" element={<AdminAbout />} />
+                  <Route path="audit" element={<AdminLogs />} />
+
+                  <Route path="site" element={<Navigate to="/admin/site/general" replace />} />
+                  <Route path="site/general" element={<SiteGeneralPage />} />
+                  <Route path="site/themes" element={<SiteThemePage />} />
+                  <Route path="site/about" element={<AdminAbout />} />
                 </Route>
 
                 <Route path="*" element={<NotFound />} />
@@ -163,7 +158,6 @@ export default function App() {
             style={{ fontFamily: 'inherit' }}
           />
         </AuthProvider>
-      </DisplayThemeProvider>
     </ThemeProvider>
   );
 }

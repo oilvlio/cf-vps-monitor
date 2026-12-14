@@ -1,18 +1,9 @@
-import { ClientInfo, LiveDataMap, LiveRecord } from '../types';
+import { ClientInfo, LiveDataMap } from '../types';
 import { resolveFlagCode } from '../components/Flag';
 import { getNodeStatus } from './nodeMetrics';
 
 export type OfflinePosition = 'first' | 'keep' | 'last';
 export type NodeStatusFilter = 'all' | 'online' | 'offline';
-export type AdminSortKey =
-  | 'manual'
-  | 'name'
-  | 'status'
-  | 'cpu'
-  | 'memory'
-  | 'disk'
-  | 'network'
-  | 'traffic';
 
 export interface NodeStatsSummary {
   onlineCount: number;
@@ -31,38 +22,6 @@ export interface MonitorFilterOptions {
   offlinePosition?: OfflinePosition;
 }
 
-export interface AdminFilterOptions extends MonitorFilterOptions {
-  sortKey?: AdminSortKey;
-  sortDir?: 'asc' | 'desc';
-}
-
-export function normalizeLiveData(rawLiveData: any): LiveDataMap {
-  if (!rawLiveData) return { online: [], data: {}, statusReady: false };
-
-  const online = [...(rawLiveData.online || [])] as string[];
-  const data: Record<string, LiveRecord> = {};
-
-  if (rawLiveData.data) {
-    for (const [uuid, record] of Object.entries(rawLiveData.data)) {
-      data[uuid] = record as LiveRecord;
-    }
-  }
-
-  if (Array.isArray(rawLiveData.clients)) {
-    for (const client of rawLiveData.clients) {
-      const hasExplicitOnlineFlag = typeof client.online === 'boolean';
-      if (client.uuid && !online.includes(client.uuid) && (!hasExplicitOnlineFlag || client.online)) {
-        online.push(client.uuid);
-      }
-
-      if (client.uuid && !data[client.uuid]) {
-        data[client.uuid] = client as LiveRecord;
-      }
-    }
-  }
-
-  return { online, data, last_known: rawLiveData.last_known || {}, statusReady: rawLiveData.statusReady ?? true };
-}
 
 export function getNodeStatsSummary(
   clients: ClientInfo[],
@@ -161,62 +120,6 @@ export function filterMonitorNodes(
   return applyOfflinePosition(filtered, liveData, offlinePosition);
 }
 
-export function sortAdminNodes(
-  clients: ClientInfo[],
-  liveData: LiveDataMap,
-  options: AdminFilterOptions = {},
-): ClientInfo[] {
-  const sortKey = options.sortKey || 'name';
-  const sortDir = options.sortDir || 'asc';
-
-  const sorted = [...filterMonitorNodes(clients, liveData, options)].sort((a, b) => {
-    const aOnline = liveData.online.includes(a.uuid);
-    const bOnline = liveData.online.includes(b.uuid);
-    const aLive = liveData.data[a.uuid];
-    const bLive = liveData.data[b.uuid];
-
-    let comparison = 0;
-
-    switch (sortKey) {
-      case 'manual':
-        comparison = getSortOrder(a) - getSortOrder(b);
-        break;
-      case 'name':
-        comparison = (a.name || '').localeCompare(b.name || '');
-        break;
-      case 'status':
-        comparison = Number(bOnline) - Number(aOnline);
-        break;
-      case 'cpu':
-        comparison = (aLive?.cpu || 0) - (bLive?.cpu || 0);
-        break;
-      case 'memory':
-        comparison = getUsagePercent(aLive?.ram || 0, a.mem_total) - getUsagePercent(bLive?.ram || 0, b.mem_total);
-        break;
-      case 'disk':
-        comparison = getUsagePercent(aLive?.disk || 0, a.disk_total) - getUsagePercent(bLive?.disk || 0, b.disk_total);
-        break;
-      case 'network':
-        comparison = ((aLive?.net_in || 0) + (aLive?.net_out || 0)) - ((bLive?.net_in || 0) + (bLive?.net_out || 0));
-        break;
-      case 'traffic':
-        comparison = ((aLive?.net_total_up || 0) + (aLive?.net_total_down || 0)) - ((bLive?.net_total_up || 0) + (bLive?.net_total_down || 0));
-        break;
-      default:
-        comparison = (a.name || '').localeCompare(b.name || '');
-        break;
-    }
-
-    if (comparison === 0) {
-      comparison = (a.name || '').localeCompare(b.name || '');
-    }
-
-    return sortDir === 'desc' ? -comparison : comparison;
-  });
-
-  return sorted;
-}
-
 function applyOfflinePosition(
   clients: ClientInfo[],
   liveData: LiveDataMap,
@@ -240,13 +143,4 @@ function applyOfflinePosition(
   });
 }
 
-function getUsagePercent(value: number, total: number): number {
-  if (!total) return 0;
-  return (value / total) * 100;
-}
 
-function getSortOrder(client: ClientInfo): number {
-  return typeof client.sort_order === 'number' && Number.isFinite(client.sort_order)
-    ? client.sort_order
-    : Number.MAX_SAFE_INTEGER;
-}

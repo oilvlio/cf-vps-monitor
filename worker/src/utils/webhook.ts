@@ -1,5 +1,5 @@
 import type { NotificationMessage } from './notification-templates.ts';
-import { currentScheduledBudget, scheduledFetch, ScheduledBudgetExceeded } from './scheduled-budget.ts';
+import blockedTargetCIDRs from '../../../agent/blocked-target-cidrs.json' with { type: 'json' };
 
 export const WEBHOOK_MESSAGE_MAX_CHARS = 4000;
 export const WEBHOOK_DISCORD_MAX_CHARS = 1900;
@@ -60,17 +60,40 @@ function isAmbiguousNumericHost(host: string): boolean {
 }
 
 function isBlockedIPv4(parts: number[]): boolean {
-  const [a, b] = parts;
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 198 && (b === 18 || b === 19))
-  );
+  const address = parts.reduce((value, part) => value * 256 + part, 0);
+  return blockedTargetCIDRs.filter(range => !range.includes(':')).some(range => {
+    const [base, bits] = range.split('/');
+    const start = base!.split('.').reduce((value, part) => value * 256 + Number(part), 0);
+    const size = 2 ** (32 - Number(bits));
+    return Math.floor(address / size) === Math.floor(start / size);
+  });
+}
+
+function ipv6Bytes(host: string): number[] | null {
+  const halves = host.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - left.length - right.length;
+  if (missing < 0 || (halves.length === 1 && missing !== 0)) return null;
+  const words = [...left, ...Array(missing).fill('0'), ...right];
+  if (words.length !== 8 || words.some(word => !/^[a-f0-9]{1,4}$/.test(word))) return null;
+  return words.flatMap(word => { const n = Number.parseInt(word, 16); return [n >> 8, n & 255]; });
+}
+
+function isBlockedIPv6(host: string): boolean {
+  const address = ipv6Bytes(host);
+  if (!address) return true;
+  return blockedTargetCIDRs.filter(range => range.includes(':')).some(range => {
+    const [base, bits] = range.split('/');
+    const start = ipv6Bytes(base!)!;
+    const prefix = Number(bits);
+    return address.every((byte, index) => {
+      const remaining = Math.min(8, Math.max(0, prefix - index * 8));
+      const mask = remaining ? (255 << (8 - remaining)) & 255 : 0;
+      return (byte & mask) === (start[index]! & mask);
+    });
+  });
 }
 
 function isIPv4MappedIPv6(host: string): boolean {
@@ -86,9 +109,7 @@ function isUnsafeWebhookHostname(hostname: string): boolean {
   if (ipv4) return isBlockedIPv4(ipv4);
   if (!host.includes(':')) return false;
   if (isIPv4MappedIPv6(host)) return true;
-  if (host === '::' || host === '::1') return true;
-  if (/^(fc|fd|fe8|fe9|fea|feb)/.test(host)) return true;
-  return false;
+  return isBlockedIPv6(host);
 }
 
 /**
@@ -414,7 +435,7 @@ export async function sendWebhookMessage(
         signal: controller.signal,
       };
       if (request.body !== undefined) init.body = request.body;
-      const response = await scheduledFetch(request.url, init, io.fetch || fetch);
+      const response = await (io.fetch || fetch)(request.url, { ...init, signal: init.signal ?? AbortSignal.timeout(8_000) });
       if (response.status >= 200 && response.status < 300) {
         if (isBusinessWebhookFormat(config.format)) {
           const business = await readBusinessResponse(response, config.format);
@@ -436,9 +457,8 @@ export async function sendWebhookMessage(
         host: request.host,
         error: `HTTP ${response.status}${body ? `: ${body}` : ''}`,
       };
-      if (businessProvider && response.status < 500 && response.status !== 429 && response.status !== 408) return lastResult;
+      if (response.status < 500 && response.status !== 429 && response.status !== 408) return lastResult;
     } catch (error) {
-      if (error instanceof ScheduledBudgetExceeded || currentScheduledBudget()?.remainingMs() === 0) throw new ScheduledBudgetExceeded();
       lastResult = {
         ok: false, host: request.host,
         error: isBusinessWebhookFormat(config.format) ? `${config.format}: request failed` : errorDetail(error),

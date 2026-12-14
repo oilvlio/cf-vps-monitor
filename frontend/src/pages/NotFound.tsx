@@ -13,7 +13,7 @@ export default function NotFound() {
       justify="center"
       // .radix-themes 是不透明底，body 的 --monitor-page-bg 被它盖住，
       // 每个页面得自己重画一遍：/ 靠 .layout，/login 与 /db-init 靠 .login-page，
-      // 这里没有壳容器，所以直接画。不画的话 Aurora 这类以背景为主体的主题下是一片空白。
+      // 这里没有壳容器，所以直接画，避免自定义背景主题下出现一片空白。
       style={{ minHeight: '100vh', padding: '20px', gap: '16px', background: 'var(--monitor-page-bg)' }}
     >
       <Box style={{

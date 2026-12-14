@@ -1,11 +1,11 @@
 const PASSWORD_ALGORITHM = 'pbkdf2_sha256';
-const PBKDF2_ITERATIONS = 10000;
-const MIN_ACCEPTED_PBKDF2_ITERATIONS = 10000;
+// Cloudflare Workers（生产环境）对 WebCrypto PBKDF2 的迭代次数上限是 100,000，
+// 超过会抛 NotSupportedError。注意本地 workerd/测试不强制这个上限，所以不能靠
+// 本地跑通来判断，值必须固定在这一档。
+const PBKDF2_ITERATIONS = 100000;
 const SALT_BYTES = 16;
 const HASH_BYTES = 32;
-const LEGACY_SALT = 'cf-monitor-salt';
-const LEGACY_SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
-const MIN_ADMIN_PASSWORD_LENGTH = 6;
+const MIN_ADMIN_PASSWORD_LENGTH = 12;
 
 type ParsedPasswordHash = {
   iterations: number;
@@ -45,10 +45,6 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
-function constantTimeStringEqual(a: string, b: string): boolean {
-  return constantTimeEqual(encoder.encode(a), encoder.encode(b));
-}
-
 async function derivePbkdf2(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
     'raw',
@@ -70,12 +66,6 @@ async function derivePbkdf2(password: string, salt: Uint8Array, iterations: numb
   return new Uint8Array(bits);
 }
 
-async function hashLegacyPassword(password: string): Promise<string> {
-  const data = encoder.encode(password + LEGACY_SALT);
-  const hash = await crypto.subtle.digest('SHA-256', data);
-  return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
 function parsePasswordHash(hash: string): ParsedPasswordHash | null {
   const parts = hash.split('$');
   if (parts.length !== 4) {
@@ -93,7 +83,7 @@ function parsePasswordHash(hash: string): ParsedPasswordHash | null {
 
   if (
     !Number.isInteger(iterations) ||
-    iterations < MIN_ACCEPTED_PBKDF2_ITERATIONS ||
+    iterations !== PBKDF2_ITERATIONS ||
     !salt ||
     salt.length < SALT_BYTES ||
     !storedHash ||
@@ -111,11 +101,6 @@ export async function hashPassword(password: string): Promise<string> {
   return `${PASSWORD_ALGORITHM}$${PBKDF2_ITERATIONS}$${bytesToBase64(salt)}$${bytesToBase64(hash)}`;
 }
 
-export function needsPasswordRehash(hash: string): boolean {
-  const parsed = parsePasswordHash(hash);
-  return parsed === null || parsed.iterations < PBKDF2_ITERATIONS;
-}
-
 export function validateAdminPasswordStrength(password: string, _username = ''): string | null {
   if (Array.from(password).length < MIN_ADMIN_PASSWORD_LENGTH) {
     return `密码至少需要 ${MIN_ADMIN_PASSWORD_LENGTH} 位`;
@@ -131,10 +116,5 @@ export async function verifyPassword(password: string, hash: string): Promise<bo
     return constantTimeEqual(computed, parsed.hash);
   }
 
-  if (!LEGACY_SHA256_HEX_RE.test(hash)) {
-    return false;
-  }
-
-  const computedLegacyHash = await hashLegacyPassword(password);
-  return constantTimeStringEqual(computedLegacyHash, hash.toLowerCase());
+  return false;
 }

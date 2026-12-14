@@ -42,9 +42,19 @@ const secretQueryParamPattern = new RegExp(
   'gi',
 );
 
+export function maskSupabaseProjectRef(projectRef: string): string {
+  const ref = projectRef.trim();
+  if (!ref) return '';
+  if (ref.length <= 2) return '*'.repeat(ref.length);
+  if (ref.length <= 6) return `${ref[0]}***${ref.slice(-1)}`;
+  return `${ref.slice(0, 3)}***${ref.slice(-3)}`;
+}
+
 export function redactDatabaseSecrets(value: string): string {
   return value
     .replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, '[DATABASE_CONNECTION]')
+    .replace(/(https?:\/\/)([a-z0-9-]+)(\.supabase\.co\b)/gi, (_m, scheme: string, ref: string, host: string) =>
+      `${scheme}${maskSupabaseProjectRef(ref)}${host}`)
     .replace(/\b(authorization\s*[:=]\s*bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
     .replace(secretQueryParamPattern, '$1[REDACTED]')
     .replace(secretQuotedValuePattern, '$1[REDACTED]$2')

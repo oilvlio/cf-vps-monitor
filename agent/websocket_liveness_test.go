@@ -88,6 +88,7 @@ func livenessConnection(t *testing.T, mode string) (*safeWebSocketConn, <-chan [
 			<-ctx.Done()
 			return
 		}
+		reportCount := 0
 		for {
 			_, raw, err := peer.ReadMessage()
 			if err != nil {
@@ -97,10 +98,23 @@ func livenessConnection(t *testing.T, mode string) (*safeWebSocketConn, <-chan [
 			if err != nil {
 				return
 			}
+			reportCount++
 			select {
 			case seen <- reports:
 			case <-ctx.Done():
 				return
+			}
+			if mode == "rejected" {
+				if err := peer.WriteJSON(serverMessage{Type: "error", Code: "REPORT_REJECTED"}); err != nil {
+					return
+				}
+				continue
+			}
+			if mode == "temporary" && reportCount == 1 {
+				if err := peer.WriteJSON(serverMessage{Type: "error", Code: "REPORT_TEMPORARY_FAILURE"}); err != nil {
+					return
+				}
+				continue
 			}
 			if mode == "silent" {
 				<-ctx.Done()
@@ -165,13 +179,15 @@ func startLivenessSession(t *testing.T, conn *safeWebSocketConn, state *pingRepo
 	preparer := &reportPreparer{lastBasicInfoAt: time.Now(), collect: func(interval int) Report {
 		report := Report{Timestamp: time.Now().UnixMilli(), ReportInterval: interval, Version: "fixture"}
 		if large {
-			report.GPUs = []GPUInfo{{DeviceName: strings.Repeat("x", 1<<20)}}
+			// net.Pipe blocks any payload; keep JSON encoding below the 50ms
+			// heartbeat budget even with the race detector enabled.
+			report.GPUs = []GPUInfo{{DeviceName: strings.Repeat("x", 16<<10)}}
 		}
 		return report
 	}}
 	done := make(chan error, 1)
 	go func() {
-		done <- runWebSocketSession(conn, preparer, state, 3*time.Second, 50*time.Millisecond)
+		done <- runWebSocketSession(context.Background(), conn, preparer, state, 3*time.Second, 50*time.Millisecond)
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -185,42 +201,64 @@ func startLivenessSession(t *testing.T, conn *safeWebSocketConn, state *pingRepo
 	return done
 }
 
-func TestAUD24MissingResponsesEndSessionAndRetainResults(t *testing.T) {
-	for _, mode := range []string{"silent", "pongs"} {
+func TestSilentWebSocketEndsWithoutRetainingPingSamples(t *testing.T) {
+	state := backlogState(t)
+	queueResults(state, 1, time.Now().UnixMilli())
+	conn, seen, _, _ := livenessConnection(t, "silent")
+	done := startLivenessSession(t, conn, state, false)
+	select {
+	case <-seen:
+	case <-time.After(time.Second):
+		t.Fatal("no first report")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("silent peer should time out")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("socket liveness timeout missing")
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if len(state.pendingPing) != 0 {
+		t.Fatal("disconnected session retained attempted Ping samples")
+	}
+}
+
+func TestReportErrorsDoNotReplayPingOrGateUploads(t *testing.T) {
+	for _, mode := range []string{"pongs", "rejected", "temporary"} {
 		t.Run(mode, func(t *testing.T) {
-			state, _ := quietProbeFixture(t, 1)
-			deadline := time.Now().Add(time.Second)
-			for {
-				state.mu.Lock()
-				ready := len(state.pendingPing) == 1
-				state.mu.Unlock()
-				if ready {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("probe fixture did not complete")
-				}
-				time.Sleep(time.Millisecond)
-			}
+			state := backlogState(t)
+			queueResults(state, 1, time.Now().UnixMilli())
 			conn, seen, _, _ := livenessConnection(t, mode)
-			done := startLivenessSession(t, conn, state, false)
-			var first []Report
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			preparer := &reportPreparer{lastBasicInfoAt: time.Now(), collect: func(interval int) Report {
+				return Report{Timestamp: time.Now().UnixMilli(), ReportInterval: interval, CPU: 17}
+			}}
+			done := make(chan error, 1)
+			go func() {
+				done <- runWebSocketSession(ctx, conn, preparer, state, 50*time.Millisecond, 50*time.Millisecond)
+			}()
+			defer func() { cancel(); conn.Close(); <-done }()
 			select {
-			case first = <-seen:
-			case <-time.After(time.Second):
-				t.Fatal("peer did not receive initial report")
-			}
-			select {
-			case err := <-done:
-				if err == nil {
-					t.Fatal("missing ACK should fail the session")
+			case first := <-seen:
+				if len(first[0].PingResults) != 1 {
+					t.Fatal("missing buffered Ping")
 				}
-			case <-time.After(500 * time.Millisecond):
-				t.Fatal("unresponsive session did not end within its heartbeat budget")
+			case <-time.After(time.Second):
+				t.Fatal("no first report")
 			}
-			retry := state.takeRetryReports()
-			if len(retry) != 1 || len(retry[0].PingResults) != 1 || retry[0].Timestamp != first[0].Timestamp {
-				t.Fatalf("unacknowledged sample was lost: %+v", retry)
+			select {
+			case next := <-seen:
+				for _, report := range next {
+					if len(report.PingResults) != 0 {
+						t.Fatal("Ping replayed")
+					}
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("next upload stalled waiting for ACK")
 			}
 		})
 	}
@@ -333,7 +371,7 @@ func TestAUD24HeartbeatContinuesWhileCollecting(t *testing.T) {
 	}}
 	done := make(chan error, 1)
 	go func() {
-		done <- runWebSocketSession(conn, preparer, state, 3*time.Second, 50*time.Millisecond)
+		done <- runWebSocketSession(context.Background(), conn, preparer, state, 3*time.Second, 50*time.Millisecond)
 		close(done)
 	}()
 	t.Cleanup(func() {

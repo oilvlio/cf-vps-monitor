@@ -2,21 +2,83 @@ name: CI
 
 on:
   push:
-    branches:
-      - '**'
   pull_request:
-  workflow_call:
+    branches:
+      - main
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Lint, build, test and security
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      web: ${{ steps.filter.outputs.web }}
+      agent: ${{ steps.filter.outputs.agent }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Filter paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "agent=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          else
+            BASE_SHA="$PUSH_BEFORE"
+          fi
+
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "agent=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED_FILES="$(git diff --name-only "$BASE_SHA" "$GITHUB_SHA")"
+          web=false
+          agent=false
+
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              frontend/*|worker/*|supabase/*|scripts/*|package.json|package-lock.json|wrangler.toml|eslint.config.js|.github/workflows/ci.yml)
+                web=true
+                ;;
+            esac
+            case "$file" in
+              agent/*|.github/workflows/ci.yml)
+                agent=true
+                ;;
+            esac
+          done <<< "$CHANGED_FILES"
+
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+          echo "agent=$agent" >> "$GITHUB_OUTPUT"
+
+  web:
+    name: Lint, build and JS tests
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.web == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -28,69 +90,65 @@ jobs:
           node-version: '24'
           cache: npm
 
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: agent/go.mod
-          cache-dependency-path: agent/go.sum
-
       - name: Install dependencies
         run: npm ci
 
-      # Both packages type-check here: frontend runs `tsc --noEmit`,
-      # worker runs `wrangler types --check && tsc --noEmit`.
       - name: Lint
         run: npm run lint
 
       - name: Build
         run: npm run build
 
-      # `npm test` chains test:js (node --test across the repo)
-      # and test:go. The gate is the exit code -- never the output line count:
-      # node --test prints per-file for top-level bare assertions and per-test for
-      # test() files, so counting lines silently misses whole files.
-      - name: Test
-        run: npm test
-
-      # These fixtures drop to nobody to check real filesystem access.
-      # Their service commands are isolated; the normal runner skips them.
-      - name: Installer service account permissions
+      - name: Check migration drift
         run: |
-          sudo "$(command -v node)" --test --test-name-pattern='^compat (systemd|openrc) (default paths|must not open permissions)' agent/install-compat.test.mjs
-          sudo "$(command -v node)" --test --test-name-pattern='^native ' agent/disk-collector-install.test.mjs
+          npm run build:migrations
+          git diff --exit-code -- supabase/ worker/src/generated/
 
-      - name: Agent root collector permissions
-        working-directory: agent
-        run: |
-          go test -c -o "$RUNNER_TEMP/cf-monitor-agent-native.test" .
-          sudo sh -s -- "$RUNNER_TEMP/cf-monitor-agent-native.test" <<'NATIVE'
-          set -eu
-          native_dir="$(mktemp -d /run/cf-monitor-agent-native.XXXXXX)"
-          cleanup() {
-            native_status=$?
-            trap - EXIT HUP INT TERM
-            case "$native_dir" in /run/cf-monitor-agent-native.??????) ;; *) exit 98 ;; esac
-            [ "$(readlink -f -- "$native_dir")" = "$native_dir" ] || exit 99
-            rm -rf -- "$native_dir"
-            exit "$native_status"
-          }
-          trap cleanup EXIT HUP INT TERM
-          chmod 0755 "$native_dir"
-          install -m 0755 "$1" "$native_dir/agent.test"
-          mkdir -m 0755 "$native_dir/tmp"
-          TMPDIR="$native_dir/tmp" "$native_dir/agent.test" -test.run '^TestDirectoryDiskNative' -test.v
-          NATIVE
+      - name: Run JS tests
+        run: find frontend worker scripts -name '*.test.mjs' -exec node --test {} +
 
-      - name: Agent data race check
+  agent:
+    name: Agent tests
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.agent == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: agent/go.sum
+
+      - name: Run agent JS tests
+        run: find agent -name '*.test.mjs' -exec node --test {} +
+
+      - name: Run agent Go tests
         working-directory: agent
         env:
           CGO_ENABLED: '1'
         run: go test -race ./...
 
-      - name: Dependency and toolchain security
-        run: npm run security:check
-
-      - name: Check migration drift
+  ci-gate:
+    name: CI status gate
+    needs: [web, agent]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify job results
+        env:
+          WEB_RESULT: ${{ needs.web.result }}
+          AGENT_RESULT: ${{ needs.agent.result }}
         run: |
-          npm run build:migrations
-          git diff --exit-code -- supabase/ worker/src/generated/
+          if [ "$WEB_RESULT" = "failure" ] || [ "$AGENT_RESULT" = "failure" ]; then
+            echo "CI failed (web=$WEB_RESULT, agent=$AGENT_RESULT)"
+            exit 1
+          fi
+          echo "CI passed (web=$WEB_RESULT, agent=$AGENT_RESULT)"

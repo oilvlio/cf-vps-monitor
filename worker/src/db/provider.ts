@@ -2,8 +2,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { isSupabaseApiConfigured, type SupabaseApiEnv } from './supabase-api/client';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 
-export type DatabaseProvider = 'supabase-api';
-
 export interface SupabaseApiAppDatabase {
   provider: 'supabase-api';
   env: SupabaseApiEnv;
@@ -27,10 +25,6 @@ export class DatabaseConfigurationError extends Error {
 
 const requestDb = new AsyncLocalStorage<AppDatabase>();
 
-export function resolveDatabaseProvider(_env: DatabaseProviderEnv): DatabaseProvider {
-  return 'supabase-api';
-}
-
 export function getDatabase(env: DatabaseProviderEnv): AppDatabase {
   const existing = requestDb.getStore();
   if (existing) return existing;
@@ -51,6 +45,3 @@ export async function withDatabase<T>(
   return requestDb.run(database, () => fn(database));
 }
 
-export async function ensureDatabase(env: DatabaseProviderEnv): Promise<AppDatabase> {
-  return getDatabase(env);
-}

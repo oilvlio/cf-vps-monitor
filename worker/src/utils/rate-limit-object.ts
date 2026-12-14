@@ -1,0 +1,82 @@
+/**
+ * RATE_LIMIT 对象的统一入口。
+ *
+ * 敏感低频入口（管理员恢复 POST、Agent 鉴权失败、setup 初始化）走 DO 精确计数；
+ * 高频路径走原生 Rate Limiting 绑定。
+ */
+
+import type { Bindings } from '../index';
+// 同上：显式 `.ts` 扩展名以兼容 Node 原生加载。
+import { resolveDoLocationHint } from './durable-object-placement.ts';
+import { TtlCache } from '../monitor/cache/ttl-cache.ts';
+
+const RATE_LIMIT_OBJECT_SUFFIX = '-v2';
+
+/** 已知限流对象的逻辑名。调用方只应使用这里的值。 */
+export const RATE_LIMIT_OBJECT_NAMES = {
+  // 敏感低频入口：管理员恢复（POST）、Agent 鉴权失败、setup 初始化。
+  publicApi: 'public-api',
+  agentIngress: 'agent-ingress',
+  setupInit: 'setup-init',
+  // 健康 / 诊断探针。只读 /health，不写计数。
+  healthProbe: 'health-probe',
+} as const;
+
+/** 逻辑名 → 实际对象名。 */
+export function rateLimitObjectName(name: string): string {
+  return `${name}${RATE_LIMIT_OBJECT_SUFFIX}`;
+}
+
+export function rateLimitId(namespace: Bindings['RATE_LIMIT'], name: string): DurableObjectId {
+  return namespace.idFromName(rateLimitObjectName(name));
+}
+
+export function rateLimitStub(namespace: Bindings['RATE_LIMIT'], name: string, locationHint?: string) {
+  const hint = resolveDoLocationHint(locationHint);
+  return hint
+    ? namespace.get(rateLimitId(namespace, name), { locationHint: hint })
+    : namespace.get(rateLimitId(namespace, name));
+}
+
+type DoRateLimitBlockEntry = {
+  limit: number;
+  reset: number;
+};
+
+const DO_RATE_LIMIT_BLOCK_CACHE_MAX_MS = 60_000;
+const doRateLimitBlockCache = new TtlCache<DoRateLimitBlockEntry>(DO_RATE_LIMIT_BLOCK_CACHE_MAX_MS, 1024);
+
+/**
+ * 命中进程内 DO 超限短路缓存时，直接返回 429 所需的限流元数据，避免重复请求 DO + storage.get。
+ */
+export function getCachedDoRateLimitBlock(
+  scope: string,
+  ip: string,
+  nowMs = Date.now(),
+): { allowed: false; limit: number; remaining: 0; retryAfter: number; reset: number } | null {
+  const key = `${scope}:${ip}`;
+  const entry = doRateLimitBlockCache.get(key);
+  if (!entry) return null;
+  const resetMs = entry.reset * 1000;
+  if (resetMs <= nowMs) {
+    doRateLimitBlockCache.delete(key);
+    return null;
+  }
+  return {
+    allowed: false,
+    limit: entry.limit,
+    remaining: 0,
+    retryAfter: Math.max(1, Math.ceil((resetMs - nowMs) / 1000)),
+    reset: entry.reset,
+  };
+}
+
+export function setCachedDoRateLimitBlock(
+  scope: string,
+  ip: string,
+  limit: number,
+  reset: number,
+): void {
+  if (!Number.isFinite(reset) || reset <= 0) return;
+  doRateLimitBlockCache.set(`${scope}:${ip}`, { limit, reset });
+}

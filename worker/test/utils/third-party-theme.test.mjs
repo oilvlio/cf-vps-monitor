@@ -2,13 +2,11 @@ import assert from 'node:assert/strict';
 import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 
 const {
-  THIRD_PARTY_THEME_PREFIX,
   escapeHtml,
   injectTitle,
   readThemeVersion,
 } = createWorkerLoader().load('worker/src/utils/third-party-theme.ts');
 
-assert.equal(THIRD_PARTY_THEME_PREFIX, '/mt/');
 assert.equal(escapeHtml('<script>"a"&\'b\''), '&lt;script&gt;&quot;a&quot;&amp;&#39;b&#39;');
 
 {

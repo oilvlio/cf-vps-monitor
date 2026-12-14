@@ -5,7 +5,7 @@
 ## 特性
 
 - **服务器监控**：在线状态、CPU、GPU（需 `--enable-gpu`）、内存、Swap、磁盘、负载、CPU 温度（Linux）、网络速率、月度流量与到期提醒。
-- **实时看板**：首页与详情页通过 WebSocket 实时刷新，支持自定义主题与第三方主题包（GitHub Release）。
+- **实时看板**：首页与详情页通过 WebSocket 实时刷新，支持自定义主题与构建时从 GitHub Release 下载并打包的第三方主题。
 - **延迟监测**：支持 ICMP、TCP、HTTP/HTTPS 探测任务，展示延迟历史与丢包。
 - **告警通知**：支持 Telegram 与 Webhook，覆盖离线、到期、负载与 IP 变更告警。
 - **省配额与安全**：无人观看时自动拉长采样与批量上报间隔；后台使用 HttpOnly Cookie + CSRF + 可选 MFA / Turnstile；支持用 `SUPABASE_SECRET_KEY` 重置管理员。

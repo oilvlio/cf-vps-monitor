@@ -171,7 +171,6 @@ interface LiveSnapshot {
   last_known: Record<string, LiveSnapshotClient>;
   count: number;
   timestamp: number;
-  metadata_version?: string;
 }
 
 interface AgentPolicySettings {
@@ -797,18 +796,7 @@ export class LiveDataDO {
       count: onlineClients.length,
       timestamp: Date.now(),
     };
-    if (this.adminClientsUpdatedAt !== null) {
-      snapshot.metadata_version = String(this.adminClientsUpdatedAt);
-    }
     return snapshot;
-  }
-
-  private async buildSnapshotWithMetadataVersion(): Promise<LiveSnapshot> {
-    if (this.adminClientsUpdatedAt === null) {
-      const snapshot = await this.readAdminClientsSnapshot();
-      this.adminClientsUpdatedAt = snapshot?.updatedAt || 0;
-    }
-    return this.buildSnapshot();
   }
 
   private async validatePrivateViewer(
@@ -2560,7 +2548,7 @@ export class LiveDataDO {
 
     // HTTP GET - 获取缓存的实时数据
     if (request.method === 'GET') {
-      return new Response(JSON.stringify(await this.buildSnapshotWithMetadataVersion()), {
+      return new Response(JSON.stringify(this.buildSnapshot()), {
         headers: { 'Content-Type': 'application/json' },
       });
     }

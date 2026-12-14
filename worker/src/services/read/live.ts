@@ -2,11 +2,10 @@
  * 实时快照（LIVE_DATA Durable Object）的统一读入口。
  *
  * 原生读 API 里有多条路径都需要同一份 DO 快照：
- * - `/api/live` 代理原始响应；
- * - `/api/live/clients`、`/api/public/bootstrap` 取解析后的 JSON；
+ * - 管理健康探针读取原始快照；
  * - monitor 的 `/api/nodes` 把实时条目合进节点投影。
  *
- * 这里只负责“带上管理员视角去 DO 读、校验形状、失败时明确报错”，
+ * 这里只负责从 DO 读取、校验形状、失败时明确报错，
  * 限流、缓存头、Server-Timing 仍留在各路由。路由之间不要再各自拼
  * `https://do/live`，否则失败回退的口径很容易漂移。
  */

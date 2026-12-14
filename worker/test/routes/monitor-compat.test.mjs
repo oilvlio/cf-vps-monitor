@@ -50,14 +50,11 @@ const liveBody = {
   timestamp: NOW,
 };
 
-const liveRequests = [];
 const env = {
   LIVE_DATA: {
     idFromName: () => 'global',
     get: () => ({
-      fetch: async (request) => {
-        const search = new URL(request.url).search;
-        liveRequests.push(search);
+      fetch: async () => {
         return new Response(JSON.stringify(liveBody), { headers: { 'Content-Type': 'application/json' } });
       },
     }),
@@ -504,16 +501,13 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
   }
 }
 
-// --- 管理员会话可见隐藏节点（与内置前台一致），访客不可见 ---
+// --- 管理员与访客使用同一节点集合，但管理员响应不可共享缓存 ---
 {
-  liveRequests.length = 0;
   const guest = await (await get('/nodes')).json();
   assert.equal(guest.admin, false);
-  assert.ok(liveRequests.length > 0 && liveRequests.every(search => !search.includes('include_hidden')));
 
   adminAllowed = true;
   try {
-    liveRequests.length = 0;
     const res = await monitorCompatRoutes.request('/nodes', {
       method: 'GET',
       headers: { Cookie: 'cf_monitor_session=test' },

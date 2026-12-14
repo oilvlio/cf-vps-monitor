@@ -38,7 +38,7 @@ export function ServerInstallDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const apiFetch = useApi();
-  const { liveData, enrollmentRedeemedSeq } = useLiveData();
+  const { liveData } = useLiveData();
   const [platform, setPlatform] = useState<AgentInstallPlatform>('unix');
   const [scriptDomain, setScriptDomain] = useState('');
   const [generating, setGenerating] = useState(false);
@@ -46,23 +46,18 @@ export function ServerInstallDialog({
   const [options, setOptions] = useState<AgentInstallOptions>(() => loadSavedInstallDefaults());
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [accessStatus, setAccessStatus] = useState<'pending' | 'online'>('pending');
-  const [baselineSeq, setBaselineSeq] = useState(0);
   const [sawOffline, setSawOffline] = useState(false);
   const clientUuid = client?.uuid;
   const liveKey = clientUuid ? String(monitorNumericId(clientUuid)) : '';
   const isOnlineNow = Boolean(liveKey && liveData?.online.includes(liveKey));
-  const currentRedeemedSeq = clientUuid ? (enrollmentRedeemedSeq[clientUuid] ?? 0) : 0;
   const isOnlineRef = useRef(isOnlineNow);
   isOnlineRef.current = isOnlineNow;
-  const redeemedSeqRef = useRef(currentRedeemedSeq);
-  redeemedSeqRef.current = currentRedeemedSeq;
 
   useEffect(() => {
     if (!open || !clientUuid) return;
     let cancelled = false;
     setLocalEnrollment(undefined);
     setAccessStatus('pending');
-    setBaselineSeq(redeemedSeqRef.current);
     setSawOffline(!isOnlineRef.current);
     setOptions(loadSavedInstallDefaults());
     setAdvancedOpen(false);
@@ -114,18 +109,16 @@ export function ServerInstallDialog({
       setSawOffline(true);
       return;
     }
-    const redeemed = currentRedeemedSeq > baselineSeq;
-    if (isOnlineNow && (redeemed || sawOffline)) {
+    if (isOnlineNow && sawOffline) {
       setAccessStatus('online');
       toast.success(`${client?.name || clientUuid} 已上线`);
     }
-  }, [open, clientUuid, client?.name, localEnrollment, accessStatus, isOnlineNow, sawOffline, currentRedeemedSeq, baselineSeq]);
+  }, [open, clientUuid, client?.name, localEnrollment, accessStatus, isOnlineNow, sawOffline]);
 
   const handleGenerateEnrollment = useCallback(async () => {
     if (!clientUuid) return;
     setGenerating(true);
     setAccessStatus('pending');
-    setBaselineSeq(redeemedSeqRef.current);
     setSawOffline(!isOnlineRef.current);
     try {
       const res = await apiFetch<{ enrollment: string }>(`/admin/clients/${clientUuid}/enrollment`, {

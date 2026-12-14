@@ -66,6 +66,16 @@ export function loadPingWindowStats(
     .catch(() => { throw new ReadUnavailableError(); });
 }
 
+/** 长档位合并查询：一次 RPC 同时返回 Ping 绘图桶与整窗统计。 */
+export function loadPingRollupWithStats(
+  database: db.QueryDatabase,
+  query: Omit<PingHistoryQuery, 'plan'> & { stepSec: number },
+): Promise<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }> {
+  const { uuid, taskIds, start, end, stepSec, limit } = query;
+  return db.getPingRollupRangeWithStats(database, uuid, taskIds, start, end, stepSec, limit)
+    .catch(() => { throw new ReadUnavailableError(); });
+}
+
 export type AggregatedHostHistoryQuery = {
   uuid: string;
   start: string;

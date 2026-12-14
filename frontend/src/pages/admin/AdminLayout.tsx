@@ -162,6 +162,10 @@ export default function AdminLayout() {
     window.open("/", "_blank", "noopener,noreferrer");
   };
 
+  const returnToPublicSite = () => {
+    window.location.assign("/");
+  };
+
   const themeIcon =
     theme === "dark" ? <Moon size={18} /> : theme === "light" ? <Sun size={18} /> : <Laptop size={18} />;
   const nextThemeLabel =
@@ -229,7 +233,7 @@ export default function AdminLayout() {
         </nav>
 
         <div className="admin-sidebar-footer">
-          <Button variant="outline" size="sm" className="admin-sidebar-action" onClick={openPublicSite}>
+          <Button variant="outline" size="sm" className="admin-sidebar-action" onClick={returnToPublicSite}>
             <Home size={14} /> 返回前台
           </Button>
           <Button variant="outline" size="sm" className="admin-sidebar-action admin-sidebar-logout" onClick={() => void handleLogout()} disabled={loggingOut}>

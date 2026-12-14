@@ -9,14 +9,13 @@ export type PublicClient = Omit<PublicClientRow, 'ipv4' | 'ipv6'> & {
 
 type PublicClientSource = PublicClientRow & {
   token?: unknown;
-  remark?: unknown;
 };
 
 export const PUBLIC_CLIENT_FIELDS = [
   'uuid', 'name', 'cpu_name', 'virtualization', 'arch', 'cpu_cores', 'os',
   'kernel_version', 'gpu_name', 'region', 'public_remark', 'mem_total', 'swap_total',
   'disk_total', 'version', 'price', 'billing_cycle', 'auto_renewal', 'currency',
-  'expired_at', 'group', 'tags', 'hidden', 'traffic_limit', 'traffic_limit_type',
+  'expired_at', 'group', 'tags', 'traffic_limit', 'traffic_limit_type',
   'traffic_reset_day', 'sort_order', 'created_at', 'updated_at',
 ] as const satisfies readonly (keyof PublicClientRow)[];
 

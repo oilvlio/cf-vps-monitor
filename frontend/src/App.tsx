@@ -118,7 +118,7 @@ export default function App() {
               <Routes>
                 <Route path="/" element={<Layout />}>
                   <Route index element={<LiveDataRoute><PublicIndexRoute /></LiveDataRoute>} />
-                  <Route path="instance/:uuid" element={<LiveDataRoute><Instance /></LiveDataRoute>} />
+                  <Route path="instance/:id" element={<LiveDataRoute><Instance /></LiveDataRoute>} />
                 </Route>
 
                 <Route path="/login" element={<Login />} />

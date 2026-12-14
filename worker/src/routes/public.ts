@@ -35,7 +35,6 @@ import { liveDataStub } from '../utils/live-data-object';
 import { checkNativeRateLimit, type NativeRateLimitTier } from '../utils/native-rate-limit';
 import { RATE_LIMIT_OBJECT_NAMES, getCachedDoRateLimitBlock, rateLimitStub, setCachedDoRateLimitBlock } from '../utils/rate-limit-object';
 import { buildMonitorMe } from '../monitor/contract';
-import { loadLiveSnapshot } from '../services/read/live';
 import { publicNodeList, type PublicNode } from '../services/read/nodes';
 import { readFailureResponse } from '../services/read/failure';
 import { TtlCache } from '../monitor/cache/ttl-cache';
@@ -59,9 +58,6 @@ const PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX = 5;
 const LOGIN_IP_REQUEST_RATE_LIMIT_MAX = 20;
 const LOGIN_UNKNOWN_USER_DUMMY_HASH_MAX = 3;
 const PUBLIC_METADATA_CACHE_SECONDS = 30;
-// 后台视角的客户端快照用更短的 TTL：同一 isolate 里的管理员改动立即失效，
-// 跨 isolate 最长也只有这么久的旧数据。
-const PUBLIC_ADMIN_SNAPSHOT_CACHE_SECONDS = 5;
 const PUBLIC_METADATA_CACHE_MS = PUBLIC_METADATA_CACHE_SECONDS * 1000;
 const PUBLIC_METADATA_CACHE_MAX_ENTRIES = 256;
 const ADMIN_SESSION_EDGE_CACHE_SECONDS = 30;
@@ -94,9 +90,6 @@ type AdminClientsSnapshotOverlay = {
 
 let publicSettingsCache: { value: PublicSettings; expiresAt: number } | null = null;
 let publicClientsSnapshotCache: PublicClientsSnapshot | null = null;
-// 后台视角（include_hidden=1）的短缓存：同一 isolate 内连续的后台请求不再每次重拉
-// Supabase 客户端列表 + LIVE_DATA 覆盖层。后台改动数据时通过 invalidatePublicMetadataCache 清掉。
-let publicAdminClientsSnapshotCache: PublicClientsSnapshot | null = null;
 const publicMetadataResponseCache = new Map<string, { value: unknown; expiresAt: number }>();
 let lastLoginRateLimitCleanupAt = 0;
 const loginFailureAuditThrottle = new Map<string, { expiresAt: number }>();
@@ -107,11 +100,6 @@ const anonMeEdgeCache = createAnonEdgeCache({
   seconds: 15,
   header: 'X-CF-VPS-Monitor-Me-Cache',
   cachedAtHeader: 'X-CF-VPS-Monitor-Me-Cached-At',
-});
-const anonBootstrapEdgeCache = createAnonEdgeCache({
-  seconds: 10,
-  header: 'X-CF-VPS-Monitor-Bootstrap-Cache',
-  cachedAtHeader: 'X-CF-VPS-Monitor-Bootstrap-Cached-At',
 });
 const anonClientsEdgeCache = createAnonEdgeCache({
   seconds: PUBLIC_METADATA_CACHE_SECONDS,
@@ -210,7 +198,6 @@ async function isFreshPublicMetadataRequest(c: PublicContext): Promise<boolean> 
 export function invalidatePublicMetadataCache(): void {
   publicSettingsCache = null;
   publicClientsSnapshotCache = null;
-  publicAdminClientsSnapshotCache = null;
   publicMetadataResponseCache.clear();
 }
 
@@ -314,8 +301,8 @@ async function readAdminClientsSnapshotOverlay(c: PublicContext): Promise<AdminC
   };
 }
 
-function applyPublicClientsOverlay(clients: PublicClient[], overlay: AdminClientsSnapshotOverlay | null, includeHidden = false): PublicClient[] {
-  if (!overlay) return clients.filter(client => includeHidden || !client.hidden);
+function applyPublicClientsOverlay(clients: PublicClient[], overlay: AdminClientsSnapshotOverlay | null): PublicClient[] {
+  if (!overlay) return clients;
   const removed = new Set(overlay.removed);
   const byUuid = new Map(
     clients
@@ -333,35 +320,30 @@ function applyPublicClientsOverlay(clients: PublicClient[], overlay: AdminClient
     const next = { ...existing, ...client };
     byUuid.set(client.uuid, next);
   }
-  return [...byUuid.values()].filter(client => includeHidden || !client.hidden);
+  return [...byUuid.values()];
 }
 
-export async function getPublicClientsSnapshot(c: PublicContext, database: db.QueryDatabase, force = false, includeHidden = false): Promise<PublicClientsSnapshot> {
+export async function getPublicClientsSnapshot(c: PublicContext, database: db.QueryDatabase, force = false): Promise<PublicClientsSnapshot> {
   const now = Date.now();
-  if (!includeHidden && !force && cacheIsFresh(publicClientsSnapshotCache, now)) return publicClientsSnapshotCache!;
-  if (includeHidden && !force && cacheIsFresh(publicAdminClientsSnapshotCache, now)) return publicAdminClientsSnapshotCache!;
+  if (!force && cacheIsFresh(publicClientsSnapshotCache, now)) return publicClientsSnapshotCache!;
 
   const [clients, overlay] = await Promise.all([
     db.listPublicClientRows(database),
     readAdminClientsSnapshotOverlay(c),
   ]);
   let publicClients = clients.map(toPublicClient);
-  publicClients = applyPublicClientsOverlay(publicClients, overlay, includeHidden);
+  publicClients = applyPublicClientsOverlay(publicClients, overlay);
   // 价格字段保持原值下发；各主题自行决定是否展示。
   const publicClientIds = new Set(publicClients.map(client => client.uuid));
   const nodes = publicNodeList(publicClients);
-  const snapshotExpiresAt = now + (includeHidden ? PUBLIC_ADMIN_SNAPSHOT_CACHE_SECONDS * 1000 : PUBLIC_METADATA_CACHE_MS);
+  const snapshotExpiresAt = now + PUBLIC_METADATA_CACHE_MS;
   const snapshot = {
     clients: publicClients,
     nodes,
     publicClientIds,
-    // 快照自身的新鲜度：后台视角 5s，公开视角 30s。
     expiresAt: snapshotExpiresAt,
   };
-  // 后台视角的快照有 5s 短缓存：可见性窗口极短，管理员改动数据时会立即被
-  // invalidatePublicMetadataCache（admin 路由都调用）清掉，所以不会长期占旧数据。
-  if (!includeHidden) publicClientsSnapshotCache = snapshot;
-  else publicAdminClientsSnapshotCache = snapshot;
+  publicClientsSnapshotCache = snapshot;
   return snapshot;
 }
 
@@ -513,10 +495,6 @@ export async function guardMonitorMetrics(
   bucket: string,
 ): Promise<Response | null> {
   return publicNativeRateLimit(c, `history:${bucket}`, 30);
-}
-
-export function guardPublicLive(c: PublicContext): Promise<Response | null> {
-  return publicNativeRateLimit(c, 'live');
 }
 
 export function guardAdminRecoveryStatus(c: PublicContext): Promise<Response | null> {
@@ -1153,8 +1131,7 @@ publicRoutes.get('/me', async (c) => {
 
 publicRoutes.get('/clients', async (c) => {
   const fresh = await isFreshPublicMetadataRequest(c);
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const edgeCacheReq = !fresh && !includeHidden
+  const edgeCacheReq = !fresh
     ? new Request(new URL('/api/clients', c.req.url).toString(), { method: 'GET' })
     : null;
   if (edgeCacheReq) {
@@ -1162,15 +1139,14 @@ publicRoutes.get('/clients', async (c) => {
     if (edgeCached) return edgeCached;
   }
 
-  const limited = includeHidden ? null : await guardPublicMetadata(c, 'clients');
+  const limited = await guardPublicMetadata(c, 'clients');
   if (limited) return limited;
-  const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
+  const cached = !fresh ? getCachedPublicMetadataResponse(c) : null;
   if (cached) {
     if (edgeCacheReq) anonClientsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, cached);
     return cached;
   }
-  const snapshot = await getPublicClientsSnapshot(c, getDatabase(c.env), fresh, includeHidden);
-  if (includeHidden) return privateJsonResponse(snapshot.clients);
+  const snapshot = await getPublicClientsSnapshot(c, getDatabase(c.env), fresh);
   const response = setPublicMetadataResponse(c, snapshot.clients);
   if (edgeCacheReq) anonClientsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
   return response;
@@ -1196,46 +1172,6 @@ publicRoutes.get('/public', async (c) => {
   }
   const response = setPublicMetadataResponse(c, await getPublicSettings(getDatabase(c.env), fresh));
   if (edgeCacheReq) anonPublicSettingsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
-  return response;
-});
-
-// 公开首屏 bootstrap：合并设置、节点元数据和最近实时快照，减少冷启动串行请求。
-publicRoutes.get('/public/bootstrap', async (c) => {
-  const fresh = await isFreshPublicMetadataRequest(c);
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const edgeCacheReq = !fresh && !includeHidden
-    ? new Request(new URL('/api/public/bootstrap', c.req.url).toString(), { method: 'GET' })
-    : null;
-  if (edgeCacheReq) {
-    const edgeCached = await anonBootstrapEdgeCache.get(edgeCacheReq);
-    if (edgeCached) return edgeCached;
-  }
-
-  const limited = includeHidden ? null : await guardPublicMetadata(c, 'bootstrap');
-  if (limited) return limited;
-  const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
-  if (cached) {
-    if (edgeCacheReq) anonBootstrapEdgeCache.put(waitUntilFrom(c), edgeCacheReq, cached);
-    return cached;
-  }
-
-  const [settings, snapshot, live] = await Promise.all([
-    getPublicSettings(getDatabase(c.env), fresh),
-    getPublicClientsSnapshot(c, getDatabase(c.env), fresh, includeHidden),
-    loadLiveSnapshot(c.env, includeHidden),
-  ]);
-  const payload = {
-    settings,
-    clients: snapshot.clients,
-    nodes: snapshot.nodes,
-    live,
-    metadata_version: String(snapshot.expiresAt),
-    snapshot_at: Date.now(),
-    server_time: Date.now(),
-  };
-  if (includeHidden) return privateJsonResponse(payload);
-  const response = setPublicMetadataResponse(c, payload);
-  if (edgeCacheReq) anonBootstrapEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
   return response;
 });
 

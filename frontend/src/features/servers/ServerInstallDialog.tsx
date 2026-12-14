@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import { ChevronDown, ChevronRight, Copy, Info, KeyRound, RotateCcw, Save } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
 import { useLiveData } from '../../contexts/LiveDataContext';
+import { monitorNumericId } from '../../utils/monitorNodes';
 import type { ClientInfo } from '../../types';
 import {
   buildAgentInstallCommand,
@@ -48,7 +49,8 @@ export function ServerInstallDialog({
   const [baselineSeq, setBaselineSeq] = useState(0);
   const [sawOffline, setSawOffline] = useState(false);
   const clientUuid = client?.uuid;
-  const isOnlineNow = Boolean(clientUuid && liveData?.online.includes(clientUuid));
+  const liveKey = clientUuid ? String(monitorNumericId(clientUuid)) : '';
+  const isOnlineNow = Boolean(liveKey && liveData?.online.includes(liveKey));
   const currentRedeemedSeq = clientUuid ? (enrollmentRedeemedSeq[clientUuid] ?? 0) : 0;
   const isOnlineRef = useRef(isOnlineNow);
   isOnlineRef.current = isOnlineNow;

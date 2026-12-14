@@ -21,7 +21,6 @@ create table if not exists clients (
   ipv4 text not null default '',
   ipv6 text not null default '',
   region text not null default '',
-  remark text not null default '',
   public_remark text not null default '',
   mem_total bigint not null default 0,
   swap_total bigint not null default 0,
@@ -34,7 +33,6 @@ create table if not exists clients (
   expired_at timestamptz,
   "group" text not null default '',
   tags text not null default '',
-  hidden smallint not null default 0,
   traffic_limit bigint not null default 0,
   -- 默认口径为「总计」（上行+下行），与后台新建节点的默认值一致。
   traffic_limit_type text not null default 'sum',

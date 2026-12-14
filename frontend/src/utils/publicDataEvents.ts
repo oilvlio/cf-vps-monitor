@@ -1,5 +1,3 @@
-import { clearCachedPublicBootstrap } from './publicBootstrap';
-import { normalizePublicClientPatch, patchCachedPublicBootstrapClients } from './publicBootstrap';
 import { broadcastCrossTab, subscribeCrossTab } from './crossTabEvents';
 import { removeLocalStorageItem } from './browserStorage';
 import { clearCachedPublicSettings } from './publicSettings';
@@ -28,9 +26,7 @@ export function notifyPublicDataUpdated(detail?: PublicDataUpdateDetail) {
 }
 
 function applyPublicDataUpdate(detail?: PublicDataUpdateDetail): void {
-  if (detail?.clients) patchCachedPublicBootstrapClients(detail);
-  else {
-    clearCachedPublicBootstrap();
+  if (!detail?.clients) {
     clearCachedPublicSettings();
   }
 }
@@ -40,15 +36,7 @@ function sanitizePublicDataUpdate(detail?: PublicDataUpdateDetail): PublicDataUp
   if (!detail.clients) return detail.force ? { force: true } : undefined;
   const remove = new Set((Array.isArray(detail.clients.remove) ? detail.clients.remove : [])
     .filter((uuid): uuid is string => typeof uuid === 'string' && uuid.trim() !== ''));
-  const upsert = [];
-  for (const raw of Array.isArray(detail.clients.upsert) ? detail.clients.upsert : []) {
-    const client = normalizePublicClientPatch(raw);
-    if (!client) continue;
-    // Consumers have different visibility: refresh their own authorized view
-    // instead of sending hidden metadata or removing it from an admin's list.
-    if (client.hidden) return { force: true };
-    upsert.push(client);
-  }
+  const upsert = Array.isArray(detail.clients.upsert) ? detail.clients.upsert : [];
   return { ...(detail.force ? { force: true } : {}), clients: { upsert, remove: [...remove] } };
 }
 

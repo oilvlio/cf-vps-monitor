@@ -191,7 +191,6 @@ const client = {
   uuid: 'node-1',
   name: '东京 · 软银',
   sort_order: 3,
-  hidden: false,
   region: 'JP',
   group: '亚洲',
   public_remark: '三网直连',

@@ -52,24 +52,22 @@ export type LoadNodesDeps = {
   env: LoadNodesEnv;
   /** /api/nodes 请求的 origin（hub 契约里 me.site 的口径）。 */
   siteUrl: string;
-  /** 公开节点快照（带 overlay 与可见性处理）；管理员会话时 includeHidden 为 true。 */
-  snapshot: (includeHidden: boolean) => Promise<{ clients: readonly PublicClient[] }>;
+  /** 公开节点快照（带 overlay）。 */
+  snapshot: () => Promise<{ clients: readonly PublicClient[] }>;
   /** 当前请求是否管理员会话。 */
   adminSession: () => Promise<boolean>;
 };
 
 export async function loadNodes(deps: LoadNodesDeps): Promise<LoadNodesResult> {
-  // 管理员身份要先于快照与实时数据确定：它决定是否包含隐藏节点。匿名请求没有会话
-  // cookie，这一步不碰库；管理员请求多一次（带缓存的）会话校验。
-  const adminResult = await timed(() => deps.adminSession());
-  const admin = adminResult.value;
-  const [snapshotResult, liveResult] = await Promise.all([
-    timed(() => deps.snapshot(admin)),
-    timed(() => loadLiveSnapshot(deps.env, admin).catch((err) => {
+  const [adminResult, snapshotResult, liveResult] = await Promise.all([
+    timed(() => deps.adminSession()),
+    timed(() => deps.snapshot()),
+    timed(() => loadLiveSnapshot(deps.env).catch((err) => {
       console.error(`[nodes] loadLiveSnapshot failed: ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`);
       throw err;
     })),
   ]);
+  const admin = adminResult.value;
   const snapshot = snapshotResult.value;
   const live = liveResult.value;
 

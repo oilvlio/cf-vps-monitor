@@ -17,9 +17,10 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { toast } from 'sonner';
-import { Copy, Eye, EyeOff, GripVertical, KeyRound, Plus, RefreshCw, Search, Server, Settings2, Terminal, Trash2 } from 'lucide-react';
+import { Copy, GripVertical, KeyRound, Plus, RefreshCw, Search, Server, Settings2, Terminal, Trash2 } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
 import { useLiveData } from '../../contexts/LiveDataContext';
+import { monitorNumericId } from '../../utils/monitorNodes';
 import type { ClientInfo } from '../../types';
 import { lockXClampYToBounds, type DragBounds } from '../../utils/dragModifiers';
 import {
@@ -128,7 +129,6 @@ function SortableServerRow({
         </button>
         <div style={{ display: 'flex', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
           {client.group && <Badge variant="outline">{client.group}</Badge>}
-          {client.hidden && <Badge variant="secondary">隐藏</Badge>}
         </div>
       </td>
       <td className="col-status">
@@ -311,22 +311,6 @@ export default function ServersListPage() {
     }
   };
 
-  const handleBulkVisibility = async (hidden: boolean) => {
-    const uuids = [...selected];
-    if (uuids.length === 0) return;
-    try {
-      await apiFetch('/admin/clients/batch-hide', {
-        method: 'POST',
-        body: JSON.stringify({ uuids, hidden }),
-      });
-      toast.success(hidden ? `已隐藏 ${uuids.length} 台服务器` : `已显示 ${uuids.length} 台服务器`);
-      setSelected(new Set());
-      await loadClients();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '批量更新失败');
-    }
-  };
-
   const handleRotateToken = async () => {
     if (!rotateTarget) return;
     try {
@@ -395,8 +379,7 @@ export default function ServersListPage() {
     }
   }, []);
 
-  const onlineCount = clients.filter(c => onlineSet.has(c.uuid)).length;
-  const hiddenCount = clients.filter(c => c.hidden).length;
+  const onlineCount = clients.filter(c => onlineSet.has(String(monitorNumericId(c.uuid)))).length;
 
   return (
     <div className="sa-page">
@@ -421,7 +404,6 @@ export default function ServersListPage() {
           { label: '节点总数', value: String(clients.length) },
           { label: '在线节点', value: String(onlineCount) },
           { label: '离线节点', value: String(Math.max(0, clients.length - onlineCount)) },
-          { label: '隐藏节点', value: String(hiddenCount) },
         ]}
       />
 
@@ -455,12 +437,6 @@ export default function ServersListPage() {
           {selected.size > 0 && (
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               <span className="sa-muted" style={{ fontSize: 12 }}>已选 {selected.size} 台</span>
-              <Button variant="outline" size="sm" onClick={() => void handleBulkVisibility(true)}>
-                <EyeOff size={13} /> 隐藏
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => void handleBulkVisibility(false)}>
-                <Eye size={13} /> 显示
-              </Button>
               <Button variant="outline" size="sm" onClick={() => setConfirmDelete(true)}>
                 <Trash2 size={13} /> 删除
               </Button>
@@ -509,7 +485,7 @@ export default function ServersListPage() {
                       <SortableServerRow
                         key={client.uuid}
                         client={client}
-                        online={onlineSet.has(client.uuid)}
+                        online={onlineSet.has(String(monitorNumericId(client.uuid)))}
                         checked={selected.has(client.uuid)}
                         canReorder={canReorder}
                         onToggleSelect={toggleSelect}

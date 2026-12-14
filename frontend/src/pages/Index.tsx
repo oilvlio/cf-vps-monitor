@@ -1,8 +1,7 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { Flex, Text, Box } from '@radix-ui/themes';
 import { AlertTriangle, Globe2, RadioTower, Signal, UploadCloud } from 'lucide-react';
 import { useLiveData } from '../contexts/LiveDataContext';
-import { useAuth } from '../contexts/AuthContext';
 import { ClientInfo, LiveDataMap } from '../types';
 import { getNodeStatsSummary } from '../utils/monitorView';
 import {
@@ -10,12 +9,8 @@ import {
   defaultStatusCardVisibility,
   StatusCardKey,
 } from '../utils/dashboardStatus';
-import { fetchPublicBootstrap } from '../utils/publicBootstrap';
-import { mergePublicClientPatch, normalizePublicClients } from '../utils/publicClients';
-import { fetchWithBootstrapRetry } from '../utils/api';
 import { getNodeDisplayRecord, getNodeLastReportTime, getNodeStatus } from '../utils/nodeMetrics';
-import { notifyPublicDataReady, subscribePublicDataUpdated } from '../utils/publicDataEvents';
-import type { PublicDataUpdateDetail } from '../utils/publicDataEvents';
+import { notifyPublicDataReady } from '../utils/publicDataEvents';
 
 const NodeCard = React.lazy(() => import('../components/NodeCard'));
 const NodeDisplay = React.lazy(() => import('../components/NodeDisplay'));
@@ -46,10 +41,6 @@ function mergeLiveClientMetadata(clients: ClientInfo[], liveClients: LiveDataMap
     const liveClient = liveByUuid.get(client.uuid);
     return liveClient?.region && !client.region ? { ...client, region: liveClient.region } : client;
   });
-}
-
-function applyPublicClientUpdate(current: ClientInfo[], detail: PublicDataUpdateDetail | undefined, includeHidden: boolean): ClientInfo[] {
-  return mergePublicClientPatch(current, detail, { includeHidden });
 }
 
 /* ========== Top Card ========== */
@@ -128,118 +119,15 @@ export function ApiUnavailableNotice({ error }: { error: string }) {
 }
 
 export default function Index() {
-  const { authLoading, isAuthenticated } = useAuth();
-  const { liveData, error, snapshotReady, clientMetadata: clients, setClientMetadata: setClients } = useLiveData();
-  const [clientsLoading, setClientsLoading] = useState(clients === undefined);
-  const [clientsError, setClientsError] = useState<string | null>(null);
+  const { liveData, error, snapshotReady, clientMetadata: clients } = useLiveData();
+  const clientsLoading = clients === undefined && !error;
+  const clientsError = clients === undefined ? error : null;
   // The public view always keeps offline nodes last, including older saved preferences.
   const offlinePosition = 'last';
 
-  // Load client list
   useEffect(() => {
-    let cancelled = false;
-    let clientsRequest = 0;
-    let pendingClientUpdates: PublicDataUpdateDetail[] | null = null;
-    if (authLoading) {
-      setClientsLoading(true);
-      return () => {
-        cancelled = true;
-      };
-    }
-    setClientsLoading(true);
-
-    const loadClients = (updates: PublicDataUpdateDetail[] = pendingClientUpdates ?? []) => {
-      const request = ++clientsRequest;
-      pendingClientUpdates = updates;
-      const isCurrent = () => !cancelled && request === clientsRequest;
-      fetchPublicBootstrap({ includeHidden: isAuthenticated })
-        .then(data => {
-          if (data.clients !== undefined) return data.clients;
-          throw new Error('Bootstrap clients missing');
-        })
-        .catch((loadError: unknown) => {
-          if (!isCurrent()) throw loadError;
-          return fetchWithBootstrapRetry(`/api/clients${isAuthenticated ? '?include_hidden=1' : ''}`)
-            .then(res => {
-              if (!res.ok) throw new Error(`HTTP ${res.status}`);
-              return res.json();
-            });
-        })
-        .then(data => {
-          const clients = normalizePublicClients(data, { includeHidden: isAuthenticated });
-          const listPayload = Array.isArray(data) ||
-            (Boolean(data) && typeof data === 'object' && Array.isArray((data as { data?: unknown }).data));
-          if (listPayload || clients.length > 0) return clients;
-          throw new Error('客户端列表格式无效');
-        })
-        .then(data => {
-          if (isCurrent()) {
-            setClients(updates.reduce((clients, update) => applyPublicClientUpdate(clients, update, isAuthenticated), data));
-            setClientsError(null);
-          }
-        })
-        .catch((loadError: unknown) => {
-          if (isCurrent()) {
-            setClientsError(loadError instanceof Error ? loadError.message : '客户端列表加载失败');
-          }
-        })
-        .finally(() => {
-          if (isCurrent()) {
-            pendingClientUpdates = null;
-            setClientsLoading(false);
-            notifyPublicDataReady();
-          }
-        });
-    };
-
-    const loadWhenVisible = () => {
-      // 名副其实：隐藏时不拉。visibilitychange 双向触发，切走那次同样要跳过；
-      // 切回可见时该事件会再次触发，届时立刻补拉一次。
-      if (document.hidden) return;
-      loadClients();
-    };
-    const refreshPublicClients = (detail?: PublicDataUpdateDetail) => {
-      setClients((current) => current === undefined ? undefined : applyPublicClientUpdate(current, detail, isAuthenticated));
-      if (detail?.clients) {
-        // A delta cannot replace the pending full list. Replay it after that
-        // list arrives, including in the authorized view without public caching.
-        pendingClientUpdates?.push(detail);
-        return;
-      }
-      const request = ++clientsRequest;
-      const updates: PublicDataUpdateDetail[] = [];
-      pendingClientUpdates = updates;
-      const isCurrent = () => !cancelled && request === clientsRequest;
-      fetchPublicBootstrap({ cache: 'reload', cacheBust: true, includeHidden: isAuthenticated })
-        .then(data => {
-          if (data.clients === undefined) throw new Error('Bootstrap clients missing');
-          if (isCurrent() && data.clients !== undefined) {
-            const nextClients = data.clients;
-            setClients(updates.reduce((clients, update) => applyPublicClientUpdate(clients, update, isAuthenticated), nextClients));
-            setClientsError(null);
-          }
-        })
-        .catch(() => { if (isCurrent()) loadClients(updates); })
-        .finally(() => {
-          if (isCurrent()) {
-            pendingClientUpdates = null;
-            setClientsLoading(false);
-            notifyPublicDataReady();
-          }
-        });
-    };
-
-    loadClients();
-    const unsubscribePublicData = subscribePublicDataUpdated(refreshPublicClients);
-    document.addEventListener('visibilitychange', loadWhenVisible);
-    const timer = window.setInterval(loadWhenVisible, 60_000);
-    return () => {
-      cancelled = true;
-      unsubscribePublicData();
-      document.removeEventListener('visibilitychange', loadWhenVisible);
-      window.clearInterval(timer);
-    };
-  }, [authLoading, isAuthenticated, setClients]);
+    if (clients !== undefined) notifyPublicDataReady();
+  }, [clients]);
 
   // Normalize live data for the LiveDataMap type
   const liveMap: LiveDataMap = useMemo(() => {

@@ -52,7 +52,7 @@ AS $function$
       uuid, name, cpu_name, virtualization, arch, cpu_cores, os,
       kernel_version, gpu_name, ipv4, ipv6, region, public_remark,
       mem_total, swap_total, disk_total, version, price, billing_cycle,
-      auto_renewal, currency, expired_at, "group", tags, hidden,
+      auto_renewal, currency, expired_at, "group", tags,
       traffic_limit, traffic_limit_type, traffic_reset_day, sort_order, created_at, updated_at
     from clients
     order by sort_order asc, lower(name) asc, created_at asc
@@ -71,9 +71,9 @@ AS $function$
       uuid, ''::text as token, ''::text as token_hash,
       token_last_used_at, token_last_used_ip, token_rotated_at,
       name, cpu_name, virtualization, arch, cpu_cores, os,
-      kernel_version, gpu_name, ipv4, ipv6, region, remark, public_remark,
+      kernel_version, gpu_name, ipv4, ipv6, region, public_remark,
       mem_total, swap_total, disk_total, version, price, billing_cycle,
-      auto_renewal, currency, expired_at, "group", tags, hidden,
+      auto_renewal, currency, expired_at, "group", tags,
       traffic_limit, traffic_limit_type, traffic_reset_day, sort_order, created_at, updated_at
     from clients
     order by sort_order asc, lower(name) asc, created_at asc
@@ -258,7 +258,7 @@ CREATE OR REPLACE FUNCTION public.cfm_agent_client_identity_by_token(input_token
 AS $function$
   select to_jsonb(row_data)
   from (
-    select uuid, token_last_used_ip, token_rotated_at, created_at, name, hidden
+    select uuid, token_last_used_ip, token_rotated_at, created_at, name
     from jsonb_populate_record(null::clients, cfm_agent_client_by_token(input_token_hash))
     where uuid is not null
     limit 1
@@ -346,7 +346,6 @@ begin
     ipv4 = case when input_patch ? 'ipv4' then coalesce(input_patch->>'ipv4', '') else ipv4 end,
     ipv6 = case when input_patch ? 'ipv6' then coalesce(input_patch->>'ipv6', '') else ipv6 end,
     region = case when input_patch ? 'region' then coalesce(input_patch->>'region', '') else region end,
-    remark = case when input_patch ? 'remark' then coalesce(input_patch->>'remark', '') else remark end,
     public_remark = case when input_patch ? 'public_remark' then coalesce(input_patch->>'public_remark', '') else public_remark end,
     mem_total = case when input_patch ? 'mem_total' then coalesce((input_patch->>'mem_total')::double precision, 0) else mem_total end,
     swap_total = case when input_patch ? 'swap_total' then coalesce((input_patch->>'swap_total')::double precision, 0) else swap_total end,
@@ -359,7 +358,6 @@ begin
     expired_at = case when input_patch ? 'expired_at' then nullif(input_patch->>'expired_at', '')::timestamptz else expired_at end,
     "group" = case when input_patch ? 'group' then coalesce(input_patch->>'group', '') else "group" end,
     tags = case when input_patch ? 'tags' then coalesce(input_patch->>'tags', '') else tags end,
-    hidden = case when input_patch ? 'hidden' then case when lower(coalesce(input_patch->>'hidden', '')) in ('true', '1') then 1 else 0 end else hidden end,
     traffic_limit = case when input_patch ? 'traffic_limit' then coalesce((input_patch->>'traffic_limit')::bigint, 0) else traffic_limit end,
     traffic_limit_type = case when input_patch ? 'traffic_limit_type' then coalesce(input_patch->>'traffic_limit_type', 'sum') else traffic_limit_type end,
     traffic_reset_day = case when input_patch ? 'traffic_reset_day'
@@ -518,28 +516,6 @@ begin
     'agent_policy_deleted', agent_policy_deleted
   );
 end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_update_clients_hidden(input_uuids jsonb, input_hidden boolean)
- RETURNS integer
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  with
-    ids as (
-      select distinct uuid
-      from jsonb_array_elements_text(coalesce(input_uuids, '[]'::jsonb)) as item(uuid)
-      where trim(uuid) <> ''
-    ),
-    updated as (
-      update clients
-      set hidden = case when input_hidden then 1 else 0 end,
-          updated_at = now()
-      where uuid in (select uuid from ids)
-        and hidden is distinct from case when input_hidden then 1 else 0 end
-      returning uuid
-    )
-  select count(*)::integer from updated;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_reorder_clients(input_uuids jsonb)

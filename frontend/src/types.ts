@@ -20,7 +20,6 @@ export interface ClientInfo {
   disk_total: number;
   group: string;
   tags: string;
-  hidden: boolean;
   // 价格原值公开下发，展示方式由主题决定。
   price: number;
   billing_cycle: number;

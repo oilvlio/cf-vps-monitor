@@ -12,9 +12,7 @@ import PingYAxisTick from '../components/PingYAxisTick';
 import { useLiveData } from '../contexts/LiveDataContext';
 import { useAuth } from '../contexts/AuthContext';
 import { publicFetch } from '../utils/api';
-import { normalizePublicClients } from '../utils/publicClients';
 import {
-  monitorNumericId,
   normalizeMonitorMetricsRecords,
   type PublicMonitorRecord,
 } from '../utils/publicHistory';
@@ -108,22 +106,18 @@ function historyQuery(params: Record<string, string | number | undefined>): stri
   return query.toString();
 }
 export default function Instance() {
-  const { uuid } = useParams<{ uuid: string }>();
+  const { id } = useParams<{ id: string }>();
+  const isValidNumericId = Boolean(id && /^\d+$/.test(id) && Number.isSafeInteger(Number(id)) && Number(id) > 0);
   const navigate = useNavigate();
   const isMobile = useIsMobile(720);
   const { authLoading, isAuthenticated } = useAuth();
-  const [client, setClient] = useState<ClientInfo | null>(null);
-  const [clients, setClients] = useState<ClientInfo[]>([]);
   const [records, setRecords] = useState<PublicMonitorRecord[]>([]);
-  const [clientLoading, setClientLoading] = useState(true);
   const [recordsLoading, setRecordsLoading] = useState(true);
   const [recordsError, setRecordsError] = useState<string | null>(null);
-  const clientRequestRef = useRef(0);
   const recordsRequestRef = useRef(0);
   // 已加载好的历史数据按 (节点，时间档，鉴权态，刷新档) 缓存：来回切换直接复用已有数据，
   // 点「刷新」（档位 +1）会发新请求；缓存 5 分钟后失效，下次切回时自动重新拉取。
   const recordsCacheRef = useRef<HistoryCache<{ records: PublicMonitorRecord[]; endTs: number }>>(new Map());
-  const [error, setError] = useState<string | null>(null);
   const [viewTab, setViewTab] = useState<ViewTab>('load');
   const [timeRange, setTimeRange] = useState<TimeRange>('4h');
   const [recordsRangeEnd, setRecordsRangeEnd] = useState(() => Date.now());
@@ -142,11 +136,24 @@ export default function Instance() {
   const [recordsRefresh, setRecordsRefresh] = useState(0);
   const pingCacheRef = useRef<HistoryCache<{ series: PingTaskSeries[]; stats: Record<string, PingTaskStats> }>>(new Map());
   const pingSectionRef = useRef<HTMLDivElement | null>(null);
-  const { liveData, snapshotReady } = useLiveData();
+  const { liveData, snapshotReady, clientMetadata, error: liveError } = useLiveData();
+  const clients = useMemo(() => clientMetadata ?? [], [clientMetadata]);
+  const client = useMemo(
+    () => (id && isValidNumericId ? clients.find((c) => c.uuid === id) || null : null),
+    [clients, id, isValidNumericId],
+  );
+  const clientLoading = clientMetadata === undefined && !liveError && isValidNumericId;
+  const error = !isValidNumericId
+    ? '服务器不存在'
+    : clientMetadata !== undefined && !client
+      ? '服务器不存在'
+      : clientMetadata === undefined && liveError
+        ? '加载失败'
+        : null;
   const liveView: LiveDataMap = useMemo(() => ({ online: liveData?.online || [], data: liveData?.data || {},
     clients: liveData?.clients || [], last_known: liveData?.last_known || {}, statusReady: snapshotReady }), [liveData, snapshotReady]);
-  const liveRecord = uuid ? getNodeDisplayRecord(uuid, liveView) : undefined;
-  const nodeStatus = uuid ? getNodeStatus(uuid, liveView) : 'unknown';
+  const liveRecord = id && isValidNumericId ? getNodeDisplayRecord(id, liveView) : undefined;
+  const nodeStatus = id && isValidNumericId ? getNodeStatus(id, liveView) : 'unknown';
   const onlineSet = useMemo(() => new Set(liveData?.online || []), [liveData?.online]);
   const groupedClients = useMemo(() => {
     const sorted = filterMonitorNodes(clients, liveView, { offlinePosition: 'last' });
@@ -167,50 +174,20 @@ export default function Instance() {
       .map(([group, nodes]) => ({ group, nodes }));
   }, [clients, liveView]);
 
-  // Load public client info.
-  const loadClient = useCallback(async (signal?: AbortSignal) => {
-    if (!uuid || authLoading) return;
-    const requestId = ++clientRequestRef.current;
-    setClientLoading(true);
-    setClient(null);
-    try {
-      setError(null);
-      // 与首页同源：/clients 是公开节点列表。/nodes 属于第三方 Monitor 主题契约（{ admin, nodes }），
-      // 形状不同，这里读它会得到空列表，表现为「服务器不存在」。
-      const data = await publicFetch(`/clients${isAuthenticated ? '?include_hidden=1' : ''}`, { signal });
-      if (signal?.aborted || requestId !== clientRequestRef.current) return;
-      const visible = normalizePublicClients(data, { includeHidden: isAuthenticated });
-      setClients(visible);
-      const found = visible.find((c) => c.uuid === uuid) || null;
-      if (found) { setClient(found); } else { setError('服务器不存在'); }
-    } catch {
-      if (!signal?.aborted && requestId === clientRequestRef.current) setError('加载失败');
-    } finally {
-      if (!signal?.aborted && requestId === clientRequestRef.current) setClientLoading(false);
-    }
-  }, [uuid, authLoading, isAuthenticated]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void loadClient(controller.signal);
-    return () => { controller.abort(); clientRequestRef.current += 1; };
-  }, [loadClient]);
-
   // Load history records
   const loadRecords = useCallback(async (range: TimeRange, signal?: AbortSignal) => {
-    if (!uuid || authLoading) return;
+    if (!id || !isValidNumericId || authLoading) return;
     const requestId = ++recordsRequestRef.current;
     // 不清空 records：切换时间范围时页头的数值保持不动，只有图表区显示加载态。
     setRecordsLoading(true);
     setRecordsError(null);
     const endTs = Date.now();
-    const nodeId = monitorNumericId(uuid);
     const hours = timeRangeHours[range];
     const points = timeRangePointLimit[range];
     setRecordsRangeEnd(endTs);
 
     try {
-      const payload = await publicFetch(`/nodes/${nodeId}/metrics?${historyQuery({ hours, points, series: 'metrics' })}`, { signal });
+      const payload = await publicFetch(`/nodes/${id}/metrics?${historyQuery({ hours, points, series: 'metrics' })}`, { signal });
       if (!payload || typeof payload !== 'object' || !Array.isArray((payload as { metrics?: unknown }).metrics)) {
         throw new Error('历史记录响应格式无效');
       }
@@ -229,7 +206,7 @@ export default function Instance() {
       if (!signal?.aborted && requestId === recordsRequestRef.current) setRecordsLoading(false);
     }
     return undefined;
-  }, [uuid, authLoading, isAuthenticated]);
+  }, [id, isValidNumericId, authLoading, isAuthenticated]);
 
   // 换节点时旧节点的历史不能留着当页头数值用，缓存也一并作废。
   useEffect(() => {
@@ -237,12 +214,12 @@ export default function Instance() {
     setRecordsLoading(true);
     recordsCacheRef.current.clear();
     pingCacheRef.current.clear();
-  }, [uuid]);
+  }, [id]);
 
   useEffect(() => {
     // 只有「负载」页可见时才拉监控历史：停在 Ping 页不发 /nodes/:id/metrics。
-    if (viewTab !== 'load') return;
-    const key = [uuid ?? '', timeRange, authLoading, isAuthenticated, `刷${recordsRefresh}`].join('|');
+    if (viewTab !== 'load' || !isValidNumericId) return;
+    const key = [id ?? '', timeRange, authLoading, isAuthenticated, `刷${recordsRefresh}`].join('|');
     const cached = readFreshCache(recordsCacheRef.current, key);
     if (cached) {
       // 来回切换直接复用已有数据；点「刷新」按钮（recordsRefresh +1）才重新拉取。
@@ -262,7 +239,7 @@ export default function Instance() {
       controller.abort();
       recordsRequestRef.current += 1;
     };
-  }, [loadRecords, timeRange, viewTab, uuid, authLoading, isAuthenticated, recordsRefresh]);
+  }, [loadRecords, timeRange, viewTab, id, isValidNumericId, authLoading, isAuthenticated, recordsRefresh]);
 
   useEffect(() => {
     setShouldLoadPing(false);
@@ -271,7 +248,7 @@ export default function Instance() {
     setSelectedPingKeys([]);
     setPingError(null);
     setPingLoading(false);
-  }, [uuid]);
+  }, [id]);
 
   useEffect(() => {
     if (shouldLoadPing || viewTab !== 'ping') return;
@@ -288,12 +265,12 @@ export default function Instance() {
     }, { rootMargin: '240px 0px' });
     observer.observe(target);
     return () => observer.disconnect();
-  }, [shouldLoadPing, uuid, viewTab]);
+  }, [shouldLoadPing, id, viewTab]);
 
   // Load ping tasks and records only when the Ping card is near the viewport.
   useEffect(() => {
-    if (!uuid || authLoading || !shouldLoadPing) return;
-    const cacheKey = [uuid, timeRange, authLoading, isAuthenticated, `刷${pingRefresh}`].join('|');
+    if (!id || !isValidNumericId || authLoading || !shouldLoadPing) return;
+    const cacheKey = [id, timeRange, authLoading, isAuthenticated, `刷${pingRefresh}`].join('|');
     const cached = readFreshCache(pingCacheRef.current, cacheKey);
     if (cached) {
       setPingSeries(cached.series);
@@ -308,7 +285,7 @@ export default function Instance() {
     setPingError(null);
     setPingLoading(true);
 
-    fetchPingTaskWindow(uuid, {
+    fetchPingTaskWindow(id, {
       points: 1440,
       maxTasks: 8,
       hours: timeRangeHours[timeRange],
@@ -333,7 +310,7 @@ export default function Instance() {
       });
 
     return () => controller.abort();
-  }, [shouldLoadPing, timeRange, uuid, authLoading, isAuthenticated, pingRefresh]);
+  }, [shouldLoadPing, timeRange, id, isValidNumericId, authLoading, isAuthenticated, pingRefresh]);
 
   const handleTimeRangeChange = (v: string) => {
     const range = v as TimeRange;
@@ -365,12 +342,12 @@ export default function Instance() {
   );
 
   // 只有拿不到节点信息时才整页加载；历史数据在图表区自己显示加载态。
-  if (clientLoading || (client && client.uuid !== uuid)) return <Loading />;
+  if (clientLoading || (client && client.uuid !== id)) return <Loading />;
   if (error || !client) return <Text color="red" align="center" style={{ padding: 40 }}>{error || '未找到'}</Text>;
 
   const latestHistory = records.length > 0 ? records[records.length - 1] : null;
   const latest = liveRecord;
-  const latestRecordTime = liveRecord ? getNodeLastReportTime(uuid || '', liveView)
+  const latestRecordTime = liveRecord ? getNodeLastReportTime(id || '', liveView)
     : latestHistory ? Date.parse(latestHistory.time) : undefined;
 
   const chartTimeFormatter = (value: unknown) => {
@@ -458,7 +435,7 @@ export default function Instance() {
               <div className="lp-panel-title-row">
                 <Flag region={client.region} size={20} />
                 <h2 className="lp-panel-title">{client.name}</h2>
-                <LpNodeSwitcher groups={groupedClients} activeUuid={uuid || ''} onlineSet={onlineSet} statusReady={snapshotReady} onSelect={(next) => navigate(`/instance/${next}`)} />
+                <LpNodeSwitcher groups={groupedClients} activeUuid={id || ''} onlineSet={onlineSet} statusReady={snapshotReady} onSelect={(next) => navigate(`/instance/${next}`)} />
                 <span className="lp-pill" data-status={nodeStatus}>
                   <Activity size={12} aria-hidden /> {statusLabel}
                 </span>

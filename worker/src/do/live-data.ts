@@ -28,7 +28,7 @@ import {
 } from '../utils/traffic-samples';
 import { isRecordPersistDue } from '../utils/record-persist';
 import { toPublicReport } from '../utils/public-report';
-import { projectAgentClientMetadata, projectClientMetadata } from '../utils/client-metadata';
+import { projectAgentClientMetadata } from '../utils/client-metadata';
 import { notifyReportedIpChange } from '../utils/ip-change';
 import { compactLiveReport, serializedBytes } from '../utils/live-report-state';
 import { buildMonitorNodeFromStatic, buildMonitorStaticNodesFromClients, monitorNaturalMonthWindow, monitorTrafficWithTotals, type MonitorNodeStatic } from '../monitor/contract';
@@ -42,7 +42,6 @@ import { validateAdminSession } from '../auth/admin-session';
 interface ClientState {
   uuid: string;
   name: string;
-  hidden: boolean;
   lastReportTime: number; // 服务端接收时间，用于判活；不采用 Agent 时钟。
   lastReport: MonitorReportPayload; // timestamp 保留采样时间，历史记录使用它。
   expiresAt?: number;
@@ -70,7 +69,6 @@ const MAX_RECORD_PERSIST_INTERVAL_MS = 3_600_000;
 // 按用户配置的原始 Ping 保留期留一整天安全余量，避免接收超出保留边界的迟到样本。
 const DEFAULT_PING_OBSERVED_MAX_AGE_MS = (PING_RAW_RETENTION_DEFAULT_HOURS - 24) * 60 * 60 * 1000;
 const RECORD_SETTING_CACHE_MS = 10 * 60_000;
-const LIVE_VIEWER_WS_PROTOCOL = 'cf-monitor-viewer';
 const HOT_PATH_HEALTH_OK_THROTTLE_MS = 60 * 60 * 1000;
 const POLICY_SETTING_CACHE_MS = 10 * 60_000;
 const PING_TASK_CACHE_MS = 10 * 60_000;
@@ -142,7 +140,6 @@ const VIEWER_MAX_TOTAL_SESSIONS = 128;
 const VIEWER_ADMIN_RESERVED_SESSIONS = 8;
 const MONITOR_MAX_ANON_SESSIONS = 64;
 const VIEWER_MAX_SESSIONS_PER_IP = 3;
-const VIEWER_ANON_MAX_LIFETIME_MS = 30 * 60 * 1000;
 const MONITOR_ANON_MAX_LIFETIME_MS = 10 * 60 * 1000;
 const VIEWER_LIMIT_WARN_INTERVAL_MS = 60_000;
 const ADMIN_CLIENTS_SNAPSHOT_KEY = 'admin-clients:snapshot';
@@ -156,7 +153,7 @@ const VIEWER_LAST_LEFT_AT_KEY = 'viewer:last_left_at';
 // 有订阅者时按这个节奏自行从元数据/数据库派生。
 const MONITOR_DATA_REFRESH_MS = 60_000;
 const GEO_REGION_CACHE_MS = 48 * 60 * 60 * 1000;
-type SessionRole = 'agent' | 'viewer' | 'monitor';
+type SessionRole = 'agent' | 'monitor';
 type AgentPolicyMode = 'active' | 'idle';
 type JsonObject = Record<string, unknown>;
 type LiveDataEnv = DatabaseProviderEnv & { JWT_SECRET?: string } & Record<string, unknown>;
@@ -237,17 +234,6 @@ function regionFromGeoIpBody(body: unknown): string {
   return uniqueGeoParts([city, regionName, country]).join(', ');
 }
 
-function booleanField(source: JsonObject, key: string): boolean {
-  const value = source[key];
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'number') return value !== 0;
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    return normalized === 'true' || normalized === '1';
-  }
-  return false;
-}
-
 async function parseJsonRequestWithLimit(request: Request, maxBytes: number): Promise<{ body: JsonObject } | { response: Response }> {
   const declaredLength = Number(request.headers.get('Content-Length') || 0);
   if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
@@ -299,8 +285,6 @@ interface SessionAttachment {
   role: SessionRole;
   clientId: string;
   clientName: string;
-  hidden: boolean;
-  includeHidden?: boolean;
   viewerIp?: string;
   /**
    * 客户端最近一次续租后的失活期限，不是连接最大寿命。
@@ -386,8 +370,6 @@ export class LiveDataDO {
   // MONITOR_DATA_REFRESH_MS 节流刷新，且只在存在 monitor 订阅者时才刷新。
   // 只保留公开节点；admin 是每个订阅连接自己的属性（见 SessionAttachment.admin）。
   private monitorStaticNodes: MonitorNodeStatic[] | null = null;
-  // 管理员连接用的投影：多出 hidden 节点（public: false）。没有隐藏节点时与上面同一个数组。
-  private monitorStaticNodesAdmin: MonitorNodeStatic[] | null = null;
   private monitorTrafficTotals: Record<string, db.MonitorTrafficTotals> = {};
   private monitorTrafficMonth: Record<string, db.MonitorTrafficMonth> = {};
   private monitorNaturalMonthStart = monitorNaturalMonthWindow().start;
@@ -610,7 +592,7 @@ export class LiveDataDO {
     const attachment = ws.deserializeAttachment();
     if (!attachment || typeof attachment !== 'object') return null;
     const value = attachment as Partial<SessionAttachment>;
-    if (value.role !== 'agent' && value.role !== 'viewer' && value.role !== 'monitor') return null;
+    if (value.role !== 'agent' && value.role !== 'monitor') return null;
     if (typeof value.clientId !== 'string' || value.clientId.trim() === '') return null;
     return {
       role: value.role,
@@ -618,8 +600,6 @@ export class LiveDataDO {
       clientName: typeof value.clientName === 'string' && value.clientName.trim() !== ''
         ? value.clientName
         : value.clientId,
-      hidden: Boolean(value.hidden),
-      includeHidden: Boolean(value.includeHidden),
       viewerIp: typeof value.viewerIp === 'string' && value.viewerIp.trim() !== ''
         ? value.viewerIp
         : undefined,
@@ -655,10 +635,10 @@ export class LiveDataDO {
   private registerSession(ws: WebSocket, attachment: SessionAttachment): void {
     // 内置与第三方主题都使用可续租协议；休眠恢复保留最近一次客户端续租的期限。
     let session = attachment;
-    if (attachment.role === 'viewer' || attachment.role === 'monitor') {
+    if (attachment.role === 'monitor') {
       const now = Date.now();
-      const isAnon = !attachment.admin && !attachment.includeHidden;
-      const maxLifetimeMs = attachment.role === 'monitor' ? MONITOR_ANON_MAX_LIFETIME_MS : VIEWER_ANON_MAX_LIFETIME_MS;
+      const isAnon = !attachment.admin;
+      const maxLifetimeMs = MONITOR_ANON_MAX_LIFETIME_MS;
       const viewerMaxExpiresAt = isAnon
         ? (typeof attachment.viewerMaxExpiresAt === 'number' && Number.isFinite(attachment.viewerMaxExpiresAt)
           ? attachment.viewerMaxExpiresAt
@@ -676,7 +656,7 @@ export class LiveDataDO {
     ws.serializeAttachment(session);
     this.sessions.set(session.clientId, ws);
     this.sessionRoles.set(session.clientId, session.role);
-    if ((session.role === 'viewer' || session.role === 'monitor') && session.viewerExpiresAt) {
+    if (session.role === 'monitor' && session.viewerExpiresAt) {
       this.viewerExpiresAt.set(session.clientId, session.viewerExpiresAt);
     } else {
       this.viewerExpiresAt.delete(session.clientId);
@@ -690,7 +670,7 @@ export class LiveDataDO {
       if (!attachment) continue;
       if (attachment.viewerDisconnected) continue;
       if (
-        (attachment.role === 'viewer' || attachment.role === 'monitor') &&
+        attachment.role === 'monitor' &&
         attachment.viewerExpiresAt && attachment.viewerExpiresAt <= now
       ) {
         this.expireViewer(attachment.clientId, ws, now);
@@ -706,7 +686,6 @@ export class LiveDataDO {
         this.clients.set(attachment.clientId, {
           uuid: attachment.clientId,
           name: attachment.clientName,
-          hidden: attachment.hidden,
           lastReportTime: attachment.lastReportTime,
           lastReport: attachment.lastReport,
           expiresAt: attachment.expiresAt,
@@ -769,23 +748,22 @@ export class LiveDataDO {
     return metadata ? {
       ...client,
       name: typeof metadata.name === 'string' ? metadata.name : client.name,
-      hidden: booleanField(metadata, 'hidden'),
     } : client;
   }
 
-  private projectSnapshotClient(client: ClientState, includeHidden: boolean, retained = false): LiveSnapshotClient | null {
+  private projectSnapshotClient(client: ClientState): LiveSnapshotClient | null {
     const current = this.controlledClientState(client);
-    if (!current || (!includeHidden && current.hidden)) return null;
+    if (!current) return null;
     return {
-      ...this.projectViewerReport(current.uuid, current.lastReport, !retained && includeHidden),
+      ...this.projectViewerReport(current.uuid, current.lastReport),
       uuid: current.uuid,
       name: current.name,
       lastReportTime: current.lastReportTime,
     };
   }
 
-  private projectViewerReport(uuid: string, report: MonitorReportPayload, includeHidden: boolean): JsonObject {
-    const projected: JsonObject = { ...(includeHidden ? report : toPublicReport(report)) };
+  private projectViewerReport(uuid: string, report: MonitorReportPayload): JsonObject {
+    const projected: JsonObject = { ...toPublicReport(report) };
     // Agent extensions have no authority over administrative ordering.
     delete projected.sort_order;
     const order = this.adminClientMetadata.get(uuid)?.sort_order;
@@ -793,11 +771,11 @@ export class LiveDataDO {
     return projected;
   }
 
-  private buildSnapshot(includeHidden = false): LiveSnapshot {
+  private buildSnapshot(): LiveSnapshot {
     const now = Date.now();
     const onlineClients = Array.from(this.clients.values())
       .filter(c => !c.expiresAt || c.expiresAt > now)
-      .map(c => this.projectSnapshotClient(c, includeHidden))
+      .map(c => this.projectSnapshotClient(c))
       .filter((client): client is LiveSnapshotClient => client !== null);
     const liveData = onlineClients.reduce<Record<string, LiveSnapshotClient>>((acc, client) => {
       acc[client.uuid] = client;
@@ -808,7 +786,7 @@ export class LiveDataDO {
     const lastKnown: Record<string, LiveSnapshotClient> = {};
     for (const client of this.lastKnownClients.values()) {
       if (onlineIds.has(client.uuid)) continue;
-      const projected = this.projectSnapshotClient(client, includeHidden, true);
+      const projected = this.projectSnapshotClient(client);
       if (projected) lastKnown[client.uuid] = projected;
     }
     const snapshot: LiveSnapshot = {
@@ -825,38 +803,12 @@ export class LiveDataDO {
     return snapshot;
   }
 
-  private async buildSnapshotWithMetadataVersion(includeHidden = false): Promise<LiveSnapshot> {
+  private async buildSnapshotWithMetadataVersion(): Promise<LiveSnapshot> {
     if (this.adminClientsUpdatedAt === null) {
       const snapshot = await this.readAdminClientsSnapshot();
       this.adminClientsUpdatedAt = snapshot?.updatedAt || 0;
     }
-    return this.buildSnapshot(includeHidden);
-  }
-
-  private sendSnapshot(ws: WebSocket) {
-    // 显式整帧请求必须看到最新会话状态：清掉节流记录，让本次及其后的
-    // 广播都重新校验，而不是复用 5 秒内的旧结果。
-    const attachment = this.getSessionAttachment(ws);
-    if (attachment) this.privateViewerValidatedAt.delete(attachment.clientId);
-    this.state.waitUntil(this.sendViewerMessage(ws, () => {
-      const includeHidden = this.getSessionAttachment(ws)?.includeHidden === true;
-      return JSON.stringify({
-        type: 'snapshot',
-        ...this.buildSnapshot(includeHidden),
-      });
-    }, true));
-  }
-
-  private async sendViewerMessage(ws: WebSocket, payload: () => string, forceValidation = false): Promise<void> {
-    const attachment = this.getSessionAttachment(ws);
-    if (!attachment || ws.readyState !== WebSocket.READY_STATE_OPEN) return;
-    if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= Date.now()) {
-      this.expireViewer(attachment.clientId, ws, Date.now());
-      return;
-    }
-    if (this.sessions.get(attachment.clientId) !== ws) return;
-    if (attachment.includeHidden && !await this.validatePrivateViewer(ws, attachment, { force: forceValidation })) return;
-    try { ws.send(payload()); } catch { /* Close/error handlers clean up. */ }
+    return this.buildSnapshot();
   }
 
   private async validatePrivateViewer(
@@ -902,10 +854,8 @@ export class LiveDataDO {
    * buildMonitorStaticNodesFromClients：toPublicClient 白名单 + hidden 过滤 + 与
    * /api/nodes 一致的排序。
    */
-  private buildMonitorStaticNodes(): { visible: MonitorNodeStatic[]; admin: MonitorNodeStatic[] } {
-    const admin = buildMonitorStaticNodesFromClients(this.adminClientMetadata.values(), this.monitorTrafficTotals, true, this.monitorTrafficMonth, this.monitorNaturalMonthStart);
-    const visible = admin.every(node => node.public) ? admin : admin.filter(node => node.public);
-    return { visible, admin };
+  private buildMonitorStaticNodes(): MonitorNodeStatic[] {
+    return buildMonitorStaticNodesFromClients(this.adminClientMetadata.values(), this.monitorTrafficTotals, this.monitorTrafficMonth, this.monitorNaturalMonthStart);
   }
 
   /**
@@ -946,9 +896,7 @@ export class LiveDataDO {
           this.monitorTrafficTotals = totals;
           this.monitorTrafficMonth = monthTotals;
         }
-        const projections = this.buildMonitorStaticNodes();
-        this.monitorStaticNodes = projections.visible;
-        this.monitorStaticNodesAdmin = projections.admin;
+        this.monitorStaticNodes = this.buildMonitorStaticNodes();
         this.monitorDataRefreshedAt = now;
       } catch {
         // 保持最后一次成功的投影（首次失败仍为 null），不广播伪造的空节点或零流量。
@@ -991,7 +939,7 @@ export class LiveDataDO {
    * `admin` 取该连接建连时的身份，不能存在共享投影里——否则会广播给所有人。
    */
   private buildMonitorFrameText(nowMs: number, admin: boolean): string {
-    const meta = admin ? this.monitorStaticNodesAdmin : this.monitorStaticNodes;
+    const meta = this.monitorStaticNodes;
     if (!meta) return JSON.stringify({ admin, nodes: [] });
     const nodes = meta.map((node) => {
       // online 只看 this.clients（在线上报表）；lastKnownClients 是离线保留值，
@@ -999,8 +947,7 @@ export class LiveDataDO {
       const liveClient = this.clients.get(node.uuid);
       const retained = liveClient ?? this.lastKnownClients.get(node.uuid);
       const online = Boolean(liveClient && (!liveClient.expiresAt || liveClient.expiresAt > nowMs));
-      // 管理员帧里的隐藏节点（public: false）也要带实时数据，否则会显示成离线、全零。
-      const live = retained ? this.projectSnapshotClient(retained, admin && !node.public, !online) : null;
+      const live = retained ? this.projectSnapshotClient(retained) : null;
       return buildMonitorNodeFromStatic({
         node,
         live,
@@ -1120,10 +1067,10 @@ export class LiveDataDO {
   }
 
   private isVisibleClient(client: ClientState | undefined, now: number): boolean {
-    return Boolean(client && !client.hidden && (!client.expiresAt || client.expiresAt > now));
+    return Boolean(client && (!client.expiresAt || client.expiresAt > now));
   }
 
-  private async resolveReportClientControl(clientId: string, name: string, hidden: boolean): Promise<{ name: string; hidden: boolean }> {
+  private async resolveReportClientControl(clientId: string, name: string): Promise<{ name: string }> {
     const snapshot = await this.readAdminClientsSnapshot();
     const metadata = snapshot?.clients.find(client => client.uuid === clientId);
     if (snapshot && (snapshot.removed?.includes(clientId) || (snapshot.complete !== false && !metadata))) {
@@ -1132,11 +1079,10 @@ export class LiveDataDO {
     if (metadata) {
       return {
         name: typeof metadata.name === 'string' ? metadata.name : name,
-        hidden: booleanField(metadata, 'hidden'),
       };
     }
     const current = this.clients.get(clientId) || this.lastKnownClients.get(clientId);
-    return current ? { name: current.name, hidden: current.hidden } : { name, hidden };
+    return current ? { name: current.name } : { name };
   }
 
   private isReportCurrent(lifecycle: ReportLifecycle): boolean {
@@ -1185,7 +1131,6 @@ export class LiveDataDO {
   private async updateClientReport(
     lifecycle: ReportLifecycle,
     clientName: string,
-    hidden: boolean,
     data: unknown,
     expiresAt?: number,
     ws?: WebSocket,
@@ -1203,7 +1148,7 @@ export class LiveDataDO {
     if (typeof trustedTrafficPeriodStart === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(trustedTrafficPeriodStart)) {
       report.traffic_period_start = trustedTrafficPeriodStart;
     }
-    const control = await this.resolveReportClientControl(clientId, clientName, hidden);
+    const control = await this.resolveReportClientControl(clientId, clientName);
     this.assertReportCurrent(lifecycle);
     if (isObjectPayload(data)) {
       const appliedVersion = typeof data.applied_policy_version === 'string' && data.applied_policy_version.trim() !== ''
@@ -1225,21 +1170,16 @@ export class LiveDataDO {
     const online = !ws || (this.sessions.get(clientId) === ws && ws.readyState === WebSocket.READY_STATE_OPEN);
     if (online) {
       this.clients.set(clientId, next);
-      if (ws) this.rememberAgentReportAttachment(ws, clientId, next.name, next.hidden, report, now, expiresAt);
-      this.broadcastToViewers({
-        type: 'update', client: clientId, name: next.name, data: report, timestamp: now,
-      }, next.hidden ? 'admin' : 'all');
-    } else {
-      this.broadcastOfflineClient(next, Date.now());
+      if (ws) this.rememberAgentReportAttachment(ws, clientId, next.name, report, now, expiresAt);
     }
-    if (syncNetworkMetadata) this.runBackground('do_live_network_metadata', this.syncNetworkMetadataFromReport(clientId, next.name, next.hidden, report, now, normalizeMonitorReport(data)));
+    this.broadcastMonitorFrame();
+    if (syncNetworkMetadata) this.runBackground('do_live_network_metadata', this.syncNetworkMetadataFromReport(clientId, next.name, report, now, normalizeMonitorReport(data)));
     return report;
   }
 
   private async syncNetworkMetadataFromReport(
     clientId: string,
     _clientName: string,
-    _hidden: boolean,
     report: MonitorReportPayload,
     now: number,
     reported: MonitorReportPayload = report,
@@ -1278,7 +1218,10 @@ export class LiveDataDO {
       if (!isCurrent()) return;
       if (!isCurrent()) return;
       this.networkMetadataSignatures.set(clientId, { signature, syncedAt: now });
-      if (client) this.broadcastMetadataChanged({ clients: { upsert: [client] } });
+      if (client) {
+        this.invalidateMonitorData();
+        this.broadcastMonitorFrame();
+      }
       // Only Agent-reported addresses trigger notifications; inferred transport
       // addresses may alternate between IPv4 and IPv6 on dual-stack nodes.
       await notifyReportedIpChange(database, clientId, _clientName, String(previousClient.group || ''), previousClient, reported).catch(error =>
@@ -1327,16 +1270,10 @@ export class LiveDataDO {
     this.lastKnownClients.set(clientId, { ...next, lastReport: compactLiveReport(next.lastReport) });
     const session = this.sessions.get(clientId);
     if (session && this.sessionRoles.get(clientId) === 'agent') {
-      this.rememberAgentReportAttachment(session, clientId, current.name, current.hidden, nextReport, current.lastReportTime, current.expiresAt);
+      this.rememberAgentReportAttachment(session, clientId, current.name, nextReport, current.lastReportTime, current.expiresAt);
     }
-    if (this.isVisibleClient(next, now) || next.hidden) {
-      this.broadcastToViewers({
-        type: 'update',
-        client: clientId,
-        name: current.name,
-        data: nextReport,
-        timestamp: now,
-      }, next.hidden ? 'admin' : 'all');
+    if (this.isVisibleClient(next, now)) {
+      this.broadcastMonitorFrame();
     }
   }
 
@@ -1369,7 +1306,6 @@ export class LiveDataDO {
     ws: WebSocket,
     clientId: string,
     clientName: string,
-    hidden: boolean,
     report: MonitorReportPayload,
     now: number,
     expiresAt?: number,
@@ -1379,7 +1315,6 @@ export class LiveDataDO {
       role: 'agent',
       clientId,
       clientName: clientName.slice(0, 256),
-      hidden,
       ...(previous?.sourceIp ? { sourceIp: previous.sourceIp } : {}),
       ...(previous?.region ? { region: previous.region } : {}),
       lastReport: compactLiveReport(report),
@@ -1569,7 +1504,7 @@ export class LiveDataDO {
       // Monitor-compatible pages also represent active human viewers. They use
       // their own full-snapshot protocol, but must still activate fast Agent
       // sampling just like the built-in viewer sockets.
-      if (role !== 'viewer' && role !== 'monitor') continue;
+      if (role !== 'monitor') continue;
       const expiresAt = this.viewerExpiresAt.get(id);
       if (expiresAt && expiresAt <= now) continue;
       const session = this.sessions.get(id);
@@ -1793,22 +1728,14 @@ export class LiveDataDO {
   }
 
   private async removeExpiredClients(now: number) {
+    let expired = false;
     for (const [uuid, client] of this.clients) {
       if (!client.expiresAt || client.expiresAt > now) continue;
 
       this.clients.delete(uuid);
-      this.broadcastOfflineClient(client, now);
+      expired = true;
     }
-
-  }
-
-  private broadcastOfflineClient(client: ClientState, now: number): void {
-    const current = this.controlledClientState(client);
-    if (!current) return;
-    this.broadcastToViewers({
-      type: 'remove', client: current.uuid, reason: 'offline', timestamp: now,
-      last_known: this.projectSnapshotClient(current, true, true),
-    }, current.hidden ? 'admin' : 'all');
+    if (expired) this.broadcastMonitorFrame();
   }
 
   private async scheduleExpiryAlarm(now: number) {
@@ -1854,67 +1781,6 @@ export class LiveDataDO {
     }
   }
 
-  private broadcastToViewers(message: JsonObject, audience: 'all' | 'public' | 'admin' = 'all') {
-    // monitor 主题的 /api/ws 也靠这些实时事件驱动；帧是全量快照，节流在内部。
-    this.broadcastMonitorFrame();
-    let publicPayload = '';
-    let adminPayload = '';
-    for (const [id, session] of this.sessions) {
-      if (this.sessionRoles.get(id) !== 'viewer' || session.readyState !== WebSocket.READY_STATE_OPEN) {
-        continue;
-      }
-      const includeHidden = this.getSessionAttachment(session)?.includeHidden === true;
-      if (audience === 'admin' && !includeHidden) continue;
-      if (audience === 'public' && includeHidden) continue;
-      this.state.waitUntil(this.sendViewerMessage(session, () => {
-        if (includeHidden) {
-          adminPayload ||= JSON.stringify(message.type === 'update' && isObjectPayload(message.data)
-            ? { ...message, data: this.projectViewerReport(String(message.client), message.data as MonitorReportPayload, true) }
-            : message);
-          return adminPayload;
-        } else {
-          publicPayload ||= JSON.stringify(message.type === 'update' && isObjectPayload(message.data)
-            ? { ...message, data: this.projectViewerReport(String(message.client), message.data as MonitorReportPayload, false) }
-            : message);
-          return publicPayload;
-        }
-      }));
-    }
-  }
-
-  private broadcastMetadataChanged(detail: JsonObject = {}, audience: 'all' | 'public' | 'admin' = 'all') {
-    // 节点增删/改名后静态投影要重建：标记过期，广播时的刷新会重建并补帧。
-    this.invalidateMonitorData();
-    const timestamp = Date.now();
-    for (const target of ['public', 'admin'] as const) {
-      if (audience !== 'all' && audience !== target) continue;
-      let projected = detail;
-      if (isObjectPayload(detail.clients)) {
-        const patch = detail.clients;
-        const upserts = Array.isArray(patch.upsert) ? patch.upsert.filter(isObjectPayload) : [];
-        const remove = new Set(Array.isArray(patch.remove)
-          ? patch.remove.filter((uuid): uuid is string => typeof uuid === 'string')
-          : []);
-        if (target === 'public') {
-          for (const client of upserts) {
-            if (client.hidden && typeof client.uuid === 'string') remove.add(client.uuid);
-          }
-        }
-        projected = {
-          ...detail,
-          clients: {
-            ...(Array.isArray(patch.upsert) ? {
-              upsert: upserts.filter(client => target === 'admin' || !client.hidden)
-                .map(client => projectClientMetadata(client, target === 'admin')),
-            } : {}),
-            ...(remove.size ? { remove: [...remove] } : {}),
-          },
-        };
-      }
-      this.broadcastToViewers({ type: 'metadata_changed', ...projected, timestamp }, target);
-    }
-  }
-
   private countViewers(viewerIp?: string): { total: number; sameIp: number; anonMonitor: number } {
     let total = 0;
     let sameIp = 0;
@@ -1922,11 +1788,11 @@ export class LiveDataDO {
     const now = Date.now();
     for (const ws of this.sessions.values()) {
       const attachment = this.getSessionAttachment(ws);
-      if (!attachment || (attachment.role !== 'viewer' && attachment.role !== 'monitor')) continue;
+      if (!attachment || attachment.role !== 'monitor') continue;
       if (ws.readyState !== WebSocket.READY_STATE_OPEN) continue;
       if (attachment.viewerExpiresAt && attachment.viewerExpiresAt <= now) continue;
       total += 1;
-      if (attachment.role === 'monitor' && !attachment.admin && !attachment.includeHidden) {
+      if (attachment.role === 'monitor' && !attachment.admin) {
         anonMonitor += 1;
       }
       if (viewerIp && normalizeViewerIp(attachment.viewerIp) === viewerIp) {
@@ -1942,15 +1808,15 @@ export class LiveDataDO {
     console.warn(`[live-data] ${reason}: total=${counts.total}/${VIEWER_MAX_TOTAL_SESSIONS}, anonMonitor=${counts.anonMonitor}/${MONITOR_MAX_ANON_SESSIONS}`);
   }
 
-  private enforceViewerConnectionLimit(viewerIp?: string, admin = false, role: SessionRole = 'viewer'): Response | null {
+  private enforceViewerConnectionLimit(viewerIp?: string, admin = false, role: SessionRole = 'monitor'): Response | null {
     const now = Date.now();
     this.removeExpiredViewers(now);
     let counts = this.countViewers(viewerIp);
     if (!admin && viewerIp && counts.sameIp >= VIEWER_MAX_SESSIONS_PER_IP) {
       for (const [id, ws] of this.sessions.entries()) {
         const attachment = this.getSessionAttachment(ws);
-        if (!attachment || (attachment.role !== 'viewer' && attachment.role !== 'monitor')) continue;
-        if (attachment.admin || attachment.includeHidden) continue;
+        if (!attachment || attachment.role !== 'monitor') continue;
+        if (attachment.admin) continue;
         if (normalizeViewerIp(attachment.viewerIp) !== viewerIp) continue;
         this.expireViewer(id, ws, now);
         break;
@@ -1966,7 +1832,7 @@ export class LiveDataDO {
       const idleMonitor = [...this.sessions.entries()].filter(([, ws]) => {
         const attachment = this.getSessionAttachment(ws);
         return attachment && attachment.role === 'monitor' &&
-          !attachment.admin && !attachment.includeHidden && attachment.viewerExpiresAt &&
+          !attachment.admin && attachment.viewerExpiresAt &&
           attachment.viewerExpiresAt <= now + VIEWER_LEASE_TIMEOUT_MS / 2;
       }).sort((a, b) => (this.getSessionAttachment(a[1])?.viewerExpiresAt || 0) - (this.getSessionAttachment(b[1])?.viewerExpiresAt || 0));
       if (idleMonitor[0]) {
@@ -1989,8 +1855,8 @@ export class LiveDataDO {
     if (counts.total >= maximum) {
       const idle = [...this.sessions.entries()].filter(([, ws]) => {
         const attachment = this.getSessionAttachment(ws);
-        return attachment && (attachment.role === 'viewer' || attachment.role === 'monitor') &&
-          !attachment.admin && !attachment.includeHidden && attachment.viewerExpiresAt &&
+        return attachment && attachment.role === 'monitor' &&
+          !attachment.admin && attachment.viewerExpiresAt &&
           attachment.viewerExpiresAt <= now + VIEWER_LEASE_TIMEOUT_MS / 2;
       }).sort((a, b) => (this.getSessionAttachment(a[1])?.viewerExpiresAt || 0) - (this.getSessionAttachment(b[1])?.viewerExpiresAt || 0));
       if (idle[0]) this.expireViewer(idle[0][0], idle[0][1], now);
@@ -2078,7 +1944,7 @@ export class LiveDataDO {
 
     this.clients.delete(attachment.clientId);
     if (existing) {
-      this.broadcastOfflineClient(existing, Date.now());
+      this.broadcastMonitorFrame();
     }
     return true;
   }
@@ -2098,13 +1964,16 @@ export class LiveDataDO {
     if (meta.source === 'agent') {
       const patch = projectAgentClientMetadata(isObjectPayload(meta.client) ? meta.client : meta);
       const client = await this.upsertAdminClientSnapshot({ uuid, ...patch }, true);
-      if (client) this.broadcastMetadataChanged({ clients: { upsert: [client] } });
+      if (client) {
+        this.invalidateMonitorData();
+        this.broadcastMonitorFrame();
+      }
       return Response.json({ success: true });
     }
     const previous = this.clients.get(uuid) || this.lastKnownClients.get(uuid);
     const client = isObjectPayload(meta.client)
       ? meta.client
-      : { uuid, name: typeof meta.name === 'string' ? meta.name : previous?.name || uuid, hidden: booleanField(meta, 'hidden') };
+      : { uuid, name: typeof meta.name === 'string' ? meta.name : previous?.name || uuid };
     // The durable control row owns name/visibility for both live and retained
     // reports, so rewriting a possibly newer metric snapshot is unnecessary.
     await this.upsertAdminClientSnapshot(client);
@@ -2146,45 +2015,15 @@ export class LiveDataDO {
           session,
           uuid,
           next.name,
-          next.hidden,
           next.lastReport,
           next.lastReportTime,
           next.expiresAt,
         );
       }
 
-      if (next.hidden) {
-        this.broadcastToViewers({
-          type: 'remove',
-          client: uuid,
-          timestamp: Date.now(),
-        }, 'public');
-        if (current) {
-          this.broadcastToViewers({
-            type: 'update',
-            client: uuid,
-            name: next.name,
-            data: next.lastReport,
-            timestamp: next.lastReportTime,
-          }, 'admin');
-        } else {
-          this.broadcastOfflineClient(next, Date.now());
-        }
-      } else if (current) {
-        this.broadcastToViewers({
-          type: 'update',
-          client: uuid,
-          name: next.name,
-          data: next.lastReport,
-          timestamp: next.lastReportTime,
-        }, 'all');
-      } else {
-        this.broadcastOfflineClient(next, Date.now());
-      }
     }
-    this.broadcastMetadataChanged({
-      clients: { upsert: [{ ...client, hidden: booleanField(meta, 'hidden') }] },
-    });
+    this.invalidateMonitorData();
+    this.broadcastMonitorFrame();
 
     return new Response(JSON.stringify({ success: true }), {
       headers: { 'Content-Type': 'application/json' },
@@ -2244,22 +2083,11 @@ export class LiveDataDO {
       ]);
       await this.removeAdminClientSnapshot(String(meta.uuid));
     }
-    if (existing) {
-      this.broadcastToViewers({
-        type: 'remove',
-        client: meta.uuid,
-        timestamp: Date.now(),
-      }, existing.hidden ? 'admin' : 'all');
-    }
-    if (meta.enrollmentRedeemed === true) {
-      this.broadcastToViewers({
-        type: 'enrollment_redeemed',
-        client: meta.uuid.trim(),
-        timestamp: Date.now(),
-      }, 'admin');
-    }
     if (!keepMetadata) {
-      this.broadcastMetadataChanged({ clients: { remove: [String(meta.uuid)] } });
+      this.invalidateMonitorData();
+    }
+    if (existing || !keepMetadata) {
+      this.broadcastMonitorFrame();
     }
 
     return new Response(JSON.stringify({ success: true }), {
@@ -2364,7 +2192,7 @@ export class LiveDataDO {
       // No management snapshot yet: only a currently live node can supply the
       // visibility/name. Captured values from before external I/O may be stale.
       const current = this.clients.get(String(safe.uuid));
-      return fromAgent && current ? { ...safe, name: current.name, hidden: current.hidden } : null;
+      return fromAgent && current ? { ...safe, name: current.name } : null;
     }
     const clients = snapshot.clients;
     const byUuid = new Map(clients.map(item => [String(item.uuid || ''), item]));
@@ -2420,11 +2248,9 @@ export class LiveDataDO {
       const now = lifecycle.receivedAt;
       const ttlMs = this.boundedHttpTtlMs(payload.ttl_ms);
       const control = await this.resolveReportClientControl(clientId,
-        typeof payload.name === 'string' && payload.name.trim() !== '' ? payload.name.trim() : clientId,
-        booleanField(payload, 'hidden'));
+        typeof payload.name === 'string' && payload.name.trim() !== '' ? payload.name.trim() : clientId);
       this.assertReportCurrent(lifecycle);
       const clientName = control.name;
-      const hidden = control.hidden;
       const traffic = await this.applyTraffic(clientId, reports, now, true);
       reports = traffic.reports;
       this.assertReportCurrent(lifecycle);
@@ -2447,7 +2273,7 @@ export class LiveDataDO {
       this.assertReportCurrent(lifecycle);
       if (finalReport) {
         const report = await this.updateClientReport(
-          lifecycle, clientName, hidden, finalReport.report, now + ttlMs, undefined, network,
+          lifecycle, clientName, finalReport.report, now + ttlMs, undefined, network,
           traffic.periodStart ?? undefined, payload.metadata_external !== true,
         );
         reportsToPersist.push({ report, reportTime: finalReport.reportTime });
@@ -2458,7 +2284,7 @@ export class LiveDataDO {
       this.assertReportCurrent(lifecycle);
       const basicInfoReport = this.latestBasicInfoReport(reports);
       if (basicInfoReport && payload.metadata_external !== true) {
-        this.runReportBackground(clientId, () => this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle));
+        this.runReportBackground(clientId, () => this.syncBasicInfoFromReport(clientId, clientName, basicInfoReport, lifecycle));
       }
 
       return Response.json({
@@ -2499,7 +2325,7 @@ export class LiveDataDO {
     return text !== '' && !isUnknownRegionValue(text);
   }
 
-  private async syncBasicInfoFromReport(clientId: string, _clientName: string, _hidden: boolean, report: JsonObject, lifecycle?: ReportLifecycle): Promise<void> {
+  private async syncBasicInfoFromReport(clientId: string, _clientName: string, report: JsonObject, lifecycle?: ReportLifecycle): Promise<void> {
     if (lifecycle) this.assertReportCurrent(lifecycle);
     const basicInfo = report.basic_info;
     if (!isObjectPayload(basicInfo)) return;
@@ -2552,7 +2378,10 @@ export class LiveDataDO {
         if (lifecycle) this.assertReportCurrent(lifecycle);
         const clientPatch = await this.upsertAdminClientSnapshot({ uuid: clientId, ...patch }, true);
         this.basicInfoSignatures.set(clientId, signature);
-        if (clientPatch) this.broadcastMetadataChanged({ clients: { upsert: [clientPatch] } });
+        if (clientPatch) {
+          this.invalidateMonitorData();
+          this.broadcastMonitorFrame();
+        }
         await notifyReportedIpChange(database, clientId, _clientName, String(previousClient.group || ''), previousClient, basicInfo).catch(error =>
           bestEffortRecordHealthEvent(database, 'do_basic_info_sync', 'error', errorDetail(error)));
       });
@@ -2655,27 +2484,8 @@ export class LiveDataDO {
     }
 
     if (request.method === 'POST' && url.pathname === '/metadata-refresh') {
-      const parsed = await parseJsonRequestWithLimit(request, HTTP_CLIENT_META_MAX_BODY_BYTES);
-      if ('response' in parsed) return parsed.response;
-      // audience 只用于投递范围，不进广播载荷
-      const { audience, ...detail } = parsed.body as JsonObject & { audience?: unknown };
-      const target = audience === 'public' || audience === 'admin' ? audience : 'all';
-      if (isObjectPayload(detail.clients)) {
-        const snapshot = await this.readAdminClientsSnapshot();
-        if (snapshot) {
-          const current = new Map(snapshot.clients.map(client => [String(client.uuid), client]));
-          const removed = new Set(snapshot.removed || []);
-          const patch = detail.clients;
-          detail.clients = {
-            ...(Array.isArray(patch.upsert) ? { upsert: patch.upsert.filter(isObjectPayload)
-              .map(client => removed.has(String(client.uuid)) ? undefined : current.get(String(client.uuid)))
-              .filter((client): client is JsonObject => Boolean(client)) } : {}),
-            ...(Array.isArray(patch.remove) ? { remove: patch.remove.filter((uuid): uuid is string =>
-              typeof uuid === 'string' && (!current.has(uuid) || removed.has(uuid))) } : {}),
-          };
-        }
-      }
-      this.broadcastMetadataChanged(detail, target);
+      this.invalidateMonitorData();
+      this.broadcastMonitorFrame();
       return Response.json({ success: true });
     }
 
@@ -2683,30 +2493,24 @@ export class LiveDataDO {
     if (request.headers.get('Upgrade') === 'websocket') {
       const clientId = url.searchParams.get('id') || crypto.randomUUID();
       const clientName = url.searchParams.get('name') || clientId;
-      const hidden = url.searchParams.get('hidden') === '1' || url.searchParams.get('hidden') === 'true';
       const roleParam = url.searchParams.get('role');
-      const role: SessionRole = roleParam === 'agent'
-        ? 'agent'
-        : roleParam === 'monitor' ? 'monitor' : 'viewer';
+      const role: SessionRole = roleParam === 'agent' ? 'agent' : 'monitor';
       const viewerIp = normalizeViewerIp(url.searchParams.get('viewer_ip') || undefined);
-      const privateViewer = role === 'monitor' ? url.searchParams.get('admin') === '1'
-        : role === 'viewer' && ['1', 'true'].includes(url.searchParams.get('include_hidden') || '');
+      const privateViewer = role === 'monitor' && url.searchParams.get('admin') === '1';
       const sourceIp = url.searchParams.get('source_ip') || undefined;
       const region = url.searchParams.get('region') || undefined;
       const now = Date.now();
       const activeViewersBefore = this.activeViewerCount();
 
-      if (role === 'viewer' || role === 'monitor') {
+      if (role === 'monitor') {
         const limitResponse = this.enforceViewerConnectionLimit(viewerIp, privateViewer, role);
         if (limitResponse) return limitResponse;
         await this.getAgentPolicySettings(now);
-        if (role === 'monitor') {
-          await this.readyMonitorData();
-          if (this.monitorStaticNodes === null) {
-            return Response.json({ error: 'Monitor data is temporarily unavailable' }, {
-              status: 503, headers: { 'Cache-Control': 'no-store', 'Retry-After': '5' },
-            });
-          }
+        await this.readyMonitorData();
+        if (this.monitorStaticNodes === null) {
+          return Response.json({ error: 'Monitor data is temporarily unavailable' }, {
+            status: 503, headers: { 'Cache-Control': 'no-store', 'Retry-After': '5' },
+          });
         }
         // A settings read can yield to another upgrade; recheck immediately
         // before registering, with no await between admission and registration.
@@ -2727,15 +2531,12 @@ export class LiveDataDO {
         role,
         clientId,
         clientName,
-        hidden,
-        ...((role === 'viewer' || role === 'monitor') && viewerIp ? { viewerIp } : {}),
-        ...(role === 'viewer' && (url.searchParams.get('include_hidden') === '1' || url.searchParams.get('include_hidden') === 'true') ? { includeHidden: true } : {}),
+        ...(role === 'monitor' && viewerIp ? { viewerIp } : {}),
         ...(role === 'agent' && sourceIp && isPublicIpAddress(sourceIp) ? { sourceIp } : {}),
         ...(role === 'agent' && region && this.isUsefulRegion(region) ? { region } : {}),
         ...(role === 'monitor' && url.searchParams.get('gzip') === '1' ? { gzip: true } : {}),
         ...(role === 'monitor' && url.searchParams.get('admin') === '1' ? { admin: true } : {}),
-        ...((role === 'monitor' && url.searchParams.get('admin') === '1'
-          || role === 'viewer' && (url.searchParams.get('include_hidden') === '1' || url.searchParams.get('include_hidden') === 'true'))
+        ...(role === 'monitor' && url.searchParams.get('admin') === '1'
           ? { adminToken: request.headers.get('X-CF-Monitor-Admin-Token') || '' } : {}),
       };
       const pair = new WebSocketPair();
@@ -2743,13 +2544,7 @@ export class LiveDataDO {
       this.registerSession(server, attachment);
       this.state.acceptWebSocket(server);
 
-      if (role === 'viewer') {
-        this.sendSnapshot(server);
-        this.runBackground('do_viewer_expiry', this.scheduleExpiryAlarm(now));
-        if (activeViewersBefore === 0) {
-          this.runBackground('do_agent_policy', this.broadcastAgentPolicy(now, true));
-        }
-      } else if (role === 'monitor') {
+      if (role === 'monitor') {
         // 数据已在配额准入前准备好，首帧无需再次读库。
         this.state.waitUntil(this.sendMonitorFrame(server));
         this.state.waitUntil(this.scheduleExpiryAlarm(now));
@@ -2760,19 +2555,12 @@ export class LiveDataDO {
         this.runBackground('do_agent_policy', this.sendCurrentPolicyToAgent(server, now, false, false, clientId));
       }
 
-      const requestedProtocols = (request.headers.get('Sec-WebSocket-Protocol') || '')
-        .split(',')
-        .map(protocol => protocol.trim());
-      const headers = requestedProtocols.includes(LIVE_VIEWER_WS_PROTOCOL)
-        ? { 'Sec-WebSocket-Protocol': LIVE_VIEWER_WS_PROTOCOL }
-        : undefined;
-      return new Response(null, { status: 101, webSocket: client, headers });
+      return new Response(null, { status: 101, webSocket: client });
     }
 
     // HTTP GET - 获取缓存的实时数据
     if (request.method === 'GET') {
-      const includeHidden = url.searchParams.get('include_hidden') === '1' || url.searchParams.get('include_hidden') === 'true';
-      return new Response(JSON.stringify(await this.buildSnapshotWithMetadataVersion(includeHidden)), {
+      return new Response(JSON.stringify(await this.buildSnapshotWithMetadataVersion()), {
         headers: { 'Content-Type': 'application/json' },
       });
     }
@@ -2780,16 +2568,15 @@ export class LiveDataDO {
     return new Response('Not Found', { status: 404 });
   }
 
-  private async handleMessage(clientId: string, clientName: string, hidden: boolean, data: Record<string, unknown>, ws: WebSocket) {
+  private async handleMessage(clientId: string, clientName: string, data: Record<string, unknown>, ws: WebSocket) {
     if (data?.type !== 'report' && data?.type !== 'reports') {
       throw new Error('Unsupported Agent message type');
     }
     return this.runClientReport(clientId, async lifecycle => {
       const now = lifecycle.receivedAt;
-      const control = await this.resolveReportClientControl(clientId, clientName, hidden);
+      const control = await this.resolveReportClientControl(clientId, clientName);
       this.assertReportCurrent(lifecycle);
       clientName = control.name;
-      hidden = control.hidden;
       const received = data?.type === 'reports' && Array.isArray(data.reports)
         ? data.reports.slice(0, AGENT_REPORT_MAX_BATCH).filter(isObjectPayload)
         : [unwrapMonitorReportEnvelope(data)];
@@ -2815,14 +2602,14 @@ export class LiveDataDO {
       this.assertReportCurrent(lifecycle);
       if (finalReport) {
         const report = await this.updateClientReport(
-          lifecycle, clientName, hidden, finalReport.report, undefined, ws, undefined,
+          lifecycle, clientName, finalReport.report, undefined, ws, undefined,
           traffic.periodStart ?? undefined,
         );
         reportsToPersist.push({ report, reportTime: finalReport.reportTime });
       }
 
       const basicInfoReport = this.latestBasicInfoReport(reports);
-      if (basicInfoReport) await this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport, lifecycle);
+      if (basicInfoReport) await this.syncBasicInfoFromReport(clientId, clientName, basicInfoReport, lifecycle);
       await this.enqueueClientPersistence(clientId, reportsToPersist, pingRounds, traffic.pendingTraffic, now, lifecycle);
       this.assertReportCurrent(lifecycle);
       if (this.sessions.get(clientId) === ws && ws.readyState === WebSocket.READY_STATE_OPEN) {
@@ -2864,7 +2651,7 @@ export class LiveDataDO {
       // Reserve synchronously before async authorization so concurrent messages
       // cannot bypass the interval. Attachments also survive DO hibernation.
       ws.serializeAttachment({ ...attachment, viewerLastRenewAt: renewAt });
-      if ((attachment.includeHidden || attachment.admin) && !await this.validatePrivateViewer(ws, attachment)) return;
+      if (attachment.admin && !await this.validatePrivateViewer(ws, attachment)) return;
       // Re-read after asynchronous authorization so a closed connection cannot revive.
       const current = this.getSessionAttachment(ws);
       if (!current || current.viewerDisconnected || this.sessions.get(current.clientId) !== ws ||
@@ -2909,7 +2696,7 @@ export class LiveDataDO {
       return;
     }
     try {
-      await this.handleMessage(attachment.clientId, attachment.clientName, attachment.hidden, data as Record<string, unknown>, ws);
+      await this.handleMessage(attachment.clientId, attachment.clientName, data as Record<string, unknown>, ws);
     } catch (error) {
       console.error('[live-data] WebSocket report failed:', attachment.clientId, errorDetail(error));
       if (ws.readyState === WebSocket.READY_STATE_OPEN) {
@@ -2929,8 +2716,7 @@ export class LiveDataDO {
     const attachment = this.getSessionAttachment(ws);
     if (attachment) {
       if (!await this.cleanupSession(ws, attachment)) return;
-      if ((attachment.role === 'viewer' || attachment.role === 'monitor')
-        && this.activeViewerCount() === 0) {
+      if (attachment.role === 'monitor' && this.activeViewerCount() === 0) {
         await this.scheduleExpiryAlarm(Date.now());
         await this.broadcastAgentPolicy(Date.now(), false);
       } else if (attachment.role === 'monitor') {

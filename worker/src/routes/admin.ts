@@ -41,17 +41,6 @@ import {
   recordLoginFailure,
 } from './public';
 import { invalidateAgentClientAuthCache } from './client';
-import {
-  THIRD_PARTY_THEME_SETTING_KEY,
-  normalizeThemeUrl,
-  clearPublishedThemeCache,
-  parseThirdPartyThemeSettings,
-  parseThemeUrl,
-  probeTheme,
-  serializeThirdPartyThemeSettings,
-  shouldClearPublishedThemeCache,
-} from '../utils/third-party-theme';
-import { invalidateThirdPartyThemeCache } from './third-party-theme';
 import { clearMetricsMetaCache } from '../monitor/services/metrics';
 import { clearMonitorHistoryCache } from './monitor-compat';
 import { getDatabase, type AppDatabase } from '../db/provider';
@@ -2179,84 +2168,6 @@ adminRoutes.post('/test/sendMessage', async (c) => {
     );
     return c.json({ error: '发送测试消息失败' }, 500);
   }
-});
-
-// ============ 第三方 Monitor 主题托管 ============
-
-async function getThirdPartyThemeSettings(database: AppDatabase) {
-  return parseThirdPartyThemeSettings(await db.getSetting(database, THIRD_PARTY_THEME_SETTING_KEY));
-}
-
-adminRoutes.get('/third-party-theme', async (c) => {
-  const database = getDatabase(c.env);
-  const settings = await getThirdPartyThemeSettings(database);
-  const theme = settings.theme_url ? parseThemeUrl(settings.theme_url, settings.sha256) : null;
-  // 上游取不到 index.html 时首页会静默回落到默认首页，这里主动探活让后台能看出地址填错了。
-  const probe = settings.theme_url ? await probeTheme(settings.theme_url, settings.sha256) : null;
-  return c.json({
-    enabled: settings.enabled,
-    theme_url: settings.theme_url,
-    sha256: settings.sha256 || '',
-    archive_url: theme?.archiveUrl || '',
-    probe,
-  });
-});
-
-adminRoutes.post('/third-party-theme', async (c) => {
-  const parsed = await readAdminJsonObject(c);
-  if (!parsed.ok) return parsed.response;
-
-  const enabled = parsed.body.enabled === true;
-  const themeUrl = normalizeThemeUrl(parsed.body.theme_url);
-  const sha256 = typeof parsed.body.sha256 === 'string' ? parsed.body.sha256.trim().toLowerCase() : '';
-  const pinned = parseThemeUrl(themeUrl);
-  if (enabled && !pinned) {
-    return c.json({ error: '主题地址必须是 GitHub 仓库地址（默认 latest Release）或 Release tag' }, 400);
-  }
-  if (sha256 && (!/^[a-f0-9]{64}$/.test(sha256) || !pinned)) {
-    return c.json({ error: 'SHA-256 必须是 Release 归档的 64 位十六进制校验和' }, 400);
-  }
-
-  const database = getDatabase(c.env);
-  const previous = await getThirdPartyThemeSettings(database);
-  const settings = { enabled, theme_url: themeUrl, sha256 };
-  await db.setSetting(database, THIRD_PARTY_THEME_SETTING_KEY, serializeThirdPartyThemeSettings(settings));
-  invalidateThirdPartyThemeCache();
-  await db.insertAuditLog(
-    database,
-    c.get('username')!,
-    'third_party_theme_update',
-    `${enabled ? '启用' : '停用'} Monitor 第三方主题: ${themeUrl || '(未设置)'}`,
-  );
-
-  const theme = themeUrl ? parseThemeUrl(themeUrl, sha256) : null;
-  const targetChanged = previous.theme_url !== themeUrl || (previous.sha256 || '') !== sha256;
-  // 固定 tag 的归档字节不可变：配置没变时保留现有元数据与归档，否则一次保存
-  // 撞上 GitHub 限流就会把正在服务的版本清成默认首页。latest 仍需按保存刷新。
-  if (theme && shouldClearPublishedThemeCache(theme, targetChanged)) await clearPublishedThemeCache(theme);
-  // 保存后立刻探活：地址写错（例如把分支名当成目录）时能马上提示，而不是等访客发现首页没变。
-  const probe = enabled && themeUrl ? await probeTheme(themeUrl, sha256) : null;
-  return c.json({
-    success: true,
-    ...settings,
-    archive_url: theme?.archiveUrl || '',
-    probe,
-  });
-});
-
-adminRoutes.post('/third-party-theme/refresh', async (c) => {
-  const database = getDatabase(c.env);
-  const settings = await getThirdPartyThemeSettings(database);
-  invalidateThirdPartyThemeCache();
-
-  const theme = settings.theme_url ? parseThemeUrl(settings.theme_url, settings.sha256) : null;
-  // tag 发布后内容不再变化，刷新只需重新探活；清掉元数据反而会在 GitHub 限流时
-  // 失去 30 天的上次成功兜底，把首页回落成默认首页。latest 仍按刷新重新解析。
-  if (theme && shouldClearPublishedThemeCache(theme, false)) {
-    await clearPublishedThemeCache(theme);
-  }
-  const probe = settings.theme_url ? await probeTheme(settings.theme_url, settings.sha256) : null;
-  return c.json({ success: true, probe });
 });
 
 export { adminRoutes };

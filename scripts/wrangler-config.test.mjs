@@ -104,21 +104,13 @@ test('root and worker wrangler configs agree on static asset hosting', () => {
   );
 });
 
-test('run_worker_first routes third-party Monitor themes to the worker', () => {
+test('run_worker_first keeps built-in and bundled theme assets static while routing pages to the worker', () => {
   const routes = stringList(assetsSection(deployToml), 'run_worker_first');
   assert.ok(routes.includes('/*'), 'run_worker_first 需要 /*');
   assert.ok(routes.includes('!/assets/*'), 'run_worker_first 需要排除内置资源目录');
-});
-
-test('run_worker_first sends unknown theme paths to the worker but keeps built-in assets static', () => {
-  const routes = stringList(assetsSection(deployToml), 'run_worker_first');
-  // 第三方主题的静态文件名由上游决定（/assets、/style.css、/fonts/... 都可能），
-  // 只能整体交给 worker；内置站点的 /assets/* 仍然直接由静态资源层返回。
-  assert.ok(routes.includes('/*'), 'run_worker_first 需要 /*');
-  assert.ok(routes.includes('!/assets/*'), 'run_worker_first 需要用 !/assets/* 排除内置资源目录');
-  for (const required of ['/mt', '/mt/*', '/fonts/*', '/images/*', '/nodes', '/node/*', '/me', '/traffic', '/instance/*', '/404']) {
-    // 这些现在被 /* 覆盖，不必逐条出现，但配置里也不能反向排除它们。
-    assert.ok(!routes.some(rule => rule.startsWith('!') && rule !== '!/assets/*' && rule.includes(required.replace('/*', ''))),
+  assert.ok(routes.includes('!/mt/*'), 'run_worker_first 需要排除构建时打包的第三方主题静态目录');
+  for (const required of ['/fonts/*', '/images/*', '/nodes', '/node/*', '/me', '/traffic', '/instance/*', '/404']) {
+    assert.ok(!routes.some(rule => rule.startsWith('!') && rule !== '!/assets/*' && rule !== '!/mt/*' && rule.includes(required.replace('/*', ''))),
       `run_worker_first 不应排除 ${required}`);
   }
 });

@@ -115,10 +115,15 @@ export async function runGithubCiGate({
       return value.toLowerCase();
     };
     const sha = readCommit();
-    if (env.WORKERS_CI_COMMIT_SHA !== undefined
-        && (typeof env.WORKERS_CI_COMMIT_SHA !== 'string'
-          || !commitPattern.test(env.WORKERS_CI_COMMIT_SHA.trim())
-          || env.WORKERS_CI_COMMIT_SHA.trim().toLowerCase() !== sha)) {
+    // Workers Builds normally provides this value, but retry builds have been
+    // observed to expose it as an empty string. In that case the checkout's
+    // own HEAD is still authoritative; the push CI lookup below validates it.
+    const reportedCommit = env.WORKERS_CI_COMMIT_SHA;
+    const hasReportedCommit = !(typeof reportedCommit === 'string' && reportedCommit.trim() === '');
+    if (hasReportedCommit
+        && (typeof reportedCommit !== 'string'
+          || !commitPattern.test(reportedCommit.trim())
+          || reportedCommit.trim().toLowerCase() !== sha)) {
       fail('COMMIT_MISMATCH', 'the Workers build commit differs from Git HEAD.');
     }
     const repository = repositoryFromRemote(git(['remote', 'get-url', 'origin']));

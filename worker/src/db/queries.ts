@@ -542,6 +542,18 @@ export async function getPingStatsFromRollupRange(
   return sba.getSupabasePingStatsFromRollupRange(database.env, client, taskIds, start, end);
 }
 
+export async function getPingRollupRangeWithStats(
+  database: QueryDatabase,
+  client: string,
+  taskIds: number[],
+  start: string | undefined,
+  end: string | undefined,
+  stepSec: number,
+  limit = 1500,
+): Promise<{ series: Record<string, t.PingHistoryRecord[]>; stats: Record<string, t.PingTaskStats> }> {
+  return sba.getSupabasePingRollupRangeWithStats(database.env, client, taskIds, start, end, stepSec, limit);
+}
+
 
 export type TrafficSamplePayload = sba.TrafficSamplePayload;
 

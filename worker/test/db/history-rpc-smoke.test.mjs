@@ -47,6 +47,10 @@ const RPC_ARGS = {
     input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
     input_step_sec: 1800, input_limit: 10,
   },
+  cfm_ping_rollup_range_with_stats: {
+    input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
+    input_step_sec: 1800, input_limit: 10,
+  },
   cfm_ping_stats_for_tasks_range: {
     input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
   },
@@ -61,7 +65,7 @@ const RPC_ARGS = {
   cfm_delete_ping_task: { input_id: 999_999 },
 };
 
-const HISTORY_RPC_NAME = /^cfm_(?:insert_monitor_record|insert_ping_snapshot|records_range_[a-z_]+|latest_record_times_for_clients|load_metric_window_stats|ping_records_for_tasks_range[a-z_]*|ping_rollup_range|ping_stats_[a-z_]+|build_rollup|history_maintenance_status|delete_clients|delete_ping_task)$/;
+const HISTORY_RPC_NAME = /^cfm_(?:insert_monitor_record|insert_ping_snapshot|records_range_[a-z_]+|latest_record_times_for_clients|load_metric_window_stats|ping_records_for_tasks_range[a-z_]*|ping_rollup_range(?:_with_stats)?|ping_stats_[a-z_]+|build_rollup|history_maintenance_status|delete_clients|delete_ping_task)$/;
 
 async function workerHistoryRpcs() {
   const source = await readFile(

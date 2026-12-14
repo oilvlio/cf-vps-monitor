@@ -38,7 +38,7 @@ export function createAnonEdgeCache(options: AnonEdgeCacheOptions): AnonEdgeCach
       const headers = new Headers(cached.headers);
       headers.delete(cachedAtHeader);
       // 与边缘缓存 TTL 对齐：慢设备上主题 JS 执行较久时，预加载的响应也还在新鲜期内。
-      headers.set('Cache-Control', `public, max-age=${seconds}, s-maxage=${seconds}`);
+      headers.set('Cache-Control', `public, max-age=${seconds}, s-maxage=${seconds}, stale-while-revalidate=${seconds * 2}`);
       headers.set(header, 'hit');
       headers.set('Server-Timing', 'edge-cache;desc="hit";dur=0');
       return new Response(cached.body, { status: cached.status, headers });
@@ -62,7 +62,7 @@ export function createAnonEdgeCache(options: AnonEdgeCacheOptions): AnonEdgeCach
       const copy = response.clone();
       const headers = new Headers(copy.headers);
       headers.set(cachedAtHeader, String(Date.now()));
-      headers.set('Cache-Control', `public, max-age=${seconds}, s-maxage=${seconds}`);
+      headers.set('Cache-Control', `public, max-age=${seconds}, s-maxage=${seconds}, stale-while-revalidate=${seconds * 2}`);
       headers.set(header, 'stored');
       const stored = caches.default.put(
         request,

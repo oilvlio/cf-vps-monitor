@@ -811,6 +811,25 @@ export function getSupabasePingStatsFromRollupRange(
   });
 }
 
+export function getSupabasePingRollupRangeWithStats(
+  env: SupabaseApiEnv,
+  client: string,
+  taskIds: number[],
+  start: string | undefined,
+  end: string | undefined,
+  stepSec: number,
+  limit = 1500,
+): Promise<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }> {
+  return callSupabaseRpc(env, 'cfm_ping_rollup_range_with_stats', {
+    input_client: client,
+    input_task_ids: taskIds,
+    input_start: start,
+    input_end: end,
+    input_step_sec: stepSec,
+    input_limit: limit,
+  });
+}
+
 
 /** Agent 上报的一次网卡读数样本（已由调用方校验、限幅）。 */
 export interface TrafficSamplePayload {

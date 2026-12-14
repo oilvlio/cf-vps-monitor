@@ -16,7 +16,7 @@ import {
   type MonitorPingWindowStats,
 } from '../contract';
 import { resolveHistoryPlan, resolveHistoryWindow } from '../../utils/history-bucket';
-import { loadAggregatedHostHistory, loadPingHistory, loadPingWindowStats } from '../../services/read/history';
+import { loadAggregatedHostHistory, loadPingHistory, loadPingRollupWithStats, loadPingWindowStats } from '../../services/read/history';
 import { RAW_RETENTION_MIN_HOURS, RECORD_RETENTION_DEFAULT_HOURS, RECORD_RETENTION_MAX_HOURS } from '../../settings/schema';
 import { TtlCache } from '../cache/ttl-cache';
 import { ReadUnavailableError } from '../../services/read/failure';
@@ -83,10 +83,10 @@ async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistoryS
   }
 }
 
-// ping 任务列表和落库间隔很少变化，但每次 metrics 都会各查一次 Supabase。按
-// isolate 缓存 30 秒，热路径上就能和区间查询并行、只留一次真正的数据库往返。
-const MONITOR_METRICS_META_CACHE_MS = 30_000;
-const MONITOR_HISTORY_SETTINGS_CACHE_MS = 5_000;
+// ping 任务列表和落库间隔很少变化，但每次 metrics 都会各查一次 Supabase。
+// isolate 内缓存分别设为 120 秒和 300 秒，热路径上就能和区间查询并行、只留一次真正的数据库往返。
+const MONITOR_METRICS_META_CACHE_MS = 120_000;
+const MONITOR_HISTORY_SETTINGS_CACHE_MS = 300_000;
 const METRICS_META_CACHE_KEY = 'value';
 const monitorPingTasksCache = new TtlCache<Awaited<ReturnType<typeof db.listPingTasks>>>(
   MONITOR_METRICS_META_CACHE_MS,
@@ -191,10 +191,12 @@ export async function loadMonitorMetrics(
     : new Date(Math.floor((endSec - rangeMs / 1000) / step) * step * 1000).toISOString();
 
   const queryAt = performance.now();
-  const windowStatsPromise = series === 'metrics' || taskIds.length === 0
-    ? Promise.resolve(null)
-    : loadPingWindowStats(database, { uuid, taskIds, start: queryStart, end, source: pingQueryPlan.source })
-      .catch(() => { throw new ReadUnavailableError(); }) as Promise<MonitorPingWindowStatsMap | null>;
+  const useMergedRollup = series !== 'metrics' && taskIds.length > 0 && pingQueryPlan.source === 'rollup';
+  const rollupWithStatsPromise = useMergedRollup
+    ? loadPingRollupWithStats(database, {
+      uuid, taskIds, start: queryStart, end, stepSec: pingQueryPlan.stepSec, limit: PING_BUCKET_LIMIT,
+    }).catch(() => { throw new ReadUnavailableError(); })
+    : null;
   const [records, byTask, windowStats] = await Promise.all([
     series === 'ping'
       ? Promise.resolve([])
@@ -203,10 +205,17 @@ export async function loadMonitorMetrics(
       }).catch(() => { throw new ReadUnavailableError(); }),
     series === 'metrics' || taskIds.length === 0
       ? Promise.resolve({})
-      : loadPingHistory(database, {
-        uuid, taskIds, start: queryStart, end, limit: PING_BUCKET_LIMIT, plan: pingQueryPlan,
-      }).catch(() => { throw new ReadUnavailableError(); }),
-    windowStatsPromise,
+      : rollupWithStatsPromise
+        ? rollupWithStatsPromise.then(res => res.series)
+        : loadPingHistory(database, {
+          uuid, taskIds, start: queryStart, end, limit: PING_BUCKET_LIMIT, plan: pingQueryPlan,
+        }).catch(() => { throw new ReadUnavailableError(); }),
+    series === 'metrics' || taskIds.length === 0
+      ? Promise.resolve(null)
+      : rollupWithStatsPromise
+        ? rollupWithStatsPromise.then(res => res.stats) as Promise<MonitorPingWindowStatsMap | null>
+        : loadPingWindowStats(database, { uuid, taskIds, start: queryStart, end, source: pingQueryPlan.source })
+          .catch(() => { throw new ReadUnavailableError(); }) as Promise<MonitorPingWindowStatsMap | null>,
   ]);
   const queryMs = performance.now() - queryAt;
 

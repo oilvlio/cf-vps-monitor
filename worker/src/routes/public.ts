@@ -341,9 +341,12 @@ export async function getPublicClientsSnapshot(c: PublicContext, database: db.Qu
   if (!includeHidden && !force && cacheIsFresh(publicClientsSnapshotCache, now)) return publicClientsSnapshotCache!;
   if (includeHidden && !force && cacheIsFresh(publicAdminClientsSnapshotCache, now)) return publicAdminClientsSnapshotCache!;
 
-  const clients = await db.listPublicClientRows(database);
+  const [clients, overlay] = await Promise.all([
+    db.listPublicClientRows(database),
+    readAdminClientsSnapshotOverlay(c),
+  ]);
   let publicClients = clients.map(toPublicClient);
-  publicClients = applyPublicClientsOverlay(publicClients, await readAdminClientsSnapshotOverlay(c), includeHidden);
+  publicClients = applyPublicClientsOverlay(publicClients, overlay, includeHidden);
   // 价格字段保持原值下发；各主题自行决定是否展示。
   const publicClientIds = new Set(publicClients.map(client => client.uuid));
   const nodes = publicNodeList(publicClients);

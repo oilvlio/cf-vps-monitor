@@ -118,7 +118,7 @@ function requestOrigin(c: MonitorContext): string {
 function jsonWithCache(c: MonitorContext, value: unknown, seconds: number): Response {
   c.header(
     'Cache-Control',
-    seconds > 0 ? `public, max-age=${seconds}, s-maxage=${seconds}` : 'private, no-store',
+    seconds > 0 ? `public, max-age=${seconds}, s-maxage=${seconds}, stale-while-revalidate=${seconds * 2}` : 'private, no-store',
   );
   return c.json(value);
 }

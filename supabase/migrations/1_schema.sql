@@ -426,22 +426,6 @@ create table if not exists cfm_internal.rollup_state (
   updated_at timestamptz not null default now()
 );
 
--- 首页节点卡片的「首页探测点」：每个节点最多选一个 ping 任务，
--- 卡片上的延迟 / 丢包色块只读这个任务的数据。
--- 单独建表而不是给 clients 加列：clients 的读写 RPC 都是显式列清单，
--- 加列需要整体重写它们，风险远大于收益。
-create table if not exists public.client_home_ping (
-  client text primary key references public.clients(uuid) on delete cascade,
-  task_id bigint not null references public.ping_tasks(id) on delete cascade,
-  updated_at timestamptz not null default now()
-);
-
-alter table public.client_home_ping enable row level security;
-
-alter table public.client_home_ping force row level security;
-
--- 权限由文件末尾的统一授权块处理；历史上这里漏 grant 导致 PostgREST 42501。
-
 comment on column public.records.load5 is 'CPU 1/5/15 分钟负载中的 5 分钟值；null = 探针报告本机负载不可取信，不是 0。';
 
 comment on column public.records.load15 is 'CPU 1/5/15 分钟负载中的 15 分钟值；null = 探针报告本机负载不可取信，不是 0。';
@@ -493,7 +477,7 @@ declare
   table_name text;
 begin
   foreach table_name in array array[
-    'host_rollup', 'ping_rollup', 'client_home_ping', 'agent_policy', 'alert_rules', 'alert_state',
+    'host_rollup', 'ping_rollup', 'agent_policy', 'alert_rules', 'alert_state',
     'traffic_daily', 'traffic_counter_state', 'enrollment_tokens'
   ] loop
     execute format('revoke all on public.%I from public, anon, authenticated', table_name);

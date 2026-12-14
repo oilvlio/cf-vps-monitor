@@ -811,20 +811,6 @@ export function getSupabasePingStatsFromRollupRange(
   });
 }
 
-export function getSupabaseHomePingAssignments(env: SupabaseApiEnv): Promise<Record<string, number>> {
-  return callSupabaseRpc<Record<string, number>>(env, 'cfm_home_ping_assignments');
-}
-
-export function setSupabaseHomePingTask(
-  env: SupabaseApiEnv,
-  client: string,
-  taskId: number | null,
-): Promise<{ client: string; task_id: number | null }> {
-  return callSupabaseRpc(env, 'cfm_set_home_ping_task', {
-    input_client: client,
-    input_task_id: taskId,
-  });
-}
 
 /** Agent 上报的一次网卡读数样本（已由调用方校验、限幅）。 */
 export interface TrafficSamplePayload {
@@ -856,18 +842,6 @@ export async function applySupabaseTrafficSamples(
   return { up: toCount(result?.up), down: toCount(result?.down), applied: toCount(result?.applied) };
 }
 
-export function getSupabaseHomePingRows(
-  env: SupabaseApiEnv,
-  start: string,
-  end: string,
-  rowLimit = 400,
-): Promise<Record<string, { task_id: number; name: string; rows: { time: string; value: number }[] }>> {
-  return callSupabaseRpc(env, 'cfm_home_ping_rows', {
-    input_start: start,
-    input_end: end,
-    input_row_limit: rowLimit,
-  });
-}
 
 
 

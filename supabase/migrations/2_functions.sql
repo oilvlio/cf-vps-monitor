@@ -1808,50 +1808,6 @@ AS $function$
   from agg;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_home_ping_assignments()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_object_agg(h.client, h.task_id), '{}'::jsonb)
-  from client_home_ping h
-  join ping_tasks p on p.id = h.task_id
-  where p.all_clients <> 0 or p.clients ? h.client;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_set_home_ping_task(input_client text, input_task_id bigint)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  if input_task_id is null then
-    delete from client_home_ping where client = input_client;
-    return jsonb_build_object('client', input_client, 'task_id', null);
-  end if;
-
-  if not exists (select 1 from clients where uuid = input_client) then
-    raise exception 'client_not_found' using errcode = 'P0002';
-  end if;
-
-  if not exists (
-    select 1 from ping_tasks p
-    where p.id = input_task_id
-      and (p.all_clients <> 0 or p.clients ? input_client)
-  ) then
-    raise exception 'task_not_applicable' using errcode = 'P0001';
-  end if;
-
-  insert into client_home_ping (client, task_id, updated_at)
-  values (input_client, input_task_id, now())
-  on conflict (client) do update
-    set task_id = excluded.task_id, updated_at = excluded.updated_at;
-
-  return jsonb_build_object('client', input_client, 'task_id', input_task_id);
-end;
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_traffic_apply_samples(input_client text, input_samples jsonb, input_from text, input_to text)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -2022,45 +1978,6 @@ begin
     where client = input_client and day >= input_from::date and day <= input_to::date;
   return jsonb_build_object('up', total_up::bigint, 'down', total_down::bigint, 'applied', applied);
 end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_home_ping_rows(input_start text, input_end text, input_row_limit integer DEFAULT 400)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with assigned as (
-    select h.client, h.task_id, p.name
-    from client_home_ping h
-    join ping_tasks p on p.id = h.task_id
-    where p.all_clients <> 0 or p.clients ? h.client
-  ),
-  raw as (
-    select a.client, s.time, (s.values_json ->> a.task_id::text)::integer as value
-    from assigned a
-    join ping_snapshots s on s.client = a.client
-    where s.time >= input_start::timestamptz
-      and s.time <= input_end::timestamptz
-      and s.values_json ? a.task_id::text
-  )
-  select coalesce(jsonb_object_agg(
-    g.client,
-    jsonb_build_object('task_id', g.task_id, 'name', g.name, 'rows', g.rows)
-  ), '{}'::jsonb)
-  from (
-    select a.client, a.task_id, a.name,
-      coalesce((
-        select jsonb_agg(jsonb_build_object('time', r.time, 'value', r.value) order by r.time asc)
-        from (
-          select time, value from raw
-          where raw.client = a.client
-          order by time desc
-          limit least(greatest(coalesce(input_row_limit, 400), 1), 1000)
-        ) r
-      ), '[]'::jsonb) as rows
-    from assigned a
-  ) g;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_insert_monitor_record(input_record jsonb)

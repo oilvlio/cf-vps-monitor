@@ -542,17 +542,6 @@ export async function getPingStatsFromRollupRange(
   return sba.getSupabasePingStatsFromRollupRange(database.env, client, taskIds, start, end);
 }
 
-export async function getHomePingAssignments(database: QueryDatabase): Promise<Record<string, number>> {
-  return sba.getSupabaseHomePingAssignments(database.env);
-}
-
-export async function setHomePingTask(
-  database: QueryDatabase,
-  client: string,
-  taskId: number | null,
-): Promise<{ client: string; task_id: number | null }> {
-  return sba.setSupabaseHomePingTask(database.env, client, taskId);
-}
 
 export type TrafficSamplePayload = sba.TrafficSamplePayload;
 
@@ -566,14 +555,6 @@ export async function applyTrafficSamples(
   return sba.applySupabaseTrafficSamples(database.env, client, samples, from, to);
 }
 
-export async function getHomePingRows(
-  database: QueryDatabase,
-  start: string,
-  end: string,
-  rowLimit = 400,
-): Promise<Record<string, { task_id: number; name: string; rows: { time: string; value: number }[] }>> {
-  return sba.getSupabaseHomePingRows(database.env, start, end, rowLimit);
-}
 
 export async function getLoadMetricWindowStatsForClients(
   database: QueryDatabase,

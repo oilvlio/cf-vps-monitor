@@ -14,7 +14,6 @@ import { fetchPublicBootstrap } from '../utils/publicBootstrap';
 import { mergePublicClientPatch, normalizePublicClients } from '../utils/publicClients';
 import { fetchWithBootstrapRetry } from '../utils/api';
 import { getNodeDisplayRecord, getNodeLastReportTime, getNodeStatus } from '../utils/nodeMetrics';
-import { useHomePing } from '../hooks/useHomePing';
 import { notifyPublicDataReady, subscribePublicDataUpdated } from '../utils/publicDataEvents';
 import type { PublicDataUpdateDetail } from '../utils/publicDataEvents';
 
@@ -254,7 +253,6 @@ export default function Index() {
     };
   }, [liveData, snapshotReady]);
 
-  const homePing = useHomePing(!authLoading, isAuthenticated);
 
   const displayClients = mergeLiveClientMetadata(clients || [], liveMap.clients);
 
@@ -276,8 +274,6 @@ export default function Index() {
           online={ld.online.includes(client.uuid)}
           status={getNodeStatus(client.uuid, ld)}
           lastReportTime={getNodeLastReportTime(client.uuid, ld)}
-          homePing={homePing?.nodes[client.uuid]}
-          homePingSampleCount={homePing?.sample_count}
         />
       ))}
     </Box>

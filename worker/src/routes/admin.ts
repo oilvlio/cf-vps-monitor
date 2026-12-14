@@ -875,56 +875,6 @@ adminRoutes.post('/clients/:uuid/edit', async (c) => {
   }
 });
 
-// 首页探测点：节点 -> ping 任务 id。后台编辑节点时用它回填下拉框。
-adminRoutes.get('/home-ping', async (c) => {
-  try {
-    const assignments = await db.getHomePingAssignments(getDatabase(c.env));
-    return c.json({ assignments: assignments || {} });
-  } catch {
-    return c.json({ error: '读取首页探测点失败' }, 500);
-  }
-});
-
-// 设置 / 取消某个节点的首页探测点。task_id 传 null 表示取消。
-adminRoutes.post('/clients/:uuid/home-ping', async (c) => {
-  try {
-    const uuid = c.req.param('uuid');
-    const parsed = await readAdminJsonObject(c);
-    if (!parsed.ok) return parsed.response;
-    const rawTaskId = parsed.body.task_id;
-    const taskId = rawTaskId === null || rawTaskId === undefined || rawTaskId === '' ? null : Number(rawTaskId);
-    if (taskId !== null && (!Number.isInteger(taskId) || taskId <= 0)) {
-      return c.json({ error: 'task_id 必须是正整数或 null' }, 400);
-    }
-
-    const database = getDatabase(c.env);
-    if (taskId !== null) {
-      const tasks = await db.listPingTasks(database);
-      const task = tasks.find(item => Number(item.id) === taskId);
-      if (!task) return c.json({ error: '探测任务不存在' }, 404);
-      if (!task.all_clients && !task.clients.includes(uuid)) {
-        return c.json({ error: '该探测任务没有应用到这个节点，请先在探测任务里选择该节点' }, 400);
-      }
-    }
-
-    await db.setHomePingTask(database, uuid, taskId);
-    // 首页色块接口自带 30 秒缓存，设置后清掉，让首页尽快看到变化。
-    await invalidateAdminPublicMetadata(c).catch(() => undefined);
-    runAdminBackground(c, db.insertAuditLog(
-      database,
-      c.get('username')!,
-      'client_edit',
-      taskId === null ? `取消首页探测点: ${uuid}` : `设置首页探测点: ${uuid} -> 任务 ${taskId}`,
-    ));
-    return c.json({ success: true, client: uuid, task_id: taskId });
-  } catch (e) {
-    const detail = String((e as { detail?: unknown; message?: unknown })?.detail ?? (e as Error)?.message ?? '');
-    if (detail.includes('client_not_found')) return c.json({ error: '客户端不存在' }, 404);
-    if (detail.includes('task_not_applicable')) return c.json({ error: '该探测任务没有应用到这个节点' }, 400);
-    return c.json({ error: '设置首页探测点失败' }, 500);
-  }
-});
-
 // 删除客户端
 adminRoutes.post('/clients/:uuid/remove', async (c) => {
   const metrics: TimingMetric[] = [];

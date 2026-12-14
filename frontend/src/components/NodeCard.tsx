@@ -1,11 +1,9 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { Badge, Box, Card, Flex, Text, Tooltip } from '@radix-ui/themes';
-import { Activity, ArrowDown, ArrowUp, Cpu, HardDrive, MemoryStick, Timer } from 'lucide-react';
+import { Activity, ArrowDown, ArrowUp, Cpu, HardDrive, MemoryStick } from 'lucide-react';
 import Flag from './Flag';
 import PriceTags from './PriceTags';
-import type { HomePingNode } from '../utils/homePing';
-import { DEFAULT_HOME_PING_SAMPLE_COUNT, homePingHead, homePingSlots, latencyLevel } from '../utils/homePing';
 import { diskUsagePresentation, formatLastReport, formatLoadValue, formatMetricBytes, formatMetricSpeed, formatMetricUptimeCn, metricNumber, resourceUsage, type NodeStatus } from '../utils/nodeMetrics';
 import { formatTrafficLimitLabel, parseTrafficLimitType } from '../utils/traffic';
 import { ClientInfo, LiveRecord } from '../types';
@@ -21,10 +19,6 @@ interface NodeCardProps {
   online: boolean;
   status?: NodeStatus;
   lastReportTime?: number;
-  /** 首页探测点最新的 N 次原始采样；节点没设置首页探测点时为空，不渲染色块 */
-  homePing?: HomePingNode;
-  /** 色块总格数（= 后端返回的采样数上限） */
-  homePingSampleCount?: number;
 }
 
 function NodeRegionTagsLine({ region, tags }: { region?: string; tags?: string }) {
@@ -113,45 +107,6 @@ function LpMetric({
   );
 }
 
-function formatSampleTime(t: number): string {
-  if (!t) return '';
-  return new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-}
-
-/** 首页探测点延迟色块：每格一次原始采样（不聚合），最右是最新；数字是最新一格的数值。 */
-function LpPingRows({ data, sampleCount = DEFAULT_HOME_PING_SAMPLE_COUNT }: { data: HomePingNode; sampleCount?: number }) {
-  const head = homePingHead(data.points);
-  const slots = homePingSlots(data.points, sampleCount);
-  const hint = `探测点：${data.task_name || `#${data.task_id}`} · 每格一次采样，最近 ${data.points.length} 次`;
-  return (
-    <div className="lp-ping" title={hint} data-monitor-role="ping-strip">
-      <div className="lp-ping-row" data-kind="latency">
-        <div className="lp-ping-head">
-          <span className="lp-ping-label"><Timer size={14} />延迟</span>
-          <span className="lp-ping-value" data-level={head.level}>
-            {head.text}
-            {head.showUnit && <small>ms</small>}
-          </span>
-        </div>
-        <span className="lp-ping-dots" aria-hidden="true">
-          {slots.map((point, index) => (
-            point === null
-              ? <i key={`empty-${index}`} className="lp-ping-dot" data-level="none" />
-              : (
-                <i
-                  key={`${point.t}-${index}`}
-                  className="lp-ping-dot"
-                  data-level={latencyLevel(point.latency_ms)}
-                  title={`${formatSampleTime(point.t)} ${point.latency_ms === null ? '超时' : `${point.latency_ms} ms`}`}
-                />
-              )
-          ))}
-        </span>
-      </div>
-    </div>
-  );
-}
-
 function NodeIpBadges({ client, className }: { client: ClientInfo; className?: string }) {
   const hasIpv4 = Boolean(client.has_ipv4 || client.ipv4);
   const hasIpv6 = Boolean(client.has_ipv6 || client.ipv6);
@@ -165,7 +120,7 @@ function NodeIpBadges({ client, className }: { client: ClientInfo; className?: s
   );
 }
 
-export default function NodeCard({ client, live, online, status, lastReportTime, homePing, homePingSampleCount }: NodeCardProps) {
+export default function NodeCard({ client, live, online, status, lastReportTime }: NodeCardProps) {
   const isMobile = useIsMobile();
   const defaultLive: Partial<LiveRecord> = {
     temp: null,
@@ -323,7 +278,6 @@ export default function NodeCard({ client, live, online, status, lastReportTime,
               <LpBar percent={trafficPct ?? null} level={quotaLevel} />
             </div>
 
-            {homePing && <LpPingRows data={homePing} sampleCount={homePingSampleCount} />}
           </Flex>
         </Flex>
       </Link>

@@ -304,10 +304,6 @@ function NodeTasksDialog({
   const [search, setSearch] = useState('');
   const [chosen, setChosen] = useState<number[]>([]);
   const [base, setBase] = useState<number[]>([]);
-  const [homeTaskId, setHomeTaskId] = useState<number | null>(null);
-  const [initialHomeTaskId, setInitialHomeTaskId] = useState<number | null>(null);
-  const [homeLoaded, setHomeLoaded] = useState(false);
-  const [homeError, setHomeError] = useState('');
   const clientUuid = client?.uuid ?? null;
 
   useEffect(() => {
@@ -320,29 +316,6 @@ function NodeTasksDialog({
     setSearch('');
   }, [clientUuid]);
 
-  useEffect(() => {
-    if (!clientUuid) return undefined;
-    let cancelled = false;
-    setHomeTaskId(null);
-    setInitialHomeTaskId(null);
-    setHomeLoaded(false);
-    setHomeError('');
-    apiFetch('/admin/home-ping')
-      .then((result: { assignments?: Record<string, unknown> }) => {
-        if (cancelled) return;
-        const raw = Number(result?.assignments?.[clientUuid]);
-        const current = Number.isInteger(raw) && raw > 0 ? raw : null;
-        setHomeTaskId(current);
-        setInitialHomeTaskId(current);
-        setHomeLoaded(true);
-      })
-      .catch((error: unknown) => {
-        if (cancelled) return;
-        setHomeError(error instanceof Error && error.message ? error.message : '读取首页探测点失败');
-      });
-    return () => { cancelled = true; };
-  }, [apiFetch, clientUuid]);
-
   const visibleTasks = useMemo(() => {
     const query = search.trim().toLowerCase();
     if (!query) return tasks;
@@ -352,20 +325,12 @@ function NodeTasksDialog({
   const selectableVisible = visibleTasks.filter((task) => !task.all_clients);
   const globalCount = tasks.filter((task) => task.all_clients).length;
   const assignChanged = chosen.filter((id) => !base.includes(id)).length + base.filter((id) => !chosen.includes(id)).length;
-  const isTaskSelected = (task: PingTask) => task.all_clients || chosen.includes(task.id);
-  const effectiveHomeId = homeTaskId !== null && tasks.some((task) => task.id === homeTaskId && isTaskSelected(task))
-    ? homeTaskId
-    : null;
-  const homeChanged = homeLoaded && effectiveHomeId !== initialHomeTaskId;
-  const changed = assignChanged + (homeChanged ? 1 : 0);
+  const changed = assignChanged;
 
   const toggle = (id: number) => {
     setChosen((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id]);
   };
 
-  const toggleHome = (id: number, on: boolean) => {
-    setHomeTaskId(on ? id : null);
-  };
 
   const setVisible = (on: boolean) => {
     const ids = new Set(selectableVisible.map((task) => task.id));
@@ -398,17 +363,6 @@ function NodeTasksDialog({
         setBase(chosen);
       }
 
-      if (homeChanged) {
-        try {
-          await apiFetch('/admin/clients/' + client.uuid + '/home-ping', {
-            method: 'POST',
-            body: JSON.stringify({ task_id: effectiveHomeId }),
-          });
-        } catch (error) {
-          toast.error(error instanceof Error ? `监控任务已保存，但首页显示设置失败：${error.message}` : '监控任务已保存，但首页显示设置失败');
-          return;
-        }
-      }
       toast.success('监控任务已更新');
       onClose();
     } catch (error) {
@@ -448,11 +402,9 @@ function NodeTasksDialog({
         <SaButton variant="outline" size="sm" onClick={() => setVisible(false)} disabled={selectableVisible.length === 0}>清空</SaButton>
       </div>
 
-      {homeError && <Notice tone="warning">{homeError}</Notice>}
-
       <div className="sa-pick-head">
         任务
-        <InfoTip text={`勾选任务后，可在该任务右侧打开「首页显示」：首页节点卡片上的延迟 / 丢包色块只读这一个任务。${globalCount > 0 ? '「全局」任务跟随所有服务器，不能在这里逐台取消；如需只在部分服务器运行，请在任务里关闭「所有服务器」。' : ''}`} />
+        {globalCount > 0 && <InfoTip text="「全局」任务跟随所有服务器，不能在这里逐台取消；如需只在部分服务器运行，请在任务里关闭「所有服务器」。" />}
       </div>
 
       <div className="sa-pick-list sa-scroll-list">
@@ -484,21 +436,6 @@ function NodeTasksDialog({
                   {isGlobal && <SaBadge variant="success">全局</SaBadge>}
                 </span>
               </span>
-              {selected && (
-                <label
-                  className={`sa-pick-toggle admin-ping-home-toggle${effectiveHomeId === task.id ? ' is-on' : ''}`}
-                  title="首页节点卡片的延迟 / 丢包色块读取这个任务，每台服务器只能选一个"
-                  onClick={(event) => event.stopPropagation()}
-                >
-                  首页显示
-                  <SaSwitch
-                    checked={effectiveHomeId === task.id}
-                    disabled={!homeLoaded}
-                    onCheckedChange={(on) => toggleHome(task.id, on)}
-                    aria-label={`首页显示 ${task.name}`}
-                  />
-                </label>
-              )}
             </div>
           );
         })}

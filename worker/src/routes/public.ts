@@ -7,7 +7,6 @@ import { verifyLoginTurnstile } from '../auth/turnstile.ts';
 import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
-import { HOME_PING_SAMPLE_COUNT, buildHomePingSummary, homePingQueryRange, type HomePingSource } from '../utils/home-ping';
 import { getDatabase } from '../db/provider';
 import { resolveSupabaseApiKey } from '../db/supabase-api/client';
 import { invalidateAdminSessionCache, validateAdminSession } from '../auth/admin-session';
@@ -123,11 +122,6 @@ const anonPublicSettingsEdgeCache = createAnonEdgeCache({
   seconds: PUBLIC_METADATA_CACHE_SECONDS,
   header: 'X-CF-VPS-Monitor-Public-Settings-Cache',
   cachedAtHeader: 'X-CF-VPS-Monitor-Public-Settings-Cached-At',
-});
-const anonPingHomeEdgeCache = createAnonEdgeCache({
-  seconds: PUBLIC_METADATA_CACHE_SECONDS,
-  header: 'X-CF-VPS-Monitor-Ping-Home-Cache',
-  cachedAtHeader: 'X-CF-VPS-Monitor-Ping-Home-Cached-At',
 });
 
 function waitUntilFrom(c: PublicContext): ((task: Promise<unknown>) => void) | undefined {
@@ -1244,45 +1238,4 @@ publicRoutes.get('/public/bootstrap', async (c) => {
 
 // 首页节点卡片的延迟色块：只返回每个节点「首页探测点」那一个任务最新的 N 次原始采样（不聚合），
 // 一次请求覆盖所有节点，避免首页给每张卡片各发一轮 ping 查询。
-publicRoutes.get('/ping/home', async (c) => {
-  const fresh = await isFreshPublicMetadataRequest(c);
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-  const edgeCacheReq = !fresh && !includeHidden
-    ? new Request(new URL('/api/ping/home', c.req.url).toString(), { method: 'GET' })
-    : null;
-  if (edgeCacheReq) {
-    const edgeCached = await anonPingHomeEdgeCache.get(edgeCacheReq);
-    if (edgeCached) return edgeCached;
-  }
-
-  const limited = includeHidden ? null : await guardPublicMetadata(c, 'ping-home');
-  if (limited) return limited;
-  const cached = !fresh && !includeHidden ? getCachedPublicMetadataResponse(c) : null;
-  if (cached) {
-    if (edgeCacheReq) anonPingHomeEdgeCache.put(waitUntilFrom(c), edgeCacheReq, cached);
-    return cached;
-  }
-  const database = getDatabase(c.env);
-  const snapshot = await getPublicClientsSnapshot(c, database, fresh, includeHidden);
-  const nowMs = Date.now();
-  const range = homePingQueryRange(nowMs);
-  let rawSources: Awaited<ReturnType<typeof db.getHomePingRows>>;
-  try {
-    rawSources = await db.getHomePingRows(database, range.start, range.end, HOME_PING_SAMPLE_COUNT);
-  } catch {
-    // 迁移还没执行或数据库暂时不可用：首页色块只是附加信息，返回空结果即可，
-    // 且不要缓存，等数据库恢复后下一次请求就能拿到数据。
-    return privateJsonResponse(buildHomePingSummary({}, nowMs));
-  }
-  const sources: Record<string, HomePingSource> = {};
-  for (const [uuid, source] of Object.entries(rawSources || {})) {
-    if (snapshot.publicClientIds.has(uuid)) sources[uuid] = source;
-  }
-  const summary = buildHomePingSummary(sources, nowMs);
-  if (includeHidden) return privateJsonResponse(summary);
-  const response = setPublicMetadataResponse(c, summary);
-  if (edgeCacheReq) anonPingHomeEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
-  return response;
-});
-
 export { publicRoutes, generateToken, hashPassword, verifyPassword };

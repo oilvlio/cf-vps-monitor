@@ -1102,15 +1102,6 @@ body {
   background: var(--amber-4);
 }
 
-.admin-ping-home-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-  padding: 2px 4px;
-  cursor: pointer;
-  white-space: nowrap;
-}
 
 .admin-row-drag-handle {
   width: 24px;
@@ -2114,109 +2105,6 @@ html[data-theme-appearance='dark'] .lp-info .lp-info-value:not([data-tone='red']
 }
 
 /* 底部单条 ping 点阵行 */
-.lp-ping {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  border-top: 1px solid var(--monitor-border);
-  padding-top: 8px;
-}
-
-.lp-ping-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.lp-ping-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.lp-ping-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  color: var(--monitor-muted-text);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.lp-ping-value {
-  font-size: 16px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--gray-12);
-}
-
-.lp-ping-value small {
-  margin-left: 2px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--monitor-muted-text);
-}
-
-.lp-ping-value[data-level='good'] {
-  color: var(--monitor-success);
-}
-
-.lp-ping-value[data-level='ok'] {
-  color: var(--monitor-secondary);
-}
-
-.lp-ping-value[data-level='warn'] {
-  color: var(--monitor-warning);
-}
-
-.lp-ping-value[data-level='bad'] {
-  color: var(--monitor-danger);
-}
-
-.lp-ping-value[data-level='lost'] {
-  color: var(--monitor-muted-text);
-}
-
-.lp-ping-dots {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
-  gap: 2px;
-  height: 11px;
-}
-
-.lp-ping-dot {
-  display: block;
-  min-width: 0;
-  border-radius: 2px;
-  background: var(--monitor-ring-track);
-}
-
-.lp-ping-dot[data-level='good'] {
-  background: var(--monitor-success);
-}
-
-.lp-ping-dot[data-level='ok'] {
-  background: var(--monitor-secondary);
-}
-
-.lp-ping-dot[data-level='warn'] {
-  background: var(--monitor-warning);
-}
-
-.lp-ping-dot[data-level='bad'] {
-  background: var(--monitor-danger);
-}
-
-.lp-ping-dot[data-level='lost'] {
-  background: var(--gray-8);
-}
-
-.lp-ping-dot[data-level='none'] {
-  background: var(--monitor-ring-track);
-}
-
 /* ========== 节点详情页（LuminaPlus 版式） ==========
    结构照搬 LuminaPlus：无侧栏的单列页面 → 概览卡（系统 / 资源 / 网络三组）→ 负载|Ping 切换 →
    图表面板。页面容器最宽 1720px 并随视口铺满（原先被限制在 50% + 460px，大屏两边空一大片）。

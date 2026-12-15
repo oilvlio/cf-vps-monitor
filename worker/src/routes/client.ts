@@ -8,20 +8,16 @@ import type { Context, Next } from 'hono';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
 import { getDatabase } from '../db/provider';
-import { buildAdminSettings } from '../settings/schema';
 import { normalizeMonitorReport, type MonitorReportPayload } from '../utils/monitor-report';
-import { buildIpChangeNotification } from '../utils/notification-templates';
-import { bestEffortRecordHealthEvent, errorDetail } from '../utils/observability';
-import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification } from '../utils/notification-dispatch';
-import { getCloudflareClientIp, isPublicIpAddress, normalizeRateLimitIp } from '../utils/request-ip';
+import { errorDetail } from '../utils/observability';
+import { getCloudflareClientIp, normalizeRateLimitIp } from '../utils/request-ip';
 import { hashAgentToken, isAgentTokenShape } from '../utils/client';
 import { readClientReportResult, readRateLimitResult, type ClientReportResult } from '../utils/do-response';
 import { liveDataStub } from '../utils/live-data-object';
 import { RATE_LIMIT_OBJECT_NAMES, getCachedDoRateLimitBlock, rateLimitStub, setCachedDoRateLimitBlock } from '../utils/rate-limit-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
 import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-request';
-import { invalidatePublicMetadataCache } from './public';
-import { buildAgentPolicyWirePayload, doesAlertScopeMatchClient, resolvePolicy } from '../policy/resolve';
+import { buildAgentPolicyWirePayload, resolvePolicy } from '../policy/resolve';
 
 const clientRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
@@ -104,11 +100,6 @@ clientRoutes.post('/enroll', async (c) => {
   return c.json({ success: true });
 });
 type ClientContext = Context<{ Bindings: Bindings; Variables: Variables }>;
-type CloudflareRequestMetadata = {
-  city?: unknown;
-  region?: unknown;
-  country?: unknown;
-};
 const HTTP_LIVE_TTL_FALLBACK_MS = 180_000;
 const HTTP_LIVE_TTL_MAX_MS = 24 * 60 * 60 * 1000;
 export const AGENT_AUTH_CACHE_MS = 60_000;
@@ -122,9 +113,6 @@ const AGENT_RATE_LIMIT_WINDOW_MS = 60_000;
 const AGENT_AUTH_ATTEMPT_RATE_LIMIT_MAX = 300;
 const AGENT_AUTH_FAILURE_RATE_LIMIT_MAX = 6;
 const AGENT_REPORT_RATE_LIMIT_MAX = 120;
-const IP_CHANGE_NOTIFICATION_SETTING_KEYS = [
-  ...NOTIFICATION_DISPATCH_SETTING_KEYS,
-];
 
 type AgentAuthCacheEntry<T> = { value: T | null; expiresAt: number };
 type JsonBodyResult = { body: unknown } | { response: Response };
@@ -271,125 +259,8 @@ export async function getAgentClientIdentityByToken(
   return null;
 }
 
-function nonEmptyString(value: unknown, fallback = ''): string {
-  return typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback;
-}
-
-function nonUnknownRegion(value: unknown, fallback = ''): string {
-  const text = nonEmptyString(value);
-  return text && !/^(unknown|未知)$/i.test(text) ? text : fallback;
-}
-
-function isCountryCodeRegion(value: string): boolean {
-  return /^[A-Z]{2}$/i.test(value.trim());
-}
-
-function preferredRegion(...values: unknown[]): string {
-  const candidates = values
-    .map(value => nonUnknownRegion(value))
-    .filter(Boolean);
-  return candidates.find(value => !isCountryCodeRegion(value)) || candidates[0] || '';
-}
-
-function preferredPublicIp(reported: unknown, fallback = '', current = ''): string {
-  for (const value of [reported, fallback, current]) {
-    const ip = nonEmptyString(value);
-    if (ip && isPublicIpAddress(ip)) return ip;
-  }
-  return '';
-}
-
-function publicIpPatch(reported: unknown, fallback = '', current = ''): string | undefined {
-  const preferred = preferredPublicIp(reported, fallback, current);
-  const currentIp = nonEmptyString(current);
-  if (preferred || !currentIp || isPublicIpAddress(currentIp)) return preferred;
-  return '';
-}
-
-function isJsonObjectPayload(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function positiveNumber(value: unknown, fallback = 0): number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
-function nonNegativeNumber(value: unknown, fallback = 0): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
-}
-
-function diskTotalFromReport(value: unknown, fallback = 0): number {
-  // Missing fields belong to older Agents; an explicit unknown must clear a
-  // previously reported host filesystem capacity instead of restoring it.
-  return value === undefined ? fallback : positiveNumber(value);
-}
-
-function clientFieldChanged(current: unknown, next: unknown): boolean {
-  if (typeof next === 'number') return Number(current || 0) !== next;
-  return String(current ?? '') !== String(next ?? '');
-}
-
-function buildChangedClientPatch(client: db.Client | null | undefined, nextValues: Partial<db.Client>): Partial<db.Client> {
-  const patch: Partial<db.Client> = {};
-  for (const [key, value] of Object.entries(nextValues)) {
-    const typedKey = key as keyof db.Client;
-    if (clientFieldChanged(client?.[typedKey], value)) {
-      (patch as Record<string, unknown>)[key] = value;
-    }
-  }
-  return patch;
-}
-
 function requestClientIp(c: ClientContext): string {
   return getCloudflareClientIp(c, '');
-}
-
-function isIPv6(ip: string): boolean {
-  return ip.includes(':');
-}
-
-function requestRegion(c: ClientContext): string {
-  const cf = (c.req.raw as Request & { cf?: CloudflareRequestMetadata }).cf ?? {};
-  const parts = [
-    cf.city,
-    cf.region,
-    cf.country || c.req.header('CF-IPCountry'),
-  ].filter((part): part is string => typeof part === 'string' && part.trim() !== '');
-  return parts.join(', ');
-}
-
-function isUnknownRegion(region: string): boolean {
-  return /^(unknown|未知)$/i.test(region.trim());
-}
-
-function isDetailedRegion(region: string): boolean {
-  const text = region.trim();
-  return text !== '' && !isUnknownRegion(text) && !isCountryCodeRegion(text);
-}
-
-async function syncAgentNetworkMetadata(
-  c: ClientContext,
-  client: Pick<db.ClientIdentity, 'uuid' | 'name'>,
-  patch: Partial<db.Client>,
-): Promise<void> {
-  const safePatch: Record<string, unknown> = { uuid: client.uuid, ...patch };
-  if (typeof patch.ipv4 === 'string') {
-    safePatch.has_ipv4 = patch.ipv4.trim() !== '';
-  }
-  if (typeof patch.ipv6 === 'string') {
-    safePatch.has_ipv6 = patch.ipv6.trim() !== '';
-  }
-  const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
-  await stub.fetch(new Request('https://do/client-meta', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      source: 'agent',
-      uuid: client.uuid,
-      name: client.name || client.uuid,
-      client: safePatch,
-    }),
-  })).catch(() => undefined);
 }
 
 function liveReportTtlMs(report: MonitorReportPayload): number {
@@ -398,113 +269,8 @@ function liveReportTtlMs(report: MonitorReportPayload): number {
   return Math.min(Math.max(intervalSec * 3 * 1000, 30_000), HTTP_LIVE_TTL_MAX_MS);
 }
 
-function ipChangeParts(oldIpv4: string, oldIpv6: string, newIpv4: string, newIpv6: string): string[] {
-  const parts: string[] = [];
-  if (oldIpv4 && newIpv4 && oldIpv4 !== newIpv4) {
-    parts.push(`IPv4: ${oldIpv4} → ${newIpv4}`);
-  }
-  if (oldIpv6 && newIpv6 && oldIpv6 !== newIpv6) {
-    parts.push(`IPv6: ${oldIpv6} → ${newIpv6}`);
-  }
-  return parts;
-}
-
-/**
- * 「公网 IP 变更」的判定只认 Agent 自己上报的公网出口 IP（clients.ipv4 / ipv6，
- * 与节点页面展示的值同源：Agent 经 api.ipify.org 等公网接口探测）。
- *
- * 注意不要用连接 Worker 的源 IP 作为触发依据：双栈机器的出站连接会在 v4/v6
- * 之间来回切换，源 IP 会反复变化；而公网出口 IP 每个地址族是稳定的，只有真的
- * 换了出口才变。上报里缺失/非公网（探测失败回落到内网地址）时不产生变更。
- */
-function reportedPublicIpChangeParts(
-  oldIpv4: string,
-  oldIpv6: string,
-  reportedIpv4: string,
-  reportedIpv6: string,
-): string[] {
-  const nextIpv4 = isPublicIpAddress(reportedIpv4) ? reportedIpv4.trim() : '';
-  const nextIpv6 = isPublicIpAddress(reportedIpv6) ? reportedIpv6.trim() : '';
-  return ipChangeParts(
-    isPublicIpAddress(oldIpv4) ? oldIpv4.trim() : '',
-    isPublicIpAddress(oldIpv6) ? oldIpv6.trim() : '',
-    nextIpv4,
-    nextIpv6,
-  );
-}
-
-async function recordIpChangeIfEnabled(
-  database: db.QueryDatabase,
-  uuid: string,
-  clientName: string,
-  clientGroup: string,
-  parts: string[],
-): Promise<void> {
-  if (parts.length === 0) return;
-
-  const rules = await db.listAlertRules(database).catch(() => []);
-  const matchedRules = rules.filter(
-    rule => rule.enabled && rule.kind === 'ip_change' && doesAlertScopeMatchClient(rule.scope, uuid, clientGroup),
-  );
-  if (matchedRules.length === 0) return;
-
-  const settings = await db.getSettingsByKeys(database, IP_CHANGE_NOTIFICATION_SETTING_KEYS);
-  const notification = buildIpChangeNotification({ nodeName: clientName, parts });
-  const adminSettings = buildAdminSettings(settings);
-  await dispatchNotification(database, adminSettings, notification, {
-    deps: { recordHealth: bestEffortRecordHealthEvent },
-  });
-
-  const nowIso = new Date().toISOString();
-  await Promise.allSettled(
-    matchedRules.map(rule => db.upsertAlertState(database, rule.id, uuid, nowIso, { parts })),
-  );
-
-  await db.insertAuditLog(database, 'system', 'ip_change',
-    `IP 变更: ${clientName} ${parts.join(', ')}`);
-}
-
-async function syncClientIpsFromReport(
-  database: db.QueryDatabase,
-  c: ClientContext,
-  uuid: string,
-  clientName: string,
-  report: MonitorReportPayload,
-  oldClient: db.Client | null,
-): Promise<void> {
-  if (!oldClient) return;
-
-  const fallbackIp = requestClientIp(c);
-  const reportedIpv4 = nonEmptyString(report.ipv4, '');
-  const reportedIpv6 = nonEmptyString(report.ipv6, '');
-  const nextIpv4 = publicIpPatch(reportedIpv4, fallbackIp && !isIPv6(fallbackIp) ? fallbackIp : '', oldClient.ipv4);
-  const nextIpv6 = publicIpPatch(reportedIpv6, fallbackIp && isIPv6(fallbackIp) ? fallbackIp : '', oldClient.ipv6);
-  const ipChanged =
-    (nextIpv4 !== undefined && oldClient.ipv4 !== nextIpv4) ||
-    (nextIpv6 !== undefined && oldClient.ipv6 !== nextIpv6);
-  const edgeRegion = requestRegion(c);
-  const nextRegion = ipChanged
-    ? preferredRegion(report.region, edgeRegion, oldClient.region)
-    : preferredRegion(report.region, oldClient.region, edgeRegion);
-
-  const updates: Record<string, string> = {};
-  if (nextIpv4 !== undefined && oldClient.ipv4 !== nextIpv4) updates.ipv4 = nextIpv4;
-  if (nextIpv6 !== undefined && oldClient.ipv6 !== nextIpv6) updates.ipv6 = nextIpv6;
-  if (nextRegion && oldClient.region !== nextRegion) updates.region = nextRegion;
-  if (Object.keys(updates).length === 0) return;
-
-  await db.updateClient(database, uuid, updates);
-  await syncLiveBasicInfoMetadata(c, { uuid, ...updates });
-  invalidatePublicMetadataCache();
-  invalidateAgentClientAuthCache({ uuid });
-  const parts = reportedPublicIpChangeParts(
-    oldClient.ipv4 || '',
-    oldClient.ipv6 || '',
-    reportedIpv4,
-    reportedIpv6,
-  );
-  await recordIpChangeIfEnabled(database, uuid, clientName, oldClient?.group || '', parts);
-  Object.assign(oldClient, updates);
+function isJsonObjectPayload(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 async function updateLiveReport(
@@ -531,9 +297,6 @@ async function updateLiveReport(
     body: JSON.stringify({
       uuid,
       name,
-      metadata_external: true,
-      source_ip: requestClientIp(c),
-      region: requestRegion(c),
       ...reportBody,
       timestamp: nowMs,
       ttl_ms: liveReportTtlMs(report),
@@ -545,117 +308,6 @@ async function updateLiveReport(
   }
   // History may remain queued or disabled after the durable last report is accepted.
   return result;
-}
-
-function buildSafeLiveBasicInfoClient(
-  uuid: string,
-  name: string,
-  oldClient: db.Client | null | undefined,
-  patch: Record<string, unknown>,
-): Record<string, unknown> {
-  const meta: Record<string, unknown> = {
-    uuid,
-    name: name || oldClient?.name || uuid,
-    cpu_name: oldClient?.cpu_name || '',
-    virtualization: oldClient?.virtualization || '',
-    arch: oldClient?.arch || '',
-    cpu_cores: oldClient?.cpu_cores || 0,
-    os: oldClient?.os || '',
-    kernel_version: oldClient?.kernel_version || '',
-    gpu_name: oldClient?.gpu_name || '',
-    region: oldClient?.region || '',
-    public_remark: oldClient?.public_remark || '',
-    mem_total: oldClient?.mem_total || 0,
-    swap_total: oldClient?.swap_total || 0,
-    disk_total: oldClient?.disk_total || 0,
-    version: oldClient?.version || '',
-    group: oldClient?.group || '',
-    tags: oldClient?.tags || '',
-    traffic_limit: oldClient?.traffic_limit || 0,
-    traffic_limit_type: oldClient?.traffic_limit_type || '',
-    sort_order: oldClient?.sort_order || 0,
-    has_ipv4: isPublicIpAddress(oldClient?.ipv4 || ''),
-    has_ipv6: isPublicIpAddress(oldClient?.ipv6 || ''),
-    ...patch,
-  };
-  const ipv4 = typeof patch.ipv4 === 'string' ? patch.ipv4.trim() : oldClient?.ipv4 || '';
-  const ipv6 = typeof patch.ipv6 === 'string' ? patch.ipv6.trim() : oldClient?.ipv6 || '';
-  meta.has_ipv4 = isPublicIpAddress(ipv4);
-  meta.has_ipv6 = isPublicIpAddress(ipv6);
-  return meta;
-}
-
-async function syncLiveBasicInfoMetadata(c: ClientContext, client: Record<string, unknown>): Promise<void> {
-  const uuid = typeof client.uuid === 'string' ? client.uuid : '';
-  if (!uuid) return;
-  const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
-  await stub.fetch(new Request('https://do/client-meta', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      source: 'agent',
-      client,
-      uuid,
-      name: typeof client.name === 'string' ? client.name : uuid,
-    }),
-  }));
-}
-
-async function syncBasicInfoFromReportBatch(
-  database: db.QueryDatabase,
-  c: ClientContext,
-  uuid: string,
-  displayName: string,
-  oldClient: db.Client | null,
-  reports: MonitorReportPayload[],
-): Promise<void> {
-  let basicInfoPayload: Record<string, unknown> | null = null;
-  for (let index = reports.length - 1; index >= 0; index -= 1) {
-    const basicInfo = reports[index].basic_info;
-    if (isJsonObjectPayload(basicInfo)) {
-      basicInfoPayload = basicInfo;
-      break;
-    }
-  }
-  if (!basicInfoPayload) return;
-
-  const oldIpv4 = oldClient?.ipv4 || '';
-  const oldIpv6 = oldClient?.ipv6 || '';
-  const fallbackIp = requestClientIp(c);
-  const inferredIpv4 = publicIpPatch(basicInfoPayload.ipv4, fallbackIp && !isIPv6(fallbackIp) ? fallbackIp : '', oldIpv4);
-  const inferredIpv6 = publicIpPatch(basicInfoPayload.ipv6, fallbackIp && isIPv6(fallbackIp) ? fallbackIp : '', oldIpv6);
-  const ipChanged =
-    (inferredIpv4 !== undefined && oldIpv4 !== inferredIpv4) ||
-    (inferredIpv6 !== undefined && oldIpv6 !== inferredIpv6);
-  const edgeRegion = requestRegion(c);
-  const patch = buildChangedClientPatch(oldClient, {
-    cpu_name: nonEmptyString(basicInfoPayload.cpu_name, oldClient?.cpu_name || ''),
-    virtualization: nonEmptyString(basicInfoPayload.virtualization, oldClient?.virtualization || ''),
-    arch: nonEmptyString(basicInfoPayload.arch, oldClient?.arch || ''),
-    cpu_cores: positiveNumber(basicInfoPayload.cpu_cores, oldClient?.cpu_cores || 0),
-    os: nonEmptyString(basicInfoPayload.os, oldClient?.os || ''),
-    kernel_version: nonEmptyString(basicInfoPayload.kernel_version, oldClient?.kernel_version || ''),
-    gpu_name: nonEmptyString(basicInfoPayload.gpu_name, oldClient?.gpu_name || ''),
-    ...(inferredIpv4 !== undefined ? { ipv4: inferredIpv4 } : {}),
-    ...(inferredIpv6 !== undefined ? { ipv6: inferredIpv6 } : {}),
-    region: ipChanged
-      ? preferredRegion(basicInfoPayload.region, edgeRegion, oldClient?.region)
-      : preferredRegion(basicInfoPayload.region, oldClient?.region, edgeRegion),
-    mem_total: positiveNumber(basicInfoPayload.mem_total, oldClient?.mem_total || 0),
-    swap_total: nonNegativeNumber(basicInfoPayload.swap_total, oldClient?.swap_total || 0),
-    disk_total: diskTotalFromReport(basicInfoPayload.disk_total, oldClient?.disk_total || 0),
-    version: nonEmptyString(basicInfoPayload.version, oldClient?.version || ''),
-  });
-  // basic_info 与顶层 report.ipv4/ipv6 同源（都来自 Agent 的公网探测），
-  // 「/report」请求里已由 syncClientIpsFromReport 统一判定并只通知一次，
-  // 这里不再重复发送，避免同一次 IP 变化收到两条通知。
-  if (Object.keys(patch).length > 0) {
-    await db.updateClient(database, uuid, patch);
-    await syncLiveBasicInfoMetadata(c, buildSafeLiveBasicInfoClient(uuid, displayName, oldClient, patch)).catch(() => undefined);
-    if (oldClient) Object.assign(oldClient, patch);
-    invalidatePublicMetadataCache();
-    invalidateAgentClientAuthCache({ uuid });
-  }
 }
 
 async function getPolicyPingTasks(database: db.QueryDatabase): Promise<db.PingTask[]> {
@@ -917,34 +569,9 @@ async function clientIdentityAuth(c: ClientContext, next: Next) {
 // Agent 上报 WebSocket（与 POST /report 共用 `/api/clients/report`）。
 // 归属 Agent 路由模块：调整前端实时通道不会碰这里，反之亦然。
 clientRoutes.get('/report', clientIdentityAuth, async (c) => {
-  const database = getDatabase(c.env);
   const client = { uuid: c.get('clientUuid')!, name: c.get('clientName')! };
   const limited = await enforceAgentRateLimit(c, 'agent-ws', 30);
   if (limited) return limited;
-  const region = requestRegion(c);
-  const sourceIp = getCloudflareClientIp(c, '');
-  const sourceIpIsPublic = isPublicIpAddress(sourceIp);
-  if (region) {
-    const storedClient = await db.getClient(database, client.uuid);
-    const patch: Partial<db.Client> = {};
-    if (storedClient) {
-      if (
-        region &&
-        (
-          !storedClient.region ||
-          isUnknownRegion(storedClient.region) ||
-          (isCountryCodeRegion(storedClient.region) && isDetailedRegion(region))
-        )
-      ) {
-        patch.region = region;
-      }
-      if (Object.keys(patch).length > 0) {
-        await db.updateClient(database, client.uuid, patch);
-        await syncAgentNetworkMetadata(c, client, patch);
-        invalidatePublicMetadataCache();
-      }
-    }
-  }
 
   if (!isWebSocketUpgrade(c)) {
     return c.json({ error: 'WebSocket upgrade required' }, 400);
@@ -961,8 +588,6 @@ clientRoutes.get('/report', clientIdentityAuth, async (c) => {
   url.searchParams.set('id', client.uuid);
   url.searchParams.set('name', client.name);
   url.searchParams.set('role', 'agent');
-  if (sourceIpIsPublic) url.searchParams.set('source_ip', sourceIp);
-  if (region) url.searchParams.set('region', region);
 
   return stub.fetch(new Request(url.toString(), c.req.raw));
 });
@@ -1010,22 +635,8 @@ clientRoutes.post('/report', clientAuth, async (c) => {
     const reports = rawReports.map((item) => normalizeMonitorReport(item));
     const report = reports[reports.length - 1];
     const liveName = c.get('clientName') || uuid;
-    const authClient = c.get('clientRecord') as db.Client | undefined;
-    const database = getDatabase(c.env);
 
     const { persisted } = await updateLiveReport(c, uuid, liveName, reports.length > 1 ? reports : report, nowMs);
-    runClientBackground(c, (async () => {
-      await syncClientIpsFromReport(database, c, uuid, liveName, report, authClient || null);
-      await syncBasicInfoFromReportBatch(database, c, uuid, liveName, authClient || null, reports);
-      if (report.version && clientFieldChanged(authClient?.version, report.version)) {
-        await db.updateClient(database, uuid, {
-          version: report.version,
-        });
-        await syncLiveBasicInfoMetadata(c, { uuid, version: report.version });
-        invalidatePublicMetadataCache();
-        invalidateAgentClientAuthCache({ uuid });
-      }
-    })());
 
     return c.json({ success: true, persisted });
   } catch (error) {

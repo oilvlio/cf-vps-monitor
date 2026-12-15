@@ -62,6 +62,7 @@ type RuntimeBindings = {
   CF_MONITOR_AGENT_REPOSITORY?: string;
   DO_LOCATION_HINT?: string;
   META_KV?: KVNamespace;
+  HYPERDRIVE?: Hyperdrive;
 };
 
 // Wrangler owns configured bindings; this adds runtime-only optional values.

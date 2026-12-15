@@ -143,6 +143,51 @@ function resolveWorkersDevFlag() {
   fail('CF_WORKERS_DEV must be "true" or "false".');
 }
 
+
+function extractProvisionedId(output) {
+  const text = String(output || '').trim();
+  if (!text) return '';
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed.id === 'string' && parsed.id) return parsed.id;
+  } catch {}
+  const tomlMatch = text.match(/\bid\s*=\s*"([0-9a-f-]{16,64})"/i);
+  if (tomlMatch) return tomlMatch[1];
+  const uuidMatch = text.match(/\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i);
+  return uuidMatch ? uuidMatch[0] : '';
+}
+
+function ensureMetaKvNamespaceId(sourceToml) {
+  if (/binding\s*=\s*"META_KV"/.test(sourceToml)) return '';
+  const fromEnv = process.env.META_KV_NAMESPACE_ID?.trim();
+  if (fromEnv) return fromEnv;
+  if (isDryRun || !workerName) return '';
+
+  const title = `${workerName}-meta-kv`;
+  const listResult = runWrangler(['kv', 'namespace', 'list']);
+  if (listResult.status === 0 && listResult.stdout) {
+    try {
+      const items = JSON.parse(listResult.stdout);
+      const found = Array.isArray(items) ? items.find(item => item?.title === title && typeof item?.id === 'string') : null;
+      if (found) return found.id;
+    } catch {}
+  }
+
+  console.log(`Creating KV namespace "${title}" for META_KV...`);
+  const createResult = runWrangler(['kv', 'namespace', 'create', title]);
+  const createdId = extractProvisionedId(createResult.stdout) || extractProvisionedId(createResult.stderr);
+  if (createResult.status !== 0 || !createdId) {
+    console.warn(`Warning: could not auto-create KV namespace "${title}"; deploying without META_KV.`);
+    return '';
+  }
+  return createdId;
+}
+
+function ensureHyperdriveId(sourceToml) {
+  if (/binding\s*=\s*"HYPERDRIVE"/.test(sourceToml)) return '';
+  return process.env.HYPERDRIVE_ID?.trim() || '';
+}
+
 function writeDeployConfig() {
   const source = readFileSync(sourceConfig, 'utf8');
   const supabaseUrl = resolveSupabaseUrl({ allowDryRunFallback: isDryRun });
@@ -173,6 +218,14 @@ function writeDeployConfig() {
     generated = /^\s*workers_dev\s*=/m.test(generated)
       ? generated.replace(/^\s*workers_dev\s*=.*$/m, `workers_dev = ${workersDevFlag}`)
       : `workers_dev = ${workersDevFlag}\n${generated}`;
+  }
+  const metaKvId = ensureMetaKvNamespaceId(source);
+  if (metaKvId) {
+    generated += `\n[[kv_namespaces]]\nbinding = "META_KV"\nid = "${metaKvId}"\n`;
+  }
+  const hyperdriveId = ensureHyperdriveId(source);
+  if (hyperdriveId) {
+    generated += `\n[[hyperdrive]]\nbinding = "HYPERDRIVE"\nid = "${hyperdriveId}"\n`;
   }
   mkdirSync(dirname(deployConfig), { recursive: true });
   writeFileSync(deployConfig, generated);

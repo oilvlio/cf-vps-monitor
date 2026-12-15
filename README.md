@@ -43,8 +43,15 @@
 | `JWT_SECRET` | Secret | 运行时 | 随机字符串，至少 32 个英文/数字字符 |
 | `SETTINGS_ENCRYPTION_KEY` | Secret | 运行时 | 另一份至少 32 字符随机值；**长期保留，不可更换**，否则已保存的通知/Turnstile 凭据无法解密 |
 | `DO_LOCATION_HINT` | Variable | 运行时 | 可选。Durable Object 首次创建时的地域提示（如 `apac`、`apac-se`、`wnam`、`enam`、`weur`、`eeur`）；不填则由 Cloudflare 按首次请求就近自动分配，已有 DO 实例不会随此项迁移 |
+| `META_KV_NAMESPACE_ID` | Variable | 构建 | 可选。在 CF Dashboard 创建 KV 命名空间后填入其 Namespace ID（用于跨区加速节点与任务元数据缓存） |
+| `HYPERDRIVE_ID` | Variable | 构建 | 可选。在 CF Dashboard 创建 Hyperdrive 后填入其 ID（直连 Postgres 跳过 Supabase REST 网关） |
 
 > **可选 `GH_TOKEN` 配置方法**：Cloudflare 构建共享出口偶发触发 GitHub API 匿名限流（`GitHub returned HTTP 403`）。可在 GitHub **Settings → Developer settings → Fine-grained tokens** 新建仅对当前 Fork 具备 **Actions: Read-only** 权限的 Token，填到 Cloudflare 构建变量 `GH_TOKEN`（Secret）后重试部署。
+
+> **可选：在 Cloudflare Dashboard 配置 KV 与 Hyperdrive 加速（推荐）**：
+> - **不要只在 Worker 的 Bindings 页面手动绑定**，否则下次 `git push` 触发 `wrangler deploy` 时会被配置覆盖。
+> - **Hyperdrive（直连 Postgres）**：在 Cloudflare Dashboard 搜索并进入 **Hyperdrive → Create**，粘贴 Supabase **Get Connected → Direct connection string**（注意把 `[YOUR-DATABASE-PASSWORD]` 占位符手动覆写为真实数据库密码）。Dashboard 会**当场校验连通性与密码**，创建成功后点进配置 → **设置 → 右上角「如何连接」**查看 `id`（或直接复制详情页浏览器地址栏 URL 最后那段 32 位 ID），填到构建变量 `HYPERDRIVE_ID`（或在 `wrangler.toml` 添加 `[[hyperdrive]]`）。
+> - **KV（元数据跨区缓存）**：在 **Storage & Databases → Workers KV → Create** 创建命名空间，复制 **Namespace ID** 填到构建变量 `META_KV_NAMESPACE_ID`（留空时 `npm run deploy` 也会尝试自动创建 `${workerName}-meta-kv`）。
 
 ### 3. 初始化数据库与登录
 

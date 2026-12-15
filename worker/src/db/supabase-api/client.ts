@@ -4,6 +4,7 @@ import type { ClientPingAssignmentResult } from '../types.ts';
 import { redactDatabaseSecrets } from '../../utils/setup-diagnostics.ts';
 import { hashAgentToken } from '../../utils/client.ts';
 import { encryptSetting, readSecretSettings } from '../../settings/secrets.ts';
+import { callHyperdriveQuery } from '../hyperdrive.ts';
 import {
   DEFAULT_SUPABASE_RPC_TIMEOUT_MS,
   LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS,
@@ -19,6 +20,7 @@ export type SupabaseApiEnv = {
   SUPABASE_URL?: string;
   SUPABASE_SECRET_KEY?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
+  HYPERDRIVE?: Hyperdrive;
 };
 
 export class SupabaseApiConfigurationError extends Error {
@@ -668,6 +670,31 @@ export function getSupabaseLatestRecordTimesForClients(
  * monitor 主题契约的 metrics：每个桶给整桶的均值、峰值与真实分钟数。
  * `sampleSec` 是记录落库间隔（report.idleIntervalSec），用来把样本数折成分钟。
  */
+function taskIdsJsonbLiteral(taskIds: number[]): string {
+  const safeIds = taskIds.filter(id => Number.isInteger(id) && id > 0);
+  return `'${JSON.stringify(safeIds)}'::jsonb`;
+}
+
+async function callReadRpcPreferHyperdrive<T>(
+  env: SupabaseApiEnv,
+  functionName: string,
+  sqlText: string,
+  sqlParams: unknown[],
+  rpcPayload: Record<string, unknown>,
+): Promise<T> {
+  if (env.HYPERDRIVE) {
+    try {
+      return await callHyperdriveQuery<T>(env.HYPERDRIVE, sqlText, sqlParams);
+    } catch (error) {
+      console.warn(
+        `[hyperdrive] ${functionName} failed, falling back to Supabase REST:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+  return callSupabaseRpc<T>(env, functionName, rpcPayload);
+}
+
 export function getSupabaseRecordsByTimeRangeAggregated(
   env: SupabaseApiEnv,
   client: string,
@@ -677,14 +704,20 @@ export function getSupabaseRecordsByTimeRangeAggregated(
   limit = 2000,
   sampleSec = 120,
 ): Promise<MonitorMetricsBucket[]> {
-  return callSupabaseRpc<MonitorMetricsBucket[]>(env, 'cfm_records_range_aggregated', {
-    input_client: client,
-    input_start: start,
-    input_end: end,
-    input_bucket_sec: bucketSec,
-    input_limit: limit,
-    input_sample_sec: sampleSec,
-  });
+  return callReadRpcPreferHyperdrive<MonitorMetricsBucket[]>(
+    env,
+    'cfm_records_range_aggregated',
+    'SELECT public.cfm_records_range_aggregated($1, $2, $3, $4, $5, $6) AS result',
+    [client, start, end, bucketSec, limit, sampleSec],
+    {
+      input_client: client,
+      input_start: start,
+      input_end: end,
+      input_bucket_sec: bucketSec,
+      input_limit: limit,
+      input_sample_sec: sampleSec,
+    },
+  );
 }
 
 /** monitor 主题契约的节点流量：批量取 day_* / total_*。 */
@@ -719,13 +752,19 @@ export function getSupabasePingRecordsForTasksRange(
   end: string | undefined,
   limit: number,
 ): Promise<Record<string, PingHistoryRecord[]>> {
-  return callSupabaseRpc<Record<string, PingHistoryRecord[]>>(env, 'cfm_ping_records_for_tasks_range', {
-    input_client: client,
-    input_task_ids: taskIds,
-    input_start: start,
-    input_end: end,
-    input_limit: limit,
-  });
+  return callReadRpcPreferHyperdrive<Record<string, PingHistoryRecord[]>>(
+    env,
+    'cfm_ping_records_for_tasks_range',
+    `SELECT public.cfm_ping_records_for_tasks_range($1, ${taskIdsJsonbLiteral(taskIds)}, $2, $3, $4) AS result`,
+    [client, start ?? null, end ?? null, limit],
+    {
+      input_client: client,
+      input_task_ids: taskIds,
+      input_start: start,
+      input_end: end,
+      input_limit: limit,
+    },
+  );
 }
 
 export function getSupabasePingRecordsForTasksRangeBucketed(
@@ -737,14 +776,20 @@ export function getSupabasePingRecordsForTasksRangeBucketed(
   bucketSec: number,
   limit = 1000,
 ): Promise<Record<string, PingHistoryRecord[]>> {
-  return callSupabaseRpc(env, 'cfm_ping_records_for_tasks_range_bucketed', {
-    input_client: client,
-    input_task_ids: taskIds,
-    input_start: start,
-    input_end: end,
-    input_bucket_sec: bucketSec,
-    input_limit: limit,
-  });
+  return callReadRpcPreferHyperdrive<Record<string, PingHistoryRecord[]>>(
+    env,
+    'cfm_ping_records_for_tasks_range_bucketed',
+    `SELECT public.cfm_ping_records_for_tasks_range_bucketed($1, ${taskIdsJsonbLiteral(taskIds)}, $2, $3, $4, $5) AS result`,
+    [client, start ?? null, end ?? null, bucketSec, limit],
+    {
+      input_client: client,
+      input_task_ids: taskIds,
+      input_start: start,
+      input_end: end,
+      input_bucket_sec: bucketSec,
+      input_limit: limit,
+    },
+  );
 }
 
 export function getSupabasePingStatsForTasksRange(
@@ -754,12 +799,18 @@ export function getSupabasePingStatsForTasksRange(
   start: string | undefined,
   end: string | undefined,
 ): Promise<Record<string, PingTaskStats>> {
-  return callSupabaseRpc<Record<string, PingTaskStats>>(env, 'cfm_ping_stats_for_tasks_range', {
-    input_client: client,
-    input_task_ids: taskIds,
-    input_start: start,
-    input_end: end,
-  });
+  return callReadRpcPreferHyperdrive<Record<string, PingTaskStats>>(
+    env,
+    'cfm_ping_stats_for_tasks_range',
+    `SELECT public.cfm_ping_stats_for_tasks_range($1, ${taskIdsJsonbLiteral(taskIds)}, $2, $3) AS result`,
+    [client, start ?? null, end ?? null],
+    {
+      input_client: client,
+      input_task_ids: taskIds,
+      input_start: start,
+      input_end: end,
+    },
+  );
 }
 
 export function getSupabasePingRollupRangeWithStats(
@@ -771,14 +822,20 @@ export function getSupabasePingRollupRangeWithStats(
   stepSec: number,
   limit = 1500,
 ): Promise<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }> {
-  return callSupabaseRpc(env, 'cfm_ping_rollup_range_with_stats', {
-    input_client: client,
-    input_task_ids: taskIds,
-    input_start: start,
-    input_end: end,
-    input_step_sec: stepSec,
-    input_limit: limit,
-  });
+  return callReadRpcPreferHyperdrive<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }>(
+    env,
+    'cfm_ping_rollup_range_with_stats',
+    `SELECT public.cfm_ping_rollup_range_with_stats($1, ${taskIdsJsonbLiteral(taskIds)}, $2, $3, $4, $5) AS result`,
+    [client, start ?? null, end ?? null, stepSec, limit],
+    {
+      input_client: client,
+      input_task_ids: taskIds,
+      input_start: start,
+      input_end: end,
+      input_step_sec: stepSec,
+      input_limit: limit,
+    },
+  );
 }
 
 

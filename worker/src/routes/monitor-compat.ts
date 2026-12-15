@@ -17,7 +17,7 @@
 import { Hono, type Context } from 'hono';
 import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
 import { TtlCache } from '../monitor/cache/ttl-cache';
-import { loadMonitorMetrics, clearMetricsMetaCache, findMonitorClient, type MonitorMetricsPayload } from '../monitor/services/metrics';
+import { loadMonitorMetrics, loadMonitorMetricsMeta, clearMetricsMetaCache, findMonitorClient, type MonitorMetricsPayload } from '../monitor/services/metrics';
 import { MonitorMetricsQuota } from '../monitor/services/metrics-quota';
 import {
   activeHostedThemeShort,
@@ -162,6 +162,7 @@ const anonMetricsEdgeCaches = new Map<MetricsAnonCacheSeconds, ReturnType<typeof
     seconds,
     createAnonEdgeCache({
       seconds,
+      staleWhileRevalidateSeconds: seconds * 2,
       header: METRICS_CACHE_HEADER,
       cachedAtHeader: METRICS_CACHED_AT_HEADER,
     }),
@@ -298,8 +299,89 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
     ? anonMetricsCacheRequest(c, id, hours, step, series)
     : null;
   const responseCacheSeconds = anonymous ? anonCacheSeconds : 0;
+  const waitUntil = waitUntilFrom(c);
+
+  const computeFreshMetrics = async (bypassMemoryCache: boolean) => {
+    const database = getDatabase(c.env);
+    // snapshot 与 meta（Ping 任务 + 采样/保留配置）互不依赖，并行读取（优先 isolate 内存 / KV）。
+    const [snapshotResult, prefetchedMeta] = await Promise.all([
+      (async () => {
+        const snapshotAt = performance.now();
+        const value = await getPublicClientsSnapshot(c, database, false);
+        return { value, ms: performance.now() - snapshotAt };
+      })(),
+      loadMonitorMetricsMeta(database, series, c.env?.META_KV, waitUntil),
+    ]);
+    const snapshot = snapshotResult.value;
+    const snapshotMs = snapshotResult.ms;
+    // 契约里的 id 是整数，DB 主键是 UUID：按同一套哈希映射回来，避免把哈希值当
+    // UUID 查库。
+    const client = findMonitorClient(snapshot.clients, id);
+    if (!client) {
+      return {
+        notFound: true as const,
+        snapshotMs,
+        payload: { metrics: [], ping: [], step: 60, probes: {}, loss: {} } satisfies MonitorMetricsPayload,
+        cacheSeconds: anonymous ? 30 : 0,
+      };
+    }
+    const uuid = client.uuid;
+
+    const endMs = Date.now();
+    // 与 hub 一致：窗口起点吸附到 step 网格，第一个点因此是完整桶。
+    const endSec = Math.floor(endMs / 1000);
+    const startSec = Math.floor((endSec - hours * 60 * 60) / step) * step;
+    const start = new Date(startSec * 1000).toISOString();
+    const end = new Date(endMs).toISOString();
+
+    // 键里带 startSec：窗口起点一变（跨过 step 边界），旧桶自然失效。任务列表
+    // 不放进键里：它在缓存期内基本不变，提前命中比多查一次 Supabase 划算。
+    const cacheKey = `${uuid}|${hours}|${step}|${series}|${startSec}`;
+    if (!bypassMemoryCache) {
+      const memoryCached = monitorHistoryCache.get(cacheKey);
+      if (memoryCached !== undefined) {
+        return {
+          notFound: false as const,
+          memoryHit: true as const,
+          snapshotMs,
+          payload: memoryCached,
+          cacheSeconds: responseCacheSeconds,
+        };
+      }
+    }
+
+    // 任务列表、落库间隔与区间历史都由 services/metrics 装配。
+    const pending = monitorMetricsQuota.run(cacheKey, () =>
+      loadMonitorMetrics(database, uuid, { start, end, step, series, rangeMs: hours * 3_600_000, prefetchedMeta }));
+    if (!pending) {
+      return { busy: true as const };
+    }
+    const loaded = await pending;
+    monitorHistoryCache.set(cacheKey, loaded.payload);
+    return {
+      notFound: false as const,
+      memoryHit: false as const,
+      snapshotMs,
+      loaded,
+      payload: loaded.payload,
+      cacheSeconds: responseCacheSeconds,
+    };
+  };
+
   if (metricsCacheRequest) {
-    const cached = await anonMetricsEdgeCache.get(metricsCacheRequest);
+    const cached = await anonMetricsEdgeCache.get(metricsCacheRequest, {
+      waitUntil,
+      revalidate: async () => {
+        const refreshed = await computeFreshMetrics(true);
+        if ('busy' in refreshed) return null;
+        return new Response(JSON.stringify(refreshed.payload), {
+          headers: {
+            'Content-Type': 'application/json; charset=UTF-8',
+            'Cache-Control': `public, max-age=${refreshed.cacheSeconds}, s-maxage=${refreshed.cacheSeconds}, stale-while-revalidate=${refreshed.cacheSeconds * 2}`,
+          },
+        });
+      },
+    });
     if (cached) return cached;
   }
 
@@ -316,65 +398,36 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
     );
   }
 
-  const snapshotAt = performance.now();
-  const database = getDatabase(c.env);
-  const snapshot = await getPublicClientsSnapshot(c, database, false);
-  const snapshotMs = performance.now() - snapshotAt;
-  // 契约里的 id 是整数，DB 主键是 UUID：按同一套哈希映射回来，避免把哈希值当
-  // UUID 查库。
-  const client = findMonitorClient(snapshot.clients, id);
-  if (!client) {
-    const response = jsonWithCache(
-      c,
-      { metrics: [], ping: [], step: 60, probes: {}, loss: {} },
-      anonymous ? 30 : 0,
-    );
-    if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntilFrom(c), metricsCacheRequest, response);
+  const fresh = await computeFreshMetrics(false);
+  if ('busy' in fresh) {
+    return c.json({ error: '历史查询繁忙，请稍后重试' }, 429, { 'Cache-Control': 'no-store', 'Retry-After': '1' });
+  }
+  if (fresh.notFound) {
+    const response = jsonWithCache(c, fresh.payload, fresh.cacheSeconds);
+    if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntil, metricsCacheRequest, response);
     return response;
   }
-  const uuid = client.uuid;
-
-  const endMs = Date.now();
-  // 与 hub 一致：窗口起点吸附到 step 网格，第一个点因此是完整桶。
-  const endSec = Math.floor(endMs / 1000);
-  const startSec = Math.floor((endSec - hours * 60 * 60) / step) * step;
-  const start = new Date(startSec * 1000).toISOString();
-  const end = new Date(endMs).toISOString();
-
-  // 键里带 startSec：窗口起点一变（跨过 step 边界），旧桶自然失效。任务列表
-  // 不放进键里：它在 30 秒缓存内基本不变，提前命中比多查一次 Supabase 划算。
-  const cacheKey = `${uuid}|${hours}|${step}|${series}|${startSec}`;
-  const cached = monitorHistoryCache.get(cacheKey);
-  if (cached !== undefined) {
+  if (fresh.memoryHit) {
     c.header('Server-Timing', [
       `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
-      `snapshot;dur=${snapshotMs.toFixed(1)}`,
+      `snapshot;dur=${fresh.snapshotMs.toFixed(1)}`,
       'history;desc="memory";dur=0',
       `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
     ].join(', '));
-    const response = jsonWithCache(c, cached, responseCacheSeconds);
-    if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntilFrom(c), metricsCacheRequest, response);
+    const response = jsonWithCache(c, fresh.payload, fresh.cacheSeconds);
+    if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntil, metricsCacheRequest, response);
     return response;
   }
 
-  // 任务列表、落库间隔与区间历史都由 services/metrics 装配。
-  const pending = monitorMetricsQuota.run(cacheKey, () =>
-    loadMonitorMetrics(database, uuid, { start, end, step, series, rangeMs: hours * 3_600_000 }));
-  if (!pending) {
-    return c.json({ error: '历史查询繁忙，请稍后重试' }, 429, { 'Cache-Control': 'no-store', 'Retry-After': '1' });
-  }
-  const loaded = await pending;
-  const payload = loaded.payload;
-  monitorHistoryCache.set(cacheKey, payload);
   c.header('Server-Timing', [
     `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
-    `snapshot;dur=${snapshotMs.toFixed(1)}`,
-    `meta;dur=${loaded.metaMs.toFixed(1)};desc="${loaded.metaCacheHit ? 'cache' : 'database'}"`,
-    `query;dur=${loaded.queryMs.toFixed(1)}`,
+    `snapshot;dur=${fresh.snapshotMs.toFixed(1)}`,
+    `meta;dur=${fresh.loaded.metaMs.toFixed(1)};desc="${fresh.loaded.metaCacheHit ? 'cache' : 'database'}"`,
+    `query;dur=${fresh.loaded.queryMs.toFixed(1)}`,
     `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
   ].join(', '));
-  const response = jsonWithCache(c, payload, responseCacheSeconds);
-  if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntilFrom(c), metricsCacheRequest, response);
+  const response = jsonWithCache(c, fresh.payload, fresh.cacheSeconds);
+  if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntil, metricsCacheRequest, response);
   return response;
 });
 

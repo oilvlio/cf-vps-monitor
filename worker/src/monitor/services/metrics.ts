@@ -19,6 +19,7 @@ import { resolveHistoryPlan, resolveHistoryWindow } from '../../utils/history-bu
 import { loadAggregatedHostHistory, loadPingHistory, loadPingRollupWithStats, loadPingWindowStats } from '../../services/read/history';
 import { RAW_RETENTION_MIN_HOURS, RECORD_RETENTION_DEFAULT_HOURS, RECORD_RETENTION_MAX_HOURS } from '../../settings/schema';
 import { TtlCache } from '../cache/ttl-cache';
+import { META_KV_KEYS, deleteMetaKv, readMetaKv, writeMetaKv } from '../cache/meta-kv';
 import { ReadUnavailableError } from '../../services/read/failure';
 
 const monitorClientIndexes = new WeakMap<readonly PublicClient[], ReadonlyMap<number, PublicClient>>();
@@ -87,37 +88,129 @@ async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistoryS
 // isolate 内缓存分别设为 120 秒和 300 秒，热路径上就能和区间查询并行、只留一次真正的数据库往返。
 const MONITOR_METRICS_META_CACHE_MS = 120_000;
 const MONITOR_HISTORY_SETTINGS_CACHE_MS = 300_000;
+const PING_TASKS_KV_MAX_AGE_MS = 10 * 60_000;
+const PING_TASKS_KV_TTL_SEC = 15 * 60;
+const HISTORY_SETTINGS_KV_MAX_AGE_MS = 10 * 60_000;
+const HISTORY_SETTINGS_KV_TTL_SEC = 15 * 60;
+const META_KV_CACHE_TTL_SEC = 60;
 const METRICS_META_CACHE_KEY = 'value';
 const monitorPingTasksCache = new TtlCache<Awaited<ReturnType<typeof db.listPingTasks>>>(
   MONITOR_METRICS_META_CACHE_MS,
   1,
 );
 const monitorRecordSampleCache = new TtlCache<HistorySettings>(MONITOR_HISTORY_SETTINGS_CACHE_MS, 1);
+let pingTasksPending: Promise<{ tasks: Awaited<ReturnType<typeof db.listPingTasks>>; fromKv: boolean }> | null = null;
+let recordSamplePending: Promise<{ value: HistorySettings; fromKv: boolean }> | null = null;
+let metricsMetaEpoch = 0;
 
-/** 测试用：清空 metrics 的元数据缓存。 */
-export function clearMetricsMetaCache(): void {
+/** 测试与管理员变更用：清空 metrics 的元数据缓存（含可选 KV）。 */
+export function clearMetricsMetaCache(
+  env?: { META_KV?: KVNamespace },
+  waitUntil?: (task: Promise<unknown>) => void,
+): void {
+  metricsMetaEpoch += 1;
   monitorPingTasksCache.clear();
   monitorRecordSampleCache.clear();
+  pingTasksPending = null;
+  recordSamplePending = null;
+  void deleteMetaKv(env?.META_KV, [META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings], waitUntil);
+}
+
+export async function refreshMetricsMetaKv(
+  env: { META_KV?: KVNamespace },
+  database: db.QueryDatabase,
+  waitUntil?: (task: Promise<unknown>) => void,
+): Promise<void> {
+  if (!env.META_KV) return;
+  const [tasks, settings] = await Promise.all([
+    db.listPingTasks(database),
+    recordSampleSeconds(database),
+  ]);
+  await Promise.all([
+    writeMetaKv(env.META_KV, META_KV_KEYS.pingTasks, tasks, PING_TASKS_KV_TTL_SEC, waitUntil),
+    writeMetaKv(env.META_KV, META_KV_KEYS.historySettings, settings, HISTORY_SETTINGS_KV_TTL_SEC, waitUntil),
+  ]);
 }
 
 async function cachedPingTasks(
   database: db.QueryDatabase,
+  kv?: KVNamespace,
+  waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<{ tasks: Awaited<ReturnType<typeof db.listPingTasks>>; hit: boolean }> {
   const cached = monitorPingTasksCache.get(METRICS_META_CACHE_KEY);
   if (cached !== undefined) return { tasks: cached, hit: true };
-  const tasks = await db.listPingTasks(database).catch(() => { throw new ReadUnavailableError(); });
-  monitorPingTasksCache.set(METRICS_META_CACHE_KEY, tasks);
-  return { tasks, hit: false };
+  if (!pingTasksPending) {
+    const epoch = metricsMetaEpoch;
+    const pending = (async () => {
+      const kvTasks = await readMetaKv<Awaited<ReturnType<typeof db.listPingTasks>>>(
+        kv,
+        META_KV_KEYS.pingTasks,
+        PING_TASKS_KV_MAX_AGE_MS,
+        META_KV_CACHE_TTL_SEC,
+      );
+      if (kvTasks !== null) {
+        if (epoch === metricsMetaEpoch) {
+          monitorPingTasksCache.set(METRICS_META_CACHE_KEY, kvTasks);
+        }
+        return { tasks: kvTasks, fromKv: true };
+      }
+      const tasks = await db.listPingTasks(database);
+      if (epoch === metricsMetaEpoch) {
+        monitorPingTasksCache.set(METRICS_META_CACHE_KEY, tasks);
+        void writeMetaKv(kv, META_KV_KEYS.pingTasks, tasks, PING_TASKS_KV_TTL_SEC, waitUntil);
+      }
+      return { tasks, fromKv: false };
+    })()
+      .catch(() => { throw new ReadUnavailableError(); })
+      .finally(() => {
+        if (pingTasksPending === pending) {
+          pingTasksPending = null;
+        }
+      });
+    pingTasksPending = pending;
+  }
+  const result = await pingTasksPending;
+  return { tasks: result.tasks, hit: result.fromKv };
 }
 
 async function cachedRecordSampleSeconds(
   database: db.QueryDatabase,
+  kv?: KVNamespace,
+  waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<{ value: HistorySettings; hit: boolean }> {
   const cached = monitorRecordSampleCache.get(METRICS_META_CACHE_KEY);
   if (cached !== undefined) return { value: cached, hit: true };
-  const value = await recordSampleSeconds(database);
-  monitorRecordSampleCache.set(METRICS_META_CACHE_KEY, value);
-  return { value, hit: false };
+  if (!recordSamplePending) {
+    const epoch = metricsMetaEpoch;
+    const pending = (async () => {
+      const kvSettings = await readMetaKv<HistorySettings>(
+        kv,
+        META_KV_KEYS.historySettings,
+        HISTORY_SETTINGS_KV_MAX_AGE_MS,
+        META_KV_CACHE_TTL_SEC,
+      );
+      if (kvSettings !== null) {
+        if (epoch === metricsMetaEpoch) {
+          monitorRecordSampleCache.set(METRICS_META_CACHE_KEY, kvSettings);
+        }
+        return { value: kvSettings, fromKv: true };
+      }
+      const value = await recordSampleSeconds(database);
+      if (epoch === metricsMetaEpoch) {
+        monitorRecordSampleCache.set(METRICS_META_CACHE_KEY, value);
+        void writeMetaKv(kv, META_KV_KEYS.historySettings, value, HISTORY_SETTINGS_KV_TTL_SEC, waitUntil);
+      }
+      return { value, fromKv: false };
+    })()
+      .finally(() => {
+        if (recordSamplePending === pending) {
+          recordSamplePending = null;
+        }
+      });
+    recordSamplePending = pending;
+  }
+  const result = await recordSamplePending;
+  return { value: result.value, hit: result.fromKv };
 }
 
 const HISTORY_BUCKET_LIMIT = 1500;
@@ -131,6 +224,30 @@ type MonitorPingWindowStatsMap = Record<string, MonitorPingWindowStats>;
 // loadPingWindowStats 见 services/read/history：与内置 Ping window 共用
 // 同一套 raw/rollup 选择。失败向上传递，不能用绘图点估算完整窗口。
 
+export type MonitorMetricsMeta = {
+  pingTasksResult: { tasks: Awaited<ReturnType<typeof db.listPingTasks>>; hit: boolean };
+  sampleResult: { value: HistorySettings; hit: boolean };
+  metaMs: number;
+};
+
+export async function loadMonitorMetricsMeta(
+  database: db.QueryDatabase,
+  series: string,
+  kv?: KVNamespace,
+  waitUntil?: (task: Promise<unknown>) => void,
+): Promise<MonitorMetricsMeta> {
+  const metaAt = performance.now();
+  const [pingTasksResult, sampleResult] = await Promise.all([
+    series === 'metrics' ? Promise.resolve({ tasks: [], hit: true }) : cachedPingTasks(database, kv, waitUntil),
+    cachedRecordSampleSeconds(database, kv, waitUntil),
+  ]);
+  return {
+    pingTasksResult,
+    sampleResult,
+    metaMs: performance.now() - metaAt,
+  };
+}
+
 export type LoadMetricsArgs = {
   start: string;
   end: string;
@@ -138,6 +255,7 @@ export type LoadMetricsArgs = {
   series: string;
   /** Nominal range before the route snaps the start to the output grid. */
   rangeMs?: number;
+  prefetchedMeta?: MonitorMetricsMeta;
 };
 
 export type LoadMetricsResult = {
@@ -154,13 +272,9 @@ export async function loadMonitorMetrics(
 ): Promise<LoadMetricsResult> {
   const { start, end, series } = args;
 
-  // 任务列表与落库间隔互不依赖，并行取；命中 30 秒缓存时不再触达数据库。
-  const metaAt = performance.now();
-  const [pingTasksResult, sampleResult] = await Promise.all([
-    series === 'metrics' ? Promise.resolve({ tasks: [], hit: true }) : cachedPingTasks(database),
-    cachedRecordSampleSeconds(database),
-  ]);
-  const metaMs = performance.now() - metaAt;
+  // 任务列表与落库间隔互不依赖，并行取；命中缓存时不再触达数据库。
+  const { pingTasksResult, sampleResult, metaMs } = args.prefetchedMeta
+    ?? await loadMonitorMetricsMeta(database, series);
   const tasks = monitorTasksForClient(pingTasksResult.tasks, uuid);
   const taskIds = monitorTaskIds(tasks);
   const taskOrder = new Map(taskIds.map((taskId, index) => [taskId, index]));

@@ -45,6 +45,7 @@ import { buildMonitorMe } from '../monitor/contract';
 import { readFailureResponse } from '../services/read/failure';
 import { TtlCache } from '../monitor/cache/ttl-cache';
 import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
+import { META_KV_KEYS, deleteMetaKv, readMetaKv, writeMetaKv } from '../monitor/cache/meta-kv';
 
 const publicRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 publicRoutes.onError(readFailureResponse);
@@ -64,6 +65,9 @@ const LOGIN_IP_REQUEST_RATE_LIMIT_MAX = 20;
 const LOGIN_UNKNOWN_USER_DUMMY_HASH_MAX = 3;
 const PUBLIC_METADATA_CACHE_SECONDS = 30;
 const PUBLIC_METADATA_CACHE_MS = PUBLIC_METADATA_CACHE_SECONDS * 1000;
+const PUBLIC_CLIENTS_KV_MAX_AGE_MS = 5 * 60 * 1000;
+const PUBLIC_CLIENTS_KV_TTL_SEC = 10 * 60;
+const PUBLIC_CLIENTS_KV_CACHE_TTL_SEC = 60;
 const ADMIN_SESSION_EDGE_CACHE_SECONDS = 30;
 const LOGOUT_CLEAR_SITE_DATA_HEADER = '"cache"';
 // 迭代次数必须与 auth/password.ts 的 PBKDF2_ITERATIONS 保持一致，
@@ -82,6 +86,8 @@ type PublicClientsSnapshot = {
 
 let publicSettingsCache: { value: PublicSettings; expiresAt: number } | null = null;
 let publicClientsSnapshotCache: PublicClientsSnapshot | null = null;
+let publicClientsSnapshotPending: Promise<PublicClientsSnapshot> | null = null;
+let publicClientsSnapshotEpoch = 0;
 const loginFailureAuditThrottle = new Map<string, { expiresAt: number }>();
 const loginLockoutCache = new TtlCache<number>(60_000, 1024);
 const loginUnknownUserDummyHashAttempts = new TtlCache<number>(60_000, 1024);
@@ -180,9 +186,19 @@ async function isFreshPublicMetadataRequest(c: PublicContext): Promise<boolean> 
   return Boolean(c.req.query('_fresh')) && await hasAdminSession(c);
 }
 
-export function invalidatePublicMetadataCache(): void {
+export function invalidatePublicMetadataCache(
+  env?: { META_KV?: KVNamespace },
+  waitUntil?: (task: Promise<unknown>) => void,
+): void {
   publicSettingsCache = null;
+  publicClientsSnapshotEpoch += 1;
   publicClientsSnapshotCache = null;
+  publicClientsSnapshotPending = null;
+  void deleteMetaKv(
+    env?.META_KV,
+    [META_KV_KEYS.publicClients, META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings],
+    waitUntil,
+  );
 }
 
 function publicJsonResponse(c: PublicContext, value: unknown, maxAgeSeconds: number, cacheState: string): Response {
@@ -228,22 +244,68 @@ export async function hasAdminSession(c: PublicContext): Promise<boolean> {
   }
 }
 
-export async function getPublicClientsSnapshot(_c: PublicContext, database: db.QueryDatabase, force = false): Promise<PublicClientsSnapshot> {
-  const now = Date.now();
-  if (!force && cacheIsFresh(publicClientsSnapshotCache, now)) return publicClientsSnapshotCache!;
-
+export async function refreshPublicClientsKv(
+  env: { META_KV?: KVNamespace },
+  database: db.QueryDatabase,
+  waitUntil?: (task: Promise<unknown>) => void,
+): Promise<PublicClient[]> {
   const clients = await db.listPublicClientRows(database);
   const publicClients = clients.map(toPublicClient);
-  // 价格字段保持原值下发；各主题自行决定是否展示。
-  const publicClientIds = new Set(publicClients.map(client => client.uuid));
-  const snapshotExpiresAt = now + PUBLIC_METADATA_CACHE_MS;
-  const snapshot = {
-    clients: publicClients,
-    publicClientIds,
-    expiresAt: snapshotExpiresAt,
-  };
-  publicClientsSnapshotCache = snapshot;
-  return snapshot;
+  await writeMetaKv(
+    env.META_KV,
+    META_KV_KEYS.publicClients,
+    publicClients,
+    PUBLIC_CLIENTS_KV_TTL_SEC,
+    waitUntil,
+  );
+  return publicClients;
+}
+
+export async function getPublicClientsSnapshot(c: PublicContext, database: db.QueryDatabase, force = false): Promise<PublicClientsSnapshot> {
+  const now = Date.now();
+  if (!force && cacheIsFresh(publicClientsSnapshotCache, now)) return publicClientsSnapshotCache!;
+  if (!force && publicClientsSnapshotPending) return publicClientsSnapshotPending;
+
+  const epoch = publicClientsSnapshotEpoch;
+  const kv = c?.env?.META_KV;
+  const waitUntil = c ? waitUntilFrom(c) : undefined;
+  const pending = (async (): Promise<PublicClientsSnapshot> => {
+    let publicClients = !force
+      ? await readMetaKv<PublicClient[]>(
+        kv,
+        META_KV_KEYS.publicClients,
+        PUBLIC_CLIENTS_KV_MAX_AGE_MS,
+        PUBLIC_CLIENTS_KV_CACHE_TTL_SEC,
+      )
+      : null;
+    if (!publicClients) {
+      const clients = await db.listPublicClientRows(database);
+      publicClients = clients.map(toPublicClient);
+      void writeMetaKv(kv, META_KV_KEYS.publicClients, publicClients, PUBLIC_CLIENTS_KV_TTL_SEC, waitUntil);
+    }
+    // 价格字段保持原值下发；各主题自行决定是否展示。
+    const publicClientIds = new Set(publicClients.map(client => client.uuid));
+    const snapshotExpiresAt = Date.now() + PUBLIC_METADATA_CACHE_MS;
+    const snapshot = {
+      clients: publicClients,
+      publicClientIds,
+      expiresAt: snapshotExpiresAt,
+    };
+    if (epoch === publicClientsSnapshotEpoch) {
+      publicClientsSnapshotCache = snapshot;
+    }
+    return snapshot;
+  })();
+
+  if (!force) {
+    publicClientsSnapshotPending = pending;
+    pending.finally(() => {
+      if (publicClientsSnapshotPending === pending) {
+        publicClientsSnapshotPending = null;
+      }
+    }).catch(() => undefined);
+  }
+  return pending;
 }
 
 function getClientIp(c: PublicContext): string {

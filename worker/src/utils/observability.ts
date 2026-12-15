@@ -30,6 +30,7 @@ export const STORED_HEALTH_COMPONENTS = [
   'cron_load',
   'cron_offline',
   'cron_expiry',
+  'cron_meta_kv',
 ] as const;
 
 export type StoredHealthComponent = typeof STORED_HEALTH_COMPONENTS[number];

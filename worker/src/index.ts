@@ -9,7 +9,8 @@ import { APP_VERSION } from './utils/app-version';
 import { shortGitSha } from './utils/git-sha';
 
 // 路由模块
-import { publicRoutes } from './routes/public';
+import { publicRoutes, refreshPublicClientsKv } from './routes/public';
+import { refreshMetricsMetaKv } from './monitor/services/metrics';
 import { adminRoutes } from './routes/admin';
 import { clientRoutes } from './routes/client';
 import { wsRoutes } from './routes/websocket';
@@ -60,6 +61,7 @@ type RuntimeBindings = {
   CURRENT_GIT_COMMIT?: string;
   CF_MONITOR_AGENT_REPOSITORY?: string;
   DO_LOCATION_HINT?: string;
+  META_KV?: KVNamespace;
 };
 
 // Wrangler owns configured bindings; this adds runtime-only optional values.
@@ -991,6 +993,15 @@ async function runScheduled(env: Bindings, cron?: string): Promise<void> {
   }
   if (runMediumFreq) {
     steps.push(['cron_expiry', 'cron_expiry_error', '到期提醒检查', () => runExpiryCheck(context, now)]);
+    if (env.META_KV) {
+      steps.push(['cron_meta_kv', 'cron_meta_kv_error', '元数据 KV 同步', async () => {
+        await Promise.all([
+          refreshPublicClientsKv(env, context.database),
+          refreshMetricsMetaKv(env, context.database),
+        ]);
+        return { synced: true };
+      }]);
+    }
   }
   for (const [component, action, label, step] of steps) {
     await runScheduledStep(context, component, action, label, step);

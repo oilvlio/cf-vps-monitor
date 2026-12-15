@@ -204,16 +204,26 @@ function invalidateAdminClientsCache(): void {
   adminClientsCache = null;
 }
 
-function invalidateAdminPingTasksCache(): void {
+function invalidateAdminPingTasksCache(c?: AdminContext): void {
   adminPingTasksCache = null;
+  clearMetricsMetaCache(c?.env, adminWaitUntil(c));
 }
 
 function invalidateAdminSettingsCache(): void {
   adminSettingsScopeCache.clear();
 }
 
-function invalidateAdminPublicMetadata(_c?: AdminContext): Promise<void> {
-  invalidatePublicMetadataCache();
+function adminWaitUntil(c?: AdminContext): ((task: Promise<unknown>) => void) | undefined {
+  try {
+    const ctx = c?.executionCtx;
+    return ctx?.waitUntil ? (task: Promise<unknown>) => ctx.waitUntil(task) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function invalidateAdminPublicMetadata(c?: AdminContext): Promise<void> {
+  invalidatePublicMetadataCache(c?.env, adminWaitUntil(c));
   return Promise.resolve();
 }
 
@@ -991,7 +1001,7 @@ adminRoutes.post('/ping/add', async (c) => {
 
     const task = await timed(metrics, 'db_create_ping', () => db.createPingTask(database, validated.task));
 
-    invalidateAdminPingTasksCache();
+    invalidateAdminPingTasksCache(c);
     purgeAdminPingTasksEdgeCache(c);
     invalidateAdminPublicMetadata(c).catch(() => undefined);
     runAdminBackground(c, refreshLivePingTasks(c));
@@ -1026,7 +1036,7 @@ adminRoutes.post('/ping/edit', async (c) => {
     const task = await timed(metrics, 'db_update_ping', () => db.updatePingTaskAndReturn(database, id, validated.task));
     if (!task) return c.json({ error: 'Ping 任务不存在' }, 404);
 
-    invalidateAdminPingTasksCache();
+    invalidateAdminPingTasksCache(c);
     purgeAdminPingTasksEdgeCache(c);
     invalidateAdminPublicMetadata(c).catch(() => undefined);
     runAdminBackground(c, refreshLivePingTasks(c));
@@ -1074,7 +1084,7 @@ adminRoutes.post('/ping/assign', async (c) => {
     const updated = result.tasks;
 
     if (updated.length > 0) {
-      invalidateAdminPingTasksCache();
+      invalidateAdminPingTasksCache(c);
       purgeAdminPingTasksEdgeCache(c);
       invalidateAdminPublicMetadata(c).catch(() => undefined);
       runAdminBackground(c, refreshLivePingTasks(c));
@@ -1112,7 +1122,7 @@ adminRoutes.post('/ping/reorder', async (c) => {
 
     const database = getDatabase(c.env);
     const updated = await timed(metrics, 'db_reorder_ping', () => db.reorderPingTasks(database, ids));
-    invalidateAdminPingTasksCache();
+    invalidateAdminPingTasksCache(c);
     purgeAdminPingTasksEdgeCache(c);
     invalidateAdminPublicMetadata(c).catch(() => undefined);
     runAdminBackground(c, refreshLivePingTasks(c));
@@ -1140,7 +1150,7 @@ adminRoutes.post('/ping/delete', async (c) => {
     }
     const deleted = await timed(metrics, 'db_delete_ping', () => db.deletePingTask(database, id));
     if (!deleted) return c.json({ error: 'Ping 任务不存在' }, 404);
-    invalidateAdminPingTasksCache();
+    invalidateAdminPingTasksCache(c);
     purgeAdminPingTasksEdgeCache(c);
     invalidateAdminPublicMetadata(c).catch(() => undefined);
     runAdminBackground(c, refreshLivePingTasks(c));
@@ -1283,7 +1293,7 @@ adminRoutes.post('/settings', async (c) => {
       invalidateAdminPublicMetadata(c).catch(() => undefined);
     }
     if (changedKeys.some(key => HISTORY_RETENTION_SETTING_KEYS.has(key))) {
-      clearMetricsMetaCache();
+      clearMetricsMetaCache(c.env, adminWaitUntil(c));
     }
     const recordPersistenceSettingsChanged =
       changedKeys.some((key) => RECORD_PERSISTENCE_SETTING_KEYS.has(key));
@@ -1383,7 +1393,7 @@ async function handlePutAgentPolicy(c: AdminContext, scope: db.PolicyScope, scop
   const saved = await db.setAgentPolicy(database, scope, scopeId, nextPatch);
   if (scope === 'global') {
     invalidateAdminPublicMetadata(c).catch(() => undefined);
-    clearMetricsMetaCache();
+    clearMetricsMetaCache(c.env, adminWaitUntil(c));
   }
   const stub = liveDataObjectStub(c.env.LIVE_DATA);
   c.executionCtx?.waitUntil(

@@ -47,12 +47,8 @@ import { getDatabase, type AppDatabase } from '../db/provider';
 import {
   bestEffortRecordHealthEvent,
   errorDetail,
-  healthComponentsOk,
-  markStaleEvents,
-  readHealthEvents,
   type HealthEvent,
 } from '../utils/observability';
-import { readScheduledDatabaseStartupHealth } from '../utils/scheduled-observability';
 
 const adminRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 type AdminContext = Context<{ Bindings: Bindings; Variables: Variables }>;
@@ -667,12 +663,6 @@ async function buildHealthCheck(c: AdminContext, deep: boolean, cacheState: Heal
   const database = getDatabase(c.env);
   const components: Record<string, HealthEvent | null> = {};
   const databaseProbe = healthEvent('database_connection_probe', 'ok', 'Supabase HTTP API/RPC configured', checkedAt);
-  if (databaseProbe.status !== 'error') {
-    // 只给存储型事件标 stale：现算探针每次请求都是新鲜的，标了没有意义，
-    // 更不能让一个当场算出来的 error 被判成陈旧而漏报。所以标记必须在这里做完，
-    // 下面那些 probe 是标记之后才写进 components 的。
-    Object.assign(components, markStaleEvents(await readHealthEvents(database), Date.parse(checkedAt)));
-  }
   components.database_connection_probe = databaseProbe;
 
   if (databaseProbe.status !== 'error') {
@@ -681,16 +671,14 @@ async function buildHealthCheck(c: AdminContext, deep: boolean, cacheState: Heal
     components.schema_probe = healthEvent('schema_probe', 'disabled', 'Schema probe is handled by Supabase migrations, not Worker runtime bootstrap', checkedAt);
   }
 
-  components.cron_startup_probe = readScheduledDatabaseStartupHealth(checkedAt);
   components.do_binding_probe = await runDoProbe(c, checkedAt);
   components.rate_limit_probe = await runRateLimitProbe(c, checkedAt);
   components.secret_probe = runSecretProbe(c.env, checkedAt);
   const historyMaintenance = deep
     ? await db.getHistoryMaintenanceStatus(database).catch(() => null)
     : null;
-  // status 保持原样（陈旧不等于没发生过，详情页仍要看得到），
-  // 只是不再让它拉红整个端点。
-  const ok = databaseProbe.status !== 'error' && healthComponentsOk(components);
+  const ok = databaseProbe.status !== 'error'
+    && Object.values(components).every(event => !event || event.status !== 'error');
 
   return {
     body: {

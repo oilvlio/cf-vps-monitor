@@ -26,7 +26,6 @@ import { getAdminSessionToken, getMfaStepUpToken, verifyAdminWriteRequest } from
 import { buildAdminSettings } from './settings/schema';
 import { bestEffortRecordHealthEvent, errorDetail, type StoredHealthComponent } from './utils/observability';
 import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification } from './utils/notification-dispatch';
-import { clearScheduledDatabaseStartupFailure, recordScheduledDatabaseStartupFailure } from './utils/scheduled-observability';
 import { sanitizeSetupDiagnosticDetail } from './utils/setup-diagnostics';
 import { getCloudflareClientIp, getRateLimitClientIp } from './utils/request-ip';
 import { checkNativeRateLimit } from './utils/native-rate-limit';
@@ -924,13 +923,7 @@ async function runScheduledStep(
   step: () => Promise<unknown>,
 ): Promise<void> {
   try {
-    const result = await step();
-    const detail = result && typeof result === 'object' && 'lag_seconds' in result
-      ? `${label} completed; watermark lag ${String(result.lag_seconds)} seconds`
-      : `${label} completed`;
-    await bestEffortRecordHealthEvent(context.database, component, 'ok', detail, {
-      successThrottleMs: 60 * 60 * 1000,
-    });
+    await step();
   } catch (error) {
     const message = errorDetail(error);
     console.error(`[scheduled] ${label} failed:`, message);
@@ -1021,11 +1014,9 @@ export default {
   async scheduled(event: ScheduledController, env: Bindings, _ctx: ExecutionContext) {
     try {
       await withDatabase(env, async () => {
-        clearScheduledDatabaseStartupFailure();
         await runScheduled(env, event.cron);
       });
     } catch (error) {
-      recordScheduledDatabaseStartupFailure(error);
       console.error('[scheduled] database startup failed:', errorDetail(error));
     }
   },

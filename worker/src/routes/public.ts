@@ -59,7 +59,6 @@ const LOGIN_IP_REQUEST_RATE_LIMIT_MAX = 20;
 const LOGIN_UNKNOWN_USER_DUMMY_HASH_MAX = 3;
 const PUBLIC_METADATA_CACHE_SECONDS = 30;
 const PUBLIC_METADATA_CACHE_MS = PUBLIC_METADATA_CACHE_SECONDS * 1000;
-const PUBLIC_METADATA_CACHE_MAX_ENTRIES = 256;
 const ADMIN_SESSION_EDGE_CACHE_SECONDS = 30;
 const LOGOUT_CLEAR_SITE_DATA_HEADER = '"cache"';
 // 迭代次数必须与 auth/password.ts 的 PBKDF2_ITERATIONS 保持一致，
@@ -90,7 +89,6 @@ type AdminClientsSnapshotOverlay = {
 
 let publicSettingsCache: { value: PublicSettings; expiresAt: number } | null = null;
 let publicClientsSnapshotCache: PublicClientsSnapshot | null = null;
-const publicMetadataResponseCache = new Map<string, { value: unknown; expiresAt: number }>();
 let lastLoginRateLimitCleanupAt = 0;
 const loginFailureAuditThrottle = new Map<string, { expiresAt: number }>();
 const loginLockoutCache = new TtlCache<number>(60_000, 1024);
@@ -198,11 +196,6 @@ async function isFreshPublicMetadataRequest(c: PublicContext): Promise<boolean> 
 export function invalidatePublicMetadataCache(): void {
   publicSettingsCache = null;
   publicClientsSnapshotCache = null;
-  publicMetadataResponseCache.clear();
-}
-
-function publicMetadataCacheKey(c: PublicContext): string {
-  return `metadata:${new URL(c.req.url).pathname}`;
 }
 
 function publicJsonResponse(c: PublicContext, value: unknown, maxAgeSeconds: number, cacheState: string): Response {
@@ -215,28 +208,6 @@ function publicJsonResponse(c: PublicContext, value: unknown, maxAgeSeconds: num
       'X-CF-VPS-Monitor-Public-Cache': cacheState,
     },
   });
-}
-
-function getCachedPublicMetadataResponse(c: PublicContext): Response | null {
-  const key = publicMetadataCacheKey(c);
-  const entry = publicMetadataResponseCache.get(key);
-  if (entry && cacheIsFresh(entry)) {
-    return publicJsonResponse(c, entry.value, PUBLIC_METADATA_CACHE_SECONDS, 'memory-hit');
-  }
-  if (entry) publicMetadataResponseCache.delete(key);
-  return null;
-}
-
-function setPublicMetadataResponse(c: PublicContext, value: unknown): Response {
-  if (publicMetadataResponseCache.size >= PUBLIC_METADATA_CACHE_MAX_ENTRIES) {
-    const oldestKey = publicMetadataResponseCache.keys().next().value;
-    if (oldestKey) publicMetadataResponseCache.delete(oldestKey);
-  }
-  publicMetadataResponseCache.set(publicMetadataCacheKey(c), {
-    value,
-    expiresAt: Date.now() + PUBLIC_METADATA_CACHE_MS,
-  });
-  return publicJsonResponse(c, value, PUBLIC_METADATA_CACHE_SECONDS, 'miss');
 }
 
 function cleanupPublicRateLimitBuckets(nowMs: number): void {
@@ -1130,13 +1101,8 @@ publicRoutes.get('/clients', async (c) => {
 
   const limited = await guardPublicMetadata(c, 'clients');
   if (limited) return limited;
-  const cached = !fresh ? getCachedPublicMetadataResponse(c) : null;
-  if (cached) {
-    if (edgeCacheReq) anonClientsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, cached);
-    return cached;
-  }
   const snapshot = await getPublicClientsSnapshot(c, getDatabase(c.env), fresh);
-  const response = setPublicMetadataResponse(c, snapshot.clients);
+  const response = publicJsonResponse(c, snapshot.clients, PUBLIC_METADATA_CACHE_SECONDS, fresh ? 'refresh' : 'hit');
   if (edgeCacheReq) anonClientsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
   return response;
 });
@@ -1154,12 +1120,12 @@ publicRoutes.get('/public', async (c) => {
 
   const limited = await guardPublicMetadata(c, 'settings');
   if (limited) return limited;
-  const cached = !fresh ? getCachedPublicMetadataResponse(c) : null;
-  if (cached) {
-    if (edgeCacheReq) anonPublicSettingsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, cached);
-    return cached;
-  }
-  const response = setPublicMetadataResponse(c, await getPublicSettings(getDatabase(c.env), fresh));
+  const response = publicJsonResponse(
+    c,
+    await getPublicSettings(getDatabase(c.env), fresh),
+    PUBLIC_METADATA_CACHE_SECONDS,
+    fresh ? 'refresh' : 'hit',
+  );
   if (edgeCacheReq) anonPublicSettingsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
   return response;
 });

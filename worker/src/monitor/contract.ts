@@ -395,10 +395,8 @@ export type MonitorNodeStatic = {
  * `Intl.DisplayNames` 认得（见 src/lib/groups.ts），其它值一律归到「未知地区」。
  * 参考实现（/root/monitor）直接存 `ipinfo.io/{ip}/country` 返回的两位码。
  *
- * cf-vps 存的 `client.region` 是给面板展示的 `城市, 省/州, 国家码`，两个构造点
- * 都把国家码放在最后一段：
- * - routes/websocket.ts 的 requestRegion：`[cf.city, cf.region, cf.country]`
- * - do/live-data.ts 的 regionFromGeoJsBody：`[city, region, country_code]`
+ * cf-vps 存的 `client.region` 是给面板展示的 `城市, 省/州, 国家码`，
+ * `do/live-data.ts` 的 `regionFromGeoJsBody` 把国家码放在最后一段（`[city, region, country_code]`），
  * 所以取最后一段并校验即可；只接受末段是为了避免把两位数的城市名误当国家码。
  */
 export function monitorCountryCode(region: unknown): string {

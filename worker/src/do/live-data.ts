@@ -69,7 +69,6 @@ const MAX_RECORD_PERSIST_INTERVAL_MS = 3_600_000;
 // 按用户配置的原始 Ping 保留期留一整天安全余量，避免接收超出保留边界的迟到样本。
 const DEFAULT_PING_OBSERVED_MAX_AGE_MS = (PING_RAW_RETENTION_DEFAULT_HOURS - 24) * 60 * 60 * 1000;
 const RECORD_SETTING_CACHE_MS = 10 * 60_000;
-const HOT_PATH_HEALTH_OK_THROTTLE_MS = 60 * 60 * 1000;
 const POLICY_SETTING_CACHE_MS = 10 * 60_000;
 const PING_TASK_CACHE_MS = 10 * 60_000;
 const DO_SETTINGS_CACHE_KEY = 'do:settings-cache:v1';
@@ -92,6 +91,7 @@ const MAX_OFFLINE_STREAK = 100;
 // 它不保存任何指标内容；写入最多每 CLIENT_LAST_SEEN_FLUSH_MS 一次，与节点数量无关。
 const CLIENT_LAST_SEEN_KEY = 'client-last-seen';
 const CLIENT_LAST_SEEN_FLUSH_MS = 60_000;
+const AGENT_ATTACHMENT_FLUSH_MS = 60_000;
 const CLIENT_LAST_SEEN_RETAIN_MS = 7 * 24 * 60 * 60 * 1000;
 // 批量落库失败后的指数退避，避免数据库故障时持续打满连接。
 const RECORD_PERSIST_BACKOFF_BASE_MS = 5_000;
@@ -153,6 +153,7 @@ const VIEWER_LAST_LEFT_AT_KEY = 'viewer:last_left_at';
 // 有订阅者时按这个节奏自行从元数据/数据库派生。
 const MONITOR_DATA_REFRESH_MS = 60_000;
 const GEO_REGION_CACHE_MS = 48 * 60 * 60 * 1000;
+const GEO_LOOKUP_COOLDOWN_MS = 60 * 60 * 1000;
 type SessionRole = 'agent' | 'monitor';
 type AgentPolicyMode = 'active' | 'idle';
 type JsonObject = Record<string, unknown>;
@@ -188,22 +189,9 @@ function isObjectPayload(value: unknown): value is JsonObject {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function stringField(source: JsonObject, key: string): string {
-  const value = source[key];
-  return typeof value === 'string' ? value : '';
-}
 
 function isUnknownRegionValue(region: string): boolean {
   return /^(unknown|未知|n\/a|null)$/i.test(region.trim());
-}
-
-function isCountryCodeRegion(region: string): boolean {
-  return /^[A-Z]{2}$/i.test(region.trim());
-}
-
-function isDetailedRegion(region: string): boolean {
-  const text = region.trim();
-  return text !== '' && !isUnknownRegionValue(text) && !isCountryCodeRegion(text);
 }
 
 function geoText(source: unknown, key: string): string {
@@ -275,11 +263,6 @@ interface AdminClientsSnapshot {
   removed?: string[];
 }
 
-interface ReportNetworkMetadata {
-  sourceIp?: string;
-  region?: string;
-}
-
 interface SessionAttachment {
   role: SessionRole;
   clientId: string;
@@ -293,8 +276,6 @@ interface SessionAttachment {
   viewerLastRenewAt?: number;
   /** 防止同一连接的 close/error 回调重复开启宽限期，也用于休眠恢复。 */
   viewerDisconnected?: boolean;
-  sourceIp?: string;
-  region?: string;
   lastReport?: MonitorReportPayload;
   lastReportTime?: number;
   expiresAt?: number;
@@ -339,7 +320,6 @@ export class LiveDataDO {
   private recordPersistIntervalMs: number = RECORD_PERSIST_INTERVAL_MS;
   private pingObservedMaxAgeMs: number = DEFAULT_PING_OBSERVED_MAX_AGE_MS;
   private recordPersistenceCheckedAt: number = 0;
-  private healthOkLastWriteAt: Map<string, number> = new Map();
   private recordLastPersistAt: Map<string, number> = new Map();
   private privateViewerValidatedAt: Map<string, number> = new Map();
   private pendingPersist = new Map<string, PendingClientPersist>();
@@ -362,6 +342,7 @@ export class LiveDataDO {
   private agentPoliciesPending: Promise<{ policies: db.AgentPolicyRow[]; alertRules: db.AlertRule[] }> | null = null;
   private clientRuntimeTelemetry = new Map<string, { appliedPolicyVersion: string | null; publicIpProbeStatus: unknown; updatedAt: number }>();
   private adminClientsUpdatedAt: number | null = null;
+  private adminClientsSnapshotLoaded = false;
   private adminClientsSnapshot: AdminClientsSnapshot | null = null;
   private adminClientMetadata = new Map<string, JsonObject>();
   // monitor 主题的静态节点投影：由本对象从 admin 元数据（缺失时回退数据库）自行
@@ -398,7 +379,10 @@ export class LiveDataDO {
   private networkMetadataLifecycles = new Map<string, object>();
   private metadataSyncQueues = new Map<string, Promise<void>>();
 
+  private agentAttachmentFlushedAt = new Map<string, number>();
+  private lastPushedAgentPolicy = new WeakMap<WebSocket, { key: string; mode: AgentPolicyMode; checkedAt: number }>();
   private geoRegionCache = new Map<string, { region: string; expiresAt: number }>();
+  private geoLookupAttemptAt = new Map<string, number>();
   private geoipLookupEnabled = true;
   private geoipLookupUrl = DEFAULT_GEOIP_LOOKUP_URL;
   private manualNetworkOverrides = new Map<string, Partial<Record<'ipv4' | 'ipv6' | 'region', string>>>();
@@ -440,6 +424,7 @@ export class LiveDataDO {
       : DEFAULT_GEOIP_LOOKUP_URL;
     if (nextGeoipUrl !== this.geoipLookupUrl) {
       this.geoRegionCache.clear();
+      this.geoLookupAttemptAt.clear();
       this.geoipLookupUrl = nextGeoipUrl;
     }
   }
@@ -612,12 +597,6 @@ export class LiveDataDO {
         ? value.viewerLastRenewAt
         : undefined,
       viewerDisconnected: value.viewerDisconnected === true,
-      sourceIp: typeof value.sourceIp === 'string' && value.sourceIp.trim() !== ''
-        ? value.sourceIp.trim()
-        : undefined,
-      region: typeof value.region === 'string' && value.region.trim() !== ''
-        ? value.region.trim()
-        : undefined,
       lastReport: isObjectPayload(value.lastReport) ? value.lastReport as MonitorReportPayload : undefined,
       lastReportTime: typeof value.lastReportTime === 'number' && Number.isFinite(value.lastReportTime)
         ? value.lastReportTime
@@ -693,7 +672,7 @@ export class LiveDataDO {
     }
   }
 
-  private sanitizeReport(report: MonitorReportPayload, network?: ReportNetworkMetadata, clientId?: string): MonitorReportPayload {
+  private sanitizeReport(report: MonitorReportPayload, clientId?: string): MonitorReportPayload {
     const {
       token,
       authorization,
@@ -712,20 +691,6 @@ export class LiveDataDO {
       }
     }
 
-    const sourceIp = typeof network?.sourceIp === 'string' ? network.sourceIp.trim() : '';
-    if (isPublicIpAddress(sourceIp)) {
-      if (sourceIp.includes(':')) {
-        if (typeof safeReport.ipv6 !== 'string' || !isPublicIpAddress(safeReport.ipv6)) safeReport.ipv6 = sourceIp;
-      } else {
-        if (typeof safeReport.ipv4 !== 'string' || !isPublicIpAddress(safeReport.ipv4)) safeReport.ipv4 = sourceIp;
-      }
-    }
-
-    const region = typeof network?.region === 'string' ? network.region.trim() : '';
-    const reportRegion = typeof safeReport.region === 'string' ? safeReport.region.trim() : '';
-    if (region && this.isUsefulRegion(region) && !this.isUsefulRegion(reportRegion)) {
-      safeReport.region = region;
-    }
     if (typeof safeReport.region === 'string' && !this.isUsefulRegion(safeReport.region)) {
       delete safeReport.region;
     }
@@ -1122,7 +1087,6 @@ export class LiveDataDO {
     data: unknown,
     expiresAt?: number,
     ws?: WebSocket,
-    network?: ReportNetworkMetadata,
     trustedTrafficPeriodStart?: string,
     syncNetworkMetadata = true,
   ): Promise<MonitorReportPayload> {
@@ -1130,7 +1094,6 @@ export class LiveDataDO {
     const { clientId, receivedAt: now } = lifecycle;
     const report = this.sanitizeReport(
       normalizeMonitorReport(data),
-      network || (ws ? this.getSessionAttachment(ws) || undefined : undefined),
       clientId,
     );
     if (typeof trustedTrafficPeriodStart === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(trustedTrafficPeriodStart)) {
@@ -1179,14 +1142,36 @@ export class LiveDataDO {
     }
     const isCurrent = () => this.networkMetadataLifecycles.get(clientId) === lifecycle;
     const override = this.manualNetworkOverrides.get(clientId);
+    const previousClient = this.adminClientMetadata.get(clientId) || {};
+    const prevRegion = typeof previousClient.region === 'string' && this.isUsefulRegion(previousClient.region)
+      ? previousClient.region.trim()
+      : '';
+    const prevIpv4 = typeof previousClient.ipv4 === 'string' && isPublicIpAddress(previousClient.ipv4)
+      ? previousClient.ipv4.trim()
+      : '';
+    const prevIpv6 = typeof previousClient.ipv6 === 'string' && isPublicIpAddress(previousClient.ipv6)
+      ? previousClient.ipv6.trim()
+      : '';
+
     const patch: JsonObject = {};
     if (!override?.ipv4 && typeof report.ipv4 === 'string' && isPublicIpAddress(report.ipv4)) patch.ipv4 = report.ipv4.trim();
     if (!override?.ipv6 && typeof report.ipv6 === 'string' && isPublicIpAddress(report.ipv6)) patch.ipv6 = report.ipv6.trim();
     if (!override?.region && typeof report.region === 'string' && this.isUsefulRegion(report.region)) patch.region = report.region.trim();
-    if (!override?.region && !isDetailedRegion(String(patch.region || ''))) {
-      const lookupIp = String(patch.ipv4 || patch.ipv6 || override?.ipv4 || override?.ipv6 || '');
-      const inferredRegion = await this.inferRegionFromPublicIp(lookupIp);
-      if (inferredRegion && (!patch.region || isDetailedRegion(inferredRegion))) patch.region = inferredRegion;
+    if (typeof report.version === 'string' && report.version.trim() !== '') patch.version = report.version.trim();
+
+    const lookupIp = String(patch.ipv4 || patch.ipv6 || override?.ipv4 || override?.ipv6 || '');
+    const prevLookupIp = String(prevIpv4 || prevIpv6 || override?.ipv4 || override?.ipv6 || '');
+    if (!override?.region && !patch.region && lookupIp) {
+      if (prevRegion && lookupIp === prevLookupIp) {
+        patch.region = prevRegion;
+      } else if (this.geoipLookupEnabled && this.geoipLookupUrl) {
+        const lastAttemptAt = this.geoLookupAttemptAt.get(clientId) ?? 0;
+        if (now - lastAttemptAt >= GEO_LOOKUP_COOLDOWN_MS) {
+          this.geoLookupAttemptAt.set(clientId, now);
+          const inferredRegion = await this.inferRegionFromPublicIp(lookupIp);
+          if (inferredRegion) patch.region = inferredRegion;
+        }
+      }
     }
     if (!isCurrent() || Object.keys(patch).length === 0) return;
     this.applyInferredNetworkMetadataToLiveReport(clientId, patch, now);
@@ -1203,7 +1188,6 @@ export class LiveDataDO {
       if (Object.keys(changes).length) await db.updateClient(database, clientId, changes as Partial<db.Client>);
       if (!isCurrent()) return;
       const client = await this.upsertAdminClientSnapshot({ uuid: clientId, ...patch }, true);
-      if (!isCurrent()) return;
       if (!isCurrent()) return;
       this.networkMetadataSignatures.set(clientId, { signature, syncedAt: now });
       if (client) {
@@ -1297,14 +1281,19 @@ export class LiveDataDO {
     report: MonitorReportPayload,
     now: number,
     expiresAt?: number,
+    force = false,
   ): void {
     const previous = this.getSessionAttachment(ws);
+    const lastFlushedAt = this.agentAttachmentFlushedAt.get(clientId) ?? 0;
+    const hasSnapshot = Boolean(previous?.lastReport);
+    if (!force && hasSnapshot && !report.basic_info && now - lastFlushedAt < AGENT_ATTACHMENT_FLUSH_MS) {
+      return;
+    }
+    this.agentAttachmentFlushedAt.set(clientId, now);
     const attachment: SessionAttachment = {
       role: 'agent',
       clientId,
       clientName: clientName.slice(0, 256),
-      ...(previous?.sourceIp ? { sourceIp: previous.sourceIp } : {}),
-      ...(previous?.region ? { region: previous.region } : {}),
       lastReport: compactLiveReport(report),
       lastReportTime: now,
       expiresAt,
@@ -1665,8 +1654,7 @@ export class LiveDataDO {
       alertRules,
     });
     now = Date.now();
-    const viewerCount = this.activeViewerCount();
-    const mode: AgentPolicyMode = viewerCount > 0 || now < this.viewerHoldDeadline() ? 'active' : 'idle';
+    const mode = this.currentAgentPolicyMode(now);
     const wire = buildAgentPolicyWirePayload({
       resolved,
       mode,
@@ -1678,10 +1666,21 @@ export class LiveDataDO {
     };
   }
 
-  private sendAgentPolicy(session: WebSocket, policy: AgentPolicyMessage): void {
+  private currentAgentPolicyMode(now: number): AgentPolicyMode {
+    return this.activeViewerCount() > 0 || now < this.viewerHoldDeadline() ? 'active' : 'idle';
+  }
+
+  private sendAgentPolicy(session: WebSocket, policy: AgentPolicyMessage, force = false): void {
     if (session.readyState !== WebSocket.READY_STATE_OPEN) return;
+    const key = `${policy.policy_version}:${policy.mode}`;
+    const prev = this.lastPushedAgentPolicy.get(session);
+    if (!force && !policy.report_now && prev?.key === key) {
+      this.lastPushedAgentPolicy.set(session, { key, mode: policy.mode, checkedAt: policy.timestamp });
+      return;
+    }
     try {
       session.send(JSON.stringify(policy));
+      this.lastPushedAgentPolicy.set(session, { key, mode: policy.mode, checkedAt: policy.timestamp });
     } catch {
       // Broken agent sockets are cleaned up by close/error handlers.
     }
@@ -1695,7 +1694,7 @@ export class LiveDataDO {
     clientId?: string,
   ): Promise<void> {
     const policy = await this.buildAgentPolicy(now, reportNow, forceRefreshSettings, clientId);
-    this.sendAgentPolicy(session, policy);
+    this.sendAgentPolicy(session, policy, reportNow || forceRefreshSettings);
   }
 
   private async broadcastAgentPolicy(
@@ -2006,6 +2005,7 @@ export class LiveDataDO {
           next.lastReport,
           next.lastReportTime,
           next.expiresAt,
+          true,
         );
       }
 
@@ -2099,7 +2099,11 @@ export class LiveDataDO {
   }
 
   private async readAdminClientsSnapshot(): Promise<AdminClientsSnapshot | null> {
+    if (this.adminClientsSnapshotLoaded) {
+      return this.adminClientsSnapshot;
+    }
     const snapshot = await this.state.storage.get<AdminClientsSnapshot>(ADMIN_CLIENTS_SNAPSHOT_KEY);
+    this.adminClientsSnapshotLoaded = true;
     if (!snapshot || !Array.isArray(snapshot.clients)) {
       this.adminClientsUpdatedAt = 0;
       this.adminClientsSnapshot = null;
@@ -2119,6 +2123,7 @@ export class LiveDataDO {
   }
 
   private rememberAdminClientsSnapshot(snapshot: AdminClientsSnapshot): void {
+    this.adminClientsSnapshotLoaded = true;
     this.adminClientsSnapshot = snapshot;
     this.adminClientsUpdatedAt = snapshot.updatedAt;
     this.adminClientMetadata = new Map(snapshot.clients.map(client => [String(client.uuid), client]));
@@ -2229,10 +2234,6 @@ export class LiveDataDO {
 
     const clientId = payload.uuid;
     return this.runClientReport(clientId, async lifecycle => {
-      const network: ReportNetworkMetadata = {
-        sourceIp: stringField(payload, 'source_ip'),
-        region: stringField(payload, 'region'),
-      };
       const now = lifecycle.receivedAt;
       const ttlMs = this.boundedHttpTtlMs(payload.ttl_ms);
       const control = await this.resolveReportClientControl(clientId,
@@ -2261,8 +2262,8 @@ export class LiveDataDO {
       this.assertReportCurrent(lifecycle);
       if (finalReport) {
         const report = await this.updateClientReport(
-          lifecycle, clientName, finalReport.report, now + ttlMs, undefined, network,
-          traffic.periodStart ?? undefined, payload.metadata_external !== true,
+          lifecycle, clientName, finalReport.report, now + ttlMs, undefined,
+          traffic.periodStart ?? undefined, true,
         );
         reportsToPersist.push({ report, reportTime: finalReport.reportTime });
       }
@@ -2271,7 +2272,7 @@ export class LiveDataDO {
       await this.scheduleExpiryAlarm(now);
       this.assertReportCurrent(lifecycle);
       const basicInfoReport = this.latestBasicInfoReport(reports);
-      if (basicInfoReport && payload.metadata_external !== true) {
+      if (basicInfoReport) {
         this.runReportBackground(clientId, () => this.syncBasicInfoFromReport(clientId, clientName, basicInfoReport, lifecycle));
       }
 
@@ -2485,8 +2486,6 @@ export class LiveDataDO {
       const role: SessionRole = roleParam === 'agent' ? 'agent' : 'monitor';
       const viewerIp = normalizeViewerIp(url.searchParams.get('viewer_ip') || undefined);
       const privateViewer = role === 'monitor' && url.searchParams.get('admin') === '1';
-      const sourceIp = url.searchParams.get('source_ip') || undefined;
-      const region = url.searchParams.get('region') || undefined;
       const now = Date.now();
       const activeViewersBefore = this.activeViewerCount();
 
@@ -2520,8 +2519,6 @@ export class LiveDataDO {
         clientId,
         clientName,
         ...(role === 'monitor' && viewerIp ? { viewerIp } : {}),
-        ...(role === 'agent' && sourceIp && isPublicIpAddress(sourceIp) ? { sourceIp } : {}),
-        ...(role === 'agent' && region && this.isUsefulRegion(region) ? { region } : {}),
         ...(role === 'monitor' && url.searchParams.get('gzip') === '1' ? { gzip: true } : {}),
         ...(role === 'monitor' && url.searchParams.get('admin') === '1' ? { admin: true } : {}),
         ...(role === 'monitor' && url.searchParams.get('admin') === '1'
@@ -2590,7 +2587,7 @@ export class LiveDataDO {
       this.assertReportCurrent(lifecycle);
       if (finalReport) {
         const report = await this.updateClientReport(
-          lifecycle, clientName, finalReport.report, undefined, ws, undefined,
+          lifecycle, clientName, finalReport.report, undefined, ws,
           traffic.periodStart ?? undefined,
         );
         reportsToPersist.push({ report, reportTime: finalReport.reportTime });
@@ -2610,7 +2607,11 @@ export class LiveDataDO {
           console.warn('[live-data] report ACK send failed:', clientId, errorDetail(error));
         }
       }
-      this.runBackground('do_agent_policy', this.sendCurrentPolicyToAgent(ws, now, false, false, clientId));
+      const pushed = this.lastPushedAgentPolicy.get(ws);
+      const currentMode = this.currentAgentPolicyMode(now);
+      if (!pushed || pushed.mode !== currentMode || now - pushed.checkedAt >= POLICY_SETTING_CACHE_MS) {
+        this.runBackground('do_agent_policy', this.sendCurrentPolicyToAgent(ws, now, false, false, clientId));
+      }
     });
   }
 
@@ -2722,7 +2723,7 @@ export class LiveDataDO {
     if (this.hasOpenMonitorSubscriber()) await this.getAgentPolicySettings(Date.now());
     const now = Date.now();
     if (this.pendingPersist.size > 0 && (this.pendingPersistNextFlushAt === 0 || now >= this.pendingPersistNextFlushAt)) {
-      await this.flushPendingPersistenceBatch(now);
+      await this.flushPendingPersistenceBatch();
     }
     await this.removeExpiredClients(now);
     this.removeExpiredViewers(now);
@@ -2863,17 +2864,6 @@ export class LiveDataDO {
     }
 
     return this.recordPersistenceEnabled;
-  }
-
-  private async recordHotPathHealthOk(component: StoredHealthComponent, detail: string, now: number): Promise<void> {
-    const previous = this.healthOkLastWriteAt.get(component) || 0;
-    if (now - previous < HOT_PATH_HEALTH_OK_THROTTLE_MS) return;
-    this.healthOkLastWriteAt.set(component, now);
-    const database = this.getQueryDatabase();
-    if (!database) return;
-    await bestEffortRecordHealthEvent(database, component, 'ok', detail, {
-      successThrottleMs: HOT_PATH_HEALTH_OK_THROTTLE_MS,
-    });
   }
 
   private mergePingRounds(
@@ -3041,7 +3031,7 @@ export class LiveDataDO {
       this.pendingPersistNextFlushAt = nowMs + PERSIST_BATCH_COALESCE_MS;
     }
     if (this.pendingPersist.size >= PERSIST_BATCH_MAX_CLIENTS) {
-      this.runBackground('do_record_persistence', this.flushPendingPersistenceBatch(nowMs));
+      this.runBackground('do_record_persistence', this.flushPendingPersistenceBatch());
     } else {
       await this.scheduleExpiryAlarm(nowMs);
     }
@@ -3128,7 +3118,7 @@ export class LiveDataDO {
     return current;
   }
 
-  private async flushPendingPersistenceBatch(nowMs: number): Promise<void> {
+  private async flushPendingPersistenceBatch(): Promise<void> {
     if (this.persistBatchFlushInFlight) {
       return this.persistBatchFlushInFlight;
     }
@@ -3188,9 +3178,6 @@ export class LiveDataDO {
         const results = await db.persistClientReportsBatch(database, rpcInputs);
         this.batchPersistFailures = 0;
         const resultByClient = new Map(results.map(item => [item.client, item]));
-        let anyRecordPersisted = false;
-        let anyPingPersisted = false;
-        let lastPersistedRecordClient = '';
 
         for (const entry of batchEntries) {
           const result = resultByClient.get(entry.client);
@@ -3209,11 +3196,6 @@ export class LiveDataDO {
 
           if (entry.recordTimesMs.length > 0 && result.record_persisted) {
             await this.markPersistSuccess(entry.client, Math.max(...entry.recordTimesMs));
-            anyRecordPersisted = true;
-            lastPersistedRecordClient = entry.client;
-          }
-          if (entry.pingRounds.length > 0 && result.ping_rounds > 0) {
-            anyPingPersisted = true;
           }
           if ((entry.trafficSamples.length > 0 || (entry.trafficFrom && entry.trafficTo)) && result.traffic) {
             const trafficState = this.trafficTotals.get(entry.client);
@@ -3228,21 +3210,6 @@ export class LiveDataDO {
               }
             }
           }
-        }
-
-        if (anyRecordPersisted) {
-          await this.recordHotPathHealthOk(
-            'do_record_persistence',
-            `batch persisted ${batchEntries.length} client(s) (last: ${lastPersistedRecordClient})`,
-            nowMs,
-          );
-        }
-        if (anyPingPersisted) {
-          await this.recordHotPathHealthOk(
-            'ping_persistence',
-            `ping batch persisted for ${batchEntries.length} client(s)`,
-            nowMs,
-          );
         }
 
         const now = Date.now();

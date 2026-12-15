@@ -185,8 +185,12 @@ var (
 	}
 	publicIPCache = struct {
 		sync.Mutex
-		v4 publicIPStackCache
-		v6 publicIPStackCache
+		v4             publicIPStackCache
+		v6             publicIPStackCache
+		natBootProbed4 bool
+		natBootProbed6 bool
+		natBootV4      publicIPStackCache
+		natBootV6      publicIPStackCache
 	}{}
 	lastPublicIPProbeStatus = struct {
 		sync.RWMutex
@@ -2134,6 +2138,20 @@ func currentPublicIPConfig() (mode string, okTTL, retryTTL time.Duration, v4URLs
 	return
 }
 
+func probePublicIPOnce(wantIPv6 bool, urls []string) publicIPStackCache {
+	network := "tcp4"
+	if wantIPv6 {
+		network = "tcp6"
+	}
+	ip, errStr := fetchPublicIPFromURLs(publicIPHTTPClient(network), urls, wantIPv6)
+	return publicIPStackCache{
+		ip:       ip,
+		ok:       ip != "",
+		err:      errStr,
+		probedAt: time.Now().UnixMilli(),
+	}
+}
+
 func cachedPublicIPStack(wantIPv6 bool, okTTL, retryTTL time.Duration, urls []string) publicIPStackCache {
 	now := time.Now()
 	publicIPCache.Lock()
@@ -2199,15 +2217,40 @@ func localIPAddresses() (string, string) {
 		}
 	}
 
-	needV4 := mode == "on" || (mode == "auto" && !isPublicIPString(outV4))
-	needV6 := mode == "on" || (mode == "auto" && !isPublicIPString(outV6))
+	natV4 := !isPublicIPString(outV4)
+	natV6 := !isPublicIPString(outV6)
+	publicIPCache.Lock()
+	natBootV4 := publicIPCache.natBootV4
+	natBootV6 := publicIPCache.natBootV6
+	needNatBootV4 := mode == "off" && natV4 && !publicIPCache.natBootProbed4
+	needNatBootV6 := mode == "off" && natV6 && !publicIPCache.natBootProbed6
+	useNatBootV4 := mode == "off" && natV4 && !needNatBootV4 && publicIPCache.natBootProbed4
+	useNatBootV6 := mode == "off" && natV6 && !needNatBootV6 && publicIPCache.natBootProbed6
+	publicIPCache.Unlock()
+
+	needV4 := mode == "on" || (mode == "auto" && natV4) || needNatBootV4
+	needV6 := mode == "on" || (mode == "auto" && natV6) || needNatBootV6
 
 	var probeV4, probeV6 publicIPStackCache
+	if useNatBootV4 {
+		probeV4 = natBootV4
+	}
+	if useNatBootV6 {
+		probeV6 = natBootV6
+	}
 	var wg sync.WaitGroup
 	if needV4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if needNatBootV4 {
+				probeV4 = probePublicIPOnce(false, v4URLs)
+				publicIPCache.Lock()
+				publicIPCache.natBootV4 = probeV4
+				publicIPCache.natBootProbed4 = true
+				publicIPCache.Unlock()
+				return
+			}
 			probeV4 = cachedPublicIPStack(false, okTTL, retryTTL, v4URLs)
 		}()
 	}
@@ -2215,10 +2258,20 @@ func localIPAddresses() (string, string) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if needNatBootV6 {
+				probeV6 = probePublicIPOnce(true, v6URLs)
+				publicIPCache.Lock()
+				publicIPCache.natBootV6 = probeV6
+				publicIPCache.natBootProbed6 = true
+				publicIPCache.Unlock()
+				return
+			}
 			probeV6 = cachedPublicIPStack(true, okTTL, retryTTL, v6URLs)
 		}()
 	}
 	wg.Wait()
+	needV4 = needV4 || useNatBootV4
+	needV6 = needV6 || useNatBootV6
 
 	status := &PublicIPProbeStatus{Mode: mode}
 

@@ -80,22 +80,28 @@ func (s *pingReportState) queuePingResultsLocked(results []PingResult) {
 	}
 }
 
-// Each report carries at most one result per task, matching server validation.
+// A single report may carry multiple timestamps per task (up to maxPingResultsPerReport);
+// server validation deduplicates by (taskId, timestamp).
 // Taking a result consumes it immediately, regardless of the network outcome.
 func (s *pingReportState) appendPendingResultsLocked(report *Report) {
 	for id, queue := range s.pendingPing {
-		if len(report.PingResults) >= maxPingResultsPerReport {
+		remaining := maxPingResultsPerReport - len(report.PingResults)
+		if remaining <= 0 {
 			break
 		}
 		if len(queue) == 0 {
 			delete(s.pendingPing, id)
 			continue
 		}
-		report.PingResults = append(report.PingResults, queue[0])
-		if len(queue) == 1 {
+		take := len(queue)
+		if take > remaining {
+			take = remaining
+		}
+		report.PingResults = append(report.PingResults, queue[:take]...)
+		if take == len(queue) {
 			delete(s.pendingPing, id)
 		} else {
-			s.pendingPing[id] = queue[1:]
+			s.pendingPing[id] = queue[take:]
 		}
 	}
 }
@@ -108,9 +114,7 @@ func (s *pingReportState) appendPendingReports(first Report) []Report {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for len(s.pendingPing) > 0 && len(reports) < maxReportsPerEnvelope {
-		next := first
-		next.PingResults = nil
-		next.BasicInfo = nil
+		next := Report{Timestamp: first.Timestamp}
 		s.appendPendingResultsLocked(&next)
 		if len(next.PingResults) > 0 {
 			reports = append(reports, next)

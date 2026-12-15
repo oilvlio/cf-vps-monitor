@@ -16,6 +16,7 @@ import { readClientReportResult, readRateLimitResult, type ClientReportResult } 
 import { liveDataStub } from '../utils/live-data-object';
 import { RATE_LIMIT_OBJECT_NAMES, getCachedDoRateLimitBlock, rateLimitStub, setCachedDoRateLimitBlock } from '../utils/rate-limit-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
+import { LocalRateLimiter } from '../utils/local-rate-limit';
 import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-request';
 import { buildAgentPolicyWirePayload, resolvePolicy } from '../policy/resolve';
 
@@ -118,10 +119,9 @@ type AgentAuthCacheEntry<T> = { value: T | null; expiresAt: number };
 type JsonBodyResult = { body: unknown } | { response: Response };
 type AgentAuthLookupSource = 'memory' | 'db' | 'miss';
 
-let agentAuthCache = new Map<string, AgentAuthCacheEntry<db.Client>>();
 let agentIdentityAuthCache = new Map<string, AgentAuthCacheEntry<db.ClientIdentity>>();
 let agentTokenUsageCache = new Map<string, { ip: string; expiresAt: number }>();
-const localAgentRateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+const localAgentRateLimiter = new LocalRateLimiter();
 
 function runClientBackground(c: ClientContext, promise: Promise<unknown>): void {
   const task = promise.catch((error) => {
@@ -135,15 +135,9 @@ function runClientBackground(c: ClientContext, promise: Promise<unknown>): void 
 
 export function invalidateAgentClientAuthCache(client?: { uuid?: string }): void {
   if (!client) {
-    agentAuthCache.clear();
     agentIdentityAuthCache.clear();
     agentTokenUsageCache.clear();
     return;
-  }
-  for (const [cacheKey, entry] of agentAuthCache) {
-    if (entry.value?.uuid === client.uuid) {
-      agentAuthCache.delete(cacheKey);
-    }
   }
   for (const [cacheKey, entry] of agentIdentityAuthCache) {
     if (entry.value?.uuid === client.uuid) {
@@ -199,36 +193,6 @@ function setAgentAuthCache<T>(
  * 鉴权结果只在当前 isolate 的本地缓存里保留最多 60 秒，不做跨 isolate 失效同步。
  * 因此 Token 轮换/删除最多晚一个 TTL 生效，换来的是每次缓存命中都不需要额外的 DO 往返。
  */
-export async function getAgentClientByToken(
-  database: db.QueryDatabase,
-  token: string,
-  ip = '',
-  deferBackground?: (promise: Promise<unknown>) => void,
-  onAuthSource?: (source: AgentAuthLookupSource) => void,
-): Promise<db.Client | null> {
-  const now = Date.now();
-  const cacheKey = await agentTokenLookupHash(token);
-  const cached = agentAuthCache.get(cacheKey);
-  if (cached && cached.expiresAt > now) {
-    onAuthSource?.('memory');
-    return cached.value;
-  }
-
-  const client = await db.getClientByToken(database, token);
-  if (client) {
-    setAgentAuthCache(agentAuthCache, cacheKey, client, AGENT_AUTH_CACHE_MS, now);
-    onAuthSource?.('db');
-    const tokenUsageTask = markAgentTokenUsedIfDue(database, client, cacheKey, ip, now);
-    if (deferBackground) deferBackground(tokenUsageTask);
-    else await tokenUsageTask;
-    return client;
-  } else {
-    setAgentAuthCache(agentAuthCache, cacheKey, null, AGENT_AUTH_NEGATIVE_CACHE_MS, now);
-  }
-  onAuthSource?.('miss');
-  return null;
-}
-
 export async function getAgentClientIdentityByToken(
   database: db.QueryDatabase,
   token: string,
@@ -314,17 +278,16 @@ async function getPolicyPingTasks(database: db.QueryDatabase): Promise<db.PingTa
   return db.listPingTasks(database);
 }
 
-async function resolveAgentPolicy(database: db.QueryDatabase, uuid?: string) {
-  const [policies, alertRules, pingTasks, client] = await Promise.all([
+async function resolveAgentPolicy(database: db.QueryDatabase, uuid?: string, clientGroup = '') {
+  const [policies, alertRules, pingTasks] = await Promise.all([
     db.listAgentPolicies(database),
     db.listAlertRules(database),
     uuid ? getPolicyPingTasks(database) : Promise.resolve([]),
-    uuid ? db.getClient(database, uuid).catch(() => null) : Promise.resolve(null),
   ]);
   const resolved = await resolvePolicy({
     policies,
     clientUuid: uuid,
-    clientGroup: client?.group || '',
+    clientGroup,
     pingTasks,
     alertRules,
   });
@@ -347,23 +310,10 @@ function rateLimitResponse(c: ClientContext, retryAfter: number, limit: number, 
 }
 
 function localAgentRateLimit(c: ClientContext, key: string, max: number, windowMs: number): Response | null {
-  const now = Date.now();
-  for (const [bucket, value] of localAgentRateLimitBuckets) {
-    if (value.resetAt <= now) localAgentRateLimitBuckets.delete(bucket);
-  }
-
-  const current = localAgentRateLimitBuckets.get(key);
-  const state = !current || current.resetAt <= now
-    ? { count: 0, resetAt: now + windowMs }
-    : current;
-  state.count += 1;
-  localAgentRateLimitBuckets.set(key, state);
-
-  const retryAfter = Math.max(1, Math.ceil((state.resetAt - now) / 1000));
-  const remaining = Math.max(0, max - state.count);
-  c.header('X-RateLimit-Limit', String(max));
-  c.header('X-RateLimit-Remaining', String(remaining));
-  return state.count > max ? rateLimitResponse(c, retryAfter, max, remaining) : null;
+  const result = localAgentRateLimiter.consume(key, max, windowMs);
+  c.header('X-RateLimit-Limit', String(result.limit));
+  c.header('X-RateLimit-Remaining', String(result.remaining));
+  return result.allowed ? null : rateLimitResponse(c, result.retryAfter, result.limit, result.remaining);
 }
 
 async function agentTokenKey(token: string): Promise<string> {
@@ -411,13 +361,9 @@ async function enforceAgentAuthAttemptLimit(c: ClientContext): Promise<Response 
 }
 
 function checkAgentAuthFailureLimit(c: ClientContext): Response | null {
-  const key = agentAuthFailureIpKey(c);
-  const current = localAgentRateLimitBuckets.get(key);
-  const now = Date.now();
-  if (!current || current.resetAt <= now) return null;
-  if (current.count < AGENT_AUTH_FAILURE_RATE_LIMIT_MAX) return null;
-  const retryAfter = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
-  return rateLimitResponse(c, retryAfter, AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, 0);
+  const peeked = localAgentRateLimiter.peek(agentAuthFailureIpKey(c), AGENT_AUTH_FAILURE_RATE_LIMIT_MAX);
+  if (!peeked || peeked.allowed) return null;
+  return rateLimitResponse(c, peeked.retryAfter, AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, 0);
 }
 
 async function enforceAgentAuthFailureLimit(c: ClientContext, _token: string): Promise<Response | null> {
@@ -426,11 +372,7 @@ async function enforceAgentAuthFailureLimit(c: ClientContext, _token: string): P
   const ipKey = normalizeRateLimitIp(requestClientIp(c) || 'unknown');
   const nativeCheck = await checkNativeRateLimit(c.env, 'agent-auth-failure-ip', ipKey);
   if (nativeCheck.outcome === 'limited') {
-    const key = agentAuthFailureIpKey(c);
-    localAgentRateLimitBuckets.set(key, {
-      count: AGENT_AUTH_FAILURE_RATE_LIMIT_MAX,
-      resetAt: Date.now() + AGENT_RATE_LIMIT_WINDOW_MS,
-    });
+    localAgentRateLimiter.saturate(agentAuthFailureIpKey(c), AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, AGENT_RATE_LIMIT_WINDOW_MS);
     return rateLimitResponse(c, Math.ceil(AGENT_RATE_LIMIT_WINDOW_MS / 1000), AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, 0);
   }
   return localAgentRateLimit(c, agentAuthFailureIpKey(c), AGENT_AUTH_FAILURE_RATE_LIMIT_MAX, AGENT_RATE_LIMIT_WINDOW_MS);
@@ -482,49 +424,6 @@ function requireJsonObjectBody(c: ClientContext, body: unknown): { body: Record<
     : { response: c.json({ error: '请求内容必须是 JSON 对象' }, 400) };
 }
 
-// Agent Token 认证中间件
-async function clientAuth(c: ClientContext, next: Next) {
-  const token = bearerToken(c).trim();
-
-  const attemptLimited = await enforceAgentAuthAttemptLimit(c);
-  if (attemptLimited) return attemptLimited;
-  const preFailureLimited = checkAgentAuthFailureLimit(c);
-  if (preFailureLimited) return preFailureLimited;
-
-  if (!token) {
-    const failureLimited = await enforceAgentAuthFailureLimit(c, token);
-    if (failureLimited) return failureLimited;
-    return c.json({ error: '缺少认证 Token' }, 401);
-  }
-  if (!isAgentTokenShape(token)) {
-    const failureLimited = await enforceAgentAuthFailureLimit(c, token);
-    if (failureLimited) return failureLimited;
-    return c.json({ error: '无效的 Token' }, 401);
-  }
-
-  const database = getDatabase(c.env);
-  let authSource: AgentAuthLookupSource = 'miss';
-  const client = await getAgentClientByToken(
-    database,
-    token,
-    requestClientIp(c),
-    (task) => runClientBackground(c, task),
-    (source) => { authSource = source; },
-  );
-  c.header('X-CF-VPS-Monitor-Agent-Auth', authSource);
-  if (!client) {
-    const failureLimited = await enforceAgentAuthFailureLimit(c, token);
-    if (failureLimited) return failureLimited;
-    return c.json({ error: '无效的 Token' }, 401);
-  }
-
-  c.set('clientUuid', client.uuid);
-  c.set('clientName', client.name);
-  c.set('clientRecord', client);
-  c.set('agentTokenKey', await agentTokenKey(token));
-  return next();
-}
-
 async function clientIdentityAuth(c: ClientContext, next: Next) {
   const token = bearerToken(c).trim();
 
@@ -562,6 +461,7 @@ async function clientIdentityAuth(c: ClientContext, next: Next) {
 
   c.set('clientUuid', client.uuid);
   c.set('clientName', client.name);
+  c.set('clientGroup', client.group || '');
   c.set('agentTokenKey', await agentTokenKey(token));
   return next();
 }
@@ -594,8 +494,22 @@ clientRoutes.get('/report', clientIdentityAuth, async (c) => {
 
 // 获取 Agent 动态上报策略（HTTP 模式使用）
 clientRoutes.get('/policy', clientIdentityAuth, async (c) => {
+  const uuid = c.get('clientUuid');
+  const group = c.get('clientGroup') || '';
   try {
-    return c.json(await resolveAgentPolicy(getDatabase(c.env), c.get('clientUuid')));
+    if (c.env.LIVE_DATA && uuid) {
+      const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
+      const doResponse = await stub.fetch(
+        new Request(`https://do/agent-policy?uuid=${encodeURIComponent(uuid)}&group=${encodeURIComponent(group)}`),
+      );
+      if (doResponse.ok) {
+        return new Response(doResponse.body, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    }
+    return c.json(await resolveAgentPolicy(getDatabase(c.env), uuid, group));
   } catch (error) {
     console.warn('[agent] policy lookup failed:', c.get('clientUuid'), errorDetail(error));
     return c.json({
@@ -615,7 +529,7 @@ clientRoutes.get('/policy', clientIdentityAuth, async (c) => {
 });
 
 // 上报监控数据（HTTP 方式，受保护）
-clientRoutes.post('/report', clientAuth, async (c) => {
+clientRoutes.post('/report', clientIdentityAuth, async (c) => {
   try {
     const limited = await enforceAgentRateLimit(c, 'agent-report', AGENT_REPORT_RATE_LIMIT_MAX);
     if (limited) return limited;
@@ -645,4 +559,4 @@ clientRoutes.post('/report', clientAuth, async (c) => {
   }
 });
 
-export { clientRoutes, clientAuth, clientIdentityAuth };
+export { clientRoutes, clientIdentityAuth };

@@ -28,17 +28,24 @@ test('login rejects missing Turnstile challenge before user lookup or password v
   let failures = 0;
   const loader = createWorkerLoader({ db: {
     getSettingsByKeys: async () => settings,
-    getLoginRateLimitsByBuckets: async () => new Map(),
-    recordLoginRateLimitFailures: async () => { failures++; },
-    deleteLoginRateLimitsBefore: async () => {},
     getUserByUsername: async () => assert.fail('password lookup must not run'),
   } });
   const { publicRoutes } = loader.load('worker/src/routes/public.ts');
+  const rateLimitBinding = {
+    idFromName: name => name,
+    get: () => ({
+      fetch: async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input.url);
+        if (url.pathname === '/lockout/fail') failures++;
+        return Response.json({});
+      },
+    }),
+  };
   const jobs = [];
   const response = await publicRoutes.fetch(new Request('https://monitor.example/login', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username: 'admin', password: 'valid-length-password' }),
-  }), {}, { waitUntil: job => jobs.push(job) });
+  }), { RATE_LIMIT: rateLimitBinding }, { waitUntil: job => jobs.push(job) });
   await Promise.all(jobs);
   assert.equal(response.status, 403);
   assert.equal((await response.json()).code, 'TURNSTILE_FAILED');

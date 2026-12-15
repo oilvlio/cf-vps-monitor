@@ -54,8 +54,12 @@ const env = {
   LIVE_DATA: {
     idFromName: () => 'global',
     get: () => ({
-      fetch: async () => {
-        return new Response(JSON.stringify(liveBody), { headers: { 'Content-Type': 'application/json' } });
+      fetch: async (request) => {
+        const pathname = new URL(typeof request === 'string' ? request : request.url).pathname;
+        if (pathname === '/live') {
+          return new Response(JSON.stringify(liveBody), { headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response('not found', { status: 404 });
       },
     }),
   },
@@ -151,24 +155,12 @@ const loader = createWorkerLoader({
         3: [{ client: 'node-1', task_id: 3, time: new Date(NOW - 60_000).toISOString(), value: 15, sample_count: 1, loss_count: 0 }],
       });
     },
-    getPingRollupRange: async (_database, _client, taskIds) => {
-      pingRecordTaskIds = taskIds;
-      return ({
-        1: [
-          { client: 'node-1', task_id: 1, time: new Date(NOW - 60_000).toISOString(), value: 42, sample_count: 10, loss_count: 3, min_latency: 30, max_latency: 55 },
-          { client: 'node-1', task_id: 1, time: new Date(NOW - 1_800_000).toISOString(), value: -1, sample_count: 2, loss_count: 2 },
-        ],
-        2: [{ client: 'node-1', task_id: 2, time: new Date(NOW - 60_000).toISOString(), value: 5, sample_count: 5, loss_count: 0 }],
-        3: [{ client: 'node-1', task_id: 3, time: new Date(NOW - 60_000).toISOString(), value: 15, sample_count: 1, loss_count: 0 }],
-      });
-    },
     // 整窗统计：故意给一组与分桶行不同的数字，证明顶层 loss 用全窗口的值，
     // 而不是被绘图桶 limit 截断后的那一段。
     getPingStatsForTasksRange: async () => ({
       1: { samples: 100, loss_count: 7 },
       3: { samples: 1, loss_count: 0 },
     }),
-    getPingStatsFromRollupRange: async () => ({ 1: { samples: 100, loss_count: 7 } }),
     getPingRollupRangeWithStats: async (_database, _client, taskIds) => {
       pingRecordTaskIds = taskIds;
       return {

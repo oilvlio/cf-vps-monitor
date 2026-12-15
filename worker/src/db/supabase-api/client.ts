@@ -1,5 +1,5 @@
 import type { AgentPolicyRow, AlertRule, AlertRuleInput, AlertState, AuditLogsFilter, AuditLogsPage, Client, ClientIdentity, ClientReferenceCleanupResult, DeleteClientsResult, DeleteOldRowsOptions, HistoryMaintenanceResult, HistoryMaintenanceStatus,
-  LoadMetricWindowStats, LoadNotificationMetric, LoginRateLimit, MonitorMetricsBucket, MonitorRecord, MonitorTrafficMonth, MonitorTrafficTotals, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskStats, PolicyScope, PublicClientRow, ScheduledClientRow, User } from '../types.ts';
+  LoadMetricWindowStats, LoadNotificationMetric, MonitorMetricsBucket, MonitorRecord, MonitorTrafficMonth, MonitorTrafficTotals, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskStats, PolicyScope, PublicClientRow, ScheduledClientRow, User } from '../types.ts';
 import type { ClientPingAssignmentResult } from '../types.ts';
 import { redactDatabaseSecrets } from '../../utils/setup-diagnostics.ts';
 import { hashAgentToken } from '../../utils/client.ts';
@@ -315,13 +315,6 @@ export function getSupabaseClientsByIds(env: SupabaseApiEnv, uuids: string[]): P
 
 export function getSupabaseClientIds(env: SupabaseApiEnv): Promise<string[]> {
   return callSupabaseRpc<string[]>(env, 'cfm_client_ids');
-}
-
-export async function getSupabaseClientByToken(env: SupabaseApiEnv, token: string): Promise<Client | null> {
-  const tokenHash = await hashAgentToken(token);
-  return callSupabaseRpc<Client | null>(env, 'cfm_agent_client_by_token', {
-    input_token_hash: tokenHash,
-  }).then(normalizeClientBooleans);
 }
 
 export async function createSupabaseEnrollment(env: SupabaseApiEnv, uuid: string, code: string): Promise<boolean> {
@@ -754,25 +747,6 @@ export function getSupabasePingRecordsForTasksRangeBucketed(
   });
 }
 
-export function getSupabasePingRollupRange(
-  env: SupabaseApiEnv,
-  client: string,
-  taskIds: number[],
-  start: string | undefined,
-  end: string | undefined,
-  stepSec: number,
-  limit = 1500,
-): Promise<Record<string, PingHistoryRecord[]>> {
-  return callSupabaseRpc(env, 'cfm_ping_rollup_range', {
-    input_client: client,
-    input_task_ids: taskIds,
-    input_start: start,
-    input_end: end,
-    input_step_sec: stepSec,
-    input_limit: limit,
-  });
-}
-
 export function getSupabasePingStatsForTasksRange(
   env: SupabaseApiEnv,
   client: string,
@@ -781,21 +755,6 @@ export function getSupabasePingStatsForTasksRange(
   end: string | undefined,
 ): Promise<Record<string, PingTaskStats>> {
   return callSupabaseRpc<Record<string, PingTaskStats>>(env, 'cfm_ping_stats_for_tasks_range', {
-    input_client: client,
-    input_task_ids: taskIds,
-    input_start: start,
-    input_end: end,
-  });
-}
-
-export function getSupabasePingStatsFromRollupRange(
-  env: SupabaseApiEnv,
-  client: string,
-  taskIds: number[],
-  start: string,
-  end: string,
-): Promise<Record<string, PingTaskStats>> {
-  return callSupabaseRpc<Record<string, PingTaskStats>>(env, 'cfm_ping_stats_from_rollup', {
     input_client: client,
     input_task_ids: taskIds,
     input_start: start,
@@ -1000,26 +959,6 @@ export function validateSupabaseAdminSession(
 
 
 
-export function getSupabaseLoginRateLimitsByBuckets(env: SupabaseApiEnv, buckets: string[]): Promise<LoginRateLimit[]> {
-  return callSupabaseRpc<LoginRateLimit[]>(env, 'cfm_login_rate_limits', { input_buckets: buckets });
-}
-
-export function recordSupabaseLoginFailures(env: SupabaseApiEnv, buckets: string[], failedAt: string): Promise<void> {
-  return callSupabaseRpc<void>(env, 'cfm_record_login_failures', { input_buckets: buckets, input_failed_at: failedAt });
-}
-
-export function clearSupabaseObservedLoginFailures(env: SupabaseApiEnv, states: LoginRateLimit[]): Promise<void> {
-  return callSupabaseRpc<void>(env, 'cfm_clear_observed_login_failures', { input_states: states });
-}
-
-
-
-
-
-export function deleteSupabaseLoginRateLimitsBefore(env: SupabaseApiEnv, beforeTime: string): Promise<void> {
-  return callSupabaseRpc<void>(env, 'cfm_delete_login_rate_limits_before', { input_before_time: beforeTime });
-}
-
 export function insertSupabaseAuditLog(
   env: SupabaseApiEnv,
   user: string,
@@ -1035,15 +974,3 @@ export function insertSupabaseAuditLog(
   });
 }
 
-export function trySupabaseClaimAuditThrottle(
-  env: SupabaseApiEnv,
-  key: string,
-  now: string,
-  throttleMs: number,
-): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_try_claim_audit_throttle', {
-    input_key: key,
-    input_now: now,
-    input_throttle_ms: throttleMs,
-  });
-}

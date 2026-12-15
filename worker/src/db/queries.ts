@@ -36,10 +36,6 @@ export async function getClientsByIds(database: QueryDatabase, uuids: string[]):
   return sba.getSupabaseClientsByIds(database.env, uuids);
 }
 
-export async function getClientByToken(database: QueryDatabase, token: string): Promise<t.Client | null> {
-  return sba.getSupabaseClientByToken(database.env, token);
-}
-
 export async function getClientIdentityByToken(database: QueryDatabase, token: string): Promise<t.ClientIdentity | null> {
   return sba.getSupabaseClientIdentityByToken(database.env, token);
 }
@@ -165,24 +161,6 @@ export async function updateUserPasswordAndRotateSession(
   hashedPassword: string,
 ): Promise<t.User | null> {
   return sba.updateSupabaseUserPasswordAndRotateSession(database.env, uuid, hashedPassword);
-}
-
-export async function getLoginRateLimitsByBuckets(database: QueryDatabase, buckets: string[]): Promise<Map<string, t.LoginRateLimit>> {
-  const rows = await sba.getSupabaseLoginRateLimitsByBuckets(database.env, buckets);
-  return new Map(rows.map(row => [row.bucket, row]));
-}
-
-export async function recordLoginRateLimitFailures(database: QueryDatabase, buckets: string[], failedAt: string): Promise<void> {
-  return sba.recordSupabaseLoginFailures(database.env, buckets, failedAt);
-}
-
-export async function clearObservedLoginRateLimits(database: QueryDatabase, states: t.LoginRateLimit[]): Promise<void> {
-  if (states.length === 0) return;
-  return sba.clearSupabaseObservedLoginFailures(database.env, states);
-}
-
-export async function deleteLoginRateLimitsBefore(database: QueryDatabase, beforeTime: string): Promise<void> {
-  return sba.deleteSupabaseLoginRateLimitsBefore(database.env, beforeTime);
 }
 
 type SettingsCacheEntry = { value: string | undefined; expiresAt: number };
@@ -505,18 +483,6 @@ export async function getPingRecordsForTasksRangeBucketed(
   );
 }
 
-export async function getPingRollupRange(
-  database: QueryDatabase,
-  client: string,
-  taskIds: number[],
-  start: string | undefined,
-  end: string | undefined,
-  stepSec: number,
-  limit = 1500,
-): Promise<Record<string, t.PingHistoryRecord[]>> {
-  return sba.getSupabasePingRollupRange(database.env, client, taskIds, start, end, stepSec, limit);
-}
-
 export async function getPingStatsForTasksRange(
   database: QueryDatabase,
   client: string,
@@ -525,16 +491,6 @@ export async function getPingStatsForTasksRange(
   end: string | undefined,
 ): Promise<Record<string, t.PingTaskStats>> {
   return sba.getSupabasePingStatsForTasksRange(database.env, client, taskIds, start, end);
-}
-
-export async function getPingStatsFromRollupRange(
-  database: QueryDatabase,
-  client: string,
-  taskIds: number[],
-  start: string,
-  end: string,
-): Promise<Record<string, t.PingTaskStats>> {
-  return sba.getSupabasePingStatsFromRollupRange(database.env, client, taskIds, start, end);
 }
 
 export async function getPingRollupRangeWithStats(
@@ -660,11 +616,3 @@ export async function insertAuditLog(
   return sba.insertSupabaseAuditLog(database.env, user, action, redactDatabaseSecrets(detail), level);
 }
 
-export async function tryClaimAuditThrottle(
-  database: QueryDatabase,
-  key: string,
-  now: string,
-  throttleMs: number,
-): Promise<boolean> {
-  return sba.trySupabaseClaimAuditThrottle(database.env, key, now, throttleMs);
-}

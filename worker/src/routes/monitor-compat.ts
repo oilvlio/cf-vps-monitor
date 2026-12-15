@@ -28,7 +28,8 @@ import {
   THEME_CONFIG_SETTING_PREFIX,
 } from '../monitor/services/theme-config';
 import { recordOrNull } from '../monitor/services/json';
-import { readFailureResponse } from '../services/read/failure';
+import { readFailureResponse, ReadUnavailableError } from '../services/read/failure';
+import { liveDataStub } from '../utils/live-data-object';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
 import { getDatabase } from '../db/provider';
@@ -197,7 +198,8 @@ monitorCompatRoutes.get('/nodes', async (c) => {
   const startedAt = performance.now();
   // 只有匿名访客能共享边缘缓存。带管理员会话的请求要保留 admin 位，必须绕过
   // 缓存直达数据层。缓存命中时连限流一起跳过：命中本身不产生 DO/Supabase 成本。
-  const anonymous = !(await hasAdminSession(c));
+  const isAdmin = await hasAdminSession(c);
+  const anonymous = !isAdmin;
   if (anonymous) {
     const cached = await anonNodesEdgeCache.get(anonNodesCacheRequest(c));
     if (cached) return cached;
@@ -210,27 +212,51 @@ monitorCompatRoutes.get('/nodes', async (c) => {
   if (limited) return limited;
   const rateLimitMs = performance.now() - rateLimitStarted;
 
-  const database = getDatabase(c.env);
-  const loaded = await loadNodes({
-    database,
-    env: c.env,
-    siteUrl: requestOrigin(c),
-    // 字段使用 toPublicClient 白名单，不含 hostname / ip 等私有字段。
-    snapshot: () => getPublicClientsSnapshot(c, database, false),
-    adminSession: () => hasAdminSession(c),
-  });
-  const { admin, nodes } = loaded;
+  let admin = isAdmin;
+  let nodes: unknown[] | null = null;
+  if (c.env.LIVE_DATA) {
+    const doStarted = performance.now();
+    const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
+    const doResponse = await stub.fetch(new Request(`https://do/monitor-nodes?admin=${isAdmin ? '1' : '0'}`));
+    if (doResponse.status === 503) {
+      throw new ReadUnavailableError();
+    }
+    if (doResponse.ok) {
+      const payload = await doResponse.json() as { admin: boolean; nodes: unknown[] };
+      admin = payload.admin;
+      nodes = payload.nodes;
+      c.header('Server-Timing', [
+        `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
+        `do;dur=${(performance.now() - doStarted).toFixed(1)}`,
+        `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
+      ].join(', '));
+    }
+  }
 
-  // 分段耗时放在响应头里，线上直接对 Network 面板就能定位慢在哪一段；
-  // `traffic-totals` 的 desc 还顺手标出这次是否命中 10s 缓存。
-  c.header('Server-Timing', [
-    `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
-    `snapshot;dur=${loaded.timings.snapshot.toFixed(1)}`,
-    `live;dur=${loaded.timings.live.toFixed(1)}`,
-    `admin;dur=${loaded.timings.admin.toFixed(1)}`,
-    `traffic-totals;dur=${loaded.timings.totals.toFixed(1)};desc="${loaded.totalsCacheHit ? 'cache' : 'database'}"`,
-    `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
-  ].join(', '));
+  if (nodes === null) {
+    const database = getDatabase(c.env);
+    const loaded = await loadNodes({
+      database,
+      env: c.env,
+      siteUrl: requestOrigin(c),
+      // 字段使用 toPublicClient 白名单，不含 hostname / ip 等私有字段。
+      snapshot: () => getPublicClientsSnapshot(c, database, false),
+      adminSession: () => Promise.resolve(isAdmin),
+    });
+    admin = loaded.admin;
+    nodes = loaded.nodes;
+
+    // 分段耗时放在响应头里，线上直接对 Network 面板就能定位慢在哪一段；
+    // `traffic-totals` 的 desc 还顺手标出这次是否命中 10s 缓存。
+    c.header('Server-Timing', [
+      `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
+      `snapshot;dur=${loaded.timings.snapshot.toFixed(1)}`,
+      `live;dur=${loaded.timings.live.toFixed(1)}`,
+      `admin;dur=${loaded.timings.admin.toFixed(1)}`,
+      `traffic-totals;dur=${loaded.timings.totals.toFixed(1)};desc="${loaded.totalsCacheHit ? 'cache' : 'database'}"`,
+      `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
+    ].join(', '));
+  }
 
   // 含 admin 位的响应绝不能进共享缓存，否则访客可能拿到 admin:true。
   // The public theme home polls this endpoint while its store is hydrated.

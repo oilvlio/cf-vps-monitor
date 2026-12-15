@@ -32,10 +32,6 @@ export function loadPingHistory(
   query: PingHistoryQuery,
 ): Promise<Record<string, PingHistoryRecord[]>> {
   const { uuid, taskIds, start, end, limit, plan } = query;
-  if (plan.source === 'rollup') {
-    return db.getPingRollupRange(database, uuid, taskIds, start, end, plan.stepSec, limit)
-      .catch(() => { throw new ReadUnavailableError(); });
-  }
   if (plan.stepSec > 0) {
     return db.getPingRecordsForTasksRangeBucketed(database, uuid, taskIds, start, end, plan.stepSec, limit)
       .catch(() => { throw new ReadUnavailableError(); });
@@ -57,11 +53,7 @@ export function loadPingWindowStats(
   database: db.QueryDatabase,
   query: PingStatsQuery,
 ): Promise<Record<string, PingTaskStats>> {
-  const { uuid, taskIds, start, end, source } = query;
-  if (source === 'rollup') {
-    return db.getPingStatsFromRollupRange(database, uuid, taskIds, start, end)
-      .catch(() => { throw new ReadUnavailableError(); });
-  }
+  const { uuid, taskIds, start, end } = query;
   return db.getPingStatsForTasksRange(database, uuid, taskIds, start, end)
     .catch(() => { throw new ReadUnavailableError(); });
 }

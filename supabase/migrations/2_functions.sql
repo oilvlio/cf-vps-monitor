@@ -164,25 +164,6 @@ AS $function$
   from clients;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_agent_client_by_token(input_token_hash text)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  update clients set token_hash = pending_token_hash, pending_token_hash = null,
-    token_rotated_at = now(), updated_at = now()
-  where pending_token_hash = input_token_hash and input_token_hash <> '';
-  return (select to_jsonb(row_data) - 'pending_token_hash'
-  from (
-    select *
-    from clients
-    where token_hash = input_token_hash and input_token_hash <> ''
-    limit 1
-  ) row_data);
-end;
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_create_enrollment(input_uuid text, input_hash text)
  RETURNS boolean LANGUAGE plpgsql SET search_path TO 'public' AS $function$
 begin
@@ -253,16 +234,21 @@ $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_agent_client_identity_by_token(input_token_hash text)
  RETURNS jsonb
- LANGUAGE sql
+ LANGUAGE plpgsql
  SET search_path TO 'public'
 AS $function$
-  select to_jsonb(row_data)
+begin
+  update clients set token_hash = pending_token_hash, pending_token_hash = null,
+    token_rotated_at = now(), updated_at = now()
+  where pending_token_hash = input_token_hash and input_token_hash <> '';
+  return (select to_jsonb(row_data)
   from (
-    select uuid, token_last_used_ip, token_rotated_at, created_at, name
-    from jsonb_populate_record(null::clients, cfm_agent_client_by_token(input_token_hash))
-    where uuid is not null
+    select uuid, token_last_used_ip, token_rotated_at, created_at, name, "group"
+    from clients
+    where token_hash = input_token_hash and input_token_hash <> ''
     limit 1
-  ) row_data;
+  ) row_data);
+end;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_mark_client_token_used(input_uuid text, input_ip text DEFAULT ''::text)
@@ -1164,90 +1150,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_login_rate_limits(input_buckets jsonb)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with buckets as (
-    select distinct value as bucket
-    from jsonb_array_elements_text(case when jsonb_typeof(input_buckets) = 'array' then input_buckets else '[]'::jsonb end)
-    where trim(value) <> ''
-  )
-  select coalesce(jsonb_agg(to_jsonb(l) order by l.bucket), '[]'::jsonb)
-  from login_rate_limits l
-  join buckets b on b.bucket = l.bucket;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_record_login_failures(input_buckets jsonb, input_failed_at text)
- RETURNS void
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  bucket_name text;
-  failed_at timestamptz := input_failed_at::timestamptz;
-  saved public.login_rate_limits%rowtype;
-  next_lock timestamptz;
-begin
-  if failed_at is null then
-    raise exception 'failure time is required';
-  end if;
-  for bucket_name in
-    select distinct value
-    from jsonb_array_elements_text(case when jsonb_typeof(input_buckets) = 'array' then input_buckets else '[]'::jsonb end)
-    where trim(value) <> ''
-    order by value
-  loop
-    insert into public.login_rate_limits as limits
-      (bucket, failures, first_failed_at, last_failed_at, locked_until)
-    values (bucket_name, 1, failed_at, failed_at, null)
-    on conflict (bucket) do update set
-      failures = case
-        when greatest(excluded.last_failed_at, limits.last_failed_at) - limits.first_failed_at <= interval '15 minutes'
-          then least(limits.failures, 2147483646) + 1
-        else 1 end,
-      first_failed_at = case
-        when greatest(excluded.last_failed_at, limits.last_failed_at) - limits.first_failed_at <= interval '15 minutes'
-          then limits.first_failed_at
-        else greatest(excluded.last_failed_at, limits.last_failed_at) end,
-      last_failed_at = greatest(excluded.last_failed_at, limits.last_failed_at),
-      failure_revision = gen_random_uuid()
-    returning * into saved;
-
-    next_lock := case when saved.failures >= 5 then
-      saved.last_failed_at + interval '1 second' * least(900, 30 * power(2, least(saved.failures - 5, 5)))
-      else null end;
-    update public.login_rate_limits
-    set locked_until = greatest(next_lock,
-      case when saved.locked_until > saved.last_failed_at then saved.locked_until else null end)
-    where bucket = bucket_name;
-  end loop;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_clear_observed_login_failures(input_states jsonb)
- RETURNS void
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  delete from public.login_rate_limits as limits
-  using jsonb_array_elements(case when jsonb_typeof(input_states) = 'array' then input_states else '[]'::jsonb end) as observed(value)
-  where limits.bucket = observed.value->>'bucket'
-    and limits.failure_revision = (observed.value->>'failure_revision')::uuid;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_delete_login_rate_limits_before(input_before_time text)
- RETURNS void
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  delete from login_rate_limits
-  where last_failed_at < input_before_time::timestamptz
-    and (locked_until is null or locked_until < now());
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_insert_audit_log(input_user text, input_action text, input_detail text, input_level text DEFAULT 'info'::text)
  RETURNS void
  LANGUAGE sql
@@ -1260,32 +1162,6 @@ AS $function$
     coalesce(input_detail, ''),
     coalesce(nullif(input_level, ''), 'info')
   );
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_try_claim_audit_throttle(input_key text, input_now timestamp with time zone, input_throttle_ms bigint)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  claimed boolean;
-begin
-  insert into settings (key, value)
-  values (input_key, to_char(input_now at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
-  on conflict (key) do update
-    set value = excluded.value
-    where case
-      when settings.value !~ '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$' then true
-      else settings.value collate "C" <= to_char(
-        (input_now - make_interval(secs => input_throttle_ms / 1000.0)) at time zone 'UTC',
-        'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
-      )
-    end
-  returning true into claimed;
-
-  -- where 为假时一行都不返回，claimed 会被置为 null，那代表「没抢到」。
-  return coalesce(claimed, false);
-end;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_update_user_username_rotate_session(input_uuid text, input_username text)
@@ -2504,171 +2380,6 @@ begin
 end;
 $function$;
 
-
-CREATE OR REPLACE FUNCTION public.cfm_ping_rollup_range(input_client text, input_task_ids jsonb, input_start text DEFAULT NULL::text, input_end text DEFAULT NULL::text, input_step_sec integer DEFAULT 360, input_limit integer DEFAULT 1500)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with args as (
-    select input_client client, coalesce(input_start::timestamptz, now() - interval '30 days') start_at, coalesce(input_end::timestamptz, now()) end_at,
-      least(86400::numeric, ceil(greatest(coalesce(input_step_sec,360),360)::numeric / 360) * 360)::integer step_sec,
-      least(greatest(coalesce(input_limit,1500),1),2000) lim,
-      coalesce((select watermark from cfm_internal.rollup_state where family = 'ping'), '-infinity'::timestamptz) watermark
-  ), ids as (
-    select distinct value::integer task_id
-    from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids)='array' then input_task_ids else '[]'::jsonb end) x(value)
-    where value ~ '^[0-9]{1,9}$' and value::integer > 0
-  ), covered as materialized (
-    select r.* from ping_rollup r cross join args a join ids i on i.task_id=r.task_id
-    where r.client=a.client and r.bucket_start >= a.start_at
-      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.end_at
-      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.watermark
-      and a.step_sec % r.bucket_sec = 0
-  ), covered_slots as materialized (
-    select c.task_id, slot from covered c cross join lateral generate_series(
-      c.bucket_start,c.bucket_start+make_interval(secs=>c.bucket_sec)-interval '6 minutes',interval '6 minutes') slot
-  ), raw_expanded as (
-    select s.client, s.time, i.task_id::text task_key, s.values_json->>i.task_id::text raw_value
-    from args a
-    join ping_snapshots s on s.client = a.client
-      and s.time >= a.start_at and s.time <= a.end_at
-    join ids i on s.values_json ? i.task_id::text
-    where not exists (
-      select 1 from covered_slots c
-      where c.task_id = i.task_id
-        and c.slot = date_bin(interval '6 minutes', s.time, timestamptz '1970-01-01')
-    )
-  ), raw_typed as (
-    select client, time,
-      case when task_key ~ '^[0-9]{1,9}$' then task_key::integer end task_id,
-      case when raw_value ~ '^-?[0-9]{1,10}$'
-        then case when raw_value::numeric between -2147483648 and 2147483647 then raw_value::integer end
-      end value
-    from raw_expanded
-  ), base as (
-    select r.task_id, r.bucket_start time, r.sample_count, r.success_count, r.loss_count,
-      r.sum_latency, r.sumsq_latency, r.min_latency, r.max_latency, r.p50_latency, r.p75_latency
-    from covered r
-    union all
-    select i.task_id, date_bin(make_interval(secs=>a.step_sec),s.time,timestamptz '1970-01-01'), count(*)::integer,
-      count(*) filter(where s.value>=0)::integer,
-      count(*) filter(where s.value<0)::integer,
-      coalesce(sum(s.value) filter(where s.value>=0),0),
-      coalesce(sum(s.value::double precision*s.value) filter(where s.value>=0),0),
-      min(s.value) filter(where s.value>=0), max(s.value) filter(where s.value>=0),
-      percentile_cont(.5) within group(order by s.value) filter(where s.value>=0),
-      percentile_cont(.75) within group(order by s.value) filter(where s.value>=0)
-    from raw_typed s
-    join ids i on i.task_id=s.task_id
-    cross join args a
-    where s.value is not null
-    group by i.task_id,a.step_sec,date_bin(make_interval(secs=>a.step_sec),s.time,timestamptz '1970-01-01')
-  ), grouped as (
-    select task_id,
-      date_bin(make_interval(secs => a.step_sec), time, timestamptz '1970-01-01') bucket_start,
-      sum(sample_count)::integer sample_count, sum(success_count)::integer success_count,
-      sum(loss_count)::integer loss_count, sum(sum_latency) sum_latency, sum(sumsq_latency) sumsq_latency,
-      min(min_latency) min_latency, max(max_latency) max_latency,
-      sum(p50_latency * success_count) filter (where p50_latency is not null) / nullif(sum(success_count) filter (where p50_latency is not null),0) p50_latency,
-      sum(p75_latency * success_count) filter (where p75_latency is not null) / nullif(sum(success_count) filter (where p75_latency is not null),0) p75_latency
-    from base cross join args a group by task_id, a.step_sec,
-      date_bin(make_interval(secs => a.step_sec), time, timestamptz '1970-01-01')
-  ), ranked as (
-    select *, row_number() over(partition by task_id order by bucket_start desc) rn from grouped
-  )
-  select coalesce(jsonb_object_agg(task_id::text, rows), '{}'::jsonb) from (
-    select task_id, jsonb_agg(jsonb_build_object(
-      'time', bucket_start, 'task_id', task_id, 'value', coalesce(p50_latency,-1),
-      'sample_count',sample_count,'success_count',success_count,'loss_count',loss_count,
-      'avg_latency',sum_latency/nullif(success_count,0),'min_latency',min_latency,'max_latency',max_latency,
-      'p50_latency',p50_latency,'p75_latency',p75_latency
-    ) order by bucket_start) rows
-    from ranked cross join args where rn <= args.lim group by task_id
-  ) result;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_ping_stats_from_rollup(input_client text, input_task_ids jsonb, input_start text, input_end text)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with args as (
-    select input_client client, input_start::timestamptz start_at, input_end::timestamptz end_at,
-      coalesce((select watermark from cfm_internal.rollup_state where family = 'ping'), '-infinity'::timestamptz) watermark
-  ), ids as (
-    select distinct value::integer task_id
-    from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids)='array' then input_task_ids else '[]'::jsonb end) x(value)
-    where value ~ '^[0-9]{1,9}$' and value::integer > 0 limit 50
-  ), covered as materialized (
-    select r.* from ping_rollup r cross join args a join ids i on i.task_id=r.task_id
-    where r.client=a.client and r.bucket_start >= a.start_at
-      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.end_at
-      and r.bucket_start + make_interval(secs=>r.bucket_sec) <= a.watermark
-  ), covered_slots as materialized (
-    select c.task_id, slot from covered c cross join lateral generate_series(
-      c.bucket_start,c.bucket_start+make_interval(secs=>c.bucket_sec)-interval '6 minutes',interval '6 minutes') slot
-  ), raw_expanded as (
-    select s.client, s.time, i.task_id::text task_key, s.values_json->>i.task_id::text raw_value
-    from args a
-    join ping_snapshots s on s.client = a.client
-      and s.time >= a.start_at and s.time <= a.end_at
-    join ids i on s.values_json ? i.task_id::text
-    where not exists (
-      select 1 from covered_slots c
-      where c.task_id = i.task_id
-        and c.slot = date_bin(interval '6 minutes', s.time, timestamptz '1970-01-01')
-    )
-  ), raw_typed as (
-    select client, time,
-      case when task_key ~ '^[0-9]{1,9}$' then task_key::integer end task_id,
-      case when raw_value ~ '^-?[0-9]{1,10}$'
-        then case when raw_value::numeric between -2147483648 and 2147483647 then raw_value::integer end
-      end value
-    from raw_expanded
-  ), base as (
-    select r.task_id, r.bucket_start time, r.sample_count, r.success_count, r.loss_count,
-      r.sum_latency, r.sumsq_latency, r.min_latency, r.max_latency, r.p50_latency, r.p75_latency
-    from covered r
-    union all
-    -- Compute raw percentiles before merging with historical bucket summaries.
-    -- Treating each raw value as a one-sample "percentile" and averaging them
-    -- makes both P50 and P75 equal to the arithmetic mean.
-    select i.task_id, min(s.time), count(*)::integer,
-      count(*) filter (where s.value >= 0)::integer,
-      count(*) filter (where s.value < 0)::integer,
-      coalesce(sum(s.value) filter (where s.value >= 0), 0),
-      coalesce(sum(s.value::double precision * s.value::double precision) filter (where s.value >= 0), 0),
-      min(s.value) filter (where s.value >= 0),
-      max(s.value) filter (where s.value >= 0),
-      percentile_cont(0.5) within group (order by s.value) filter (where s.value >= 0),
-      percentile_cont(0.75) within group (order by s.value) filter (where s.value >= 0)
-    from raw_typed s
-    join ids i on i.task_id=s.task_id
-    cross join args a
-    where s.value is not null
-    group by i.task_id
-  ), agg as (
-    select task_id, sum(sample_count)::integer samples, sum(success_count)::integer success_count,
-      sum(loss_count)::integer loss_count, sum(sum_latency) sum_latency, sum(sumsq_latency) sumsq_latency,
-      min(min_latency) min_latency, max(max_latency) max_latency,
-      sum(p50_latency * success_count) filter (where p50_latency is not null)
-        / nullif(sum(success_count) filter (where p50_latency is not null),0) p50_latency,
-      sum(p75_latency * success_count) filter (where p75_latency is not null)
-        / nullif(sum(success_count) filter (where p75_latency is not null),0) p75_latency
-    from base group by task_id
-  )
-  select coalesce(jsonb_object_agg(task_id::text,jsonb_build_object(
-    'samples',samples,'success_count',success_count,'loss_count',loss_count,
-    'loss_rate',case when samples>0 then loss_count::double precision*100/samples end,
-    'avg_latency',sum_latency/nullif(success_count,0),'min_latency',min_latency,'max_latency',max_latency,
-    'p50_latency',p50_latency,'p75_latency',p75_latency,
-    'jitter',case when success_count>1 then sqrt(greatest(0,
-      (sumsq_latency - sum_latency*sum_latency/success_count)/(success_count-1))) end
-  )), '{}'::jsonb) from agg;
-$function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_ping_rollup_range_with_stats(input_client text, input_task_ids jsonb, input_start text DEFAULT NULL::text, input_end text DEFAULT NULL::text, input_step_sec integer DEFAULT 360, input_limit integer DEFAULT 1500)
  RETURNS jsonb

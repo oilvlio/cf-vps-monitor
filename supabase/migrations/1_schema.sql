@@ -98,17 +98,6 @@ create table if not exists users (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
-create table if not exists login_rate_limits (
-  bucket text primary key,
-  failures integer not null default 0,
-  first_failed_at timestamptz not null,
-  last_failed_at timestamptz not null,
-  locked_until timestamptz,
-  -- Each observed authentication state has an identity, including after delete/recreate.
-  failure_revision uuid not null default gen_random_uuid()
-);
-
-create index if not exists idx_login_rate_limits_last_failed on login_rate_limits(last_failed_at);
 
 create table if not exists settings (
   key text primary key,
@@ -201,8 +190,6 @@ alter table public.records enable row level security;
 
 alter table public.users enable row level security;
 
-alter table public.login_rate_limits enable row level security;
-
 alter table public.settings enable row level security;
 
 alter table public.ping_tasks enable row level security;
@@ -224,7 +211,7 @@ declare
   sequence_oid oid;
   app_tables constant text[] := array[
     'clients', 'records', 'users',
-    'login_rate_limits', 'settings', 'ping_tasks',
+    'settings', 'ping_tasks',
     'ping_snapshots',
     'agent_policy', 'alert_rules', 'alert_state', 'audit_logs'
   ];
@@ -265,7 +252,7 @@ declare
   sequence_oid oid;
   app_tables constant text[] := array[
     'clients', 'records', 'users',
-    'login_rate_limits', 'settings', 'ping_tasks',
+    'settings', 'ping_tasks',
     'ping_snapshots',
     'agent_policy', 'alert_rules', 'alert_state', 'audit_logs'
   ];
@@ -293,8 +280,6 @@ alter table public.clients force row level security;
 alter table public.records force row level security;
 
 alter table public.users force row level security;
-
-alter table public.login_rate_limits force row level security;
 
 alter table public.settings force row level security;
 

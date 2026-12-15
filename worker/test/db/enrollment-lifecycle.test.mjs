@@ -25,7 +25,7 @@ test('enrollment expires, is single-use, and promotes pending on both auth paths
   await db.query('insert into clients(uuid,token_hash) values ($1,$2)', ['node', old]);
   const issue = hash => rpc(db, 'cfm_create_enrollment', { input_uuid: 'node', input_hash: hash });
   const enroll = hash => rpc(db, 'cfm_enroll', { input_hash: hash, input_token_hash: next });
-  const auth = hash => rpc(db, 'cfm_agent_client_by_token', { input_token_hash: hash });
+  const auth = hash => rpc(db, 'cfm_agent_client_identity_by_token', { input_token_hash: hash });
 
   await issue('expired');
   await db.query("update enrollment_tokens set expires_at=now()-interval '1 second'");
@@ -38,7 +38,7 @@ test('enrollment expires, is single-use, and promotes pending on both auth paths
   assert.equal(await enroll('active'), false);
 
   assert.equal((await auth(old)).uuid, 'node');
-  assert.equal((await rpc(db, 'cfm_agent_client_identity_by_token', { input_token_hash: next })).uuid, 'node');
+  assert.equal((await auth(next)).uuid, 'node');
   assert.equal(await auth(old), null);
   assert.deepEqual(
     (await db.query("select token_hash,pending_token_hash from clients where uuid='node'")).rows[0],

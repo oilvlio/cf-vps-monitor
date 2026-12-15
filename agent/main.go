@@ -1457,9 +1457,15 @@ func runHTTPReporter(ctx context.Context) {
 }
 
 func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) {
+	runHTTPReporterWithState(ctx, preparer, nil)
+}
+
+func runHTTPReporterWithState(ctx context.Context, preparer *reportPreparer, pingState *pingReportState) {
 	logInfof("[transport] HTTP reporter started")
-	pingState := newPingReportState()
-	defer pingState.close()
+	if pingState == nil {
+		pingState = newPingReportState()
+		defer pingState.close()
+	}
 	currentSampleInterval := normalizeReportDuration(time.Duration(reportInterval) * time.Second)
 	currentUploadInterval := currentSampleInterval
 	nextUploadAt := time.Now()
@@ -1476,21 +1482,14 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 			logInfof("[transport] HTTP reporter stopped")
 			return
 		}
-		collected := false
 		if time.Now().After(policyExpiresAt) {
 			if newPolicy, err := fetchAgentPolicy(ctx); err == nil {
 				logRecovered("http-policy-fetch", "[transport] HTTP policy fetch")
 				policy = newPolicy
-				// Pick TTL: use service-provided value, otherwise default idle=120s active=30s.
+				// Pick TTL: use service-provided idle_policy_ttl_sec, otherwise default 120s.
 				ttl := policy.IdlePolicyTTL
 				if ttl < 1 {
 					ttl = 120
-				}
-				if policy.Mode == "active" {
-					ttl = policy.PolicyTTL
-					if ttl < 1 {
-						ttl = 30
-					}
 				}
 				policyExpiresAt = time.Now().Add(time.Duration(ttl) * time.Second)
 				pingState.applyPolicy(policy)
@@ -1509,14 +1508,6 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 						ttl,
 					)
 				}
-				if policy.ReportNow {
-					nextSampleAt = time.Now()
-					pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval), maxReportsPerEnvelope)
-					collected = true
-					_ = deliverHTTPReportsContext(ctx, pending)
-					pending = nil
-					nextUploadAt = nextReportDeadline(nextSampleAt.Add(currentUploadInterval), currentUploadInterval, time.Now())
-				}
 			} else {
 				if ctx.Err() != nil {
 					logInfof("[transport] HTTP reporter stopped")
@@ -1530,7 +1521,6 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 				reportInterval = 120
 				nextSampleAt = time.Now()
 				nextUploadAt = nextSampleAt
-				policy.ReportNow = false
 				if policyExpiresAt.IsZero() {
 					policyExpiresAt = time.Now().Add(30 * time.Second)
 				} else {
@@ -1539,9 +1529,7 @@ func runHTTPReporterWithPreparer(ctx context.Context, preparer *reportPreparer) 
 			}
 		}
 
-		if !collected {
-			pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval), maxReportsPerEnvelope)
-		}
+		pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentSampleInterval), maxReportsPerEnvelope)
 		if len(pending) > 0 && (currentUploadInterval <= currentSampleInterval || !time.Now().Before(nextUploadAt)) {
 			_ = deliverHTTPReportsContext(ctx, pending)
 			pending = nil
@@ -1577,7 +1565,7 @@ func runWebSocketReporter(ctx context.Context) {
 		if err != nil {
 			failureStreak++
 			if failureStreak >= webSocketFailureThreshold {
-				if !runHTTPFallback(ctx, preparer, &failureStreak) {
+				if !runHTTPFallback(ctx, preparer, pingState, &failureStreak) {
 					return
 				}
 				connectAttempt = 0
@@ -1623,7 +1611,7 @@ func runWebSocketReporter(ctx context.Context) {
 			return
 		}
 		if failureStreak >= webSocketFailureThreshold {
-			if !runHTTPFallback(ctx, preparer, &failureStreak) {
+			if !runHTTPFallback(ctx, preparer, pingState, &failureStreak) {
 				return
 			}
 			connectAttempt = 0
@@ -1641,11 +1629,11 @@ func runWebSocketReporter(ctx context.Context) {
 
 // After repeated connection failures, keep monitoring over HTTP for a bounded
 // period. The timeout is the probe: once it expires the loop tries WS again.
-func runHTTPFallback(parent context.Context, preparer *reportPreparer, failureStreak *int) bool {
+func runHTTPFallback(parent context.Context, preparer *reportPreparer, pingState *pingReportState, failureStreak *int) bool {
 	logWarnf("[transport] WebSocket unstable (%d failures); falling back to HTTP for %s", *failureStreak, webSocketHTTPFallbackDuration)
 	fallbackCtx, cancel := context.WithTimeout(parent, webSocketHTTPFallbackDuration)
 	defer cancel()
-	runHTTPReporterWithPreparer(fallbackCtx, preparer)
+	runHTTPReporterWithState(fallbackCtx, preparer, pingState)
 	if parent.Err() != nil {
 		return false
 	}

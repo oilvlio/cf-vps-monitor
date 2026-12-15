@@ -182,7 +182,7 @@ export async function hashAgentToken(token: string): Promise<string> {
   return `sha256:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`;
 }
 
-export function isAgentTokenHash(token: string): boolean {
+function isAgentTokenHash(token: string): boolean {
   return AGENT_TOKEN_HASH_PATTERN.test(token.trim());
 }
 

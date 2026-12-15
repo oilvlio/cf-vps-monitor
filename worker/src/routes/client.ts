@@ -14,7 +14,7 @@ import { getCloudflareClientIp, normalizeRateLimitIp } from '../utils/request-ip
 import { hashAgentToken, isAgentTokenShape } from '../utils/client';
 import { readClientReportResult, readRateLimitResult, type ClientReportResult } from '../utils/do-response';
 import { liveDataStub } from '../utils/live-data-object';
-import { RATE_LIMIT_OBJECT_NAMES, getCachedDoRateLimitBlock, rateLimitStub, setCachedDoRateLimitBlock } from '../utils/rate-limit-object';
+import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
 import { LocalRateLimiter } from '../utils/local-rate-limit';
 import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-request';
@@ -32,13 +32,6 @@ async function enforceAgentEnrollRateLimit(c: ClientContext): Promise<Response |
   const nativeCheck = await checkNativeRateLimit(c.env, bucket, ip);
   if (nativeCheck.outcome === 'limited') {
     return rateLimitResponse(c, Math.ceil(AGENT_ENROLL_RATE_LIMIT_WINDOW_MS / 1000), AGENT_ENROLL_RATE_LIMIT_MAX, 0);
-  }
-  const cachedBlock = getCachedDoRateLimitBlock(bucket, ip);
-  if (cachedBlock) {
-    c.header('X-RateLimit-Limit', String(cachedBlock.limit));
-    c.header('X-RateLimit-Remaining', '0');
-    c.header('X-RateLimit-Reset', String(cachedBlock.reset));
-    return rateLimitResponse(c, cachedBlock.retryAfter, cachedBlock.limit, 0);
   }
   try {
     const namespace = c.env.RATE_LIMIT;
@@ -63,7 +56,6 @@ async function enforceAgentEnrollRateLimit(c: ClientContext): Promise<Response |
     c.header('X-RateLimit-Remaining', String(result.remaining));
     c.header('X-RateLimit-Reset', String(result.reset));
     if (!result.allowed) {
-      setCachedDoRateLimitBlock(bucket, ip, result.limit, result.reset);
       return rateLimitResponse(c, result.retryAfter, result.limit, result.remaining);
     }
     return null;

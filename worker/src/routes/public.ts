@@ -37,10 +37,8 @@ import {
   RATE_LIMIT_OBJECT_NAMES,
   checkAuthLockout,
   clearAuthLockout,
-  getCachedDoRateLimitBlock,
   rateLimitStub,
   recordAuthLockoutFailure,
-  setCachedDoRateLimitBlock,
   type LockoutState,
 } from '../utils/rate-limit-object';
 import { buildMonitorMe } from '../monitor/contract';
@@ -319,15 +317,6 @@ async function adminRecoverySubmitRateLimit(c: PublicContext): Promise<Response 
     c.header('Cache-Control', 'no-store');
     return c.json({ error: `公开 API 请求过于频繁，请 ${retryAfter} 秒后再试` }, 429);
   }
-  const cachedBlock = getCachedDoRateLimitBlock('admin-recovery', clientIp);
-  if (cachedBlock) {
-    c.header('X-RateLimit-Limit', String(cachedBlock.limit));
-    c.header('X-RateLimit-Remaining', '0');
-    c.header('X-RateLimit-Reset', String(cachedBlock.reset));
-    c.header('Retry-After', String(cachedBlock.retryAfter));
-    c.header('Cache-Control', 'no-store');
-    return c.json({ error: `公开 API 请求过于频繁，请 ${cachedBlock.retryAfter} 秒后再试` }, 429);
-  }
   try {
     const namespace = c.env.RATE_LIMIT;
     if (!namespace) {
@@ -356,7 +345,6 @@ async function adminRecoverySubmitRateLimit(c: PublicContext): Promise<Response 
     c.header('X-RateLimit-Reset', String(result.reset));
     if (result.allowed) return null;
 
-    setCachedDoRateLimitBlock('admin-recovery', clientIp, result.limit, result.reset);
     c.header('Retry-After', String(result.retryAfter));
     c.header('Cache-Control', 'no-store');
     return c.json({ error: `公开 API 请求过于频繁，请 ${result.retryAfter} 秒后再试` }, 429);
@@ -377,7 +365,7 @@ export async function guardMonitorMetrics(
   return publicNativeRateLimit(c, `history:${bucket}`, 30);
 }
 
-export function guardAdminRecoveryStatus(c: PublicContext): Promise<Response | null> {
+function guardAdminRecoveryStatus(c: PublicContext): Promise<Response | null> {
   return publicNativeRateLimit(c, 'admin-recovery-status');
 }
 
@@ -869,7 +857,7 @@ publicRoutes.post('/logout', async (c) => {
     await deleteAdminSessionEdgeCache(c, payload.userId, payload.sessionVersion);
     // 退出登录只撤销当前设备：清除本机 Cookie，并尽快让当前机房的会话缓存失效。
     // 不轮换 session_version，否则会把这个账号其他设备上的登录状态一起踢掉；
-    // 改密码/改用户名时仍会轮换 session_version（见 docs/operations.md）。
+    // 改密码/改用户名时仍会轮换 session_version。
     invalidateAdminSessionCache(payload.userId);
   }
   clearAdminSessionCookie(c);

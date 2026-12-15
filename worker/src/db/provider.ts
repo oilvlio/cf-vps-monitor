@@ -1,47 +1,33 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { isSupabaseApiConfigured, type SupabaseApiEnv } from './supabase-api/client';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 
-export interface SupabaseApiAppDatabase {
-  provider: 'supabase-api';
+export interface AppDatabase {
   env: SupabaseApiEnv;
 }
 
-export type AppDatabase = SupabaseApiAppDatabase;
-
 export type DatabaseProviderEnv = SupabaseApiEnv;
 
-export type DatabaseConfigurationErrorCode = 'missing_supabase_config';
-
 export class DatabaseConfigurationError extends Error {
-  readonly code: DatabaseConfigurationErrorCode;
+  readonly code = 'missing_supabase_config' as const;
 
-  constructor(code: DatabaseConfigurationErrorCode, message: string) {
+  constructor(message: string) {
     super(redactDatabaseSecrets(message));
-    this.code = code;
     this.name = 'DatabaseConfigurationError';
   }
 }
 
-const requestDb = new AsyncLocalStorage<AppDatabase>();
-
 export function getDatabase(env: DatabaseProviderEnv): AppDatabase {
-  const existing = requestDb.getStore();
-  if (existing) return existing;
   if (!isSupabaseApiConfigured(env)) {
     throw new DatabaseConfigurationError(
-      'missing_supabase_config',
       'SUPABASE_URL and SUPABASE_SECRET_KEY are required for Supabase HTTP API/RPC mode.',
     );
   }
-  return { provider: 'supabase-api', env };
+  return { env };
 }
 
 export async function withDatabase<T>(
   env: DatabaseProviderEnv,
   fn: (db: AppDatabase) => Promise<T>,
 ): Promise<T> {
-  const database = getDatabase(env);
-  return requestDb.run(database, () => fn(database));
+  return fn(getDatabase(env));
 }
-

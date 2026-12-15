@@ -56,7 +56,7 @@ async function readAdminSession(
   payload: AdminJwtPayload,
   key: string,
 ): Promise<AdminSessionUser | null> {
-  if (database.provider === 'supabase-api') {
+  if (database.env) {
     const user = await validateSupabaseAdminSession(database.env, payload.userId, payload.sessionVersion);
     if (!user || user.username !== payload.username) return null;
     adminSessionCache.set(key, {

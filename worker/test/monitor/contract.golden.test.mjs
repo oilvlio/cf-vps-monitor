@@ -74,9 +74,29 @@ const env = {
     idFromName: () => 'global',
     get: () => ({
       fetch: async (request) => {
-        const pathname = new URL(typeof request === 'string' ? request : request.url).pathname;
-        if (pathname === '/live') {
-          return new Response(JSON.stringify(liveBody), { headers: { 'Content-Type': 'application/json' } });
+        const parsedUrl = new URL(typeof request === 'string' ? request : request.url);
+        if (parsedUrl.pathname === '/monitor-nodes') {
+          const admin = parsedUrl.searchParams.get('admin') === '1';
+          const { buildMonitorNode, monitorNaturalMonthWindow, monitorTrafficWithTotals } = loader.load('worker/src/monitor/contract.ts');
+          const { sortPublicClients } = loader.load('worker/src/services/read/nodes.ts');
+          const nowMs = Date.now();
+          const monthWindow = monitorNaturalMonthWindow(nowMs);
+          const onlineSet = new Set(liveBody.online);
+          const nodes = sortPublicClients(clients).map((client) => {
+            const entry = liveBody.data[client.uuid] ?? liveBody.last_known[client.uuid] ?? null;
+            const month = monthByClient[client.uuid];
+            return buildMonitorNode({
+              client,
+              live: entry,
+              online: onlineSet.has(client.uuid),
+              lastReportMs: entry?.lastReportTime ?? 0,
+              traffic: monitorTrafficWithTotals(entry, totalsByClient[client.uuid]),
+              naturalMonth: { rx: month?.rx ?? 0, tx: month?.tx ?? 0, start: monthWindow.start },
+              nowMs,
+              siteUrl: '',
+            });
+          });
+          return Response.json({ admin, nodes });
         }
         return new Response('not found', { status: 404 });
       },

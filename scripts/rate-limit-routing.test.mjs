@@ -26,7 +26,7 @@ test('sensitive low-frequency routes are the only ones using the rate limit DO',
       calls,
       `${file}: 限流 DO 调用点数量不对（预期包含 ${bucket}）`,
     );
-    assert.ok(text.includes(`'${bucket}'`), `${file}: 限流 DO 桶应是 ${bucket}`);
+    assert.ok(text.includes(`'${bucket}'`) || (bucket === 'setup-init' && text.includes('RATE_LIMIT_OBJECT_NAMES.setupInit')), `${file}: 限流 DO 桶应是 ${bucket}`);
     if (file !== 'setup.ts') assert.ok(text.includes('checkNativeRateLimit'), `${file}: 高频路径应使用原生限流绑定`);
   }
 });

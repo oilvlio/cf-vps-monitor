@@ -105,7 +105,7 @@ type LiveClientMeta = Partial<Omit<db.Client, 'token_hash'>> & Pick<db.Client, '
 
 type HealthCheckBody = {
   ok: boolean;
-  database_provider: AppDatabase['provider'];
+  database_provider: 'supabase-api';
   checked_at: string;
   cache: 'hit' | 'miss' | 'refresh';
   deep: boolean;
@@ -188,7 +188,7 @@ async function readAdminJsonObject(c: AdminContext): Promise<JsonObjectBodyResul
   return result.ok ? { ok: true, body: result.body } : result;
 }
 
-export function invalidateAllowedClientIdsCache(): void {
+function invalidateAllowedClientIdsCache(): void {
   allowedClientIdsCache = null;
 }
 
@@ -411,7 +411,7 @@ function isQueryFlagEnabled(value: string | undefined): boolean {
   return value === '1' || value === 'true';
 }
 
-export async function getAllowedClientIds(database: db.QueryDatabase): Promise<Set<string>> {
+async function getAllowedClientIds(database: db.QueryDatabase): Promise<Set<string>> {
   const now = Date.now();
   if (allowedClientIdsCache && allowedClientIdsCache.expiresAt > now) {
     return new Set(allowedClientIdsCache.value);
@@ -456,7 +456,7 @@ function pingTaskReferencesSpecificClients(input: unknown): boolean {
 }
 
 
-export async function getAllowedClientIdsForPingTask(
+async function getAllowedClientIdsForPingTask(
   database: db.QueryDatabase,
   input: unknown,
 ): Promise<Set<string> | undefined> {
@@ -616,11 +616,7 @@ async function buildHealthCheck(c: AdminContext, deep: boolean, cacheState: Heal
   const databaseProbe = healthEvent('database_connection_probe', 'ok', 'Supabase HTTP API/RPC configured', checkedAt);
   components.database_connection_probe = databaseProbe;
 
-  if (databaseProbe.status !== 'error') {
-    components.database_role_probe = healthEvent('database_role_probe', 'disabled', 'Direct database role probe is not used in Supabase HTTP API mode', checkedAt);
-    components.agent_token_hygiene_probe = await runAgentTokenHygieneProbe(database, checkedAt);
-    components.schema_probe = healthEvent('schema_probe', 'disabled', 'Schema probe is handled by Supabase migrations, not Worker runtime bootstrap', checkedAt);
-  }
+  components.agent_token_hygiene_probe = await runAgentTokenHygieneProbe(database, checkedAt);
 
   components.do_binding_probe = await runDoProbe(c, checkedAt);
   components.rate_limit_probe = await runRateLimitProbe(c, checkedAt);
@@ -634,7 +630,7 @@ async function buildHealthCheck(c: AdminContext, deep: boolean, cacheState: Heal
   return {
     body: {
       ok,
-      database_provider: database.provider,
+      database_provider: 'supabase-api',
       checked_at: checkedAt,
       cache: cacheState,
       deep,

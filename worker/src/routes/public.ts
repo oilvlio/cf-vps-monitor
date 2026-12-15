@@ -31,11 +31,19 @@ import { sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
 import { getCloudflareClientIp, getRateLimitClientIp, normalizeRateLimitIp } from '../utils/request-ip';
 import { readRateLimitResult } from '../utils/do-response';
 import { readJsonWithLimit } from '../utils/request-body';
-import { liveDataStub } from '../utils/live-data-object';
 import { checkNativeRateLimit, type NativeRateLimitTier } from '../utils/native-rate-limit';
-import { RATE_LIMIT_OBJECT_NAMES, getCachedDoRateLimitBlock, rateLimitStub, setCachedDoRateLimitBlock } from '../utils/rate-limit-object';
+import { LocalRateLimiter } from '../utils/local-rate-limit';
+import {
+  RATE_LIMIT_OBJECT_NAMES,
+  checkAuthLockout,
+  clearAuthLockout,
+  getCachedDoRateLimitBlock,
+  rateLimitStub,
+  recordAuthLockoutFailure,
+  setCachedDoRateLimitBlock,
+  type LockoutState,
+} from '../utils/rate-limit-object';
 import { buildMonitorMe } from '../monitor/contract';
-import { publicNodeList, type PublicNode } from '../services/read/nodes';
 import { readFailureResponse } from '../services/read/failure';
 import { TtlCache } from '../monitor/cache/ttl-cache';
 import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
@@ -43,8 +51,7 @@ import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
 const publicRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 publicRoutes.onError(readFailureResponse);
 type PublicContext = Context<{ Bindings: Bindings; Variables: Variables }>;
-const LOGIN_RATE_LIMIT_CLEANUP_AGE_MS = 24 * 60 * 60 * 1000;
-const LOGIN_RATE_LIMIT_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+
 const LOGIN_FAILURE_AUDIT_THROTTLE_MS = 60 * 1000;
 const LOGIN_FAILURE_AUDIT_THROTTLE_MAX_ENTRIES = 512;
 const MAX_LOGIN_USERNAME_LENGTH = 128;
@@ -67,29 +74,16 @@ const DUMMY_ADMIN_PASSWORD_HASH = 'pbkdf2_sha256$100000$AAAAAAAAAAAAAAAAAAAAAA==
 const MAX_ADMIN_RECOVERY_KEY_LENGTH = 8192;
 const MAX_ADMIN_RECOVERY_USERNAME_BYTES = 64;
 
-type PublicRateLimitBucket = {
-  count: number;
-  resetAt: number;
-  lastSeenAt: number;
-};
-
-const publicRateLimitBuckets = new Map<string, PublicRateLimitBucket>();
-let publicRateLimitSweepCounter = 0;
+const localPublicRateLimiter = new LocalRateLimiter({ staleAfterMs: PUBLIC_RATE_LIMIT_WINDOW_MS * 5 });
 
 type PublicClientsSnapshot = {
   clients: PublicClient[];
-  nodes: PublicNode[];
   publicClientIds: Set<string>;
   expiresAt: number;
-};
-type AdminClientsSnapshotOverlay = {
-  clients: unknown[];
-  removed: string[];
 };
 
 let publicSettingsCache: { value: PublicSettings; expiresAt: number } | null = null;
 let publicClientsSnapshotCache: PublicClientsSnapshot | null = null;
-let lastLoginRateLimitCleanupAt = 0;
 const loginFailureAuditThrottle = new Map<string, { expiresAt: number }>();
 const loginLockoutCache = new TtlCache<number>(60_000, 1024);
 const loginUnknownUserDummyHashAttempts = new TtlCache<number>(60_000, 1024);
@@ -98,11 +92,6 @@ const anonMeEdgeCache = createAnonEdgeCache({
   seconds: 15,
   header: 'X-CF-VPS-Monitor-Me-Cache',
   cachedAtHeader: 'X-CF-VPS-Monitor-Me-Cached-At',
-});
-const anonClientsEdgeCache = createAnonEdgeCache({
-  seconds: PUBLIC_METADATA_CACHE_SECONDS,
-  header: 'X-CF-VPS-Monitor-Clients-Cache',
-  cachedAtHeader: 'X-CF-VPS-Monitor-Clients-Cached-At',
 });
 const anonPublicSettingsEdgeCache = createAnonEdgeCache({
   seconds: PUBLIC_METADATA_CACHE_SECONDS,
@@ -210,13 +199,7 @@ function publicJsonResponse(c: PublicContext, value: unknown, maxAgeSeconds: num
   });
 }
 
-function cleanupPublicRateLimitBuckets(nowMs: number): void {
-  for (const [key, bucket] of publicRateLimitBuckets) {
-    if (bucket.resetAt <= nowMs || nowMs - bucket.lastSeenAt > PUBLIC_RATE_LIMIT_WINDOW_MS * 5) {
-      publicRateLimitBuckets.delete(key);
-    }
-  }
-}
+
 
 export async function getPublicSettings(database: db.QueryDatabase, force = false): Promise<PublicSettings> {
   const now = Date.now();
@@ -247,59 +230,17 @@ export async function hasAdminSession(c: PublicContext): Promise<boolean> {
   }
 }
 
-async function readAdminClientsSnapshotOverlay(c: PublicContext): Promise<AdminClientsSnapshotOverlay | null> {
-  const response = await liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT)
-    .fetch(new Request('https://do/admin-clients-snapshot'));
-  if (!response.ok) return null;
-  const body = await response.json().catch(() => null);
-  if (!body || typeof body !== 'object') return null;
-  return {
-    clients: Array.isArray((body as { clients?: unknown }).clients) ? (body as { clients: unknown[] }).clients : [],
-    removed: Array.isArray((body as { removed?: unknown }).removed)
-      ? (body as { removed: unknown[] }).removed.filter((uuid): uuid is string => typeof uuid === 'string' && uuid.trim() !== '')
-      : [],
-  };
-}
-
-function applyPublicClientsOverlay(clients: PublicClient[], overlay: AdminClientsSnapshotOverlay | null): PublicClient[] {
-  if (!overlay) return clients;
-  const removed = new Set(overlay.removed);
-  const byUuid = new Map(
-    clients
-      .filter(client => !removed.has(client.uuid))
-      .map(client => [client.uuid, client]),
-  );
-  for (const raw of overlay.clients) {
-    const client = toPublicClient(raw as Parameters<typeof toPublicClient>[0]);
-    if (!client.uuid || removed.has(client.uuid)) continue;
-    const existing = byUuid.get(client.uuid);
-    const existingUpdatedAt = Date.parse(existing?.updated_at || '');
-    const overlayUpdatedAt = Date.parse(client.updated_at || '');
-    if (Number.isFinite(existingUpdatedAt)
-      && (!Number.isFinite(overlayUpdatedAt) || overlayUpdatedAt < existingUpdatedAt)) continue;
-    const next = { ...existing, ...client };
-    byUuid.set(client.uuid, next);
-  }
-  return [...byUuid.values()];
-}
-
-export async function getPublicClientsSnapshot(c: PublicContext, database: db.QueryDatabase, force = false): Promise<PublicClientsSnapshot> {
+export async function getPublicClientsSnapshot(_c: PublicContext, database: db.QueryDatabase, force = false): Promise<PublicClientsSnapshot> {
   const now = Date.now();
   if (!force && cacheIsFresh(publicClientsSnapshotCache, now)) return publicClientsSnapshotCache!;
 
-  const [clients, overlay] = await Promise.all([
-    db.listPublicClientRows(database),
-    readAdminClientsSnapshotOverlay(c),
-  ]);
-  let publicClients = clients.map(toPublicClient);
-  publicClients = applyPublicClientsOverlay(publicClients, overlay);
+  const clients = await db.listPublicClientRows(database);
+  const publicClients = clients.map(toPublicClient);
   // 价格字段保持原值下发；各主题自行决定是否展示。
   const publicClientIds = new Set(publicClients.map(client => client.uuid));
-  const nodes = publicNodeList(publicClients);
   const snapshotExpiresAt = now + PUBLIC_METADATA_CACHE_MS;
   const snapshot = {
     clients: publicClients,
-    nodes,
     publicClientIds,
     expiresAt: snapshotExpiresAt,
   };
@@ -324,40 +265,19 @@ function setPublicCache(c: PublicContext, maxAgeSeconds: number): void {
 }
 
 function localPublicApiRateLimit(c: PublicContext, bucket: string, maxRequests: number): Response | null {
-  const nowMs = Date.now();
-  publicRateLimitSweepCounter += 1;
-  if (publicRateLimitSweepCounter % 256 === 0) {
-    cleanupPublicRateLimitBuckets(nowMs);
-  }
-
   const clientIp = getRateLimitIp(c);
-  const key = `public:${bucket}:${clientIp}`;
-  let state = publicRateLimitBuckets.get(key);
-  if (!state || state.resetAt <= nowMs) {
-    state = {
-      count: 0,
-      resetAt: nowMs + PUBLIC_RATE_LIMIT_WINDOW_MS,
-      lastSeenAt: nowMs,
-    };
-  }
+  const result = localPublicRateLimiter.consume(`public:${bucket}:${clientIp}`, maxRequests, PUBLIC_RATE_LIMIT_WINDOW_MS);
+  c.header('X-RateLimit-Limit', String(result.limit));
+  c.header('X-RateLimit-Remaining', String(result.remaining));
+  c.header('X-RateLimit-Reset', String(result.reset));
 
-  state.count += 1;
-  state.lastSeenAt = nowMs;
-  publicRateLimitBuckets.set(key, state);
-
-  const retryAfter = Math.max(1, Math.ceil((state.resetAt - nowMs) / 1000));
-  const remaining = Math.max(0, maxRequests - state.count);
-  c.header('X-RateLimit-Limit', String(maxRequests));
-  c.header('X-RateLimit-Remaining', String(remaining));
-  c.header('X-RateLimit-Reset', String(Math.ceil(state.resetAt / 1000)));
-
-  if (state.count <= maxRequests) {
+  if (result.allowed) {
     return null;
   }
 
-  c.header('Retry-After', String(retryAfter));
+  c.header('Retry-After', String(result.retryAfter));
   c.header('Cache-Control', 'no-store');
-  return c.json({ error: `公开 API 请求过于频繁，请 ${retryAfter} 秒后再试` }, 429);
+  return c.json({ error: `公开 API 请求过于频繁，请 ${result.retryAfter} 秒后再试` }, 429);
 }
 
 /**
@@ -508,24 +428,13 @@ function loginRateLimitBuckets(ip: string, _username: string): string[] {
   ];
 }
 
-function parseTimeMs(value: string | null | undefined): number {
-  if (!value) return 0;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? ms : 0;
-}
-
-export type LoginRateLimitStateByBucket = Map<string, db.LoginRateLimit | null>;
+export type LoginRateLimitStateByBucket = Map<string, LockoutState | null>;
 
 export async function loadLoginRateLimitStates(
-  database: db.QueryDatabase,
+  env: Bindings | undefined,
   buckets: string[],
 ): Promise<LoginRateLimitStateByBucket> {
-  const states: LoginRateLimitStateByBucket = new Map();
-  const loaded = await db.getLoginRateLimitsByBuckets(database, buckets);
-  for (const bucket of buckets) {
-    states.set(bucket, loaded.get(bucket) || null);
-  }
-  return states;
+  return checkAuthLockout(env, buckets);
 }
 
 export function getLoginRetryAfterSeconds(
@@ -534,27 +443,29 @@ export function getLoginRetryAfterSeconds(
 ): number {
   let lockedUntilMs = 0;
   for (const state of states.values()) {
-    lockedUntilMs = Math.max(lockedUntilMs, parseTimeMs(state?.locked_until));
+    if (typeof state?.locked_until === 'number') {
+      lockedUntilMs = Math.max(lockedUntilMs, state.locked_until);
+    }
   }
   if (lockedUntilMs <= nowMs) return 0;
   return Math.ceil((lockedUntilMs - nowMs) / 1000);
 }
 
 export async function recordLoginFailure(
-  database: db.QueryDatabase,
+  env: Bindings | undefined,
   buckets: string[],
   nowMs: number,
   _states?: LoginRateLimitStateByBucket,
 ): Promise<void> {
-  await db.recordLoginRateLimitFailures(database, buckets, new Date(nowMs).toISOString());
+  await recordAuthLockoutFailure(env, buckets, nowMs);
 }
 
 export async function clearLoginFailures(
-  database: db.QueryDatabase,
+  env: Bindings | undefined,
   buckets: string[],
   observedStates: LoginRateLimitStateByBucket,
 ): Promise<void> {
-  const states: db.LoginRateLimit[] = [];
+  const states: LockoutState[] = [];
   for (const bucket of new Set(buckets)) {
     const state = observedStates.get(bucket);
     if (state) states.push(state);
@@ -562,7 +473,7 @@ export async function clearLoginFailures(
   for (const bucket of new Set(buckets)) {
     loginLockoutCache.delete(bucket);
   }
-  await db.clearObservedLoginRateLimits(database, states);
+  await clearAuthLockout(env, states);
 }
 
 function runLoginBackground(c: PublicContext, task: Promise<unknown>): void {
@@ -597,7 +508,7 @@ async function completeAdminLogin(
   const csrfToken = ensureAdminCsrfCookie(c);
   putAdminSessionEdgeCache(c, user);
   if ([...observedStates.values()].some(Boolean)) {
-    runLoginBackground(c, clearLoginFailures(database, [...observedStates.keys()], observedStates));
+    runLoginBackground(c, clearLoginFailures(c.env, [...observedStates.keys()], observedStates));
   }
   runLoginBackground(c, db.insertAuditLog(database, user.username, 'login', '用户登录'));
 
@@ -618,20 +529,7 @@ export function mfaRateLimitBuckets(ip: string, userId: string): string[] {
     `mfa:ip-user:${ip}:${userId}`,
   ];
 }
-export async function cleanupExpiredLoginRateLimits(database: db.QueryDatabase, nowMs: number): Promise<boolean> {
-  if (
-    lastLoginRateLimitCleanupAt > 0 &&
-    nowMs - lastLoginRateLimitCleanupAt < LOGIN_RATE_LIMIT_CLEANUP_INTERVAL_MS
-  ) {
-    return false;
-  }
-  await db.deleteLoginRateLimitsBefore(
-    database,
-    new Date(nowMs - LOGIN_RATE_LIMIT_CLEANUP_AGE_MS).toISOString(),
-  );
-  lastLoginRateLimitCleanupAt = nowMs;
-  return true;
-}
+
 
 function loginFailureAuditThrottleKey(username: string, ip: string, reason: string): string {
   return `${reason}:${ip}:${normalizeLoginUsername(username)}`;
@@ -786,14 +684,7 @@ publicRoutes.post('/login', async (c) => {
   }
 
   const database = getDatabase(c.env);
-  if (
-    lastLoginRateLimitCleanupAt === 0 ||
-    nowMs - lastLoginRateLimitCleanupAt >= LOGIN_RATE_LIMIT_CLEANUP_INTERVAL_MS
-  ) {
-    runLoginBackground(c, cleanupExpiredLoginRateLimits(database, nowMs));
-  }
-
-  const rateLimitStates = await loadLoginRateLimitStates(database, rateLimitBuckets);
+  const rateLimitStates = await loadLoginRateLimitStates(c.env, rateLimitBuckets);
   const retryAfter = getLoginRetryAfterSeconds(rateLimitStates, nowMs);
   if (retryAfter > 0) {
     const lockedUntilMs = nowMs + retryAfter * 1000;
@@ -808,7 +699,7 @@ publicRoutes.post('/login', async (c) => {
 
   const turnstile = await db.getSettingsByKeys(database, ['turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key'], false);
   if (!await verifyLoginTurnstile(turnstile, body.turnstile_token, new URL(c.req.url).hostname, clientIp)) {
-    await recordLoginFailure(database, rateLimitBuckets, Date.now());
+    await recordLoginFailure(c.env, rateLimitBuckets, Date.now());
     return c.json({ error: '人机验证未通过，请重新验证后再试', code: 'TURNSTILE_FAILED' }, 403);
   }
 
@@ -819,7 +710,7 @@ publicRoutes.post('/login', async (c) => {
       await verifyPassword(password, DUMMY_ADMIN_PASSWORD_HASH);
     }
     const failedAt = Date.now();
-    await recordLoginFailure(database, rateLimitBuckets, failedAt, rateLimitStates);
+    await recordLoginFailure(c.env, rateLimitBuckets, failedAt, rateLimitStates);
     await auditLoginFailure(database, username, clientIp, 'unknown_user', failedAt);
       if (userCount === 0) {
       return c.json({ error: '请先在登录页创建管理员账号' }, 409);
@@ -830,7 +721,7 @@ publicRoutes.post('/login', async (c) => {
   const valid = await verifyPassword(password, user.passwd);
   if (!valid) {
     const failedAt = Date.now();
-    await recordLoginFailure(database, rateLimitBuckets, failedAt, rateLimitStates);
+    await recordLoginFailure(c.env, rateLimitBuckets, failedAt, rateLimitStates);
     await auditLoginFailure(database, username, clientIp, 'invalid_password', failedAt);
       return c.json({ error: '用户名或密码错误' }, 401);
   }
@@ -913,7 +804,7 @@ publicRoutes.post('/login/mfa', async (c) => {
   const mfaBuckets = mfaRateLimitBuckets(clientIp, user.uuid);
   const loginBuckets = loginRateLimitBuckets(clientIp, user.username);
   const nowMs = Date.now();
-  const rateLimitStates = await loadLoginRateLimitStates(database, [...loginBuckets, ...mfaBuckets]);
+  const rateLimitStates = await loadLoginRateLimitStates(c.env, [...loginBuckets, ...mfaBuckets]);
   const mfaStates = new Map(mfaBuckets.map(bucket => [bucket, rateLimitStates.get(bucket) || null]));
   const retryAfter = getLoginRetryAfterSeconds(mfaStates, nowMs);
   if (retryAfter > 0) {
@@ -953,7 +844,7 @@ publicRoutes.post('/login/mfa', async (c) => {
 
   if (!verified) {
     const failedAt = Date.now();
-    await recordLoginFailure(database, mfaBuckets, failedAt, rateLimitStates);
+    await recordLoginFailure(c.env, mfaBuckets, failedAt, rateLimitStates);
     await auditLoginFailure(database, user.username, clientIp, 'invalid_mfa', failedAt);
       return c.json({ code: 'MFA_INVALID', error: '验证码或恢复码无效' }, 401);
   }
@@ -1087,25 +978,7 @@ publicRoutes.get('/me', async (c) => {
   }
 });
 
-// 获取所有客户端列表（公开）
 
-publicRoutes.get('/clients', async (c) => {
-  const fresh = await isFreshPublicMetadataRequest(c);
-  const edgeCacheReq = !fresh
-    ? new Request(new URL('/api/clients', c.req.url).toString(), { method: 'GET' })
-    : null;
-  if (edgeCacheReq) {
-    const edgeCached = await anonClientsEdgeCache.get(edgeCacheReq);
-    if (edgeCached) return edgeCached;
-  }
-
-  const limited = await guardPublicMetadata(c, 'clients');
-  if (limited) return limited;
-  const snapshot = await getPublicClientsSnapshot(c, getDatabase(c.env), fresh);
-  const response = publicJsonResponse(c, snapshot.clients, PUBLIC_METADATA_CACHE_SECONDS, fresh ? 'refresh' : 'hit');
-  if (edgeCacheReq) anonClientsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
-  return response;
-});
 
 // 获取公开设置
 publicRoutes.get('/public', async (c) => {

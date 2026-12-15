@@ -15,16 +15,14 @@ import { liveDataStub } from '../utils/live-data-object';
 import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-request';
 import { readFailureResponse } from '../services/read/failure';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
+import { LocalRateLimiter } from '../utils/local-rate-limit';
 import { getAdminSessionToken } from '../auth/session';
 
 const wsRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 wsRoutes.onError(readFailureResponse);
 type WsContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 const MONITOR_WS_RATE_LIMIT_WINDOW_MS = 60_000;
-const LOCAL_WS_RATE_LIMIT_SWEEP_EVERY = 256;
-
-let localWsRateLimitSweepCounter = 0;
-const localWsRateLimitBuckets = new Map<string, { count: number; resetAt: number; lastSeenAt: number }>();
+const localWsRateLimiter = new LocalRateLimiter({ staleAfterMs: MONITOR_WS_RATE_LIMIT_WINDOW_MS * 5 });
 
 function requestIp(c: WsContext): string {
   return getCloudflareClientIp(c);
@@ -33,14 +31,6 @@ function requestIp(c: WsContext): string {
 /** 限流桶的 key：IPv6 隐私地址轮换时仍落在同一个 /64。 */
 function rateLimitIp(c: WsContext): string {
   return getRateLimitClientIp(c);
-}
-
-function cleanupLocalWsRateLimitBuckets(nowMs: number): void {
-  for (const [key, bucket] of localWsRateLimitBuckets) {
-    if (bucket.resetAt <= nowMs || nowMs - bucket.lastSeenAt > MONITOR_WS_RATE_LIMIT_WINDOW_MS * 5) {
-      localWsRateLimitBuckets.delete(key);
-    }
-  }
 }
 
 function wsRateLimitResponse(error: string, retryAfter: number, limit: number, remaining: number): Response {
@@ -62,27 +52,11 @@ function localWsRateLimit(
   windowMs: number,
   error: string,
 ): Response | null {
-  const nowMs = Date.now();
-  localWsRateLimitSweepCounter += 1;
-  if (localWsRateLimitSweepCounter % LOCAL_WS_RATE_LIMIT_SWEEP_EVERY === 0) {
-    cleanupLocalWsRateLimitBuckets(nowMs);
-  }
-
-  const key = `ws:${bucket}:${ip || 'unknown'}`;
-  let state = localWsRateLimitBuckets.get(key);
-  if (!state || state.resetAt <= nowMs) {
-    state = { count: 0, resetAt: nowMs + windowMs, lastSeenAt: nowMs };
-  }
-  state.count += 1;
-  state.lastSeenAt = nowMs;
-  localWsRateLimitBuckets.set(key, state);
-
-  const retryAfter = Math.max(1, Math.ceil((state.resetAt - nowMs) / 1000));
-  const remaining = Math.max(0, 120 - state.count);
-  c.header('X-RateLimit-Limit', '120');
-  c.header('X-RateLimit-Remaining', String(remaining));
-  if (state.count <= 120) return null;
-  return wsRateLimitResponse(error, retryAfter, 120, remaining);
+  const result = localWsRateLimiter.consume(`ws:${bucket}:${ip || 'unknown'}`, 120, windowMs);
+  c.header('X-RateLimit-Limit', String(result.limit));
+  c.header('X-RateLimit-Remaining', String(result.remaining));
+  if (result.allowed) return null;
+  return wsRateLimitResponse(error, result.retryAfter, result.limit, result.remaining);
 }
 
 async function enforceMonitorWsRateLimit(c: WsContext, ip: string): Promise<Response | null> {

@@ -43,18 +43,11 @@ const RPC_ARGS = {
     input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
     input_bucket_sec: 1800, input_limit: 10,
   },
-  cfm_ping_rollup_range: {
-    input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
-    input_step_sec: 1800, input_limit: 10,
-  },
   cfm_ping_rollup_range_with_stats: {
     input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
     input_step_sec: 1800, input_limit: 10,
   },
   cfm_ping_stats_for_tasks_range: {
-    input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
-  },
-  cfm_ping_stats_from_rollup: {
     input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
   },
 

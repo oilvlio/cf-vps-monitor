@@ -17,7 +17,6 @@ function fixture() {
       setSetting: async () => {},
       listPingTasks: async () => [],
       insertAuditLog: async () => {},
-      tryClaimAuditThrottle: async () => true,
       updateClient: async () => {},
     },
   });

@@ -102,7 +102,7 @@ const PERSIST_BATCH_MAX_CLIENTS = 50;
 const PERSIST_BATCH_MAX_RECORDS_PER_CLIENT = 60;
 const PERSIST_BATCH_MAX_PING_ROUNDS_PER_CLIENT = 120;
 const PERSIST_BATCH_MAX_TRAFFIC_SAMPLES_PER_CLIENT = 200;
-const HTTP_ADMIN_CLIENTS_SNAPSHOT_MAX_BODY_BYTES = 256 * 1024;
+
 const AGENT_WS_MAX_MESSAGE_BYTES = 512 * 1024;
 // Cloudflare permits 16,384 rows; leave room for structured-clone overhead.
 const AGENT_ATTACHMENT_BUDGET_BYTES = 12 * 1024;
@@ -142,7 +142,7 @@ const MONITOR_MAX_ANON_SESSIONS = 64;
 const VIEWER_MAX_SESSIONS_PER_IP = 3;
 const MONITOR_ANON_MAX_LIFETIME_MS = 10 * 60 * 1000;
 const VIEWER_LIMIT_WARN_INTERVAL_MS = 60_000;
-const ADMIN_CLIENTS_SNAPSHOT_KEY = 'admin-clients:snapshot';
+
 // monitor 主题契约的 /api/ws：按 active 上报间隔合并各节点的最新值。
 // 使用 DO 自己的推帧时钟，不要求不同网络上的 Agent 同时到达。
 // 推帧/保活状态只留内存：逐帧写 storage 会把每帧变成 1~3 次计费写操作。
@@ -256,12 +256,7 @@ interface PendingTrafficWrite {
   dateKey: string;
 }
 
-interface AdminClientsSnapshot {
-  complete?: boolean;
-  clients: JsonObject[];
-  updatedAt: number;
-  removed?: string[];
-}
+
 
 interface SessionAttachment {
   role: SessionRole;
@@ -341,9 +336,7 @@ export class LiveDataDO {
   private agentPoliciesCache: { policies: db.AgentPolicyRow[]; alertRules: db.AlertRule[]; expiresAt: number } | null = null;
   private agentPoliciesPending: Promise<{ policies: db.AgentPolicyRow[]; alertRules: db.AlertRule[] }> | null = null;
   private clientRuntimeTelemetry = new Map<string, { appliedPolicyVersion: string | null; publicIpProbeStatus: unknown; updatedAt: number }>();
-  private adminClientsUpdatedAt: number | null = null;
-  private adminClientsSnapshotLoaded = false;
-  private adminClientsSnapshot: AdminClientsSnapshot | null = null;
+
   private adminClientMetadata = new Map<string, JsonObject>();
   // monitor 主题的静态节点投影：由本对象从 admin 元数据（缺失时回退数据库）自行
   // 派生，不再由 Worker 推送。每帧只合入实时数据；`monitorTrafficTotals` 按
@@ -358,8 +351,6 @@ export class LiveDataDO {
   private monitorRefreshBroadcastPending = false;
   private monitorFrameAt = 0;
   private monitorFramePendingAt = 0;
-  private trafficResetDays = new Map<string, number>();
-  private trafficResetDaysAt = 0;
   // 流量统计：每个节点最近一次由数据库返回的当前周期合计（用来覆盖 report 的 net_total_*），
   // 以及对数据库故障告警的节流时间戳。仅内存：DO 重启后第一份 report 会立刻重新取一次。
   private trafficTotals = new Map<string, {
@@ -499,7 +490,7 @@ export class LiveDataDO {
       };
       this.applyGlobalPolicySettings(cachedPolicies.policies, cachedPolicies.checkedAt);
     }
-    await this.readAdminClientsSnapshot();
+
     await this.loadLastSeen();
     if (this.lastViewerLeftAt || this.viewerExpiresAt.size) {
       await this.scheduleExpiryAlarm(Date.now());
@@ -707,8 +698,6 @@ export class LiveDataDO {
 
   private controlledClientState(client: ClientState): ClientState | null {
     const metadata = this.adminClientMetadata.get(client.uuid);
-    if (this.adminClientsSnapshot && (this.adminClientsSnapshot.removed?.includes(client.uuid)
-      || (this.adminClientsSnapshot.complete !== false && !metadata))) return null;
     return metadata ? {
       ...client,
       name: typeof metadata.name === 'string' ? metadata.name : client.name,
@@ -962,31 +951,35 @@ export class LiveDataDO {
     }
   }
 
+  private nextAlignedMonitorTick(now: number, intervalMs: number): number {
+    return Math.floor(now / intervalMs) * intervalMs + intervalMs;
+  }
+
   private broadcastMonitorFrame(force = false): void {
     // 没有 monitor 订阅者就不刷新也不出帧：totals 的数据库查询只在有观看者时发生。
     if (!this.hasOpenMonitorSubscriber()) return;
     const now = Date.now();
-    const intervalMs = this.policySettings.activeIntervalSec * 1000;
-    if (!force && now - this.monitorFrameAt < intervalMs) {
-      // 尾帧只记在内存里：DO 休眠后最多丢一次合帧窗口，下一条上报会立即补帧。
-      // 同一个窗口内多条上报只重排一次闹钟，避免每条上报都产生一次写操作。
-      const pendingAt = this.monitorFrameAt + intervalMs;
-      if (pendingAt > now && pendingAt !== this.monitorFramePendingAt) {
-        this.monitorFramePendingAt = pendingAt;
+    const intervalMs = Math.max(1000, this.policySettings.activeIntervalSec * 1000);
+    if (!force) {
+      // 方案 A：固定节拍出帧。有观看者时不再「事件直发 ↔ 闹钟补帧」交替抖动，
+      // 统一对齐到 intervalMs 网格，由 DO Alarm 按固定节奏推帧。
+      if (this.monitorFramePendingAt <= now) {
+        this.monitorFramePendingAt = this.nextAlignedMonitorTick(now, intervalMs);
         this.state.waitUntil(this.scheduleExpiryAlarm(now));
       }
       return;
     }
-    // 投影或 totals 过期时后台刷新，补帧也遵守合帧窗口。
+    // 投影或 totals 过期时后台刷新；仅首次加载等待投影就绪后再补一帧。
     const stale = now - this.monitorDataRefreshedAt >= MONITOR_DATA_REFRESH_MS;
     if (this.monitorStaticNodes === null || stale) {
+      const waitInitial = this.monitorStaticNodes === null || this.monitorDataRefreshedAt === 0;
       if (!this.monitorRefreshBroadcastPending) {
         this.monitorRefreshBroadcastPending = true;
         this.state.waitUntil(
           this.refreshMonitorData(now)
             .then(() => {
               this.monitorRefreshBroadcastPending = false;
-              if (this.monitorStaticNodes !== null) this.broadcastMonitorFrame();
+              if (waitInitial && this.monitorStaticNodes !== null) this.broadcastMonitorFrame(true);
             })
             .catch(() => {
               this.monitorRefreshBroadcastPending = false;
@@ -994,7 +987,7 @@ export class LiveDataDO {
         );
       }
       // 首次加载或元数据变更先等新投影；周期 totals 刷新不阻塞已有实时数据。
-      if (this.monitorStaticNodes === null || this.monitorDataRefreshedAt === 0) return;
+      if (waitInitial) return;
     }
     this.monitorFramePendingAt = 0;
     this.monitorFrameAt = now;
@@ -1024,11 +1017,7 @@ export class LiveDataDO {
   }
 
   private async resolveReportClientControl(clientId: string, name: string): Promise<{ name: string }> {
-    const snapshot = await this.readAdminClientsSnapshot();
-    const metadata = snapshot?.clients.find(client => client.uuid === clientId);
-    if (snapshot && (snapshot.removed?.includes(clientId) || (snapshot.complete !== false && !metadata))) {
-      throw new Error('Client authorization was removed');
-    }
+    const metadata = this.adminClientMetadata.get(clientId);
     if (metadata) {
       return {
         name: typeof metadata.name === 'string' ? metadata.name : name,
@@ -1187,7 +1176,7 @@ export class LiveDataDO {
       const changes = Object.fromEntries(Object.entries(patch).filter(([key, value]) => previousClient[key] !== value));
       if (Object.keys(changes).length) await db.updateClient(database, clientId, changes as Partial<db.Client>);
       if (!isCurrent()) return;
-      const client = await this.upsertAdminClientSnapshot({ uuid: clientId, ...patch }, true);
+      const client = this.upsertAdminClientMetadata({ uuid: clientId, ...patch }, true);
       if (!isCurrent()) return;
       this.networkMetadataSignatures.set(clientId, { signature, syncedAt: now });
       if (client) {
@@ -1354,7 +1343,8 @@ export class LiveDataDO {
       await this.state.storage.put(DO_POLICIES_CACHE_KEY, { policies, alertRules, checkedAt: now }).catch(() => undefined);
       if (previousIntervalSec !== this.policySettings.activeIntervalSec && this.hasOpenMonitorSubscriber()) {
         if (this.monitorFramePendingAt) {
-          this.monitorFramePendingAt = this.monitorFrameAt + this.policySettings.activeIntervalSec * 1000;
+          const intervalMs = Math.max(1000, this.policySettings.activeIntervalSec * 1000);
+          this.monitorFramePendingAt = this.nextAlignedMonitorTick(Date.now(), intervalMs);
         }
         this.state.waitUntil(this.scheduleExpiryAlarm(Date.now()));
       }
@@ -1470,9 +1460,7 @@ export class LiveDataDO {
   private clientGroupFor(clientId?: string): string {
     if (!clientId) return '';
     const meta = this.adminClientMetadata.get(clientId);
-    if (meta && typeof meta.group === 'string') return meta.group.trim();
-    const snap = this.adminClientsSnapshot?.clients?.find(c => String(c.uuid) === clientId);
-    return snap && typeof snap.group === 'string' ? snap.group.trim() : '';
+    return meta && typeof meta.group === 'string' ? meta.group.trim() : '';
   }
 
   private activeViewerCount(now = Date.now()): number {
@@ -1617,23 +1605,27 @@ export class LiveDataDO {
     ));
   }
 
-  // 节点的流量重置日来自后台快照。返回 undefined 表示「后台没有这个节点的记录」，
+  // 节点的流量重置日来自后台元数据。返回 undefined 表示「后台没有这个节点的记录」，
   // 此时不下发该字段，让探针保留安装时的取值。
   private async trafficResetDayFor(clientId?: string): Promise<number | undefined> {
     if (!clientId) return undefined;
-    const snapshotAt = this.adminClientsUpdatedAt || 0;
-    if (this.trafficResetDaysAt === 0 || snapshotAt > this.trafficResetDaysAt) {
-      const snapshot = await this.readAdminClientsSnapshot();
-      const next = new Map<string, number>();
-      for (const client of snapshot?.clients || []) {
-        const uuid = String(client.uuid || '');
-        const day = Number(client.traffic_reset_day);
-        if (uuid && Number.isFinite(day) && day >= 1 && day <= 31) next.set(uuid, Math.trunc(day));
+    if (this.adminClientMetadata.size === 0) {
+      const database = this.getQueryDatabase();
+      if (database) {
+        const clients = await db.listClients(database).catch(() => []);
+        if (clients.length > 0) {
+          this.adminClientMetadata = new Map(
+            clients
+              .map(client => this.sanitizeAdminClientSnapshotItem(client as unknown as JsonObject))
+              .filter((client): client is JsonObject => Boolean(client))
+              .map(client => [String(client.uuid), client]),
+          );
+        }
       }
-      this.trafficResetDays = next;
-      this.trafficResetDaysAt = Math.max(snapshotAt, Date.now());
     }
-    return this.trafficResetDays.get(clientId);
+    const meta = this.adminClientMetadata.get(clientId);
+    const day = Number(meta?.traffic_reset_day);
+    return Number.isFinite(day) && day >= 1 && day <= 31 ? Math.trunc(day) : undefined;
   }
 
   private async buildAgentPolicy(
@@ -1950,7 +1942,7 @@ export class LiveDataDO {
     const uuid = meta.uuid;
     if (meta.source === 'agent') {
       const patch = projectAgentClientMetadata(isObjectPayload(meta.client) ? meta.client : meta);
-      const client = await this.upsertAdminClientSnapshot({ uuid, ...patch }, true);
+      const client = this.upsertAdminClientMetadata({ uuid, ...patch }, true);
       if (client) {
         this.invalidateMonitorData();
         this.broadcastMonitorFrame();
@@ -1963,7 +1955,7 @@ export class LiveDataDO {
       : { uuid, name: typeof meta.name === 'string' ? meta.name : previous?.name || uuid };
     // The durable control row owns name/visibility for both live and retained
     // reports, so rewriting a possibly newer metric snapshot is unnecessary.
-    await this.upsertAdminClientSnapshot(client);
+    this.upsertAdminClientMetadata(client);
     const networkOverrides = isObjectPayload(meta.networkOverrides) ? meta.networkOverrides : null;
     if (networkOverrides) {
       const existingOverride = { ...(this.manualNetworkOverrides.get(uuid) || {}) };
@@ -2058,7 +2050,6 @@ export class LiveDataDO {
         await this.state.storage.put(DO_MANUAL_NETWORK_OVERRIDES_KEY, Object.fromEntries(this.manualNetworkOverrides));
       }
       this.trafficTotals.delete(meta.uuid);
-      this.trafficResetDays.delete(meta.uuid);
       this.trafficErrorAt.delete(meta.uuid);
       delete this.monitorTrafficTotals[meta.uuid];
       delete this.monitorTrafficMonth[meta.uuid];
@@ -2069,7 +2060,7 @@ export class LiveDataDO {
         `record:persist:${meta.uuid}`,
         `offline:streak:${meta.uuid}`,
       ]);
-      await this.removeAdminClientSnapshot(String(meta.uuid));
+      this.adminClientMetadata.delete(String(meta.uuid));
     }
     if (!keepMetadata) {
       this.invalidateMonitorData();
@@ -2098,122 +2089,23 @@ export class LiveDataDO {
     return { ...safe, uuid };
   }
 
-  private async readAdminClientsSnapshot(): Promise<AdminClientsSnapshot | null> {
-    if (this.adminClientsSnapshotLoaded) {
-      return this.adminClientsSnapshot;
-    }
-    const snapshot = await this.state.storage.get<AdminClientsSnapshot>(ADMIN_CLIENTS_SNAPSHOT_KEY);
-    this.adminClientsSnapshotLoaded = true;
-    if (!snapshot || !Array.isArray(snapshot.clients)) {
-      this.adminClientsUpdatedAt = 0;
-      this.adminClientsSnapshot = null;
-      this.adminClientMetadata.clear();
-      return null;
-    }
-    const normalized = {
-      clients: snapshot.clients.filter(isObjectPayload),
-      complete: snapshot.complete !== false,
-      updatedAt: Number(snapshot.updatedAt || 0),
-      removed: Array.isArray(snapshot.removed)
-        ? snapshot.removed.filter((uuid): uuid is string => typeof uuid === 'string' && uuid.trim() !== '')
-        : [],
-    };
-    this.rememberAdminClientsSnapshot(normalized);
-    return normalized;
-  }
-
-  private rememberAdminClientsSnapshot(snapshot: AdminClientsSnapshot): void {
-    this.adminClientsSnapshotLoaded = true;
-    this.adminClientsSnapshot = snapshot;
-    this.adminClientsUpdatedAt = snapshot.updatedAt;
-    this.adminClientMetadata = new Map(snapshot.clients.map(client => [String(client.uuid), client]));
-  }
-
-  private async storeAdminClientsSnapshot(snapshot: AdminClientsSnapshot): Promise<void> {
-    await this.state.storage.put(ADMIN_CLIENTS_SNAPSHOT_KEY, snapshot);
-    this.rememberAdminClientsSnapshot(snapshot);
-    // 元数据是 monitor 静态投影的来源，写入后让下一帧重建。
-    this.invalidateMonitorData();
-  }
-
-  private async writeAdminClientsSnapshot(request: Request): Promise<Response> {
-    const parsed = await parseJsonRequestWithLimit(request, HTTP_ADMIN_CLIENTS_SNAPSHOT_MAX_BODY_BYTES);
-    if ('response' in parsed) return parsed.response;
-    const clients = Array.isArray(parsed.body.clients)
-      ? parsed.body.clients.filter(isObjectPayload).map(client => this.sanitizeAdminClientSnapshotItem(client)).filter((client): client is JsonObject => Boolean(client))
-      : [];
-    const previous = await this.readAdminClientsSnapshot();
-    const reorder = parsed.body.mode === 'reorder';
-    // A cache read cannot replace changes that committed after its read began.
-    // Unversioned writes only seed an object that has no management snapshot.
-    if (!reorder && (previous || Object.hasOwn(parsed.body, 'expected_version')) &&
-      parsed.body.expected_version !== (previous?.updatedAt ?? null)) {
-      return Response.json({ error: 'Client metadata changed while the database was being read' }, { status: 409 });
-    }
-    const confirmed = new Set(!reorder && Array.isArray(parsed.body.confirmed_removed)
-      ? parsed.body.confirmed_removed.filter((uuid): uuid is string => typeof uuid === 'string') : []);
-    const removed = (previous?.removed || []).filter(uuid => !confirmed.has(uuid));
-    const removedSet = new Set(previous?.removed || []);
-    let nextClients = clients.filter(client => !removedSet.has(String(client.uuid)));
-    if (reorder && previous) {
-      const orders = new Map(clients.map(client => [String(client.uuid), client.sort_order]));
-      nextClients = previous.clients.map(client => {
-        const order = orders.get(String(client.uuid));
-        return typeof order === 'number' && Number.isSafeInteger(order) && order > 0
-          ? { ...client, sort_order: order } : client;
-      });
-    }
-    const updatedAt = Math.max(Date.now(), (previous?.updatedAt || 0) + 1);
-    await this.storeAdminClientsSnapshot({
-      clients: nextClients, updatedAt, removed, complete: reorder && previous ? previous.complete !== false : true,
-    });
-    return Response.json({ success: true, count: nextClients.length });
-  }
-
-  private async upsertAdminClientSnapshot(client: JsonObject, fromAgent = false): Promise<JsonObject | null> {
+  private upsertAdminClientMetadata(client: JsonObject, fromAgent = false): JsonObject | null {
     const safe = this.sanitizeAdminClientSnapshotItem(client);
     if (!safe) return null;
-    const snapshot = await this.readAdminClientsSnapshot();
-    if (!snapshot) {
-      if (!fromAgent) {
-        const updatedAt = Math.max(Date.now(), (this.adminClientsUpdatedAt || 0) + 1);
-        await this.storeAdminClientsSnapshot({
-          clients: [safe], updatedAt, removed: [], complete: false,
-        });
-        return safe;
-      }
-      // No management snapshot yet: only a currently live node can supply the
-      // visibility/name. Captured values from before external I/O may be stale.
-      const current = this.clients.get(String(safe.uuid));
-      return fromAgent && current ? { ...safe, name: current.name } : null;
+    const uuid = String(safe.uuid);
+    const previous = this.adminClientMetadata.get(uuid);
+    if (fromAgent && !previous) {
+      const current = this.clients.get(uuid);
+      if (!current) return null;
+      const merged = { ...safe, name: current.name };
+      this.adminClientMetadata.set(uuid, merged);
+      this.invalidateMonitorData();
+      return merged;
     }
-    const clients = snapshot.clients;
-    const byUuid = new Map(clients.map(item => [String(item.uuid || ''), item]));
-    const previous = byUuid.get(String(safe.uuid));
-    // An Agent can update technical fields, but cannot recreate deleted metadata
-    // or clear a tombstone after an administrator removed the node during I/O.
-    if (fromAgent && (!previous || snapshot.removed?.includes(String(safe.uuid)))) return null;
     const merged = { ...(previous || {}), ...safe };
-    byUuid.set(String(safe.uuid), merged);
-    const updatedAt = Math.max(Date.now(), (snapshot.updatedAt || 0) + 1);
-    await this.storeAdminClientsSnapshot({
-      clients: [...byUuid.values()],
-      updatedAt,
-      removed: (snapshot?.removed || []).filter(item => item !== safe.uuid),
-      complete: snapshot.complete !== false,
-    });
+    this.adminClientMetadata.set(uuid, merged);
+    this.invalidateMonitorData();
     return merged;
-  }
-
-  private async removeAdminClientSnapshot(uuid: string): Promise<void> {
-    const snapshot = await this.readAdminClientsSnapshot();
-    const updatedAt = Math.max(Date.now(), (snapshot?.updatedAt || 0) + 1);
-    await this.storeAdminClientsSnapshot({
-      clients: (snapshot?.clients || []).filter(client => client.uuid !== uuid),
-      updatedAt,
-      removed: [uuid, ...(snapshot?.removed || []).filter(item => item !== uuid)].slice(0, 200),
-      complete: snapshot ? snapshot.complete !== false : false,
-    });
   }
 
   private async updateHttpClientReport(request: Request): Promise<Response> {
@@ -2365,7 +2257,7 @@ export class LiveDataDO {
         const changes = Object.fromEntries(Object.entries(patch).filter(([key, value]) => previousClient[key] !== value));
         if (Object.keys(changes).length) await db.updateClient(database, clientId, changes as Partial<db.Client>);
         if (lifecycle) this.assertReportCurrent(lifecycle);
-        const clientPatch = await this.upsertAdminClientSnapshot({ uuid: clientId, ...patch }, true);
+        const clientPatch = this.upsertAdminClientMetadata({ uuid: clientId, ...patch }, true);
         this.basicInfoSignatures.set(clientId, signature);
         if (clientPatch) {
           this.invalidateMonitorData();
@@ -2403,16 +2295,7 @@ export class LiveDataDO {
       return this.evaluateOfflineLiveness(request);
     }
 
-    if (request.method === 'GET' && url.pathname === '/admin-clients-snapshot') {
-      const snapshot = await this.readAdminClientsSnapshot();
-      return snapshot
-        ? Response.json(snapshot)
-        : Response.json({ error: 'Snapshot missing' }, { status: 404 });
-    }
 
-    if (request.method === 'PUT' && url.pathname === '/admin-clients-snapshot') {
-      return this.writeAdminClientsSnapshot(request);
-    }
 
     if (request.method === 'POST' && url.pathname === '/client-report') {
       return this.updateHttpClientReport(request);
@@ -2473,6 +2356,7 @@ export class LiveDataDO {
     }
 
     if (request.method === 'POST' && url.pathname === '/metadata-refresh') {
+      this.adminClientMetadata.clear();
       this.invalidateMonitorData();
       this.broadcastMonitorFrame();
       return Response.json({ success: true });
@@ -2530,6 +2414,8 @@ export class LiveDataDO {
       this.state.acceptWebSocket(server);
 
       if (role === 'monitor') {
+        // 同步首帧时钟，避免建连瞬间并发触发的广播/闹钟在同一毫秒再推一帧。
+        if (this.monitorFrameAt === 0) this.monitorFrameAt = now;
         // 数据已在配额准入前准备好，首帧无需再次读库。
         this.state.waitUntil(this.sendMonitorFrame(server));
         this.state.waitUntil(this.scheduleExpiryAlarm(now));
@@ -2541,6 +2427,42 @@ export class LiveDataDO {
       }
 
       return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/monitor-nodes') {
+      const admin = url.searchParams.get('admin') === '1';
+      await this.readyMonitorData();
+      if (this.monitorStaticNodes === null) {
+        return Response.json({ error: 'Monitor data is temporarily unavailable' }, {
+          status: 503, headers: { 'Cache-Control': 'no-store', 'Retry-After': '5' },
+        });
+      }
+      return new Response(this.buildMonitorFrameText(Date.now(), admin), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/agent-policy') {
+      const uuid = (url.searchParams.get('uuid') || '').trim();
+      const fallbackGroup = (url.searchParams.get('group') || '').trim();
+      const now = Date.now();
+      await this.getAgentPolicySettings(now);
+      const clientGroup = this.clientGroupFor(uuid) || fallbackGroup;
+      const [{ policies, alertRules }, pingTasks] = await Promise.all([
+        this.getPolicyBundle(now, false),
+        this.getPingTasks(now, false),
+      ]);
+      const resolved = await resolvePolicy({
+        policies,
+        clientUuid: uuid || undefined,
+        clientGroup,
+        pingTasks,
+        alertRules,
+      });
+      return Response.json({
+        ...buildAgentPolicyWirePayload({ resolved, mode: 'idle', reportNow: false }),
+        timestamp: Date.now(),
+      });
     }
 
     // HTTP GET - 获取缓存的实时数据

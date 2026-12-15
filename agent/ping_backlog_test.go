@@ -33,22 +33,25 @@ func TestPingBacklogDrainsIntoNextReportWithoutAcknowledgement(t *testing.T) {
 	first := Report{Timestamp: 5000}
 	state.appendDueResults(&first, time.Now())
 	reports := state.appendPendingReports(first)
-	if len(reports) != 3 {
-		t.Fatalf("expected one report per probe round, got %d", len(reports))
+	if len(reports) != 1 {
+		t.Fatalf("expected all 5 results packed into 1 report, got %d", len(reports))
 	}
-	wantRounds := [][]int64{{1000, 1000}, {2000, 2000}, {3000}}
-	for index, report := range reports {
-		if len(report.PingResults) != len(wantRounds[index]) {
-			t.Fatalf("round %d has %d results, want %d", index, len(report.PingResults), len(wantRounds[index]))
+	if len(reports[0].PingResults) != 5 {
+		t.Fatalf("report has %d results, want 5", len(reports[0].PingResults))
+	}
+	gotByTask := map[int][]int64{}
+	for _, result := range reports[0].PingResults {
+		gotByTask[result.TaskID] = append(gotByTask[result.TaskID], result.Timestamp)
+	}
+	wantByTask := map[int][]int64{1: {1000, 2000, 3000}, 2: {1000, 2000}}
+	for taskID, want := range wantByTask {
+		got := gotByTask[taskID]
+		if len(got) != len(want) {
+			t.Fatalf("task %d has %d results, want %d", taskID, len(got), len(want))
 		}
-		seen := map[int]bool{}
-		for position, result := range report.PingResults {
-			if seen[result.TaskID] {
-				t.Fatalf("round %d repeats task %d", index, result.TaskID)
-			}
-			seen[result.TaskID] = true
-			if result.Timestamp != wantRounds[index][position] {
-				t.Fatalf("round %d result %d has timestamp %d", index, position, result.Timestamp)
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("task %d result %d has timestamp %d, want %d", taskID, i, got[i], want[i])
 			}
 		}
 	}

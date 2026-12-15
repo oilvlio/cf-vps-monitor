@@ -70,6 +70,7 @@ export type Variables = {
   username: string;
   clientUuid?: string;
   clientName?: string;
+  clientGroup?: string;
   clientRecord?: MonitorClient;
   agentTokenKey?: string;
 };
@@ -158,7 +159,6 @@ function canServeWithoutDatabaseStartup(pathname: string): boolean {
     pathname === '/api/login/mfa' ||
     pathname === '/api/logout' ||
     pathname === '/api/me' ||
-    pathname === '/api/clients' ||
     pathname.startsWith('/api/clients/') ||
     pathname === '/api/nodes' ||
     pathname === '/api/public' ||

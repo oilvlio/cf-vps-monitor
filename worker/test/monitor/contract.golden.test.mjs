@@ -72,7 +72,15 @@ const liveBody = {
 const env = {
   LIVE_DATA: {
     idFromName: () => 'global',
-    get: () => ({ fetch: async () => new Response(JSON.stringify(liveBody), { headers: { 'Content-Type': 'application/json' } }) }),
+    get: () => ({
+      fetch: async (request) => {
+        const pathname = new URL(typeof request === 'string' ? request : request.url).pathname;
+        if (pathname === '/live') {
+          return new Response(JSON.stringify(liveBody), { headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    }),
   },
 };
 
@@ -155,7 +163,7 @@ const loader = createWorkerLoader({
 });
 
 const contract = loader.load('worker/src/monitor/contract.ts');
-const { monitorCompatRoutes, clearMonitorHistoryCache, clearThemeConfigCache } = loader.load('worker/src/routes/monitor-compat.ts');
+const { monitorCompatRoutes, clearThemeConfigCache } = loader.load('worker/src/routes/monitor-compat.ts');
 const ID1 = contract.monitorNumericId('node-1');
 const ID2 = contract.monitorNumericId('node-2');
 const get = (path) => monitorCompatRoutes.request(path, { method: 'GET' }, env);
@@ -448,7 +456,6 @@ const onlineNode = contract.buildMonitorNode({
 
 // --- 3. 路由级：匿名隔离与缓存键稳定性 ---
 {
-  clearMonitorHistoryCache();
   adminAllowed = false;
   const anonResponse = await get('/nodes');
   assert.equal((await anonResponse.json()).admin, false, '匿名请求绝不能拿到 admin:true');
@@ -462,7 +469,6 @@ const onlineNode = contract.buildMonitorNode({
   adminAllowed = false;
 
   // 随机 query 不能改变内容（主题会带随机参数绕过浏览器缓存）。
-  clearMonitorHistoryCache();
   const first = await (await get('/nodes?r=111')).json();
   const second = await (await get('/nodes?r=222')).json();
   assert.deepEqual(first, second, '随机 query 不应影响 /nodes 内容');

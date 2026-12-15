@@ -42,7 +42,6 @@ import {
 } from './public';
 import { invalidateAgentClientAuthCache } from './client';
 import { clearMetricsMetaCache } from '../monitor/services/metrics';
-import { clearMonitorHistoryCache } from './monitor-compat';
 import { getDatabase, type AppDatabase } from '../db/provider';
 import {
   bestEffortRecordHealthEvent,
@@ -103,12 +102,7 @@ const AGENT_TOKEN_STALE_USE_WARNING_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_ADMIN_JSON_BYTES = 256 * 1024;
 
 type LiveClientMeta = Partial<Omit<db.Client, 'token_hash'>> & Pick<db.Client, 'uuid'>;
-type AdminClientsSnapshot = {
-  clients: Array<Omit<db.Client, 'token_hash'>>;
-  removed: string[];
-  updatedAt: number;
-  complete: boolean;
-};
+
 type HealthCheckBody = {
   ok: boolean;
   database_provider: AppDatabase['provider'];
@@ -277,50 +271,7 @@ function liveDataStub(c: AdminContext) {
   return liveDataObjectStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
 }
 
-async function readAdminClientsSnapshot(c: AdminContext): Promise<AdminClientsSnapshot | null> {
-  const response = await liveDataStub(c).fetch(new Request('https://do/admin-clients-snapshot'));
-  if (!response.ok) return null;
-  const body = await response.json().catch(() => null);
-  const clients = body && typeof body === 'object' && Array.isArray((body as { clients?: unknown }).clients)
-    ? (body as { clients: unknown[] }).clients
-    : null;
-  const removed = body && typeof body === 'object' && Array.isArray((body as { removed?: unknown }).removed)
-    ? (body as { removed: unknown[] }).removed.filter((uuid): uuid is string => typeof uuid === 'string' && uuid.trim() !== '')
-    : [];
-  return clients && clients.every(item => item && typeof item === 'object')
-    ? { clients: clients as Array<Omit<db.Client, 'token_hash'>>, removed,
-      updatedAt: Number((body as { updatedAt?: unknown }).updatedAt || 0),
-      complete: (body as { complete?: unknown }).complete !== false }
-    : null;
-}
 
-async function writeAdminClientsSnapshot(
-  c: AdminContext,
-  clients: Array<Omit<db.Client, 'token_hash'>>,
-  options: { expectedVersion?: number | null; confirmedRemoved?: string[]; mode?: 'reorder' } = {},
-): Promise<boolean> {
-  const response = await liveDataStub(c).fetch(new Request('https://do/admin-clients-snapshot', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ clients, expected_version: options.expectedVersion,
-      confirmed_removed: options.confirmedRemoved, mode: options.mode }),
-  }));
-  return response.ok;
-}
-
-function applyAdminClientsSnapshot(
-  clients: Array<Omit<db.Client, 'token_hash'>>,
-  snapshot: AdminClientsSnapshot | null,
-): Array<Omit<db.Client, 'token_hash'>> {
-  if (!snapshot) return clients;
-  const removed = new Set(snapshot.removed);
-  const byUuid = new Map(clients.map(client => [client.uuid, client]));
-  for (const uuid of removed) byUuid.delete(uuid);
-  for (const client of snapshot.clients) {
-    if (!removed.has(client.uuid)) byUuid.set(client.uuid, { ...byUuid.get(client.uuid), ...client });
-  }
-  return [...byUuid.values()];
-}
 
 async function listAdminClientsCached(database: db.QueryDatabase, force = false): Promise<db.Client[]> {
   const now = Date.now();
@@ -719,34 +670,11 @@ function parseUniqueStringList(value: unknown, maxItems = 100): { ok: true; valu
 adminRoutes.get('/clients', async (c) => {
   const metrics: TimingMetric[] = [];
   const refresh = c.req.query('refresh') === '1' || c.req.query('refresh') === 'true';
-  let snapshot = await timed(metrics, 'do_snapshot', () => readAdminClientsSnapshot(c));
-  const baseVersion = snapshot?.updatedAt ?? null;
-  if (!refresh) {
-    if (snapshot && snapshot.complete && snapshot.removed.length === 0) {
-      c.header('X-CF-VPS-Monitor-Admin-Clients-Cache', 'do-hit');
-      c.header('Cache-Control', 'no-store');
-      setServerTiming(c, metrics);
-      return c.json(snapshot.clients);
-    }
-  }
-  let repairAdminClientsSnapshot = Boolean(snapshot && (!snapshot.complete || snapshot.removed.length > 0));
-  const cacheHit = !refresh && !repairAdminClientsSnapshot && Boolean(adminClientsCache && adminClientsCache.expiresAt > Date.now());
+  const cacheHit = !refresh && Boolean(adminClientsCache && adminClientsCache.expiresAt > Date.now());
   const database = getDatabase(c.env);
-  const clients = await timed(metrics, cacheHit ? 'memory_cache' : 'db_list_clients', () => listAdminClientsCached(database, refresh || repairAdminClientsSnapshot));
-  snapshot = await timed(metrics, 'do_snapshot_after_read', () => readAdminClientsSnapshot(c));
-  repairAdminClientsSnapshot = Boolean(snapshot && (!snapshot.complete || snapshot.removed.length > 0));
-  const safeClients = applyAdminClientsSnapshot(clients.map(hideAdminClientToken), snapshot);
-  if (!snapshot || repairAdminClientsSnapshot) {
-    runAdminBackground(c, (async () => {
-      const databaseIds = new Set(clients.map(client => client.uuid));
-      const saved = await writeAdminClientsSnapshot(c, safeClients, {
-        expectedVersion: baseVersion,
-        confirmedRemoved: (snapshot?.removed || []).filter(uuid => !databaseIds.has(uuid)),
-      });
-      if (saved) await broadcastLiveMetadataChanged(c, { clients: { upsert: safeClients } });
-    })());
-  }
-  c.header('X-CF-VPS-Monitor-Admin-Clients-Cache', refresh ? 'refresh' : (repairAdminClientsSnapshot ? 'repair' : (cacheHit ? 'hit' : 'miss')));
+  const clients = await timed(metrics, cacheHit ? 'memory_cache' : 'db_list_clients', () => listAdminClientsCached(database, refresh));
+  const safeClients = clients.map(hideAdminClientToken);
+  c.header('X-CF-VPS-Monitor-Admin-Clients-Cache', refresh ? 'refresh' : (cacheHit ? 'hit' : 'miss'));
   c.header('Cache-Control', 'no-store');
   setServerTiming(c, metrics);
   return c.json(safeClients);
@@ -969,8 +897,7 @@ adminRoutes.post('/clients/reorder', async (c) => {
     const missing = uuids.filter(uuid => !existingSet.has(uuid));
     const updated = existingUuids.length > 0 ? await db.reorderClients(database, existingUuids) : 0;
     if (updated > 0) {
-      const refreshedClients = (await listAdminClientsCached(database, true)).map(hideAdminClientToken);
-      await writeAdminClientsSnapshot(c, refreshedClients, { mode: 'reorder' });
+      invalidateAdminClientsCache();
       await Promise.all([
         purgeAdminClientsEdgeCache(c),
         broadcastLiveMetadataChanged(c, {
@@ -1361,7 +1288,6 @@ adminRoutes.post('/settings', async (c) => {
     }
     if (changedKeys.some(key => HISTORY_RETENTION_SETTING_KEYS.has(key))) {
       clearMetricsMetaCache();
-      clearMonitorHistoryCache();
     }
     const recordPersistenceSettingsChanged =
       changedKeys.some((key) => RECORD_PERSISTENCE_SETTING_KEYS.has(key));
@@ -1462,7 +1388,6 @@ async function handlePutAgentPolicy(c: AdminContext, scope: db.PolicyScope, scop
   if (scope === 'global') {
     invalidateAdminPublicMetadata(c).catch(() => undefined);
     clearMetricsMetaCache();
-    clearMonitorHistoryCache();
   }
   const stub = liveDataObjectStub(c.env.LIVE_DATA);
   c.executionCtx?.waitUntil(
@@ -1742,7 +1667,7 @@ adminRoutes.post('/account/mfa/setup', async (c) => {
   const clientIp = getCloudflareClientIp(c);
   const buckets = mfaRateLimitBuckets(clientIp, user.uuid);
   const nowMs = Date.now();
-  const states = await loadLoginRateLimitStates(database, buckets);
+  const states = await loadLoginRateLimitStates(c.env, buckets);
   const retryAfter = getLoginRetryAfterSeconds(states, nowMs);
   if (retryAfter > 0) {
     c.header('Retry-After', String(retryAfter));
@@ -1750,11 +1675,11 @@ adminRoutes.post('/account/mfa/setup', async (c) => {
   }
   if (!await verifyPassword(password, user.passwd)) {
     const failedAt = Date.now();
-    await recordLoginFailure(database, buckets, failedAt, states);
+    await recordLoginFailure(c.env, buckets, failedAt, states);
     await auditLoginFailure(database, user.username, clientIp, 'invalid_mfa_setup_password', failedAt);
     return c.json({ error: '当前密码错误' }, 401);
   }
-  await clearLoginFailures(database, buckets, states);
+  await clearLoginFailures(c.env, buckets, states);
 
   const secret = generateTotpSecret();
   const encryptedSecret = await encryptTotpSecret(secret, user.uuid, c.env);
@@ -1792,7 +1717,7 @@ adminRoutes.post('/account/mfa/enable', async (c) => {
   const clientIp = getCloudflareClientIp(c);
   const buckets = mfaRateLimitBuckets(clientIp, user.uuid);
   const nowMs = Date.now();
-  const states = await loadLoginRateLimitStates(database, buckets);
+  const states = await loadLoginRateLimitStates(c.env, buckets);
   const retryAfter = getLoginRetryAfterSeconds(states, nowMs);
   if (retryAfter > 0) {
     c.header('Retry-After', String(retryAfter));
@@ -1803,11 +1728,11 @@ adminRoutes.post('/account/mfa/enable', async (c) => {
   const result = await verifyTotpCode(secret, code);
   if (!result.valid || result.step === undefined) {
     const failedAt = Date.now();
-    await recordLoginFailure(database, buckets, failedAt, states);
+    await recordLoginFailure(c.env, buckets, failedAt, states);
     await auditLoginFailure(database, user.username, clientIp, 'invalid_mfa_enrollment_code', failedAt);
     return c.json({ error: '验证码无效，请确认服务器时间准确' }, 401);
   }
-  await clearLoginFailures(database, buckets, states);
+  await clearLoginFailures(c.env, buckets, states);
 
   const recovery = await generateRecoveryCodes(c.env);
   const updated = await db.enableUserTotp(
@@ -1869,7 +1794,7 @@ adminRoutes.post('/account/mfa/step-up', async (c) => {
   const clientIp = getCloudflareClientIp(c);
   const buckets = mfaRateLimitBuckets(clientIp, user.uuid);
   const nowMs = Date.now();
-  const states = await loadLoginRateLimitStates(database, buckets);
+  const states = await loadLoginRateLimitStates(c.env, buckets);
   const retryAfter = getLoginRetryAfterSeconds(states, nowMs);
   if (retryAfter > 0) {
     c.header('Retry-After', String(retryAfter));
@@ -1888,12 +1813,12 @@ adminRoutes.post('/account/mfa/step-up', async (c) => {
   }
   if (!verified) {
     const failedAt = Date.now();
-    await recordLoginFailure(database, buckets, failedAt, states);
+    await recordLoginFailure(c.env, buckets, failedAt, states);
     await auditLoginFailure(database, user.username, clientIp, 'invalid_mfa_step_up', failedAt);
     return c.json({ code: 'MFA_INVALID', error: '验证码或恢复码无效' }, 401);
   }
 
-  await clearLoginFailures(database, buckets, states);
+  await clearLoginFailures(c.env, buckets, states);
   const token = await generateMfaToken({
     userId: user.uuid,
     username: user.username,
@@ -2004,7 +1929,7 @@ adminRoutes.post('/account/chpasswd', async (c) => {
     }
 
     const buckets = [`chpasswd:user:${userId}`, `chpasswd:ip:${normalizeRateLimitIp(getCloudflareClientIp(c))}`];
-    const states = await loadLoginRateLimitStates(database, buckets);
+    const states = await loadLoginRateLimitStates(c.env, buckets);
     const retryAfter = getLoginRetryAfterSeconds(states, Date.now());
     if (retryAfter > 0) {
       c.header('Retry-After', String(retryAfter));
@@ -2012,8 +1937,8 @@ adminRoutes.post('/account/chpasswd', async (c) => {
     }
     // Count attempts atomically before expensive password verification, including
     // concurrent requests that observed the same unlocked state.
-    await recordLoginFailure(database, buckets, Date.now(), states);
-    const acceptedStates = await loadLoginRateLimitStates(database, buckets);
+    await recordLoginFailure(c.env, buckets, Date.now(), states);
+    const acceptedStates = await loadLoginRateLimitStates(c.env, buckets);
     const attemptRetryAfter = getLoginRetryAfterSeconds(acceptedStates, Date.now());
     if (attemptRetryAfter > 0) {
       c.header('Retry-After', String(attemptRetryAfter));
@@ -2030,7 +1955,7 @@ adminRoutes.post('/account/chpasswd', async (c) => {
     if (!updatedUser) {
       return c.json({ error: '用户不存在' }, 404);
     }
-    await clearLoginFailures(database, buckets, acceptedStates);
+    await clearLoginFailures(c.env, buckets, acceptedStates);
     invalidateAdminSessionCache(userId);
     await deleteAdminSessionEdgeCache(c, userId, user.session_version);
 

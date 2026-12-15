@@ -25,7 +25,6 @@ const READ_RPC_NAMES = new Set([
   'cfm_history_maintenance_status',
   'cfm_latest_record_times_for_clients',
   'cfm_load_metric_window_stats',
-  'cfm_login_rate_limits',
   'cfm_login_user',
   'cfm_scheduled_clients',
   'cfm_scheduled_clients_by_ids',

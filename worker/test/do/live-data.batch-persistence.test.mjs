@@ -18,11 +18,11 @@ function fixture({ failBatch = false } = {}) {
       getSettingsByKeys: async () => ({ record_enabled: 'true' }),
       getSetting: async () => null,
       setSetting: async () => {},
+      listClients: async () => [],
       listAgentPolicies: async () => [],
       listAlertRules: async () => [],
       listPingTasks: async () => [],
       insertAuditLog: async () => {},
-      tryClaimAuditThrottle: async () => true,
       updateClient: async () => {},
       applyTrafficSamples: async (_db, client, samples, from, to) => {
         trafficApplyCalls.push({ client, samples, from, to });

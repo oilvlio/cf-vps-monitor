@@ -48,7 +48,7 @@ export type PublicClientRow = Pick<Client,
 >;
 
 export type ScheduledClientRow = Pick<Client, 'uuid' | 'name' | 'created_at' | 'expired_at' | 'group'>;
-export type ClientIdentity = Pick<Client, 'uuid' | 'token_last_used_ip' | 'token_rotated_at' | 'created_at' | 'name'>;
+export type ClientIdentity = Pick<Client, 'uuid' | 'token_last_used_ip' | 'token_rotated_at' | 'created_at' | 'name' | 'group'>;
 
 export interface MonitorRecord {
   client: string;
@@ -159,15 +159,6 @@ export interface User {
   recovery_code_hashes: string[];
   created_at: string;
   updated_at: string;
-}
-
-export interface LoginRateLimit {
-  bucket: string;
-  failure_revision: string;
-  failures: number;
-  first_failed_at: string;
-  last_failed_at: string;
-  locked_until: string | null;
 }
 
 export interface AuditLogEntry {

@@ -41,7 +41,7 @@ export function validatePingResults(
     if (typeof task.id === 'number') taskMap.set(task.id, task);
   }
 
-  const deduped = new Map<number, ValidatedPingResult>();
+  const deduped = new Map<string, ValidatedPingResult>();
   for (const rawResult of rawResults) {
     const result = asObject(rawResult);
     const taskId = Number(result.task_id);
@@ -63,8 +63,11 @@ export function validatePingResults(
     }
 
     const observedAtMs = Number(result.timestamp);
-    deduped.set(taskId, Number.isFinite(observedAtMs) && observedAtMs > 0
-      ? { taskId, value, observedAtMs: Math.floor(observedAtMs) }
+    const hasTimestamp = Number.isFinite(observedAtMs) && observedAtMs > 0;
+    const normalizedTs = hasTimestamp ? Math.floor(observedAtMs) : 0;
+    const dedupKey = hasTimestamp ? `${taskId}:${normalizedTs}` : `${taskId}:none`;
+    deduped.set(dedupKey, hasTimestamp
+      ? { taskId, value, observedAtMs: normalizedTs }
       : { taskId, value });
   }
 

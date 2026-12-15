@@ -21,6 +21,12 @@ function isBuiltinPath(path: string): boolean {
   return BUILTIN_PATH_PREFIXES.some(prefix => path === prefix || path.startsWith(`${prefix}/`));
 }
 
+function isUnexpectedSpaFallback(path: string, response: Response): boolean {
+  if (!response.ok || /\.html?$/i.test(path)) return false;
+  const contentType = (response.headers.get('Content-Type') || '').toLowerCase();
+  return contentType.includes('text/html');
+}
+
 /** `[assets] binding = "ASSETS"` 缺失时不要直接抛 500。 */
 function assetsBinding(c: ThemeContext): Fetcher | null {
   const assets = c.env.ASSETS;
@@ -32,11 +38,14 @@ async function fallbackToBuiltIn(c: ThemeContext, reason: string): Promise<Respo
   if (!assets) return c.text('ASSETS binding is not configured', 503);
   const url = new URL(c.req.url);
   let response = await assets.fetch(c.req.raw);
-  if (response.status === 404 && url.pathname === '/favicon.ico' && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
+  if ((response.status === 404 || isUnexpectedSpaFallback(url.pathname, response)) && url.pathname === '/favicon.ico' && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
     response = await assets.fetch(new Request(new URL('/favicon-32x32.png', url).toString(), {
       method: c.req.method,
       headers: c.req.raw.headers,
     }));
+  }
+  if (reason === 'asset-missing' && isUnexpectedSpaFallback(url.pathname, response)) {
+    return c.text('Not Found', 404);
   }
   if (response.status === 404 && reason !== 'asset-missing' && c.req.method === 'GET') {
     response = await assets.fetch(new Request(new URL('/index.html', url).toString(), {
@@ -108,13 +117,13 @@ thirdPartyThemeRoutes.get('*', async (c) => {
   if (!wantsHtml) {
     const assets = assetsBinding(c);
     if (!assets) return c.text('ASSETS binding is not configured', 503);
-    const direct = await assets.fetch(c.req.raw);
-    if (direct.status !== 404) return direct;
     const mtAsset = await assets.fetch(new Request(new URL(`/mt${path}`, c.req.url).toString(), {
       method: c.req.method,
       headers: c.req.raw.headers,
     }));
-    if (mtAsset.status !== 404) return mtAsset;
+    if (mtAsset.status !== 404 && !isUnexpectedSpaFallback(path, mtAsset)) return mtAsset;
+    const direct = await assets.fetch(c.req.raw);
+    if (direct.status !== 404 && !isUnexpectedSpaFallback(path, direct)) return direct;
     return fallbackToBuiltIn(c, 'asset-missing');
   }
   return serveRoot(c);

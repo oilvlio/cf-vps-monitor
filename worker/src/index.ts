@@ -493,7 +493,7 @@ function createScheduledRunContext(env: Bindings): ScheduledRunContext {
     database,
     env,
     getSettings() {
-      settingsPromise ||= db.getSettingsByKeys(database, SCHEDULED_SETTING_KEYS, true);
+      settingsPromise ||= db.getSettingsByKeys(database, SCHEDULED_SETTING_KEYS);
       return settingsPromise;
     },
     getAdminSettings() {
@@ -943,19 +943,22 @@ async function runScheduledStep(
 async function runScheduled(env: Bindings, cron?: string): Promise<void> {
   const now = new Date();
   const context = createScheduledRunContext(env);
-  const runAll = !cron || (cron !== '*/2 * * * *' && cron !== '*/30 * * * *' && cron !== '17 3 * * *');
+  const runAll = !cron || (cron !== '*/2 * * * *' && cron !== '*/6 * * * *' && cron !== '*/30 * * * *' && cron !== '17 3 * * *');
   const runHighFreq = runAll || cron === '*/2 * * * *';
+  const runRollup = runAll || cron === '*/6 * * * *';
   const runMediumFreq = runAll || cron === '*/30 * * * *';
   const runLowFreq = runAll || cron === '17 3 * * *';
 
   const steps: Array<readonly [StoredHealthComponent, string, string, () => Promise<unknown>]> = [];
-  if (runMediumFreq) {
+  const rollupFamilies: db.RollupFamily[] = [];
+  if (runRollup) rollupFamilies.push('host', 'ping');
+  if (rollupFamilies.length > 0) {
     steps.push(['cron_rollup', 'cron_rollup_error', '历史分桶', async () => {
       // Both families use one fixed-grain forward watermark. Late samples
       // after the watermark are accepted as raw data but not re-aggregated.
       const results: Partial<Record<db.RollupFamily, Record<string, unknown>>> = {};
       const failures: string[] = [];
-      for (const family of ['host', 'ping'] as const) {
+      for (const family of rollupFamilies) {
         try {
           results[family] = await db.buildRollup(
             context.database, family, new Date(now.getTime() - 2 * 60 * 1000).toISOString(), 48,

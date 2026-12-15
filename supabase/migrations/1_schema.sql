@@ -369,7 +369,6 @@ create table if not exists public.host_rollup (
   max_process_count integer,
   first_time timestamptz not null,
   last_time timestamptz not null,
-  last_record jsonb,
   disk_samples integer,
   primary key (client, bucket_start)
 );
@@ -383,11 +382,8 @@ create table if not exists public.ping_rollup (
   success_count integer not null,
   loss_count integer not null,
   sum_latency double precision not null,
-  sumsq_latency double precision not null,
   min_latency integer,
   max_latency integer,
-  p50_latency double precision,
-  p75_latency double precision,
   primary key (client, task_id, bucket_start)
 );
 
@@ -474,5 +470,8 @@ begin
     execute format('grant select, insert, update, delete on cfm_internal.%I to service_role', table_name);
   end loop;
 end $$;
+
+create index if not exists idx_records_time on public.records (time);
+create index if not exists idx_ping_snapshots_time on public.ping_snapshots (time);
 
 notify pgrst, 'reload schema';

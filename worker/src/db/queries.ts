@@ -336,7 +336,7 @@ export async function getRecordsByTimeRangeAggregated(
   sampleSec = 120,
 ): Promise<t.MonitorMetricsBucket[]> {
   return sba.getSupabaseRecordsByTimeRangeAggregated(
-    database.env, client, start, end, bucketSec, limit, sampleSec,
+    database.env, client, start, end, bucketSec, limit, sampleSec, database.hyperdriveSession,
   );
 }
 
@@ -460,7 +460,7 @@ export async function getPingRecordsForTasksRange(
   end: string | undefined,
   limit: number = 1000,
 ): Promise<Record<string, t.PingHistoryRecord[]>> {
-  return sba.getSupabasePingRecordsForTasksRange(database.env, client, taskIds, start, end, limit);
+  return sba.getSupabasePingRecordsForTasksRange(database.env, client, taskIds, start, end, limit, database.hyperdriveSession);
 }
 
 export async function getPingRecordsForTasksRangeBucketed(
@@ -480,6 +480,7 @@ export async function getPingRecordsForTasksRangeBucketed(
     end,
     bucketSec,
     limit,
+    database.hyperdriveSession,
   );
 }
 
@@ -490,7 +491,7 @@ export async function getPingStatsForTasksRange(
   start: string | undefined,
   end: string | undefined,
 ): Promise<Record<string, t.PingTaskStats>> {
-  return sba.getSupabasePingStatsForTasksRange(database.env, client, taskIds, start, end);
+  return sba.getSupabasePingStatsForTasksRange(database.env, client, taskIds, start, end, database.hyperdriveSession);
 }
 
 export async function getPingRollupRangeWithStats(
@@ -502,7 +503,7 @@ export async function getPingRollupRangeWithStats(
   stepSec: number,
   limit = 1500,
 ): Promise<{ series: Record<string, t.PingHistoryRecord[]>; stats: Record<string, t.PingTaskStats> }> {
-  return sba.getSupabasePingRollupRangeWithStats(database.env, client, taskIds, start, end, stepSec, limit);
+  return sba.getSupabasePingRollupRangeWithStats(database.env, client, taskIds, start, end, stepSec, limit, database.hyperdriveSession);
 }
 
 
@@ -555,12 +556,50 @@ export async function setAgentPolicy(
   return sba.setSupabaseAgentPolicy(database.env, scope, scopeId, patch);
 }
 
-export async function listAlertRules(database: QueryDatabase): Promise<t.AlertRule[]> {
-  return sba.listSupabaseAlertRules(database.env);
+type AlertRulesCacheEntry = { rules: t.AlertRule[]; expiresAt: number };
+
+function getAlertRulesCacheTtlMs(): number {
+  return 60_000;
+}
+
+function getAlertRulesCacheStore(): Map<string, AlertRulesCacheEntry> {
+  const holder = getAlertRulesCacheStore as typeof getAlertRulesCacheStore & {
+    store?: Map<string, AlertRulesCacheEntry>;
+  };
+  if (!holder.store) {
+    holder.store = new Map();
+  }
+  return holder.store;
+}
+
+function invalidateAlertRulesCache(database?: QueryDatabase): void {
+  const store = getAlertRulesCacheStore();
+  if (!database) {
+    store.clear();
+    return;
+  }
+  store.delete(settingsCacheScope(database));
+}
+
+export async function listAlertRules(database: QueryDatabase, fresh = false): Promise<t.AlertRule[]> {
+  const store = getAlertRulesCacheStore();
+  const scope = settingsCacheScope(database);
+  const now = Date.now();
+  if (!fresh) {
+    const cached = store.get(scope);
+    if (cached && cached.expiresAt > now) {
+      return cached.rules;
+    }
+  }
+  const rules = await sba.listSupabaseAlertRules(database.env);
+  store.set(scope, { rules, expiresAt: Date.now() + getAlertRulesCacheTtlMs() });
+  return rules;
 }
 
 export async function createAlertRule(database: QueryDatabase, rule: t.AlertRuleInput): Promise<t.AlertRule> {
-  return sba.createSupabaseAlertRule(database.env, rule);
+  const created = await sba.createSupabaseAlertRule(database.env, rule);
+  invalidateAlertRulesCache(database);
+  return created;
 }
 
 export async function updateAlertRule(
@@ -568,11 +607,15 @@ export async function updateAlertRule(
   id: number,
   patch: t.AlertRuleInput,
 ): Promise<t.AlertRule | null> {
-  return sba.updateSupabaseAlertRule(database.env, id, patch);
+  const updated = await sba.updateSupabaseAlertRule(database.env, id, patch);
+  invalidateAlertRulesCache(database);
+  return updated;
 }
 
 export async function deleteAlertRule(database: QueryDatabase, id: number): Promise<boolean> {
-  return sba.deleteSupabaseAlertRule(database.env, id);
+  const deleted = await sba.deleteSupabaseAlertRule(database.env, id);
+  invalidateAlertRulesCache(database);
+  return deleted;
 }
 
 export async function listAlertStates(database: QueryDatabase, ruleId?: number): Promise<t.AlertState[]> {

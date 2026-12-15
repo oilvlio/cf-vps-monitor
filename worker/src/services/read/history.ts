@@ -77,7 +77,7 @@ export type AggregatedHostHistoryQuery = {
   sampleSec: number;
 };
 
-/** monitor 的 host 历史：rollup + raw 按网格合并（桶内均值 + 峰值，含当前未满桶）。 */
+/** monitor 的 host 历史：短窗读 raw，长窗/超期读 host_rollup（不回填、不做 UNION ALL）。 */
 export function loadAggregatedHostHistory(
   database: db.QueryDatabase,
   query: AggregatedHostHistoryQuery,

@@ -209,21 +209,16 @@ export interface PingHistoryRecord {
   avg_latency?: number | null;
   min_latency?: number | null;
   max_latency?: number | null;
-  p50_latency?: number | null;
-  p75_latency?: number | null;
 }
 
 export interface PingTaskStats {
   samples: number;
   success_count: number;
   loss_count: number;
-  loss_rate: number | null;
-  avg_latency: number | null;
-  min_latency: number | null;
-  max_latency: number | null;
-  p50_latency: number | null;
-  p75_latency: number | null;
-  jitter: number | null;
+  loss_rate?: number | null;
+  avg_latency?: number | null;
+  min_latency?: number | null;
+  max_latency?: number | null;
 }
 
 export interface PingSnapshotInput {

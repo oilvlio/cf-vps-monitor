@@ -4,7 +4,7 @@ import type { ClientPingAssignmentResult } from '../types.ts';
 import { redactDatabaseSecrets } from '../../utils/setup-diagnostics.ts';
 import { hashAgentToken } from '../../utils/client.ts';
 import { encryptSetting, readSecretSettings } from '../../settings/secrets.ts';
-import { callHyperdriveQuery } from '../hyperdrive.ts';
+import { callHyperdriveQuery, type HyperdriveSession } from '../hyperdrive.ts';
 import {
   DEFAULT_SUPABASE_RPC_TIMEOUT_MS,
   LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS,
@@ -276,11 +276,26 @@ function decryptSettings(env: SupabaseApiEnv, stored: Record<string, string>): P
 
 export async function getSupabaseSettingsByKeys(env: SupabaseApiEnv, keys: string[]): Promise<Record<string, string>> {
   if (keys.length === 0) return {};
-  return decryptSettings(env, await callSupabaseRpc<Record<string, string>>(env, 'cfm_settings_by_keys', { input_keys: [...new Set(keys)] }));
+  const uniqueKeys = [...new Set(keys)];
+  const stored = await callReadRpcPreferHyperdrive<Record<string, string>>(
+    env,
+    'cfm_settings_by_keys',
+    'SELECT public.cfm_settings_by_keys($1::text[]) AS result',
+    [uniqueKeys],
+    { input_keys: uniqueKeys },
+  );
+  return decryptSettings(env, stored);
 }
 
 export async function getSupabaseAllSettings(env: SupabaseApiEnv): Promise<Record<string, string>> {
-  return decryptSettings(env, await callSupabaseRpc<Record<string, string>>(env, 'cfm_settings_by_keys', { input_keys: null }));
+  const stored = await callReadRpcPreferHyperdrive<Record<string, string>>(
+    env,
+    'cfm_settings_by_keys',
+    'SELECT public.cfm_settings_by_keys(NULL::text[]) AS result',
+    [],
+    { input_keys: null },
+  );
+  return decryptSettings(env, stored);
 }
 
 export async function setSupabaseSettings(env: SupabaseApiEnv, settings: Record<string, string>): Promise<void> {
@@ -490,7 +505,13 @@ export function setSupabaseAgentPolicy(
 }
 
 export function listSupabaseAlertRules(env: SupabaseApiEnv): Promise<AlertRule[]> {
-  return callSupabaseRpc<AlertRule[]>(env, 'cfm_alert_rules');
+  return callReadRpcPreferHyperdrive<AlertRule[]>(
+    env,
+    'cfm_alert_rules',
+    'SELECT public.cfm_alert_rules() AS result',
+    [],
+    {},
+  );
 }
 
 export function createSupabaseAlertRule(env: SupabaseApiEnv, rule: AlertRuleInput): Promise<AlertRule> {
@@ -660,9 +681,13 @@ export function getSupabaseLatestRecordTimesForClients(
   env: SupabaseApiEnv,
   clients: string[],
 ): Promise<Array<{ client: string; last_time: string }>> {
-  return callSupabaseRpc<Array<{ client: string; last_time: string }>>(env, 'cfm_latest_record_times_for_clients', {
-    input_clients: clients,
-  });
+  return callReadRpcPreferHyperdrive<Array<{ client: string; last_time: string }>>(
+    env,
+    'cfm_latest_record_times_for_clients',
+    'SELECT public.cfm_latest_record_times_for_clients($1::jsonb) AS result',
+    [JSON.stringify(clients)],
+    { input_clients: clients },
+  );
 }
 
 
@@ -681,8 +706,18 @@ async function callReadRpcPreferHyperdrive<T>(
   sqlText: string,
   sqlParams: unknown[],
   rpcPayload: Record<string, unknown>,
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<T> {
-  if (env.HYPERDRIVE) {
+  if (hyperdriveSession) {
+    try {
+      return await hyperdriveSession.query<T>(sqlText, sqlParams);
+    } catch (error) {
+      console.warn(
+        `[hyperdrive] ${functionName} failed, falling back to Supabase REST:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  } else if (env.HYPERDRIVE) {
     try {
       return await callHyperdriveQuery<T>(env.HYPERDRIVE, sqlText, sqlParams);
     } catch (error) {
@@ -703,6 +738,7 @@ export function getSupabaseRecordsByTimeRangeAggregated(
   bucketSec: number,
   limit = 2000,
   sampleSec = 120,
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<MonitorMetricsBucket[]> {
   return callReadRpcPreferHyperdrive<MonitorMetricsBucket[]>(
     env,
@@ -717,6 +753,7 @@ export function getSupabaseRecordsByTimeRangeAggregated(
       input_limit: limit,
       input_sample_sec: sampleSec,
     },
+    hyperdriveSession,
   );
 }
 
@@ -751,6 +788,7 @@ export function getSupabasePingRecordsForTasksRange(
   start: string | undefined,
   end: string | undefined,
   limit: number,
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<Record<string, PingHistoryRecord[]>> {
   return callReadRpcPreferHyperdrive<Record<string, PingHistoryRecord[]>>(
     env,
@@ -764,6 +802,7 @@ export function getSupabasePingRecordsForTasksRange(
       input_end: end,
       input_limit: limit,
     },
+    hyperdriveSession,
   );
 }
 
@@ -775,6 +814,7 @@ export function getSupabasePingRecordsForTasksRangeBucketed(
   end: string | undefined,
   bucketSec: number,
   limit = 1000,
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<Record<string, PingHistoryRecord[]>> {
   return callReadRpcPreferHyperdrive<Record<string, PingHistoryRecord[]>>(
     env,
@@ -789,6 +829,7 @@ export function getSupabasePingRecordsForTasksRangeBucketed(
       input_bucket_sec: bucketSec,
       input_limit: limit,
     },
+    hyperdriveSession,
   );
 }
 
@@ -798,6 +839,7 @@ export function getSupabasePingStatsForTasksRange(
   taskIds: number[],
   start: string | undefined,
   end: string | undefined,
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<Record<string, PingTaskStats>> {
   return callReadRpcPreferHyperdrive<Record<string, PingTaskStats>>(
     env,
@@ -810,6 +852,7 @@ export function getSupabasePingStatsForTasksRange(
       input_start: start,
       input_end: end,
     },
+    hyperdriveSession,
   );
 }
 
@@ -821,6 +864,7 @@ export function getSupabasePingRollupRangeWithStats(
   end: string | undefined,
   stepSec: number,
   limit = 1500,
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }> {
   return callReadRpcPreferHyperdrive<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }>(
     env,
@@ -835,6 +879,7 @@ export function getSupabasePingRollupRangeWithStats(
       input_step_sec: stepSec,
       input_limit: limit,
     },
+    hyperdriveSession,
   );
 }
 

@@ -589,7 +589,7 @@ export default function Instance() {
                   <p className="lp-panel-desc">
                     覆盖 {timeRangeLabel[timeRange]}
                     {pingSeries.length > 0 && ` · ${pingSeriesWithRecords.length} / ${pingSeries.length} 个任务有记录`}
-                    {timeRangeMs[timeRange] > 12 * 3600000 && ' · 每点取该时段 P75'}
+                    {timeRangeMs[timeRange] > 12 * 3600000 && ' · 每点取该时段中位数'}
                   </p>
                 </div>
                 <div className="lp-head-meta">
@@ -646,6 +646,7 @@ export default function Instance() {
                             <span style={{ color: lossHeatColor(stats.loss) }}>丢包 {formatPingLossRate(stats.loss)}</span>
                           </span>
                           <span className="lp-pt-meta">
+                            <span>P50 {stats.p50 === null ? '-' : formatPingMsDetail(stats.p50)}</span>
                             <span>P75 {stats.p75 === null ? '-' : formatPingMsDetail(stats.p75)}</span>
                             <span title="延迟标准差：越小说明越稳定">抖动 {stats.jitter === null ? '-' : formatPingMsDetail(stats.jitter)}</span>
                           </span>

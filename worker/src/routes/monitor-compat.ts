@@ -31,6 +31,7 @@ import { readFailureResponse, ReadUnavailableError } from '../services/read/fail
 import { liveDataStub } from '../utils/live-data-object';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
+import { createHyperdriveSession } from '../db/hyperdrive';
 import { getDatabase } from '../db/provider';
 import { verifyAdminWriteRequest } from '../auth/session';
 import { readJsonWithLimit } from '../utils/request-body';
@@ -302,70 +303,77 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
   const waitUntil = waitUntilFrom(c);
 
   const computeFreshMetrics = async (bypassMemoryCache: boolean) => {
-    const database = getDatabase(c.env);
-    // snapshot 与 meta（Ping 任务 + 采样/保留配置）互不依赖，并行读取（优先 isolate 内存 / KV）。
-    const [snapshotResult, prefetchedMeta] = await Promise.all([
-      (async () => {
-        const snapshotAt = performance.now();
-        const value = await getPublicClientsSnapshot(c, database, false);
-        return { value, ms: performance.now() - snapshotAt };
-      })(),
-      loadMonitorMetricsMeta(database, series, c.env?.META_KV, waitUntil),
-    ]);
-    const snapshot = snapshotResult.value;
-    const snapshotMs = snapshotResult.ms;
-    // 契约里的 id 是整数，DB 主键是 UUID：按同一套哈希映射回来，避免把哈希值当
-    // UUID 查库。
-    const client = findMonitorClient(snapshot.clients, id);
-    if (!client) {
-      return {
-        notFound: true as const,
-        snapshotMs,
-        payload: { metrics: [], ping: [], step: 60, probes: {}, loss: {} } satisfies MonitorMetricsPayload,
-        cacheSeconds: anonymous ? 30 : 0,
-      };
-    }
-    const uuid = client.uuid;
-
-    const endMs = Date.now();
-    // 与 hub 一致：窗口起点吸附到 step 网格，第一个点因此是完整桶。
-    const endSec = Math.floor(endMs / 1000);
-    const startSec = Math.floor((endSec - hours * 60 * 60) / step) * step;
-    const start = new Date(startSec * 1000).toISOString();
-    const end = new Date(endMs).toISOString();
-
-    // 键里带 startSec：窗口起点一变（跨过 step 边界），旧桶自然失效。任务列表
-    // 不放进键里：它在缓存期内基本不变，提前命中比多查一次 Supabase 划算。
-    const cacheKey = `${uuid}|${hours}|${step}|${series}|${startSec}`;
-    if (!bypassMemoryCache) {
-      const memoryCached = monitorHistoryCache.get(cacheKey);
-      if (memoryCached !== undefined) {
+    const baseDatabase = getDatabase(c.env);
+    // 请求级复用同一个 Hyperdrive Postgres 客户端：host 与 ping 查询共用，请求结束统一 end()。
+    const hyperdriveSession = c.env?.HYPERDRIVE ? createHyperdriveSession(c.env.HYPERDRIVE) : undefined;
+    const database = hyperdriveSession ? { ...baseDatabase, hyperdriveSession } : baseDatabase;
+    try {
+      // snapshot 与 meta（Ping 任务 + 采样/保留配置）互不依赖，并行读取（优先 isolate 内存 / KV）。
+      const [snapshotResult, prefetchedMeta] = await Promise.all([
+        (async () => {
+          const snapshotAt = performance.now();
+          const value = await getPublicClientsSnapshot(c, database, false);
+          return { value, ms: performance.now() - snapshotAt };
+        })(),
+        loadMonitorMetricsMeta(database, series, c.env?.META_KV, waitUntil),
+      ]);
+      const snapshot = snapshotResult.value;
+      const snapshotMs = snapshotResult.ms;
+      // 契约里的 id 是整数，DB 主键是 UUID：按同一套哈希映射回来，避免把哈希值当
+      // UUID 查库。
+      const client = findMonitorClient(snapshot.clients, id);
+      if (!client) {
         return {
-          notFound: false as const,
-          memoryHit: true as const,
+          notFound: true as const,
           snapshotMs,
-          payload: memoryCached,
-          cacheSeconds: responseCacheSeconds,
+          payload: { metrics: [], ping: [], step: 60, probes: {}, loss: {} } satisfies MonitorMetricsPayload,
+          cacheSeconds: anonymous ? 30 : 0,
         };
       }
-    }
+      const uuid = client.uuid;
 
-    // 任务列表、落库间隔与区间历史都由 services/metrics 装配。
-    const pending = monitorMetricsQuota.run(cacheKey, () =>
-      loadMonitorMetrics(database, uuid, { start, end, step, series, rangeMs: hours * 3_600_000, prefetchedMeta }));
-    if (!pending) {
-      return { busy: true as const };
+      const endMs = Date.now();
+      // 与 hub 一致：窗口起点吸附到 step 网格，第一个点因此是完整桶。
+      const endSec = Math.floor(endMs / 1000);
+      const startSec = Math.floor((endSec - hours * 60 * 60) / step) * step;
+      const start = new Date(startSec * 1000).toISOString();
+      const end = new Date(endMs).toISOString();
+
+      // 键里带 startSec：窗口起点一变（跨过 step 边界），旧桶自然失效。任务列表
+      // 不放进键里：它在缓存期内基本不变，提前命中比多查一次 Supabase 划算。
+      const cacheKey = `${uuid}|${hours}|${step}|${series}|${startSec}`;
+      if (!bypassMemoryCache) {
+        const memoryCached = monitorHistoryCache.get(cacheKey);
+        if (memoryCached !== undefined) {
+          return {
+            notFound: false as const,
+            memoryHit: true as const,
+            snapshotMs,
+            payload: memoryCached,
+            cacheSeconds: responseCacheSeconds,
+          };
+        }
+      }
+
+      // 任务列表、落库间隔与区间历史都由 services/metrics 装配。
+      const pending = monitorMetricsQuota.run(cacheKey, () =>
+        loadMonitorMetrics(database, uuid, { start, end, step, series, rangeMs: hours * 3_600_000, prefetchedMeta }));
+      if (!pending) {
+        return { busy: true as const };
+      }
+      const loaded = await pending;
+      monitorHistoryCache.set(cacheKey, loaded.payload);
+      return {
+        notFound: false as const,
+        memoryHit: false as const,
+        snapshotMs,
+        loaded,
+        payload: loaded.payload,
+        cacheSeconds: responseCacheSeconds,
+      };
+    } finally {
+      await hyperdriveSession?.close();
     }
-    const loaded = await pending;
-    monitorHistoryCache.set(cacheKey, loaded.payload);
-    return {
-      notFound: false as const,
-      memoryHit: false as const,
-      snapshotMs,
-      loaded,
-      payload: loaded.payload,
-      cacheSeconds: responseCacheSeconds,
-    };
   };
 
   if (metricsCacheRequest) {

@@ -1,8 +1,10 @@
+import type { HyperdriveSession } from './hyperdrive';
 import { isSupabaseApiConfigured, type SupabaseApiEnv } from './supabase-api/client';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 
 export interface AppDatabase {
   env: SupabaseApiEnv;
+  hyperdriveSession?: HyperdriveSession;
 }
 
 export type DatabaseProviderEnv = SupabaseApiEnv;

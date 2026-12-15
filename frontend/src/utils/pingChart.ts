@@ -27,6 +27,7 @@ export interface PingTaskStats {
   avg: number | null;
   min: number | null;
   max: number | null;
+  p50: number | null;
   p75: number | null;
   /** 成功样本延迟的样本标准差（ms），不足 2 个样本时为 null。 */
   jitter: number | null;
@@ -264,19 +265,27 @@ export function getPingYAxisDomain(series: PingTaskSeries[]): [number, number] {
   return [lower, upper];
 }
 
-export function getPingSeriesP75(records: PingRecord[]): number | null {
+export function getPingSeriesPercentile(records: PingRecord[], percentile: number): number | null {
   const values = records
     .map((record) => Number(record.value))
     .filter((value) => Number.isFinite(value) && value >= 0);
   if (values.length === 0) return null;
 
   values.sort((a, b) => a - b);
-  const rank = (values.length - 1) * 0.75;
+  const rank = (values.length - 1) * percentile;
   const lower = Math.floor(rank);
   const upper = Math.ceil(rank);
   if (lower === upper) return values[lower];
 
   return values[lower] + (values[upper] - values[lower]) * (rank - lower);
+}
+
+export function getPingSeriesP50(records: PingRecord[]): number | null {
+  return getPingSeriesPercentile(records, 0.5);
+}
+
+export function getPingSeriesP75(records: PingRecord[]): number | null {
+  return getPingSeriesPercentile(records, 0.75);
 }
 
 export function formatPingLossRate(value: number | null | undefined): string {
@@ -308,9 +317,10 @@ export interface PingTaskSummary {
   avg: number | null;
   min: number | null;
   max: number | null;
+  p50: number | null;
   p75: number | null;
   loss: number | null;
-  /** 延迟标准差（ms）：越大越不稳定。分桶数据且没有服务端统计时无法还原，为 null。 */
+  /** 延迟标准差（ms）：越大越不稳定，由浏览器基于返回序列计算。 */
   jitter: number | null;
 }
 
@@ -341,6 +351,7 @@ export function getPingTaskSummary(records: PingRecord[], stats?: PingTaskStats 
       avg: stats.avg,
       min: stats.min,
       max: stats.max,
+      p50: stats.p50,
       p75: stats.p75,
       loss: stats.lossRate,
       jitter: stats.jitter,
@@ -356,6 +367,7 @@ export function getPingTaskSummary(records: PingRecord[], stats?: PingTaskStats 
     avg: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null,
     min: mins.length ? Math.min(...mins) : null,
     max: maxs.length ? Math.max(...maxs) : null,
+    p50: getPingSeriesP50(records),
     p75: getPingSeriesP75(records),
     loss: null,
     jitter: sampleStdDev(values),
@@ -461,6 +473,7 @@ export async function fetchPingTaskWindow(
       avg: summary.avg,
       min: summary.min,
       max: summary.max,
+      p50: summary.p50,
       p75: summary.p75,
       jitter: summary.jitter,
     };

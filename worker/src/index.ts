@@ -116,7 +116,7 @@ function databaseStartupErrorResponse(request: Request, error: unknown): Respons
   if (url.pathname.startsWith('/api/')) {
     return new Response(JSON.stringify({
       error: bootstrapRunning ? 'Database bootstrap is still running' : 'Database is not ready',
-      setup: '/setup',
+      setup: '/db-init',
     }), {
       status,
       headers: withSecurityHeaders({
@@ -208,7 +208,7 @@ function csrfRejectionAuditKey(username: string, ip: string, path: string): stri
   return `${username}:${ip}:${path}`;
 }
 
-export async function auditCsrfRejection(
+async function auditCsrfRejection(
   database: db.QueryDatabase,
   username: string,
   ip: string,
@@ -478,7 +478,7 @@ function normalizeScheduledClientIds(clientIds: string[] | undefined): string[] 
   )].sort();
 }
 
-export function createScheduledRunContext(env: Bindings): ScheduledRunContext {
+function createScheduledRunContext(env: Bindings): ScheduledRunContext {
   const database = getDatabase(env);
   let settingsPromise: Promise<ScheduledSettings> | null = null;
   let adminSettingsPromise: Promise<ScheduledAdminSettings> | null = null;
@@ -738,7 +738,7 @@ async function runOfflineCheck(context: ScheduledRunContext, now: Date): Promise
   }
 }
 
-export function shouldSendExpiryNotification(args: {
+function shouldSendExpiryNotification(args: {
   now: Date;
   expiredAt: string | null | undefined;
   advanceDays: number;
@@ -1002,9 +1002,7 @@ export default {
     const url = new URL(request.url);
     if (!canServeWithoutDatabaseStartup(url.pathname)) {
       try {
-        return await withDatabase(env, async () => {
-          return app.fetch(request, env, ctx);
-        });
+        getDatabase(env);
       } catch (error) {
         return databaseStartupErrorResponse(request, error);
       }
@@ -1013,9 +1011,8 @@ export default {
   },
   async scheduled(event: ScheduledController, env: Bindings, _ctx: ExecutionContext) {
     try {
-      await withDatabase(env, async () => {
-        await runScheduled(env, event.cron);
-      });
+      getDatabase(env);
+      await runScheduled(env, event.cron);
     } catch (error) {
       console.error('[scheduled] database startup failed:', errorDetail(error));
     }

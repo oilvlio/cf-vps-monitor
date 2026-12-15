@@ -5,7 +5,7 @@ import type { Bindings } from '../index';
  *
  * 高频入口（公开读、Agent 正常上报、WebSocket 建连）只需要流量整形，按机房近似
  * 计数就够了：每次检查没有 Durable Object 往返，也不消耗 DO 的请求 / 写入额度。
- * 真正需要精确、跨机房生效的敏感低频入口（初始化、管理员恢复、Agent 鉴权失败）
+ * 真正需要精确、跨机房生效的敏感低频入口（初始化、管理员恢复、Agent 注册）
  * 仍然走 RateLimitDO。
  */
 export type NativeRateLimiter = {

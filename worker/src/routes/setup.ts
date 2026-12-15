@@ -4,8 +4,9 @@ import type { Bindings, Variables } from '../index';
 import { maskSupabaseProjectRef, sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
 import { getCloudflareClientIp } from '../utils/request-ip';
 import { readRateLimitResult } from '../utils/do-response';
-import { getCachedDoRateLimitBlock, rateLimitStub, setCachedDoRateLimitBlock } from '../utils/rate-limit-object';
+import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
+import { LocalRateLimiter } from '../utils/local-rate-limit';
 import { getDatabase } from '../db/provider';
 import * as db from '../db/queries';
 import { validateAdminSession } from '../auth/admin-session';
@@ -21,7 +22,7 @@ const SETUP_INIT_RATE_LIMIT_MAX = 5;
 const SETUP_DO_FETCH_TIMEOUT_MS = 1_000;
 const SETUP_INITIALIZED_CACHE_MS = 60 * 60_000;
 const setupInitializedCache = new TtlCache<boolean>(SETUP_INITIALIZED_CACHE_MS, 16);
-const localSetupRateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+const localSetupRateLimiter = new LocalRateLimiter({ sweepEvery: 128, staleAfterMs: SETUP_INIT_RATE_LIMIT_WINDOW_MS });
 const SUPABASE_MANAGEMENT_API = 'https://api.supabase.com/v1';
 
 function requestIp(c: SetupContext): string {
@@ -55,25 +56,11 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: s
 }
 
 function localSetupRateLimit(c: SetupContext, ip: string, bucket: string, max: number, windowMs: number): Response | null {
-  const now = Date.now();
-  for (const [key, value] of localSetupRateLimitBuckets) {
-    if (value.resetAt <= now) localSetupRateLimitBuckets.delete(key);
-  }
-
-  const key = `${bucket}:${ip}`;
-  const current = localSetupRateLimitBuckets.get(key);
-  const state = !current || current.resetAt <= now
-    ? { count: 0, resetAt: now + windowMs }
-    : current;
-  state.count += 1;
-  localSetupRateLimitBuckets.set(key, state);
-
-  const remaining = Math.max(0, max - state.count);
-  const retryAfter = Math.max(1, Math.ceil((state.resetAt - now) / 1000));
+  const result = localSetupRateLimiter.consume(`${bucket}:${ip}`, max, windowMs);
   c.header('X-RateLimit-Limit', String(max));
-  c.header('X-RateLimit-Remaining', String(remaining));
-  c.header('X-RateLimit-Reset', String(Math.ceil(state.resetAt / 1000)));
-  return state.count > max ? rateLimitResponse(c, retryAfter) : null;
+  c.header('X-RateLimit-Remaining', String(result.remaining));
+  c.header('X-RateLimit-Reset', String(result.reset));
+  return result.allowed ? null : rateLimitResponse(c, result.retryAfter);
 }
 
 /**
@@ -81,20 +68,13 @@ function localSetupRateLimit(c: SetupContext, ip: string, bucket: string, max: n
  * 只有绑定缺失或异常时才退回本地计数。
  */
 async function setupInitRateLimit(c: SetupContext): Promise<Response | null> {
-  const bucket = 'setup-init';
+  const bucket = RATE_LIMIT_OBJECT_NAMES.setupInit;
   const ip = requestIp(c);
   const nativeCheck = await checkNativeRateLimit(c.env, bucket, ip);
   if (nativeCheck.outcome === 'limited') {
     c.header('X-RateLimit-Limit', String(SETUP_INIT_RATE_LIMIT_MAX));
     c.header('X-RateLimit-Remaining', '0');
     return rateLimitResponse(c, 60);
-  }
-  const cachedBlock = getCachedDoRateLimitBlock(bucket, ip);
-  if (cachedBlock) {
-    c.header('X-RateLimit-Limit', String(cachedBlock.limit));
-    c.header('X-RateLimit-Remaining', '0');
-    c.header('X-RateLimit-Reset', String(cachedBlock.reset));
-    return rateLimitResponse(c, cachedBlock.retryAfter);
   }
   try {
     const namespace = c.env.RATE_LIMIT;
@@ -117,7 +97,6 @@ async function setupInitRateLimit(c: SetupContext): Promise<Response | null> {
     c.header('X-RateLimit-Remaining', String(result.remaining));
     c.header('X-RateLimit-Reset', String(result.reset));
     if (result.allowed) return null;
-    setCachedDoRateLimitBlock(bucket, ip, result.limit, result.reset);
     return rateLimitResponse(c, result.retryAfter);
   } catch {
     return localSetupRateLimit(c, ip, bucket, SETUP_INIT_RATE_LIMIT_MAX, SETUP_INIT_RATE_LIMIT_WINDOW_MS);

@@ -35,7 +35,7 @@ export function doesAlertScopeMatchClient(
   return false;
 }
 
-export function isIpChangeForcedForClient(
+function isIpChangeForcedForClient(
   alertRules: AlertRule[],
   clientUuid: string,
   clientGroup: string,
@@ -45,7 +45,7 @@ export function isIpChangeForcedForClient(
   );
 }
 
-export async function computePolicyVersion(
+async function computePolicyVersion(
   effective: PolicyValues,
   effectiveProbeMode: PublicIpProbeMode,
   tasks: PingTask[],

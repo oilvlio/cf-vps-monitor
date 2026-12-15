@@ -850,9 +850,9 @@ func writeFileTree(t *testing.T, root string, files map[string]string) {
 // 就会重新出现「速率按一套网卡算、总量按另一套算」的自相矛盾，而所有单元测试仍全绿。
 // 上一批修网速尖刺时只改了速率那条路径，总量仍走标量汇总，正是这个坑。
 func TestTrafficAndRateCallSitesUseOneSelection(t *testing.T) {
-	source, err := os.ReadFile("main.go")
+	source, err := os.ReadFile("metrics_collector.go")
 	if err != nil {
-		t.Fatalf("read main.go: %v", err)
+		t.Fatalf("read metrics_collector.go: %v", err)
 	}
 
 	secondArg := func(fn string) string {

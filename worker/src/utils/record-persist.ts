@@ -18,7 +18,7 @@ export const RECORD_PERSIST_TOLERANCE_MAX_MS = 5_000;
 export const RECORD_PERSIST_TOLERANCE_RATIO = 0.05;
 
 /** 计算某个落库间隔对应的提前量（毫秒）。 */
-export function recordPersistToleranceMs(intervalMs: number): number {
+function recordPersistToleranceMs(intervalMs: number): number {
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) return 0;
   return Math.min(
     RECORD_PERSIST_TOLERANCE_MAX_MS,
@@ -30,7 +30,7 @@ export function recordPersistToleranceMs(intervalMs: number): number {
  * 计算实际判定阈值：距上次落库达到该毫秒数即可落库。
  * 即 `interval - tolerance`，且不小于 0。
  */
-export function recordPersistThresholdMs(intervalMs: number): number {
+function recordPersistThresholdMs(intervalMs: number): number {
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) return 0;
   return Math.max(0, intervalMs - recordPersistToleranceMs(intervalMs));
 }

@@ -14,11 +14,10 @@
  * 批量补齐，口径与 hub 对齐。
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
 import { TtlCache } from '../monitor/cache/ttl-cache';
 import { loadMonitorMetrics, clearMetricsMetaCache, findMonitorClient, type MonitorMetricsPayload } from '../monitor/services/metrics';
-import { loadNodes, type MonitorContext } from '../monitor/services/nodes';
 import { MonitorMetricsQuota } from '../monitor/services/metrics-quota';
 import {
   activeHostedThemeShort,
@@ -52,6 +51,8 @@ export { clearMetricsMetaCache as clearMonitorMetricsMetaCache };
 
 // 主题配置只在管理员保存时变化；按 isolate 缓存 5 秒，避免每次页面加载都查一次
 // Supabase。GET 仍然 no-store，管理员保存后会主动清掉本地缓存。
+type MonitorContext = Context<{ Bindings: Bindings; Variables: Variables }>;
+
 const THEME_CONFIG_CACHE_MS = 5_000;
 const THEME_CONFIG_SHORT_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
 const themeConfigCache = new TtlCache<Record<string, unknown>>(THEME_CONFIG_CACHE_MS, 64);
@@ -104,15 +105,6 @@ export function clearMonitorHistoryCache(): void {
 
 // 只维护历史查询并发预算和相同请求合并，不再由快照维护动态限流状态。
 export const monitorMetricsQuota = new MonitorMetricsQuota();
-
-/** /api/nodes 请求的 origin（buildMonitorMe 的 site 字段口径；解析失败给空串）。 */
-function requestOrigin(c: MonitorContext): string {
-  try {
-    return new URL(c.req.url).origin;
-  } catch {
-    return '';
-  }
-}
 
 function jsonWithCache(c: MonitorContext, value: unknown, seconds: number): Response {
   c.header(
@@ -212,51 +204,23 @@ monitorCompatRoutes.get('/nodes', async (c) => {
   if (limited) return limited;
   const rateLimitMs = performance.now() - rateLimitStarted;
 
-  let admin = isAdmin;
-  let nodes: unknown[] | null = null;
-  if (c.env.LIVE_DATA) {
-    const doStarted = performance.now();
-    const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
-    const doResponse = await stub.fetch(new Request(`https://do/monitor-nodes?admin=${isAdmin ? '1' : '0'}`));
-    if (doResponse.status === 503) {
-      throw new ReadUnavailableError();
-    }
-    if (doResponse.ok) {
-      const payload = await doResponse.json() as { admin: boolean; nodes: unknown[] };
-      admin = payload.admin;
-      nodes = payload.nodes;
-      c.header('Server-Timing', [
-        `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
-        `do;dur=${(performance.now() - doStarted).toFixed(1)}`,
-        `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
-      ].join(', '));
-    }
+  if (!c.env.LIVE_DATA) {
+    throw new ReadUnavailableError();
   }
-
-  if (nodes === null) {
-    const database = getDatabase(c.env);
-    const loaded = await loadNodes({
-      database,
-      env: c.env,
-      siteUrl: requestOrigin(c),
-      // 字段使用 toPublicClient 白名单，不含 hostname / ip 等私有字段。
-      snapshot: () => getPublicClientsSnapshot(c, database, false),
-      adminSession: () => Promise.resolve(isAdmin),
-    });
-    admin = loaded.admin;
-    nodes = loaded.nodes;
-
-    // 分段耗时放在响应头里，线上直接对 Network 面板就能定位慢在哪一段；
-    // `traffic-totals` 的 desc 还顺手标出这次是否命中 10s 缓存。
-    c.header('Server-Timing', [
-      `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
-      `snapshot;dur=${loaded.timings.snapshot.toFixed(1)}`,
-      `live;dur=${loaded.timings.live.toFixed(1)}`,
-      `admin;dur=${loaded.timings.admin.toFixed(1)}`,
-      `traffic-totals;dur=${loaded.timings.totals.toFixed(1)};desc="${loaded.totalsCacheHit ? 'cache' : 'database'}"`,
-      `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
-    ].join(', '));
+  const doStarted = performance.now();
+  const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
+  const doResponse = await stub.fetch(new Request(`https://do/monitor-nodes?admin=${isAdmin ? '1' : '0'}`));
+  if (!doResponse.ok) {
+    throw new ReadUnavailableError();
   }
+  const payload = await doResponse.json() as { admin: boolean; nodes: unknown[] };
+  const admin = payload.admin;
+  const nodes = payload.nodes;
+  c.header('Server-Timing', [
+    `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
+    `do;dur=${(performance.now() - doStarted).toFixed(1)}`,
+    `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
+  ].join(', '));
 
   // 含 admin 位的响应绝不能进共享缓存，否则访客可能拿到 admin:true。
   // The public theme home polls this endpoint while its store is hydrated.

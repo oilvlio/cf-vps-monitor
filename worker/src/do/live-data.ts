@@ -71,9 +71,6 @@ const DEFAULT_PING_OBSERVED_MAX_AGE_MS = (PING_RAW_RETENTION_DEFAULT_HOURS - 24)
 const RECORD_SETTING_CACHE_MS = 10 * 60_000;
 const POLICY_SETTING_CACHE_MS = 10 * 60_000;
 const PING_TASK_CACHE_MS = 10 * 60_000;
-const DO_SETTINGS_CACHE_KEY = 'do:settings-cache:v1';
-const DO_PING_TASKS_CACHE_KEY = 'do:ping-tasks-cache:v1';
-const DO_POLICIES_CACHE_KEY = 'do:policies-cache:v1';
 const DO_MANUAL_NETWORK_OVERRIDES_KEY = 'do:manual-network-overrides:v1';
 const DEFAULT_GEOIP_LOOKUP_URL = POLICY_DEFAULTS['geoip.url'];
 const RECORD_PERSISTENCE_SETTING_KEYS = [
@@ -112,12 +109,12 @@ const VIEWER_MAX_TTL_MS = 120_000;
 const VIEWER_DEFAULT_TTL_MS = 120 * 1000;
 // 私有查看者的管理员会话校验最多每 5 秒做一次；管理员帧可能很密集，
 // 每帧都查一次会话会把 DO 的写入/查询额度耗在校验上。
-const PRIVATE_VIEWER_VALIDATE_INTERVAL_MS = 5_000;
+const PRIVATE_VIEWER_VALIDATE_INTERVAL_MS = 60_000;
 // Visible clients renew every 30s; this is inactivity, not maximum connection age.
 const VIEWER_LEASE_TIMEOUT_MS = 90_000;
 // Drop bursts before authorization, attachment writes and alarm scheduling.
 const VIEWER_RENEW_MIN_INTERVAL_MS = 10_000;
-export function normalizeViewerIp(value?: string): string | undefined {
+function normalizeViewerIp(value?: string): string | undefined {
   if (!value) return undefined;
   if (value.endsWith('::/64')) return value;
   if (!value.includes(':')) return value.trim();
@@ -432,11 +429,8 @@ export class LiveDataDO {
   }
 
   private async hydrateStoredState(): Promise<void> {
-    const [lastLeftAt, cachedSettings, cachedPingTasks, cachedPolicies, storedOverrides] = await Promise.all([
+    const [lastLeftAt, storedOverrides] = await Promise.all([
       this.state.storage.get<number>(VIEWER_LAST_LEFT_AT_KEY),
-      this.state.storage.get<{ settings?: Record<string, string>; checkedAt?: number }>(DO_SETTINGS_CACHE_KEY),
-      this.state.storage.get<{ tasks?: db.PingTask[]; checkedAt?: number }>(DO_PING_TASKS_CACHE_KEY),
-      this.state.storage.get<{ policies?: db.AgentPolicyRow[]; alertRules?: db.AlertRule[]; checkedAt?: number }>(DO_POLICIES_CACHE_KEY),
       this.state.storage.get<Record<string, Partial<Record<'ipv4' | 'ipv6' | 'region', string>>>>(DO_MANUAL_NETWORK_OVERRIDES_KEY),
     ]);
     if (storedOverrides && isObjectPayload(storedOverrides)) {
@@ -453,42 +447,6 @@ export class LiveDataDO {
     }
     if (typeof lastLeftAt === 'number' && Number.isFinite(lastLeftAt) && lastLeftAt > 0) {
       this.lastViewerLeftAt = lastLeftAt;
-    }
-    if (
-      cachedSettings &&
-      isObjectPayload(cachedSettings.settings) &&
-      typeof cachedSettings.checkedAt === 'number' &&
-      Number.isFinite(cachedSettings.checkedAt) &&
-      cachedSettings.checkedAt > 0
-    ) {
-      this.applyStoredDoSettings(cachedSettings.settings, cachedSettings.checkedAt);
-    }
-    if (
-      cachedPingTasks &&
-      Array.isArray(cachedPingTasks.tasks) &&
-      typeof cachedPingTasks.checkedAt === 'number' &&
-      Number.isFinite(cachedPingTasks.checkedAt) &&
-      cachedPingTasks.checkedAt > 0
-    ) {
-      this.pingTasksCache = {
-        value: cachedPingTasks.tasks,
-        expiresAt: cachedPingTasks.checkedAt + PING_TASK_CACHE_MS,
-      };
-    }
-    if (
-      cachedPolicies &&
-      Array.isArray(cachedPolicies.policies) &&
-      Array.isArray(cachedPolicies.alertRules) &&
-      typeof cachedPolicies.checkedAt === 'number' &&
-      Number.isFinite(cachedPolicies.checkedAt) &&
-      cachedPolicies.checkedAt > 0
-    ) {
-      this.agentPoliciesCache = {
-        policies: cachedPolicies.policies,
-        alertRules: cachedPolicies.alertRules,
-        expiresAt: cachedPolicies.checkedAt + POLICY_SETTING_CACHE_MS,
-      };
-      this.applyGlobalPolicySettings(cachedPolicies.policies, cachedPolicies.checkedAt);
     }
 
     await this.loadLastSeen();
@@ -767,7 +725,7 @@ export class LiveDataDO {
       try {
         const payload = attachment.adminToken ? await verifyAdminToken(attachment.adminToken, this.env) : null;
         const database = this.getQueryDatabase();
-        if (!payload || !database || !await validateAdminSession(database, payload, { fresh: true })) {
+        if (!payload || !database || !await validateAdminSession(database, payload)) {
           throw new Error('Admin session expired');
         }
         this.privateViewerValidatedAt.set(attachment.clientId, now);
@@ -791,7 +749,7 @@ export class LiveDataDO {
   /**
    * 从 admin 元数据派生 monitor 的静态投影。
    *
-   * `adminClientMetadata` 存的是清洗过的 `db.Client` 行（见 writeAdminClientsSnapshot
+   * `adminClientMetadata` 存的是清洗过的 `db.Client` 行（见 admin 元数据同步
    * 与 refreshMonitorData 的兜底），投影逻辑在 monitor/contract.ts 的
    * buildMonitorStaticNodesFromClients：toPublicClient 白名单 + hidden 过滤 + 与
    * /api/nodes 一致的排序。
@@ -815,8 +773,7 @@ export class LiveDataDO {
         if (database && this.adminClientMetadata.size === 0) {
           const clients = await db.listClients(database);
           // 兜底行也要过 sanitizeAdminClientSnapshotItem：去掉 token / token_hash、
-          // 清理内网 IP，保持「这个 map 里只有清洗过的数据」的不变量（与
-          // writeAdminClientsSnapshot 写入的行同形）。
+          // 清理内网 IP，保持「这个 map 里只有清洗过的数据」的不变量。
           if (clients.length > 0) {
             this.adminClientMetadata = new Map(
               clients
@@ -1185,8 +1142,10 @@ export class LiveDataDO {
       }
       // Only Agent-reported addresses trigger notifications; inferred transport
       // addresses may alternate between IPv4 and IPv6 on dual-stack nodes.
-      await notifyReportedIpChange(database, clientId, _clientName, String(previousClient.group || ''), previousClient, reported).catch(error =>
-        bestEffortRecordHealthEvent(database, 'do_live_network_metadata', 'error', errorDetail(error)));
+      this.runBackground(
+        'do_live_network_metadata',
+        notifyReportedIpChange(database, clientId, _clientName, String(previousClient.group || ''), previousClient, reported),
+      );
     });
   }
 
@@ -1340,7 +1299,6 @@ export class LiveDataDO {
         expiresAt: now + POLICY_SETTING_CACHE_MS,
       };
       this.applyGlobalPolicySettings(policies, now);
-      await this.state.storage.put(DO_POLICIES_CACHE_KEY, { policies, alertRules, checkedAt: now }).catch(() => undefined);
       if (previousIntervalSec !== this.policySettings.activeIntervalSec && this.hasOpenMonitorSubscriber()) {
         if (this.monitorFramePendingAt) {
           const intervalMs = Math.max(1000, this.policySettings.activeIntervalSec * 1000);
@@ -1380,7 +1338,6 @@ export class LiveDataDO {
         this.getPolicyBundle(now, forceRefresh),
       ]);
       this.applyStoredDoSettings(rawSettings, now);
-      await this.state.storage.put(DO_SETTINGS_CACHE_KEY, { settings: rawSettings, checkedAt: now }).catch(() => undefined);
     })();
     this.doSettingsPending = pending;
     try {
@@ -1433,7 +1390,6 @@ export class LiveDataDO {
         value: tasks,
         expiresAt: now + PING_TASK_CACHE_MS,
       };
-      await this.state.storage.put(DO_PING_TASKS_CACHE_KEY, { tasks, checkedAt: now }).catch(() => undefined);
       return tasks;
     });
     this.pingTasksPending = pending;
@@ -1447,14 +1403,12 @@ export class LiveDataDO {
   private invalidatePingTasksCache(): void {
     this.pingTasksCache = null;
     this.pingTasksPending = null;
-    this.state.waitUntil(this.state.storage.delete(DO_PING_TASKS_CACHE_KEY).catch(() => undefined));
   }
 
   private invalidatePolicyBundleCache(): void {
     this.agentPoliciesCache = null;
     this.agentPoliciesPending = null;
     this.policySettingsCheckedAt = 0;
-    this.state.waitUntil(this.state.storage.delete(DO_POLICIES_CACHE_KEY).catch(() => undefined));
   }
 
   private clientGroupFor(clientId?: string): string {

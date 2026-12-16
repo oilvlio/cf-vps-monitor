@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS alert_rules (
 
 CREATE TABLE IF NOT EXISTS alert_state (
   rule_id INTEGER NOT NULL REFERENCES alert_rules(id) ON DELETE CASCADE,
-  client TEXT NOT NULL REFERENCES clients(uuid) ON DELETE CASCADE,
+  client TEXT NOT NULL,
   last_notified TEXT,
   state TEXT NOT NULL DEFAULT '{}',
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),

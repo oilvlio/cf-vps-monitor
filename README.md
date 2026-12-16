@@ -46,6 +46,7 @@
 | `HYPERDRIVE_ID` | Variable | 否 | Hyperdrive ID，用于直连 Postgres 跳过 Supabase REST 网关 |
 | `D1_DATABASE_ID` | Variable | 否 | 已有 D1 数据库 ID（留空时自动创建 `${workerName}-db`） |
 | `ROLLUP_DB_DATABASE_ID` | Variable | 否 | 已有汇总 D1 数据库 ID（留空时自动创建 `${workerName}-rollup-db`） |
+| `D1_LOCATION_HINT` | Variable | 否 | 自动新建 D1 数据库时的地域提示（可选 `wnam`、`enam`、`weur`、`eeur`、`apac`、`oc`；仅新建时生效，不会迁移已有库） |
 
 #### 运行时变量（Settings → Variables and Secrets）
 
@@ -64,22 +65,6 @@
 1. 在 [Supabase Account Tokens](https://supabase.com/dashboard/account/tokens) 创建短期 Access Token（勾选 Database 权限）。
 2. 部署完成后访问 `https://你的域名/db-init`，输入该 Token 完成建表与迁移。
 3. 访问 `/login` 创建管理员账号。
-
-### 命令行部署（可选）
-
-本地需安装 Node.js 24 与 Go：
-
-```powershell
-npm ci
-npx wrangler login
-$env:SUPABASE_URL="https://xxxx.supabase.co"
-npx wrangler secret put SUPABASE_SECRET_KEY
-npx wrangler secret put JWT_SECRET
-npx wrangler secret put SETTINGS_ENCRYPTION_KEY
-npm run deploy
-```
-
-可用 `npm run deploy -- --name 名称` 或 `$env:CF_WORKER_NAME` 指定 Worker 名称；关闭 `*.workers.dev` 可设置 `$env:CF_WORKERS_DEV="false"`。
 
 ## Agent 安装、升级与卸载
 

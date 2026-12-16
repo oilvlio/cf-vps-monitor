@@ -1,5 +1,4 @@
 -- CF VPS Monitor - Supabase 最终态函数（RPC），仅保留时序、流量与保留期维护函数。
--- 业务元数据（D1 DB）与 30 分钟聚合（D1 ROLLUP_DB）不再在 Supabase 建表或保留兼容函数。
 set local search_path = public;
 
 
@@ -34,17 +33,6 @@ AS $function$
   end;
 $function$;
 
-CREATE OR REPLACE FUNCTION cfm_internal.raw_write_allowed(p_parent regclass, p_time timestamp with time zone)
- RETURNS boolean
- LANGUAGE sql
- STABLE
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-  select p_time >= now() - make_interval(hours => cfm_internal.retention_hours(
-    case when p_parent = 'public.ping_snapshots'::regclass then 'ping_record_preserve_time'
-    else 'record_preserve_time' end)) and p_time <= now() + interval '1 day';
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_set_settings(input_settings jsonb)
  RETURNS void
  LANGUAGE plpgsql
@@ -53,15 +41,6 @@ AS $function$
 begin
   if input_settings is null or jsonb_typeof(input_settings) <> 'object' then
     raise exception 'input_settings must be a JSON object';
-  end if;
-
-  if exists (
-    select 1 from jsonb_each_text(input_settings) incoming
-    where incoming.key in ('telegram_bot_token','telegram_chat_id','webhook_url','webhook_secret',
-      'webhook_password','webhook_headers_json','webhook_body_template','webhook_username','turnstile_secret_key')
-      and incoming.value <> '' and incoming.value not like 'enc:settings:v1:%'
-  ) then
-    raise exception 'encrypted credential update must use Worker settings API';
   end if;
 
   insert into settings (key, value)
@@ -91,12 +70,7 @@ begin
     delete from public.ping_snapshots where client = any(ids);
   end if;
 
-  return jsonb_build_object(
-    'removed', coalesce(array_length(ids, 1), 0),
-    'deleted_records', jsonb_build_object(
-      'host_rollup', 0, 'ping_rollup', 0
-    )
-  );
+  return jsonb_build_object('removed', coalesce(array_length(ids, 1), 0));
 end;
 $function$;
 
@@ -159,7 +133,6 @@ AS $function$
       'ping_snapshots', now() - make_interval(hours => cfm_internal.retention_hours('ping_record_preserve_time')),
       'rollups', now() - make_interval(hours => cfm_internal.retention_hours('rollup_preserve_time'))
     ),
-    'rollups', '{}'::jsonb,
     'last_prune', (select value::jsonb from public.settings where key = 'history_last_prune')
   );
 $function$;
@@ -205,52 +178,6 @@ AS $function$
     from samples
     group by client
   ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_insert_ping_snapshot(input_client text, input_time text, input_results jsonb)
- RETURNS void
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-declare
-  values_json jsonb;
-  observed_at timestamptz;
-begin
-  if input_client is null or input_results is null or jsonb_typeof(input_results) <> 'array' then
-    return;
-  end if;
-
-  observed_at := coalesce(input_time::timestamptz, now());
-  -- Ping uses the agent's observedAt, but a future clock must not create future
-  -- buckets. Clamp it forward in time only.
-  observed_at := least(observed_at, now());
-
-  if not cfm_internal.raw_write_allowed('public.ping_snapshots'::regclass, observed_at) then
-    return;
-  end if;
-
-  select coalesce(jsonb_object_agg(
-      item->>'taskId',
-      round((item->>'value')::numeric)::integer
-    ), '{}'::jsonb)
-  into values_json
-  from jsonb_array_elements(input_results) item
-  where (item->>'taskId') ~ '^[0-9]{1,9}$'
-    and (item->>'value') is not null
-    and (item->>'value') ~ '^-?[0-9]+(\.[0-9]+)?$'
-    and (item->>'value')::numeric between -2147483648 and 2147483647;
-
-  if values_json = '{}'::jsonb then
-    return;
-  end if;
-
-  insert into public.ping_snapshots (client, time, values_json)
-  values (input_client, observed_at, values_json)
-  on conflict (client, time) do update
-    set values_json = ping_snapshots.values_json || excluded.values_json
-    where not (ping_snapshots.values_json @> excluded.values_json);
-end;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_latest_record_times_for_clients(input_clients jsonb)
@@ -632,85 +559,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_insert_monitor_record(input_record jsonb)
- RETURNS void
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-declare
-  observed_at timestamptz;
-  client_id text;
-begin
-  if input_record is null or jsonb_typeof(input_record) <> 'object' then
-    return;
-  end if;
-
-  client_id := nullif(input_record->>'client', '');
-  if client_id is null then
-    return;
-  end if;
-
-  observed_at := coalesce((input_record->>'time')::timestamptz, now());
-  if not cfm_internal.raw_write_allowed('public.records'::regclass, observed_at) then
-    return;
-  end if;
-
-  insert into public.records (
-    client, time, cpu, gpu, ram, ram_total, swap, swap_total, load, load5, load15, temp,
-    disk, disk_total, net_in, net_out, net_total_up, net_total_down,
-    process_count, connections, connections_udp, uptime
-  ) values (
-    client_id,
-    observed_at,
-    coalesce((input_record->>'cpu')::double precision, 0),
-    case when jsonb_typeof(input_record->'gpu') = 'null' then null
-      else coalesce((input_record->>'gpu')::double precision, 0) end,
-    coalesce((input_record->>'ram')::double precision, 0),
-    coalesce((input_record->>'ram_total')::double precision, 0),
-    coalesce((input_record->>'swap')::double precision, 0),
-    coalesce((input_record->>'swap_total')::double precision, 0),
-    case when jsonb_typeof(input_record->'load') = 'null' then null
-      else coalesce((input_record->>'load')::double precision, 0) end,
-    (input_record->>'load5')::double precision,
-    (input_record->>'load15')::double precision,
-    (input_record->>'temp')::double precision,
-    (input_record->>'disk')::double precision,
-    (input_record->>'disk_total')::double precision,
-    coalesce((input_record->>'net_in')::double precision, 0),
-    coalesce((input_record->>'net_out')::double precision, 0),
-    coalesce((input_record->>'net_total_up')::double precision, 0),
-    coalesce((input_record->>'net_total_down')::double precision, 0),
-    coalesce((input_record->>'process_count')::integer, 0),
-    coalesce((input_record->>'connections')::integer, 0),
-    coalesce((input_record->>'connections_udp')::integer, 0),
-    (input_record->>'uptime')::double precision
-  )
-  on conflict (client, time) do update set
-    cpu = excluded.cpu,
-    gpu = excluded.gpu,
-    ram = excluded.ram,
-    ram_total = excluded.ram_total,
-    swap = excluded.swap,
-    swap_total = excluded.swap_total,
-    load = excluded.load,
-    load5 = excluded.load5,
-    load15 = excluded.load15,
-    temp = excluded.temp,
-    disk = excluded.disk,
-    disk_total = excluded.disk_total,
-    net_in = excluded.net_in,
-    net_out = excluded.net_out,
-    net_total_up = excluded.net_total_up,
-    net_total_down = excluded.net_total_down,
-    process_count = excluded.process_count,
-    connections = excluded.connections,
-    connections_udp = excluded.connections_udp,
-    uptime = excluded.uptime;
-
-end;
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_records_range_aggregated_raw(input_client text, input_start text, input_end text, input_bucket_sec integer DEFAULT 60, input_limit integer DEFAULT 2000, input_sample_sec integer DEFAULT 60)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -842,71 +690,6 @@ AS $function$
   from monthly m;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_persist_client_report(
-  input_client text,
-  input_record jsonb DEFAULT NULL::jsonb,
-  input_ping_rounds jsonb DEFAULT '[]'::jsonb,
-  input_traffic_samples jsonb DEFAULT '[]'::jsonb,
-  input_traffic_from text DEFAULT NULL::text,
-  input_traffic_to text DEFAULT NULL::text
-)
- RETURNS jsonb
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-declare
-  round_item jsonb;
-  ping_count integer := 0;
-  traffic_result jsonb := null;
-  record_persisted boolean := false;
-begin
-  if input_client is null or trim(input_client) = '' then
-    return jsonb_build_object(
-      'record_persisted', false,
-      'ping_rounds', 0,
-      'traffic', null
-    );
-  end if;
-
-  if input_record is not null and jsonb_typeof(input_record) = 'object' then
-    perform public.cfm_insert_monitor_record(input_record);
-    record_persisted := true;
-  end if;
-
-  if input_ping_rounds is not null and jsonb_typeof(input_ping_rounds) = 'array' then
-    for round_item in select value from jsonb_array_elements(input_ping_rounds) loop
-      if jsonb_typeof(round_item) = 'object'
-        and jsonb_typeof(round_item -> 'time') = 'string'
-        and jsonb_typeof(round_item -> 'results') = 'array' then
-        perform public.cfm_insert_ping_snapshot(
-          input_client,
-          round_item ->> 'time',
-          round_item -> 'results'
-        );
-        ping_count := ping_count + 1;
-      end if;
-    end loop;
-  end if;
-
-  if input_traffic_from is not null and trim(input_traffic_from) <> ''
-    and input_traffic_to is not null and trim(input_traffic_to) <> '' then
-    traffic_result := public.cfm_traffic_apply_samples(
-      input_client,
-      coalesce(input_traffic_samples, '[]'::jsonb),
-      input_traffic_from,
-      input_traffic_to
-    );
-  end if;
-
-  return jsonb_build_object(
-    'record_persisted', record_persisted,
-    'ping_rounds', ping_count,
-    'traffic', traffic_result
-  );
-end;
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_persist_client_reports_batch(
   input_reports jsonb DEFAULT '[]'::jsonb
 )
@@ -937,7 +720,7 @@ begin
   min_record_at := now_ts - make_interval(hours => cfm_internal.retention_hours('record_preserve_time'));
   min_ping_at := now_ts - make_interval(hours => cfm_internal.retention_hours('ping_record_preserve_time'));
 
-  -- 1. 集合批量写入 records（单次查询 retention 边界，避免逐行调 cfm_insert_monitor_record）
+  -- 1. 集合批量写入 records（单次查询 retention 边界）
   with report_items as (
     select value as item, ord as report_ord
     from jsonb_array_elements(input_reports) with ordinality as r(value, ord)
@@ -1086,7 +869,7 @@ begin
     set values_json = ping_snapshots.values_json || excluded.values_json
     where not (ping_snapshots.values_json @> excluded.values_json);
 
-  -- 3. 逐节点处理流量增量与返回结果（保持 foreign_key_violation 隔离语义）
+  -- 3. 逐节点处理流量增量与返回结果
   for item in select value from jsonb_array_elements(input_reports) loop
     if jsonb_typeof(item) <> 'object' then
       continue;
@@ -1114,38 +897,25 @@ begin
     end if;
 
     traffic_result := null;
-    begin
-      if (item ->> 'traffic_from') is not null and trim(item ->> 'traffic_from') <> ''
-        and (item ->> 'traffic_to') is not null and trim(item ->> 'traffic_to') <> '' then
-        traffic_result := public.cfm_traffic_apply_samples(
-          item_client,
-          coalesce(item -> 'traffic_samples', '[]'::jsonb),
-          item ->> 'traffic_from',
-          item ->> 'traffic_to'
-        );
-      end if;
+    if (item ->> 'traffic_from') is not null and trim(item ->> 'traffic_from') <> ''
+      and (item ->> 'traffic_to') is not null and trim(item ->> 'traffic_to') <> '' then
+      traffic_result := public.cfm_traffic_apply_samples(
+        item_client,
+        coalesce(item -> 'traffic_samples', '[]'::jsonb),
+        item ->> 'traffic_from',
+        item ->> 'traffic_to'
+      );
+    end if;
 
-      results := results || jsonb_build_array(
-        jsonb_build_object(
-          'client', item_client,
-          'ok', true,
-          'record_persisted', record_persisted,
-          'ping_rounds', ping_count,
-          'traffic', traffic_result
-        )
-      );
-    exception when foreign_key_violation then
-      results := results || jsonb_build_array(
-        jsonb_build_object(
-          'client', item_client,
-          'ok', false,
-          'error', 'foreign_key_violation',
-          'record_persisted', false,
-          'ping_rounds', 0,
-          'traffic', null
-        )
-      );
-    end;
+    results := results || jsonb_build_array(
+      jsonb_build_object(
+        'client', item_client,
+        'ok', true,
+        'record_persisted', record_persisted,
+        'ping_rounds', ping_count,
+        'traffic', traffic_result
+      )
+    );
   end loop;
 
   return results;
@@ -1181,6 +951,5 @@ end $$;
 
 grant execute on function cfm_internal.setting_hours(text, integer, integer, integer) to service_role;
 grant execute on function cfm_internal.retention_hours(text) to service_role;
-grant execute on function cfm_internal.raw_write_allowed(regclass, timestamp with time zone) to service_role;
 
 notify pgrst, 'reload schema';

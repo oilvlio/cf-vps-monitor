@@ -73,9 +73,6 @@ create table if not exists public.traffic_counter_state (
   updated_at timestamptz not null default now()
 );
 
-alter table if exists public.traffic_daily drop constraint if exists traffic_daily_client_fkey;
-alter table if exists public.traffic_counter_state drop constraint if exists traffic_counter_state_client_fkey;
-
 alter table public.settings enable row level security;
 alter table public.settings force row level security;
 alter table public.records enable row level security;

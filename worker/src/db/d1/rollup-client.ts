@@ -1,4 +1,4 @@
-import type { D1DatabaseLike } from './client';
+import type { D1DatabaseLike, D1DatabaseSessionLike } from './client';
 import type {
   HistoryMaintenanceResult,
   HistoryMaintenanceStatus,
@@ -48,7 +48,7 @@ const ROLLUP_SCHEMA_STATEMENTS: readonly string[] = [
 
 const rollupSchemaInitPromises = new WeakMap<object, Promise<void>>();
 
-export async function ensureRollupD1Schema(d1: D1DatabaseLike): Promise<void> {
+async function ensureRollupD1Schema(d1: D1DatabaseLike): Promise<void> {
   const key = d1 as unknown as object;
   let pending = rollupSchemaInitPromises.get(key);
   if (!pending) {
@@ -66,6 +66,12 @@ export async function ensureRollupD1Schema(d1: D1DatabaseLike): Promise<void> {
 }
 
 const BUCKET_SEC = 1800; // 30 分钟统一桶粒度
+
+// 只读 rollup 查询使用 D1 Sessions API（first-unconstrained）以命中就近只读副本；
+// schema 初始化、水位线读写和写入/清理路径继续直接走主库 binding，避免弱一致读影响写逻辑。
+function getRollupReadDb(d1: D1DatabaseLike): D1DatabaseSessionLike {
+  return typeof d1.withSession === 'function' ? d1.withSession('first-unconstrained') : d1;
+}
 
 export async function getRollupWatermark(d1: D1DatabaseLike, family: 'host' | 'ping'): Promise<string | null> {
   await ensureRollupD1Schema(d1);
@@ -210,7 +216,7 @@ export async function queryHostRollupAggregated(
   const safeBucket = Math.min(Math.max(Math.floor(bucketSec || BUCKET_SEC), BUCKET_SEC), 86400);
   const safeLimit = Math.min(Math.max(Math.floor(limit || 2000), 1), 4000);
 
-  const { results } = await d1
+  const { results } = await getRollupReadDb(d1)
     .prepare(
       `SELECT
          (ts / ?) * ? AS bucket_ts,
@@ -284,7 +290,7 @@ export async function queryPingRollupRangeWithStats(
   const safeLimit = Math.min(Math.max(Math.floor(limit || 1500), 1), 2000);
   const placeholders = uniqueIds.map(() => '?').join(', ');
 
-  const { results } = await d1
+  const { results } = await getRollupReadDb(d1)
     .prepare(
       `SELECT
          task_id,
@@ -385,7 +391,7 @@ export async function getRollupD1Watermarks(
   nowMs: number,
 ): Promise<HistoryMaintenanceStatus['rollups']> {
   await ensureRollupD1Schema(d1);
-  const { results } = await d1
+  const { results } = await getRollupReadDb(d1)
     .prepare('SELECT family, watermark FROM rollup_state')
     .all<{ family: string; watermark: string }>();
   const map = new Map(results.map(r => [r.family, r.watermark]));

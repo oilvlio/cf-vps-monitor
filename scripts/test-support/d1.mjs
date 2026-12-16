@@ -48,8 +48,14 @@ export function createD1Database() {
     return statement;
   };
 
+  const withSession = () => ({
+    prepare,
+    getBookmark: () => null,
+  });
+
   return {
     prepare,
+    withSession,
     /** 测试辅助：直接执行 SQL（可含多条语句）。 */
     exec: sql => sqlite.exec(sql),
     query: (sql, ...values) => sqlite.prepare(sql).all(...values.map(normalize)).map(plain),

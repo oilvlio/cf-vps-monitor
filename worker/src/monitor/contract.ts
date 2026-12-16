@@ -746,11 +746,11 @@ export type MonitorMetricsRow = {
 };
 
 /**
- * 把 `cfm_records_range_aggregated` 的分桶投影成 monitor 的 metrics 行。
+ * 把 `cfm_records_range_aggregated_raw` / D1 `host_rollup` 的分桶投影成 monitor 的 metrics 行。
  *
  * 每个桶是**封闭**的：`cpu`/`mem_used`/`net_*` 是桶内均值，`*_max` 是桶内峰值，
- * `minutes` 由 SQL 按样本数折算（一条记录覆盖 report.idleIntervalSec 秒），
- * 所以不再拿桶里最新一行冒充整桶，也不会把写入中的分钟算成完整分钟。
+ * `minutes` 按样本数折算（一条记录覆盖 report.idleIntervalSec 秒），
+ * 直接反映整桶聚合结果，不拿单行冒充整桶，也不把写入中的分钟算成完整分钟。
  */
 export function buildMonitorMetricsRows(
   buckets: readonly MonitorMetricsBucket[],

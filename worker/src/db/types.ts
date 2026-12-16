@@ -37,7 +37,7 @@ export interface Client {
   updated_at: string;
 }
 
-/** cfm_public_clients 的显式投影；新增管理字段不会自动扩散到公开模型。 */
+/** 公开节点列表的显式投影；新增管理字段不会自动扩散到公开模型。 */
 export type PublicClientRow = Pick<Client,
   | 'uuid' | 'name' | 'cpu_name' | 'virtualization' | 'arch' | 'cpu_cores' | 'os'
   | 'kernel_version' | 'gpu_name' | 'ipv4' | 'ipv6' | 'region' | 'public_remark'
@@ -49,6 +49,7 @@ export type PublicClientRow = Pick<Client,
 
 export type ScheduledClientRow = Pick<Client, 'uuid' | 'name' | 'created_at' | 'expired_at' | 'group'>;
 export type ClientIdentity = Pick<Client, 'uuid' | 'token_last_used_ip' | 'token_rotated_at' | 'created_at' | 'name' | 'group'>;
+export type MarkClientTokenUsedResult = { updated: boolean; previous_ip: string | null };
 
 export interface MonitorRecord {
   client: string;

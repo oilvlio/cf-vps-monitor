@@ -56,7 +56,6 @@ import { doesAlertScopeMatchClient } from './policy/resolve';
 type RuntimeBindings = {
   SUPABASE_URL?: string;
   SUPABASE_SECRET_KEY?: string;
-  SUPABASE_SERVICE_ROLE_KEY?: string;
   JWT_SECRET?: string;
   SETTINGS_ENCRYPTION_KEY?: string;
   CURRENT_GIT_COMMIT?: string;

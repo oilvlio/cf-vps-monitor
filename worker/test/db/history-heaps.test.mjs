@@ -8,7 +8,7 @@ test('schema and function replay retains heap history and traffic_daily', async 
   const db = await createTestDatabase();
   try {
     await db.exec(`insert into traffic_daily(client,day,up,down) values ('heap-replay',current_date,12,34);`);
-    await rpc(db, 'cfm_insert_monitor_record', { input_record: { client: 'heap-replay', cpu: 7 } });
+    await db.exec(`insert into records(client,time,cpu) values ('heap-replay',now(),7);`);
     await applyMigration(db, '1_schema');
     await applyMigration(db, '2_functions');
     assert.equal((await db.query('select up from traffic_daily')).rows[0].up, 12);

@@ -78,7 +78,7 @@ export async function updateClientAndReturn(database: QueryDatabase, uuid: strin
   return d1.updateD1ClientAndReturn(database.d1, uuid, data);
 }
 
-export async function markClientTokenUsed(database: QueryDatabase, uuid: string, ip = ''): Promise<sba.MarkClientTokenUsedResult> {
+export async function markClientTokenUsed(database: QueryDatabase, uuid: string, ip = ''): Promise<t.MarkClientTokenUsedResult> {
   return d1.markD1ClientTokenUsed(database.d1, uuid, ip);
 }
 
@@ -398,7 +398,7 @@ function cacheFor<T>(bucket: WeakMap<object, Map<string, T>>, env: object): Map<
   return map;
 }
 
-export type TrafficTotalsLookup = { cached?: boolean };
+type TrafficTotalsLookup = { cached?: boolean };
 
 export async function getTrafficTotals(
   database: QueryDatabase,

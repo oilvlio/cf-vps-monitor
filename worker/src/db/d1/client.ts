@@ -15,13 +15,14 @@ import type {
   Client,
   ClientIdentity,
   ClientPingAssignmentResult,
+  MarkClientTokenUsedResult,
   PingTask,
   PublicClientRow,
   ScheduledClientRow,
 } from '../types';
 import { hashAgentToken } from '../../utils/client';
 
-export interface D1PreparedStatementLike {
+interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
   first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
   all<T = Record<string, unknown>>(): Promise<{ results: T[]; success: boolean; meta?: unknown }>;
@@ -32,8 +33,16 @@ export interface D1PreparedStatementLike {
   }>;
 }
 
+export type D1SessionConstraintLike = 'first-primary' | 'first-unconstrained';
+
+export interface D1DatabaseSessionLike {
+  prepare(query: string): D1PreparedStatementLike;
+  getBookmark?(): string | null;
+}
+
 export interface D1DatabaseLike {
   prepare(query: string): D1PreparedStatementLike;
+  withSession?(constraintOrBookmark?: D1SessionConstraintLike | string): D1DatabaseSessionLike;
 }
 
 const ENCRYPTED_CREDENTIAL_SETTING_KEYS = new Set([
@@ -882,6 +891,10 @@ export async function listD1AlertStates(d1: D1DatabaseLike, ruleId?: number): Pr
   return results.map(normalizeAlertStateRow);
 }
 
+/**
+ * 更新或插入告警状态。`lastNotified` 为 `undefined` 时保留已有时间戳；
+ * 传 `''` 或 `null` 时清空为 `NULL`。
+ */
 export async function upsertD1AlertState(
   d1: D1DatabaseLike,
   ruleId: number,
@@ -918,7 +931,7 @@ export async function upsertD1AlertState(
     .run();
 }
 
-export async function deleteD1AlertStatesForClients(d1: D1DatabaseLike, uuids: string[]): Promise<number> {
+async function deleteD1AlertStatesForClients(d1: D1DatabaseLike, uuids: string[]): Promise<number> {
   await ensureD1Schema(d1);
   const ids = normalizeIds(uuids);
   if (ids.length === 0) return 0;
@@ -1459,7 +1472,6 @@ export async function updateD1ClientAndReturn(
   if ('auto_renewal' in patch) {
     sets.push('auto_renewal = ?');
     const v = patch.auto_renewal;
-    sets.length;
     vals.push(v === true || v === 1 || v === 'true' || v === '1' ? 1 : 0);
   }
   if ('expired_at' in patch) {
@@ -1492,7 +1504,7 @@ export async function markD1ClientTokenUsed(
   d1: D1DatabaseLike,
   uuid: string,
   ip = '',
-): Promise<{ updated: boolean; previous_ip: string | null }> {
+): Promise<MarkClientTokenUsedResult> {
   await ensureD1Schema(d1);
   const row = await d1
     .prepare('SELECT token_last_used_at, token_last_used_ip FROM clients WHERE uuid = ? LIMIT 1')

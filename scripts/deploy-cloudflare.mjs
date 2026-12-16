@@ -11,7 +11,7 @@ const sourceConfig = join(root, 'wrangler.toml');
 const deployConfig = join(root, 'worker', '.tmp', 'wrangler-deploy.toml');
 const deploySecretsFile = join(root, 'worker', '.tmp', 'wrangler-secrets.json');
 const requiredSecrets = ['JWT_SECRET', 'SETTINGS_ENCRYPTION_KEY'];
-const supabaseSecretNames = ['SUPABASE_SECRET_KEY', 'SUPABASE_SERVICE_ROLE_KEY'];
+const supabaseSecretNames = ['SUPABASE_SECRET_KEY'];
 const deployArgs = process.argv.slice(2);
 const isDryRun = deployArgs.includes('--dry-run');
 const isWorkersBuild = process.env.WORKERS_CI === '1';
@@ -187,6 +187,19 @@ function ensureHyperdriveId(sourceToml) {
   return process.env.HYPERDRIVE_ID?.trim() || '';
 }
 
+const VALID_D1_LOCATION_HINTS = new Set(['wnam', 'enam', 'weur', 'eeur', 'apac', 'oc']);
+
+function resolveD1LocationHint() {
+  const hint = process.env.D1_LOCATION_HINT?.trim().toLowerCase() || '';
+  if (!hint) return '';
+  if (!VALID_D1_LOCATION_HINTS.has(hint)) {
+    throw new Error(
+      `Invalid D1_LOCATION_HINT "${hint}". Expected one of: ${[...VALID_D1_LOCATION_HINTS].join(', ')}.`,
+    );
+  }
+  return hint;
+}
+
 function ensureNamedD1Database(sourceToml, binding, defaultSuffix, envIdKey, envNameKey) {
   if (new RegExp(`binding\\s*=\\s*"${binding}"`).test(sourceToml)) return null;
   const title = `${workerName}-${defaultSuffix}`;
@@ -206,8 +219,13 @@ function ensureNamedD1Database(sourceToml, binding, defaultSuffix, envIdKey, env
     } catch {}
   }
 
-  console.log(`Creating D1 database "${title}" for ${binding}...`);
-  const createResult = runWrangler(['d1', 'create', title]);
+  const locationHint = resolveD1LocationHint();
+  console.log(
+    `Creating D1 database "${title}" for ${binding}${locationHint ? ` (location hint: ${locationHint})` : ''}...`,
+  );
+  const createArgs = ['d1', 'create', title];
+  if (locationHint) createArgs.push('--location', locationHint);
+  const createResult = runWrangler(createArgs);
   const createdId = extractProvisionedId(createResult.stdout) || extractProvisionedId(createResult.stderr);
   if (createResult.status !== 0 || !createdId) {
     throw new Error(`Could not auto-create D1 database "${title}" for required ${binding} binding.`);

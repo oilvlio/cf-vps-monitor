@@ -146,7 +146,7 @@ const VIEWER_LIMIT_WARN_INTERVAL_MS = 60_000;
 const MONITOR_WS_HEARTBEAT_MS = 15_000;
 // 最后一个观看连接离开的时间。只在离开时写入，Agent 上报/DO 唤醒不会延长宽限期。
 const VIEWER_LAST_LEFT_AT_KEY = 'viewer:last_left_at';
-// monitor 静态投影与当日/累计流量的自刷新间隔。DO 不再依赖 Worker 推送，
+// monitor 静态投影与当日/累计流量的自刷新间隔。
 // 有订阅者时按这个节奏自行从元数据/数据库派生。
 const MONITOR_DATA_REFRESH_MS = 60_000;
 const GEO_REGION_CACHE_MS = 48 * 60 * 60 * 1000;
@@ -335,8 +335,8 @@ export class LiveDataDO {
   private clientRuntimeTelemetry = new Map<string, { appliedPolicyVersion: string | null; publicIpProbeStatus: unknown; updatedAt: number }>();
 
   private adminClientMetadata = new Map<string, JsonObject>();
-  // monitor 主题的静态节点投影：由本对象从 admin 元数据（缺失时回退数据库）自行
-  // 派生，不再由 Worker 推送。每帧只合入实时数据；`monitorTrafficTotals` 按
+  // monitor 主题的静态节点投影：由本对象从 admin 元数据（缺失时从数据库读取）自行
+  // 派生。每帧只合入实时数据；`monitorTrafficTotals` 按
   // MONITOR_DATA_REFRESH_MS 节流刷新，且只在存在 monitor 订阅者时才刷新。
   // 只保留公开节点；admin 是每个订阅连接自己的属性（见 SessionAttachment.admin）。
   private monitorStaticNodes: MonitorNodeStatic[] | null = null;
@@ -918,8 +918,7 @@ export class LiveDataDO {
     const now = Date.now();
     const intervalMs = Math.max(1000, this.policySettings.activeIntervalSec * 1000);
     if (!force) {
-      // 方案 A：固定节拍出帧。有观看者时不再「事件直发 ↔ 闹钟补帧」交替抖动，
-      // 统一对齐到 intervalMs 网格，由 DO Alarm 按固定节奏推帧。
+      // 固定节拍出帧：统一对齐到 intervalMs 网格，由 DO Alarm 按固定节奏推帧。
       if (this.monitorFramePendingAt <= now) {
         this.monitorFramePendingAt = this.nextAlignedMonitorTick(now, intervalMs);
         this.state.waitUntil(this.scheduleExpiryAlarm(now));
@@ -3058,11 +3057,6 @@ export class LiveDataDO {
         for (const entry of batchEntries) {
           const result = resultByClient.get(entry.client);
           if (!result) continue;
-          if (!result.ok && result.error === 'foreign_key_violation') {
-            this.pendingPersist.delete(entry.client);
-            this.recordQueuedAt.delete(entry.client);
-            continue;
-          }
           if ((this.clientRemovalVersions.get(entry.client) || 0) !== entry.removalVersion) {
             this.pendingPersist.delete(entry.client);
             continue;

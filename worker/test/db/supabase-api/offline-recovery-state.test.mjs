@@ -56,6 +56,12 @@ test('alert_state upsert keeps last_notified unless given and clears it on recov
     'confirmed recovery stores NULL, not an empty timestamp or the old outage marker');
   assert.equal(recoveredState.state.month_key, '2026-09');
   assert.equal(Number(recoveredState.state.month_offline_ms), 360000);
+
+  // 传 null 也表示清空 last_notified（与 '' 相同，区别于 undefined）。
+  await d1.upsertD1AlertState(database, rule.id, 'offline-gate', '2026-09-10T00:00:01Z', { offline_since: '2026-09-10T00:00:00Z' });
+  assert.equal(readState().last_notified, '2026-09-10T00:00:01Z');
+  await d1.upsertD1AlertState(database, rule.id, 'offline-gate', null, { month_key: '2026-09', month_offline_ms: 360000 });
+  assert.equal(readState().last_notified, null);
 });
 
 test('Supabase RPCs keep their effective privileges across migration replay', async () => {

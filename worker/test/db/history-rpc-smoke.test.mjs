@@ -10,15 +10,6 @@ const BASE = new Date(BASE_MS).toISOString();
 const END = new Date(BASE_MS + 2 * 60 * 60 * 1000).toISOString();
 
 const RPC_ARGS = {
-  cfm_insert_monitor_record: {
-    input_record: { client: CLIENT, time: BASE, cpu: 1.5, ram: 1024 },
-  },
-  cfm_insert_ping_snapshot: {
-    input_client: CLIENT,
-    input_time: BASE,
-    input_results: [{ taskId: String(TASK), value: 12 }],
-  },
-
   cfm_records_range_aggregated_raw: {
     input_client: CLIENT, input_start: BASE, input_end: END,
     input_bucket_sec: 900, input_limit: 10, input_sample_sec: 120,
@@ -46,7 +37,7 @@ const RPC_ARGS = {
   cfm_delete_clients: { input_uuids: ['smoke-missing-client'] },
 };
 
-const HISTORY_RPC_NAME = /^cfm_(?:insert_monitor_record|insert_ping_snapshot|records_range_[a-z_]+|latest_record_times_for_clients|load_metric_window_stats|ping_records_for_tasks_range[a-z_]*|ping_stats_[a-z_]+|history_maintenance_status|delete_clients)$/;
+const HISTORY_RPC_NAME = /^cfm_(?:records_range_[a-z_]+|latest_record_times_for_clients|load_metric_window_stats|ping_records_for_tasks_range[a-z_]*|ping_stats_[a-z_]+|history_maintenance_status|delete_clients)$/;
 
 async function workerHistoryRpcs() {
   const source = await readFile(

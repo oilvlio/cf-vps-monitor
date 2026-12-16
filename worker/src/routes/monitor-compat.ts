@@ -9,7 +9,7 @@
  * 这里实现读侧：`/me`（在 public.ts 上与后台会话形状合并）、`/nodes`、
  * `/nodes/:id/metrics`、`/themes/:short/config`。`/api/ws` 见阶段 4。
  *
- * metrics 由 `cfm_records_range_aggregated` 提供网格聚合桶（含当前未满桶，桶内均值 +
+ * metrics 由 `cfm_records_range_aggregated_raw` 与 D1 `host_rollup` 提供网格聚合桶（含当前未满桶，桶内均值 +
  * 峰值 + 按落库间隔折算的 minutes），`day_*`/`total_*` 由 `cfm_traffic_totals`
  * 批量补齐，口径与 hub 对齐。
  */
@@ -104,7 +104,7 @@ export function clearMonitorHistoryCache(): void {
   monitorHistoryCache.clear();
 }
 
-// 只维护历史查询并发预算和相同请求合并，不再由快照维护动态限流状态。
+// 只维护历史查询并发预算和相同请求合并。
 export const monitorMetricsQuota = new MonitorMetricsQuota();
 
 function jsonWithCache(c: MonitorContext, value: unknown, seconds: number): Response {

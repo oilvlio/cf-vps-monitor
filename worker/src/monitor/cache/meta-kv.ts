@@ -13,12 +13,6 @@ export const META_KV_KEYS = {
   historySettings: 'meta:v1:history-settings',
 } as const;
 
-export const ALL_META_KV_KEYS = [
-  META_KV_KEYS.publicClients,
-  META_KV_KEYS.pingTasks,
-  META_KV_KEYS.historySettings,
-] as const;
-
 type MetaKvEnvelope<T> = {
   updatedAt: number;
   data: T;

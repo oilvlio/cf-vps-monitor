@@ -13,35 +13,17 @@ export const SUPABASE_RPC_READ_ATTEMPTS = 2;
 export const SUPABASE_RPC_RETRY_BASE_DELAY_MS = 150;
 
 const READ_RPC_NAMES = new Set([
-  'cfm_admin_clients',
-  'cfm_agent_policies',
-  'cfm_alert_rules',
-  'cfm_alert_states',
-  'cfm_audit_logs_paged',
-  'cfm_client',
-  'cfm_client_create_conflict',
-  'cfm_client_ids',
-  'cfm_clients_by_ids',
   'cfm_history_maintenance_status',
   'cfm_latest_record_times_for_clients',
   'cfm_load_metric_window_stats',
-  'cfm_login_user',
-  'cfm_scheduled_clients',
-  'cfm_scheduled_clients_by_ids',
-  'cfm_settings_by_keys',
+  'cfm_records_range_aggregated_raw',
   'cfm_traffic_month',
   'cfm_traffic_totals',
-  'cfm_user_by_uuid',
-  'cfm_users_count',
-  'cfm_validate_admin_session',
 ]);
 
 const READ_RPC_PREFIXES = [
   'cfm_ping_records_for_tasks_range',
-  'cfm_ping_rollup_',
   'cfm_ping_stats_',
-  'cfm_public_',
-  'cfm_records_range_',
 ] as const;
 
 export function supabaseRpcMode(functionName: string): SupabaseRpcMode {

@@ -1,9 +1,17 @@
-import type { AgentPolicyRow, AlertRule, AlertRuleInput, AlertState, AuditLogsFilter, AuditLogsPage, Client, ClientIdentity, ClientReferenceCleanupResult, DeleteClientsResult, DeleteOldRowsOptions, HistoryMaintenanceResult, HistoryMaintenanceStatus,
-  LoadMetricWindowStats, LoadNotificationMetric, MonitorMetricsBucket, MonitorRecord, MonitorTrafficMonth, MonitorTrafficTotals, PingHistoryRecord, PingSnapshotInput, PingTask, PingTaskStats, PolicyScope, PublicClientRow, ScheduledClientRow, User } from '../types.ts';
-import type { ClientPingAssignmentResult } from '../types.ts';
+import type {
+  HistoryMaintenanceResult,
+  HistoryMaintenanceStatus,
+  LoadMetricWindowStats,
+  LoadNotificationMetric,
+  MonitorMetricsBucket,
+  MonitorRecord,
+  MonitorTrafficMonth,
+  MonitorTrafficTotals,
+  PingHistoryRecord,
+  PingSnapshotInput,
+  PingTaskStats,
+} from '../types.ts';
 import { redactDatabaseSecrets } from '../../utils/setup-diagnostics.ts';
-import { hashAgentToken } from '../../utils/client.ts';
-import { encryptSetting, readSecretSettings } from '../../settings/secrets.ts';
 import { callHyperdriveQuery, type HyperdriveSession } from '../hyperdrive.ts';
 import {
   DEFAULT_SUPABASE_RPC_TIMEOUT_MS,
@@ -16,21 +24,19 @@ import {
 } from './rpc-policy.ts';
 
 export type SupabaseApiEnv = {
-  SETTINGS_ENCRYPTION_KEY?: string;
   SUPABASE_URL?: string;
   SUPABASE_SECRET_KEY?: string;
-  SUPABASE_SERVICE_ROLE_KEY?: string;
   HYPERDRIVE?: Hyperdrive;
 };
 
-export class SupabaseApiConfigurationError extends Error {
+class SupabaseApiConfigurationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'SupabaseApiConfigurationError';
   }
 }
 
-export class SupabaseApiError extends Error {
+class SupabaseApiError extends Error {
   readonly status: number;
 
   constructor(functionName: string, status: number, detail: string) {
@@ -40,7 +46,7 @@ export class SupabaseApiError extends Error {
   }
 }
 
-export class SupabaseRpcTimeoutError extends Error {
+class SupabaseRpcTimeoutError extends Error {
   readonly functionName: string;
   readonly timeoutMs: number;
 
@@ -52,7 +58,7 @@ export class SupabaseRpcTimeoutError extends Error {
   }
 }
 
-export interface SupabaseRpcOptions {
+interface SupabaseRpcOptions {
   /** 调用方取消信号；路由可传 request.signal。 */
   signal?: AbortSignal;
   /** 单次尝试的超时（毫秒）；传 0 或负数表示不设上限。 */
@@ -66,7 +72,7 @@ export function isSupabaseApiConfigured(env: SupabaseApiEnv): boolean {
 }
 
 export function resolveSupabaseApiKey(env: SupabaseApiEnv): string {
-  return env.SUPABASE_SECRET_KEY?.trim() || env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+  return env.SUPABASE_SECRET_KEY?.trim() || '';
 }
 
 function readSupabaseConfig(env: SupabaseApiEnv): { url: string; key: string } {
@@ -224,229 +230,12 @@ async function callSupabaseRpc<T>(
   }
 }
 
-function readRpcBoolean(value: unknown): boolean {
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'number') return value !== 0;
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    return normalized === 'true' || normalized === '1';
-  }
-  return false;
-}
-
-function normalizeClientBooleans<T extends { auto_renewal?: unknown } | null>(client: T): T {
-  if (!client || typeof client !== 'object') return client;
-  const record = client as Record<string, unknown>;
-  return {
-    ...client,
-    ...(Object.prototype.hasOwnProperty.call(record, 'auto_renewal') ? { auto_renewal: readRpcBoolean(record.auto_renewal) } : {}),
-  } as T;
-}
-
-function normalizeClientList<T extends { auto_renewal?: unknown }>(clients: T[]): T[] {
-  return clients.map(normalizeClientBooleans);
-}
-
-function readRpcStringArray(value: unknown): string[] {
-  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === 'string');
-  if (typeof value !== 'string' || value.trim() === '') return [];
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
-  } catch {
-    return value.split(',').map(item => item.trim()).filter(Boolean);
-  }
-}
-
-function normalizePingTask<T extends { clients?: unknown; all_clients?: unknown }>(task: T): T {
-  return {
-    ...task,
-    clients: readRpcStringArray((task as Record<string, unknown>).clients),
-    all_clients: readRpcBoolean((task as Record<string, unknown>).all_clients),
-  } as T;
-}
-
-function normalizePingTaskList<T extends { clients?: unknown; all_clients?: unknown }>(tasks: T[]): T[] {
-  return tasks.map(normalizePingTask);
-}
-
-function decryptSettings(env: SupabaseApiEnv, stored: Record<string, string>): Promise<Record<string, string>> {
-  return readSecretSettings(stored, env);
-}
-
-export async function getSupabaseSettingsByKeys(env: SupabaseApiEnv, keys: string[]): Promise<Record<string, string>> {
-  if (keys.length === 0) return {};
-  const uniqueKeys = [...new Set(keys)];
-  const stored = await callReadRpcPreferHyperdrive<Record<string, string>>(
-    env,
-    'cfm_settings_by_keys',
-    'SELECT public.cfm_settings_by_keys($1::text[]) AS result',
-    [uniqueKeys],
-    { input_keys: uniqueKeys },
-  );
-  return decryptSettings(env, stored);
-}
-
-export async function getSupabaseAllSettings(env: SupabaseApiEnv): Promise<Record<string, string>> {
-  const stored = await callReadRpcPreferHyperdrive<Record<string, string>>(
-    env,
-    'cfm_settings_by_keys',
-    'SELECT public.cfm_settings_by_keys(NULL::text[]) AS result',
-    [],
-    { input_keys: null },
-  );
-  return decryptSettings(env, stored);
-}
-
 export async function setSupabaseSettings(env: SupabaseApiEnv, settings: Record<string, string>): Promise<void> {
-  const encrypted = Object.fromEntries(await Promise.all(Object.entries(settings).map(async ([name, value]) =>
-    [name, await encryptSetting(name, value, env)])));
-  return callSupabaseRpc<void>(env, 'cfm_set_settings', { input_settings: encrypted });
+  return callSupabaseRpc<void>(env, 'cfm_set_settings', { input_settings: settings });
 }
 
-export function getSupabasePublicClients(env: SupabaseApiEnv): Promise<PublicClientRow[]> {
-  return callSupabaseRpc<PublicClientRow[]>(env, 'cfm_public_clients').then(normalizeClientList);
-}
-
-export function getSupabaseAdminClients(env: SupabaseApiEnv): Promise<Client[]> {
-  return callSupabaseRpc<Client[]>(env, 'cfm_admin_clients').then(normalizeClientList);
-}
-
-
-export function getSupabaseClient(env: SupabaseApiEnv, uuid: string): Promise<Client | null> {
-  return callSupabaseRpc<Client | null>(env, 'cfm_client', { input_uuid: uuid }).then(normalizeClientBooleans);
-}
-
-
-export function listSupabaseScheduledClientRows(env: SupabaseApiEnv): Promise<ScheduledClientRow[]> {
-  return callSupabaseRpc<ScheduledClientRow[]>(env, 'cfm_scheduled_clients');
-}
-
-export function getSupabaseScheduledClientRowsByIds(env: SupabaseApiEnv, uuids: string[]): Promise<ScheduledClientRow[]> {
-  return callSupabaseRpc<ScheduledClientRow[]>(env, 'cfm_scheduled_clients_by_ids', { input_uuids: uuids });
-}
-
-export function getSupabaseClientsByIds(env: SupabaseApiEnv, uuids: string[]): Promise<Client[]> {
-  return callSupabaseRpc<Client[]>(env, 'cfm_clients_by_ids', { input_uuids: uuids }).then(normalizeClientList);
-}
-
-export function getSupabaseClientIds(env: SupabaseApiEnv): Promise<string[]> {
-  return callSupabaseRpc<string[]>(env, 'cfm_client_ids');
-}
-
-export async function createSupabaseEnrollment(env: SupabaseApiEnv, uuid: string, code: string): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_create_enrollment', {
-    input_uuid: uuid, input_hash: await hashAgentToken(code),
-  });
-}
-
-export async function enrollSupabaseClient(env: SupabaseApiEnv, code: string, tokenHash: string): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_enroll', {
-    input_hash: await hashAgentToken(code), input_token_hash: tokenHash,
-  });
-}
-
-export async function getSupabaseEnrollmentClientUuid(env: SupabaseApiEnv, code: string): Promise<string | null> {
-  const { url, key } = readSupabaseConfig(env);
-  const hash = await hashAgentToken(code);
-  const headers = supabaseRpcHeaders(key);
-  const queryUrl = `${url}/rest/v1/enrollment_tokens?token_hash=eq.${encodeURIComponent(hash)}&select=client&limit=1`;
-  const response = await fetch(queryUrl, { method: 'GET', headers });
-  if (!response.ok) return null;
-  const rows = await response.json() as Array<{ client?: unknown }>;
-  const client = Array.isArray(rows) && rows[0] ? rows[0].client : null;
-  return typeof client === 'string' && client.trim() !== '' ? client.trim() : null;
-}
-
-export async function rotateSupabaseClientToken(env: SupabaseApiEnv, uuid: string, tokenHash: string | null = null): Promise<Client | null> {
-  return callSupabaseRpc<Client | null>(env, 'cfm_rotate_client_token', {
-    input_uuid: uuid,
-    input_token_hash: tokenHash,
-  }).then(normalizeClientBooleans);
-}
-
-export async function getSupabaseClientIdentityByToken(env: SupabaseApiEnv, token: string): Promise<ClientIdentity | null> {
-  const tokenHash = await hashAgentToken(token);
-  return callSupabaseRpc<ClientIdentity | null>(env, 'cfm_agent_client_identity_by_token', {
-    input_token_hash: tokenHash,
-  });
-}
-
-export async function getSupabaseClientCreateConflict(env: SupabaseApiEnv, uuid: string, token: string): Promise<'uuid' | 'token' | null> {
-  const tokenHash = await hashAgentToken(token);
-  return callSupabaseRpc<'uuid' | 'token' | null>(env, 'cfm_client_create_conflict', {
-    input_uuid: uuid,
-    input_token_hash: tokenHash,
-  });
-}
-
-export async function createSupabaseClient(env: SupabaseApiEnv, client: Partial<Client>): Promise<Client> {
-  return callSupabaseRpc<Client>(env, 'cfm_create_client', {
-    input_client: {
-      uuid: client.uuid || crypto.randomUUID(),
-      name: client.name || '',
-      token_hash: client.token_hash,
-      sort_order: client.sort_order,
-    },
-  }).then(normalizeClientBooleans);
-}
-
-export type MarkClientTokenUsedResult = {
-  updated: boolean;
-  previous_ip: string | null;
-};
-
-export function markSupabaseClientTokenUsed(env: SupabaseApiEnv, uuid: string, ip = ''): Promise<MarkClientTokenUsedResult> {
-  return callSupabaseRpc<MarkClientTokenUsedResult>(env, 'cfm_mark_client_token_used', {
-    input_uuid: uuid,
-    input_ip: ip,
-  });
-}
-
-export function updateSupabaseClient(env: SupabaseApiEnv, uuid: string, data: Partial<Client> | Record<string, unknown>): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_update_client', {
-    input_uuid: uuid,
-    input_patch: data,
-  });
-}
-
-export function updateSupabaseClientAndReturn(env: SupabaseApiEnv, uuid: string, data: Partial<Client> | Record<string, unknown>): Promise<Client | null> {
-  return callSupabaseRpc<Client | null>(env, 'cfm_update_client_returning', {
-    input_uuid: uuid,
-    input_patch: data,
-  }).then(normalizeClientBooleans);
-}
-
-export function deleteSupabaseClients(env: SupabaseApiEnv, uuids: string[]): Promise<DeleteClientsResult> {
-  return callSupabaseRpc<DeleteClientsResult>(env, 'cfm_delete_clients', { input_uuids: uuids });
-}
-
-export function pruneSupabaseClientReferences(env: SupabaseApiEnv, uuid: string): Promise<ClientReferenceCleanupResult> {
-  return pruneSupabaseClientReferencesForClients(env, [uuid]);
-}
-
-export function pruneSupabaseClientReferencesForClients(env: SupabaseApiEnv, uuids: string[]): Promise<ClientReferenceCleanupResult> {
-  return callSupabaseRpc<ClientReferenceCleanupResult>(env, 'cfm_prune_client_references', { input_uuids: uuids });
-}
-
-export function reorderSupabaseClients(env: SupabaseApiEnv, uuids: string[]): Promise<number> {
-  return callSupabaseRpc<number>(env, 'cfm_reorder_clients', { input_uuids: uuids });
-}
-
-
-export function createSupabasePingTask(env: SupabaseApiEnv, task: PingTask): Promise<PingTask> {
-  return callSupabaseRpc<PingTask>(env, 'cfm_create_ping_task', { input_task: task }).then(normalizePingTask);
-}
-
-export function updateSupabasePingTaskAndReturn(env: SupabaseApiEnv, id: number, task: Partial<PingTask>): Promise<PingTask | null> {
-  return callSupabaseRpc<PingTask | null>(env, 'cfm_update_ping_task', {
-    input_id: id,
-    input_task: task,
-  }).then(task => task ? normalizePingTask(task) : null);
-}
-
-export function reorderSupabasePingTasks(env: SupabaseApiEnv, ids: number[]): Promise<number> {
-  return callSupabaseRpc<number>(env, 'cfm_reorder_ping_tasks', { input_ids: ids });
+export function deleteSupabaseClients(env: SupabaseApiEnv, uuids: string[]): Promise<{ removed: number }> {
+  return callSupabaseRpc<{ removed: number }>(env, 'cfm_delete_clients', { input_uuids: uuids });
 }
 
 export function maintainSupabaseHistory(env: SupabaseApiEnv, now: string): Promise<HistoryMaintenanceResult> {
@@ -457,86 +246,6 @@ export function maintainSupabaseHistory(env: SupabaseApiEnv, now: string): Promi
     fetch,
     { timeoutMs: LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS },
   );
-}
-
-
-export function deleteSupabaseOldAuditLogs(
-  env: SupabaseApiEnv,
-  beforeTime: string,
-  options: DeleteOldRowsOptions = {},
-): Promise<{ audit_logs: number; has_more: boolean }> {
-  return callSupabaseRpc(env, 'cfm_delete_old_audit_logs', {
-    input_before_time: beforeTime,
-    input_max_batches: options.maxBatches,
-  }, fetch, { timeoutMs: LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS });
-}
-
-
-export function listSupabaseAgentPolicies(env: SupabaseApiEnv): Promise<AgentPolicyRow[]> {
-  return callSupabaseRpc<AgentPolicyRow[]>(env, 'cfm_agent_policies');
-}
-
-export function setSupabaseAgentPolicy(
-  env: SupabaseApiEnv,
-  scope: PolicyScope,
-  scopeId: string,
-  patch: Record<string, unknown> | null,
-): Promise<AgentPolicyRow & { deleted?: boolean }> {
-  return callSupabaseRpc<AgentPolicyRow & { deleted?: boolean }>(env, 'cfm_set_agent_policy', {
-    input_scope: scope,
-    input_scope_id: scopeId,
-    input_patch: patch,
-  });
-}
-
-export function listSupabaseAlertRules(env: SupabaseApiEnv): Promise<AlertRule[]> {
-  return callReadRpcPreferHyperdrive<AlertRule[]>(
-    env,
-    'cfm_alert_rules',
-    'SELECT public.cfm_alert_rules() AS result',
-    [],
-    {},
-  );
-}
-
-export function createSupabaseAlertRule(env: SupabaseApiEnv, rule: AlertRuleInput): Promise<AlertRule> {
-  return callSupabaseRpc<AlertRule>(env, 'cfm_create_alert_rule', { input_rule: rule });
-}
-
-export function updateSupabaseAlertRule(
-  env: SupabaseApiEnv,
-  id: number,
-  patch: AlertRuleInput,
-): Promise<AlertRule | null> {
-  return callSupabaseRpc<AlertRule | null>(env, 'cfm_update_alert_rule', {
-    input_id: id,
-    input_patch: patch,
-  });
-}
-
-export function deleteSupabaseAlertRule(env: SupabaseApiEnv, id: number): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_delete_alert_rule', { input_id: id });
-}
-
-export function listSupabaseAlertStates(env: SupabaseApiEnv, ruleId?: number): Promise<AlertState[]> {
-  return callSupabaseRpc<AlertState[]>(env, 'cfm_alert_states', {
-    input_rule_id: ruleId ?? null,
-  });
-}
-
-export function upsertSupabaseAlertState(
-  env: SupabaseApiEnv,
-  ruleId: number,
-  client: string,
-  lastNotified?: string | null,
-  state?: Record<string, unknown> | null,
-): Promise<void> {
-  return callSupabaseRpc<void>(env, 'cfm_upsert_alert_state', {
-    input_rule_id: ruleId,
-    input_client: client,
-    input_last_notified: lastNotified === undefined ? null : (lastNotified ?? ''),
-    input_state: state === undefined ? null : state,
-  });
 }
 
 export async function getSupabaseLoadMetricWindowStatsForClients(
@@ -565,20 +274,6 @@ export async function getSupabaseLoadMetricWindowStatsForClients(
   }]));
 }
 
-export function listSupabaseAuditLogsPaged(
-  env: SupabaseApiEnv,
-  page: number,
-  limit: number,
-  filter: AuditLogsFilter = {},
-): Promise<AuditLogsPage> {
-  return callSupabaseRpc<AuditLogsPage>(env, 'cfm_audit_logs_paged', {
-    input_page: page,
-    input_limit: limit,
-    input_action: filter.action || null,
-    input_search: filter.search || null,
-  });
-}
-
 export interface PersistClientReportPingRound {
   time: string;
   results: PingSnapshotInput[];
@@ -603,7 +298,6 @@ export interface PersistClientReportResult {
 export interface PersistClientReportsBatchItemResult extends PersistClientReportResult {
   client: string;
   ok: boolean;
-  error?: string | null;
 }
 
 function normalizePersistClientReportResult(raw: {
@@ -674,7 +368,6 @@ export function getSupabaseLatestRecordTimesForClients(
     { input_clients: clients },
   );
 }
-
 
 /**
  * monitor 主题契约的 metrics：每个桶给整桶的均值、峰值与真实分钟数。
@@ -841,7 +534,6 @@ export function getSupabasePingStatsForTasksRange(
   );
 }
 
-
 /** Agent 上报的一次网卡读数样本（已由调用方校验、限幅）。 */
 export interface TrafficSamplePayload {
   ts: number;
@@ -872,165 +564,6 @@ export async function applySupabaseTrafficSamples(
   return { up: toCount(result?.up), down: toCount(result?.down), applied: toCount(result?.applied) };
 }
 
-
-
-
-
-export function getSupabaseHistoryMaintenanceStatus(env: SupabaseApiEnv): Promise<HistoryMaintenanceStatus> {
-  return callSupabaseRpc<HistoryMaintenanceStatus>(env, 'cfm_history_maintenance_status');
+export function getSupabaseHistoryMaintenanceStatus(env: SupabaseApiEnv): Promise<Omit<HistoryMaintenanceStatus, 'rollups'>> {
+  return callSupabaseRpc<Omit<HistoryMaintenanceStatus, 'rollups'>>(env, 'cfm_history_maintenance_status');
 }
-
-
-
-export function getSupabasePublicPingTasks(
-  env: SupabaseApiEnv,
-  fetcher: typeof fetch = fetch,
-  options: SupabaseRpcOptions = {},
-): Promise<PingTask[]> {
-  return callSupabaseRpc<PingTask[]>(env, 'cfm_public_ping_tasks', {}, fetcher, options).then(normalizePingTaskList);
-}
-
-export async function setSupabaseClientPingAssignment(
-  env: SupabaseApiEnv, client: string, desired: number[], base: number[],
-): Promise<ClientPingAssignmentResult> {
-  const result = await callSupabaseRpc<ClientPingAssignmentResult>(env, 'cfm_set_client_ping_assignment', {
-    input_client: client, input_desired: desired, input_base: base,
-  });
-  return result.ok ? { ...result, tasks: normalizePingTaskList(result.tasks) } : result;
-}
-
-export function getSupabaseLoginUser(env: SupabaseApiEnv, username: string): Promise<User | null> {
-  return callSupabaseRpc<User | null>(env, 'cfm_login_user', { input_username: username });
-}
-
-export function countSupabaseUsers(env: SupabaseApiEnv): Promise<number> {
-  return callSupabaseRpc<number>(env, 'cfm_users_count');
-}
-
-
-
-export function createSupabaseInitialAdmin(
-  env: SupabaseApiEnv,
-  uuid: string,
-  username: string,
-  passwordHash: string,
-): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_create_initial_admin', {
-    p_uuid: uuid,
-    p_username: username,
-    p_password_hash: passwordHash,
-  });
-}
-
-export function recoverSupabaseSingleAdmin(
-  env: SupabaseApiEnv,
-  user: { uuid: string; username: string; hashedPassword: string },
-): Promise<User> {
-  return callSupabaseRpc<User>(env, 'cfm_recover_single_admin', {
-    input_uuid: user.uuid,
-    input_username: user.username,
-    input_passwd: user.hashedPassword,
-  });
-}
-
-export function getSupabaseUserByUuid(env: SupabaseApiEnv, uuid: string): Promise<User | null> {
-  return callSupabaseRpc<User | null>(env, 'cfm_user_by_uuid', { input_uuid: uuid });
-}
-
-export function enableSupabaseUserTotp(
-  env: SupabaseApiEnv,
-  uuid: string,
-  secretEnc: string,
-  recoveryCodeHashes: string[],
-  usedStep: number,
-): Promise<User | null> {
-  return callSupabaseRpc<User | null>(env, 'cfm_enable_user_totp', {
-    input_uuid: uuid,
-    input_secret_enc: secretEnc,
-    input_recovery_code_hashes: recoveryCodeHashes,
-    input_used_step: usedStep,
-  });
-}
-
-export function disableSupabaseUserTotp(env: SupabaseApiEnv, uuid: string): Promise<User | null> {
-  return callSupabaseRpc<User | null>(env, 'cfm_disable_user_totp', { input_uuid: uuid });
-}
-
-export function replaceSupabaseUserRecoveryCodes(
-  env: SupabaseApiEnv,
-  uuid: string,
-  recoveryCodeHashes: string[],
-): Promise<User | null> {
-  return callSupabaseRpc<User | null>(env, 'cfm_replace_user_recovery_codes', {
-    input_uuid: uuid,
-    input_recovery_code_hashes: recoveryCodeHashes,
-  });
-}
-
-export function consumeSupabaseTotpStep(env: SupabaseApiEnv, uuid: string, step: number): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_consume_totp_step', {
-    input_uuid: uuid,
-    input_step: step,
-  });
-}
-
-export function consumeSupabaseRecoveryCode(env: SupabaseApiEnv, uuid: string, codeHash: string): Promise<boolean> {
-  return callSupabaseRpc<boolean>(env, 'cfm_consume_recovery_code', {
-    input_uuid: uuid,
-    input_code_hash: codeHash,
-  });
-}
-
-
-export function updateSupabaseUserUsernameAndRotateSession(
-  env: SupabaseApiEnv,
-  uuid: string,
-  username: string,
-): Promise<User | null> {
-  return callSupabaseRpc<User | null>(env, 'cfm_update_user_username_rotate_session', {
-    input_uuid: uuid,
-    input_username: username,
-  });
-}
-
-
-export function updateSupabaseUserPasswordAndRotateSession(
-  env: SupabaseApiEnv,
-  uuid: string,
-  hashedPassword: string,
-): Promise<User | null> {
-  return callSupabaseRpc<User | null>(env, 'cfm_update_user_password_rotate_session', {
-    input_uuid: uuid,
-    input_passwd: hashedPassword,
-  });
-}
-
-export function validateSupabaseAdminSession(
-  env: SupabaseApiEnv,
-  userId: string,
-  sessionVersion: number,
-): Promise<Pick<User, 'uuid' | 'username' | 'session_version'> | null> {
-  return callSupabaseRpc<Pick<User, 'uuid' | 'username' | 'session_version'> | null>(
-    env,
-    'cfm_validate_admin_session',
-    { user_uuid: userId, expected_session_version: sessionVersion },
-  );
-}
-
-
-
-export function insertSupabaseAuditLog(
-  env: SupabaseApiEnv,
-  user: string,
-  action: string,
-  detail: string,
-  level = 'info',
-): Promise<void> {
-  return callSupabaseRpc<void>(env, 'cfm_insert_audit_log', {
-    input_user: user,
-    input_action: action,
-    input_detail: detail,
-    input_level: level,
-  });
-}
-

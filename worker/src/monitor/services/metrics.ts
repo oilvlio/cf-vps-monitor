@@ -103,7 +103,7 @@ let pingTasksPending: Promise<{ tasks: Awaited<ReturnType<typeof db.listPingTask
 let recordSamplePending: Promise<{ value: HistorySettings; fromKv: boolean }> | null = null;
 let metricsMetaEpoch = 0;
 
-/** 测试与管理员变更用：清空 metrics 的元数据缓存（含可选 KV）。 */
+/** 测试与管理员变更用：清空 metrics 的元数据缓存（传入 `env` 时同步清理 KV）。 */
 export function clearMetricsMetaCache(
   env?: { META_KV?: KVNamespace },
   waitUntil?: (task: Promise<unknown>) => void,

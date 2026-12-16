@@ -18,6 +18,7 @@ import { setupRoutes } from './routes/setup';
 import { monitorCompatRoutes } from './routes/monitor-compat';
 import { thirdPartyThemeRoutes } from './routes/third-party-theme';
 import * as db from './db/queries';
+import type { D1DatabaseLike } from './db/d1/client';
 import { DatabaseConfigurationError, getDatabase, withDatabase } from './db/provider';
 import { validateAdminSession } from './auth/admin-session';
 import { AuthConfigurationError, verifyAdminToken, type AdminJwtPayload } from './auth/jwt';
@@ -63,6 +64,8 @@ type RuntimeBindings = {
   DO_LOCATION_HINT?: string;
   META_KV?: KVNamespace;
   HYPERDRIVE?: Hyperdrive;
+  DB?: D1DatabaseLike;
+  ROLLUP_DB?: D1DatabaseLike;
 };
 
 // Wrangler owns configured bindings; this adds runtime-only optional values.

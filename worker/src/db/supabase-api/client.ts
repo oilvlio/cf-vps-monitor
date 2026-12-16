@@ -730,6 +730,33 @@ async function callReadRpcPreferHyperdrive<T>(
   return callSupabaseRpc<T>(env, functionName, rpcPayload);
 }
 
+export function getSupabaseRecordsByTimeRangeAggregatedRaw(
+  env: SupabaseApiEnv,
+  client: string,
+  start: string,
+  end: string,
+  bucketSec: number,
+  limit = 2000,
+  sampleSec = 120,
+  hyperdriveSession?: HyperdriveSession,
+): Promise<MonitorMetricsBucket[]> {
+  return callReadRpcPreferHyperdrive<MonitorMetricsBucket[]>(
+    env,
+    'cfm_records_range_aggregated_raw',
+    'SELECT public.cfm_records_range_aggregated_raw($1, $2, $3, $4, $5, $6) AS result',
+    [client, start, end, bucketSec, limit, sampleSec],
+    {
+      input_client: client,
+      input_start: start,
+      input_end: end,
+      input_bucket_sec: bucketSec,
+      input_limit: limit,
+      input_sample_sec: sampleSec,
+    },
+    hyperdriveSession,
+  );
+}
+
 export function getSupabaseRecordsByTimeRangeAggregated(
   env: SupabaseApiEnv,
   client: string,

@@ -188,6 +188,35 @@ function ensureHyperdriveId(sourceToml) {
   return process.env.HYPERDRIVE_ID?.trim() || '';
 }
 
+function ensureNamedD1Database(sourceToml, binding, defaultSuffix, envIdKey, envNameKey) {
+  if (new RegExp(`binding\\s*=\\s*"${binding}"`).test(sourceToml)) return null;
+  const title = `${workerName}-${defaultSuffix}`;
+  const fromEnv = process.env[envIdKey]?.trim();
+  if (fromEnv) return { binding, id: fromEnv, name: process.env[envNameKey]?.trim() || title };
+  if (isDryRun || !workerName) return null;
+
+  const listResult = runWrangler(['d1', 'list', '--json']);
+  if (listResult.status === 0 && listResult.stdout) {
+    try {
+      const items = JSON.parse(listResult.stdout);
+      const found = Array.isArray(items)
+        ? items.find(item => item?.name === title && (typeof item?.uuid === 'string' || typeof item?.database_id === 'string' || typeof item?.id === 'string'))
+        : null;
+      const foundId = found?.uuid || found?.database_id || found?.id || '';
+      if (foundId) return { binding, id: foundId, name: title };
+    } catch {}
+  }
+
+  console.log(`Creating D1 database "${title}" for ${binding}...`);
+  const createResult = runWrangler(['d1', 'create', title]);
+  const createdId = extractProvisionedId(createResult.stdout) || extractProvisionedId(createResult.stderr);
+  if (createResult.status !== 0 || !createdId) {
+    console.warn(`Warning: could not auto-create D1 database "${title}"; deploying without ${binding}.`);
+    return null;
+  }
+  return { binding, id: createdId, name: title };
+}
+
 function writeDeployConfig() {
   const source = readFileSync(sourceConfig, 'utf8');
   const supabaseUrl = resolveSupabaseUrl({ allowDryRunFallback: isDryRun });
@@ -226,6 +255,14 @@ function writeDeployConfig() {
   const hyperdriveId = ensureHyperdriveId(source);
   if (hyperdriveId) {
     generated += `\n[[hyperdrive]]\nbinding = "HYPERDRIVE"\nid = "${hyperdriveId}"\n`;
+  }
+  for (const d1Target of [
+    ensureNamedD1Database(source, 'DB', 'db', 'D1_DATABASE_ID', 'D1_DATABASE_NAME'),
+    ensureNamedD1Database(source, 'ROLLUP_DB', 'rollup-db', 'ROLLUP_DB_DATABASE_ID', 'ROLLUP_DB_DATABASE_NAME'),
+  ]) {
+    if (d1Target) {
+      generated += `\n[[d1_databases]]\nbinding = "${d1Target.binding}"\ndatabase_name = "${d1Target.name}"\ndatabase_id = "${d1Target.id}"\n`;
+    }
   }
   mkdirSync(dirname(deployConfig), { recursive: true });
   writeFileSync(deployConfig, generated);

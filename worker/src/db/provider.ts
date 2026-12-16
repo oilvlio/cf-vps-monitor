@@ -1,13 +1,19 @@
 import type { HyperdriveSession } from './hyperdrive';
+import type { D1DatabaseLike } from './d1/client';
 import { isSupabaseApiConfigured, type SupabaseApiEnv } from './supabase-api/client';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 
 export interface AppDatabase {
   env: SupabaseApiEnv;
+  d1?: D1DatabaseLike;
+  rollupD1?: D1DatabaseLike;
   hyperdriveSession?: HyperdriveSession;
 }
 
-export type DatabaseProviderEnv = SupabaseApiEnv;
+export type DatabaseProviderEnv = SupabaseApiEnv & {
+  DB?: D1DatabaseLike;
+  ROLLUP_DB?: D1DatabaseLike;
+};
 
 export class DatabaseConfigurationError extends Error {
   readonly code = 'missing_supabase_config' as const;
@@ -24,7 +30,11 @@ export function getDatabase(env: DatabaseProviderEnv): AppDatabase {
       'SUPABASE_URL and SUPABASE_SECRET_KEY are required for Supabase HTTP API/RPC mode.',
     );
   }
-  return { env };
+  return {
+    env,
+    ...(env.DB ? { d1: env.DB } : {}),
+    ...(env.ROLLUP_DB ? { rollupD1: env.ROLLUP_DB } : {}),
+  };
 }
 
 export async function withDatabase<T>(

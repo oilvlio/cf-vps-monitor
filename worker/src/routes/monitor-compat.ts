@@ -315,7 +315,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
           const value = await getPublicClientsSnapshot(c, database, false);
           return { value, ms: performance.now() - snapshotAt };
         })(),
-        loadMonitorMetricsMeta(database, series, c.env?.META_KV, waitUntil),
+        loadMonitorMetricsMeta(database, series, c.env.META_KV, waitUntil),
       ]);
       const snapshot = snapshotResult.value;
       const snapshotMs = snapshotResult.ms;
@@ -357,7 +357,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
 
       // 任务列表、落库间隔与区间历史都由 services/metrics 装配。
       const pending = monitorMetricsQuota.run(cacheKey, () =>
-        loadMonitorMetrics(database, uuid, { start, end, step, series, rangeMs: hours * 3_600_000, prefetchedMeta }));
+        loadMonitorMetrics(database, uuid, { start, end, step, series, rangeMs: hours * 3_600_000, prefetchedMeta, kv: c.env.META_KV, waitUntil }));
       if (!pending) {
         return { busy: true as const };
       }

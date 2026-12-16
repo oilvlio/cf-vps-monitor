@@ -10,23 +10,19 @@ import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 export type QueryDatabase = AppDatabase;
 
 export function createEnrollment(database: QueryDatabase, uuid: string, code: string): Promise<boolean> {
-  if (database.d1) return d1.createD1Enrollment(database.d1, uuid, code);
-  return sba.createSupabaseEnrollment(database.env, uuid, code);
+  return d1.createD1Enrollment(database.d1, uuid, code);
 }
 
 export function enrollClient(database: QueryDatabase, code: string, tokenHash: string): Promise<boolean> {
-  if (database.d1) return d1.enrollD1Client(database.d1, code, tokenHash);
-  return sba.enrollSupabaseClient(database.env, code, tokenHash);
+  return d1.enrollD1Client(database.d1, code, tokenHash);
 }
 
 export function getEnrollmentClientUuid(database: QueryDatabase, code: string): Promise<string | null> {
-  if (database.d1) return d1.getD1EnrollmentClientUuid(database.d1, code);
-  return sba.getSupabaseEnrollmentClientUuid(database.env, code);
+  return d1.getD1EnrollmentClientUuid(database.d1, code);
 }
 
 export function rotateClientToken(database: QueryDatabase, uuid: string, tokenHash: string | null = null): Promise<t.Client | null> {
-  if (database.d1) return d1.rotateD1ClientToken(database.d1, uuid, tokenHash);
-  return sba.rotateSupabaseClientToken(database.env, uuid, tokenHash);
+  return d1.rotateD1ClientToken(database.d1, uuid, tokenHash);
 }
 
 
@@ -35,68 +31,55 @@ function filterSettings(settings: Record<string, string>, keys: string[]): Recor
 }
 
 export async function getClient(database: QueryDatabase, uuid: string): Promise<t.Client | null> {
-  if (database.d1) return d1.getD1Client(database.d1, uuid);
-  return sba.getSupabaseClient(database.env, uuid);
+  return d1.getD1Client(database.d1, uuid);
 }
 
 export async function getClientsByIds(database: QueryDatabase, uuids: string[]): Promise<t.Client[]> {
-  if (database.d1) return d1.getD1ClientsByIds(database.d1, uuids);
-  return sba.getSupabaseClientsByIds(database.env, uuids);
+  return d1.getD1ClientsByIds(database.d1, uuids);
 }
 
 export async function getClientIdentityByToken(database: QueryDatabase, token: string): Promise<t.ClientIdentity | null> {
-  if (database.d1) return d1.getD1ClientIdentityByToken(database.d1, token);
-  return sba.getSupabaseClientIdentityByToken(database.env, token);
+  return d1.getD1ClientIdentityByToken(database.d1, token);
 }
 
 export async function getClientCreateConflict(database: QueryDatabase, uuid: string, token: string): Promise<'uuid' | 'token' | null> {
-  if (database.d1) return d1.getD1ClientCreateConflict(database.d1, uuid, token);
-  return sba.getSupabaseClientCreateConflict(database.env, uuid, token);
+  return d1.getD1ClientCreateConflict(database.d1, uuid, token);
 }
 
 export async function listClients(database: QueryDatabase): Promise<t.Client[]> {
-  if (database.d1) return d1.listD1Clients(database.d1);
-  return sba.getSupabaseAdminClients(database.env);
+  return d1.listD1Clients(database.d1);
 }
 
 export async function listPublicClientRows(database: QueryDatabase): Promise<t.PublicClientRow[]> {
-  if (database.d1) return d1.listD1PublicClientRows(database.d1);
-  return sba.getSupabasePublicClients(database.env);
+  return d1.listD1PublicClientRows(database.d1);
 }
 
 export async function listScheduledClientRows(database: QueryDatabase): Promise<t.ScheduledClientRow[]> {
-  if (database.d1) return d1.listD1ScheduledClientRows(database.d1);
-  return sba.listSupabaseScheduledClientRows(database.env);
+  return d1.listD1ScheduledClientRows(database.d1);
 }
 
 export async function getScheduledClientRowsByIds(database: QueryDatabase, uuids: string[]): Promise<t.ScheduledClientRow[]> {
-  if (database.d1) return d1.getD1ScheduledClientRowsByIds(database.d1, uuids);
-  return sba.getSupabaseScheduledClientRowsByIds(database.env, uuids);
+  return d1.getD1ScheduledClientRowsByIds(database.d1, uuids);
 }
 
 export async function listClientIds(database: QueryDatabase): Promise<string[]> {
-  if (database.d1) return d1.listD1ClientIds(database.d1);
-  return sba.getSupabaseClientIds(database.env);
+  return d1.listD1ClientIds(database.d1);
 }
 
 export async function createClient(database: QueryDatabase, client: Partial<t.Client>): Promise<t.Client> {
-  if (database.d1) return d1.createD1Client(database.d1, client);
-  return sba.createSupabaseClient(database.env, client);
+  return d1.createD1Client(database.d1, client);
 }
 
 export async function updateClient(database: QueryDatabase, uuid: string, data: Partial<t.Client> | Record<string, unknown>): Promise<boolean> {
-  if (database.d1) return d1.updateD1Client(database.d1, uuid, data);
-  return sba.updateSupabaseClient(database.env, uuid, data);
+  return d1.updateD1Client(database.d1, uuid, data);
 }
 
 export async function updateClientAndReturn(database: QueryDatabase, uuid: string, data: Partial<t.Client> | Record<string, unknown>): Promise<t.Client | null> {
-  if (database.d1) return d1.updateD1ClientAndReturn(database.d1, uuid, data);
-  return sba.updateSupabaseClientAndReturn(database.env, uuid, data);
+  return d1.updateD1ClientAndReturn(database.d1, uuid, data);
 }
 
 export async function markClientTokenUsed(database: QueryDatabase, uuid: string, ip = ''): Promise<sba.MarkClientTokenUsedResult> {
-  if (database.d1) return d1.markD1ClientTokenUsed(database.d1, uuid, ip);
-  return sba.markSupabaseClientTokenUsed(database.env, uuid, ip);
+  return d1.markD1ClientTokenUsed(database.d1, uuid, ip);
 }
 
 export async function deleteClient(database: QueryDatabase, uuid: string): Promise<t.DeleteClientsResult> {
@@ -104,36 +87,26 @@ export async function deleteClient(database: QueryDatabase, uuid: string): Promi
 }
 
 export async function deleteClients(database: QueryDatabase, uuids: string[]): Promise<t.DeleteClientsResult> {
-  const sbResult = await sba.deleteSupabaseClients(database.env, uuids).catch(() => ({
-    removed: 0,
-    deleted_records: { host_rollup: 0, ping_rollup: 0 },
-  }));
-  let removed = sbResult.removed;
-  let hostRollup = sbResult.deleted_records.host_rollup;
-  let pingRollup = sbResult.deleted_records.ping_rollup;
-
-  if (database.d1) {
-    removed = await d1.deleteD1Clients(database.d1, uuids);
-  }
-  if (database.rollupD1) {
-    const rollupDeleted = await rollupD1.deleteRollupForClients(database.rollupD1, uuids);
-    hostRollup += rollupDeleted.host_rollup;
-    pingRollup += rollupDeleted.ping_rollup;
-  }
+  const [removed, rollupDeleted] = await Promise.all([
+    d1.deleteD1Clients(database.d1, uuids),
+    rollupD1.deleteRollupForClients(database.rollupD1, uuids),
+    sba.deleteSupabaseClients(database.env, uuids).catch(() => null),
+  ]);
   return {
     removed,
-    deleted_records: { host_rollup: hostRollup, ping_rollup: pingRollup },
+    deleted_records: {
+      host_rollup: rollupDeleted.host_rollup,
+      ping_rollup: rollupDeleted.ping_rollup,
+    },
   };
 }
 
 export async function reorderClients(database: QueryDatabase, orderedUuids: string[]): Promise<number> {
-  if (database.d1) return d1.reorderD1Clients(database.d1, orderedUuids);
-  return sba.reorderSupabaseClients(database.env, orderedUuids);
+  return d1.reorderD1Clients(database.d1, orderedUuids);
 }
 
 export async function countUsers(database: QueryDatabase): Promise<number> {
-  if (database.d1) return d1.countD1Users(database.d1);
-  return sba.countSupabaseUsers(database.env);
+  return d1.countD1Users(database.d1);
 }
 
 export async function createInitialAdmin(
@@ -142,26 +115,22 @@ export async function createInitialAdmin(
   username: string,
   passwordHash: string,
 ): Promise<boolean> {
-  if (database.d1) return d1.createD1InitialAdmin(database.d1, uuid, username, passwordHash);
-  return sba.createSupabaseInitialAdmin(database.env, uuid, username, passwordHash);
+  return d1.createD1InitialAdmin(database.d1, uuid, username, passwordHash);
 }
 
 export async function recoverSingleAdmin(
   database: QueryDatabase,
   user: { uuid: string; username: string; hashedPassword: string },
 ): Promise<t.User> {
-  if (database.d1) return d1.recoverD1SingleAdmin(database.d1, user);
-  return sba.recoverSupabaseSingleAdmin(database.env, user);
+  return d1.recoverD1SingleAdmin(database.d1, user);
 }
 
 export async function getUserByUsername(database: QueryDatabase, username: string): Promise<t.User | null> {
-  if (database.d1) return d1.getD1UserByUsername(database.d1, username);
-  return sba.getSupabaseLoginUser(database.env, username);
+  return d1.getD1UserByUsername(database.d1, username);
 }
 
 export async function getUserByUuid(database: QueryDatabase, uuid: string): Promise<t.User | null> {
-  if (database.d1) return d1.getD1UserByUuid(database.d1, uuid);
-  return sba.getSupabaseUserByUuid(database.env, uuid);
+  return d1.getD1UserByUuid(database.d1, uuid);
 }
 
 export async function validateAdminSessionRecord(
@@ -169,8 +138,7 @@ export async function validateAdminSessionRecord(
   uuid: string,
   sessionVersion: number,
 ): Promise<Pick<t.User, 'uuid' | 'username' | 'session_version'> | null> {
-  if (database.d1) return d1.validateD1AdminSession(database.d1, uuid, sessionVersion);
-  return sba.validateSupabaseAdminSession(database.env, uuid, sessionVersion);
+  return d1.validateD1AdminSession(database.d1, uuid, sessionVersion);
 }
 
 export async function enableUserTotp(
@@ -180,13 +148,11 @@ export async function enableUserTotp(
   recoveryCodeHashes: string[],
   usedStep: number,
 ): Promise<t.User | null> {
-  if (database.d1) return d1.enableD1UserTotp(database.d1, uuid, secretEnc, recoveryCodeHashes, usedStep);
-  return sba.enableSupabaseUserTotp(database.env, uuid, secretEnc, recoveryCodeHashes, usedStep);
+  return d1.enableD1UserTotp(database.d1, uuid, secretEnc, recoveryCodeHashes, usedStep);
 }
 
 export async function disableUserTotp(database: QueryDatabase, uuid: string): Promise<t.User | null> {
-  if (database.d1) return d1.disableD1UserTotp(database.d1, uuid);
-  return sba.disableSupabaseUserTotp(database.env, uuid);
+  return d1.disableD1UserTotp(database.d1, uuid);
 }
 
 export async function replaceUserRecoveryCodes(
@@ -194,23 +160,19 @@ export async function replaceUserRecoveryCodes(
   uuid: string,
   recoveryCodeHashes: string[],
 ): Promise<t.User | null> {
-  if (database.d1) return d1.replaceD1UserRecoveryCodes(database.d1, uuid, recoveryCodeHashes);
-  return sba.replaceSupabaseUserRecoveryCodes(database.env, uuid, recoveryCodeHashes);
+  return d1.replaceD1UserRecoveryCodes(database.d1, uuid, recoveryCodeHashes);
 }
 
 export async function consumeTotpStep(database: QueryDatabase, uuid: string, step: number): Promise<boolean> {
-  if (database.d1) return d1.consumeD1TotpStep(database.d1, uuid, step);
-  return sba.consumeSupabaseTotpStep(database.env, uuid, step);
+  return d1.consumeD1TotpStep(database.d1, uuid, step);
 }
 
 export async function consumeRecoveryCode(database: QueryDatabase, uuid: string, codeHash: string): Promise<boolean> {
-  if (database.d1) return d1.consumeD1RecoveryCode(database.d1, uuid, codeHash);
-  return sba.consumeSupabaseRecoveryCode(database.env, uuid, codeHash);
+  return d1.consumeD1RecoveryCode(database.d1, uuid, codeHash);
 }
 
 export async function updateUserUsernameAndRotateSession(database: QueryDatabase, uuid: string, username: string): Promise<t.User | null> {
-  if (database.d1) return d1.updateD1UserUsernameAndRotateSession(database.d1, uuid, username);
-  return sba.updateSupabaseUserUsernameAndRotateSession(database.env, uuid, username);
+  return d1.updateD1UserUsernameAndRotateSession(database.d1, uuid, username);
 }
 
 
@@ -219,8 +181,7 @@ export async function updateUserPasswordAndRotateSession(
   uuid: string,
   hashedPassword: string,
 ): Promise<t.User | null> {
-  if (database.d1) return d1.updateD1UserPasswordAndRotateSession(database.d1, uuid, hashedPassword);
-  return sba.updateSupabaseUserPasswordAndRotateSession(database.env, uuid, hashedPassword);
+  return d1.updateD1UserPasswordAndRotateSession(database.d1, uuid, hashedPassword);
 }
 
 type SettingsCacheEntry = { value: string | undefined; expiresAt: number };
@@ -314,9 +275,7 @@ export async function getSettingsByKeys(database: QueryDatabase, keys: string[],
       }
     }
     if (missing.length === 0) return hit;
-    const fetched = database.d1
-      ? await d1.getD1SettingsByKeys(database.d1, missing)
-      : await sba.getSupabaseSettingsByKeys(database.env, missing);
+    const fetched = await d1.getD1SettingsByKeys(database.d1, missing);
     const writeNow = Date.now();
     const expiresAt = writeNow + getSettingsCacheTtlMs();
     for (const key of missing) {
@@ -327,9 +286,7 @@ export async function getSettingsByKeys(database: QueryDatabase, keys: string[],
     return filterSettings(hit, uniqueKeys);
   }
 
-  const fetched = database.d1
-    ? await d1.getD1SettingsByKeys(database.d1, uniqueKeys)
-    : await sba.getSupabaseSettingsByKeys(database.env, uniqueKeys);
+  const fetched = await d1.getD1SettingsByKeys(database.d1, uniqueKeys);
   const writeNow = Date.now();
   const expiresAt = writeNow + getSettingsCacheTtlMs();
   for (const key of uniqueKeys) {
@@ -343,55 +300,43 @@ export async function setSetting(database: QueryDatabase, key: string, value: st
 }
 
 export async function setSettings(database: QueryDatabase, settings: Record<string, string>): Promise<void> {
-  if (database.d1) {
-    await d1.setD1Settings(database.d1, settings);
-    const retentionUpdates = d1.pickRetentionSettings(settings);
-    if (Object.keys(retentionUpdates).length > 0 && sba.isSupabaseApiConfigured(database.env)) {
-      await sba.setSupabaseSettings(database.env, retentionUpdates);
-    }
-  } else {
-    await sba.setSupabaseSettings(database.env, settings);
+  await d1.setD1Settings(database.d1, settings);
+  const retentionUpdates = d1.pickRetentionSettings(settings);
+  if (Object.keys(retentionUpdates).length > 0) {
+    await sba.setSupabaseSettings(database.env, retentionUpdates);
   }
   invalidateSettingsCache(database, Object.keys(settings));
 }
 
 export async function getAllSettings(database: QueryDatabase): Promise<Record<string, string>> {
-  if (database.d1) return d1.getD1AllSettings(database.d1);
-  return sba.getSupabaseAllSettings(database.env);
+  return d1.getD1AllSettings(database.d1);
 }
 
 export async function listPingTasks(database: QueryDatabase): Promise<t.PingTask[]> {
-  if (database.d1) return d1.listD1PingTasks(database.d1);
-  return sba.getSupabasePublicPingTasks(database.env);
+  return d1.listD1PingTasks(database.d1);
 }
 
 export function setClientPingAssignment(
   database: QueryDatabase, client: string, desired: number[], base: number[],
 ): Promise<t.ClientPingAssignmentResult> {
-  if (database.d1) return d1.setD1ClientPingAssignment(database.d1, client, desired, base);
-  return sba.setSupabaseClientPingAssignment(database.env, client, desired, base);
+  return d1.setD1ClientPingAssignment(database.d1, client, desired, base);
 }
 
 export async function createPingTask(database: QueryDatabase, task: t.PingTask): Promise<t.PingTask> {
-  if (database.d1) return d1.createD1PingTask(database.d1, task);
-  return sba.createSupabasePingTask(database.env, task);
+  return d1.createD1PingTask(database.d1, task);
 }
 
 export async function updatePingTaskAndReturn(database: QueryDatabase, id: number, task: Partial<t.PingTask>): Promise<t.PingTask | null> {
-  if (database.d1) return d1.updateD1PingTaskAndReturn(database.d1, id, task);
-  return sba.updateSupabasePingTaskAndReturn(database.env, id, task);
+  return d1.updateD1PingTaskAndReturn(database.d1, id, task);
 }
 
 export async function reorderPingTasks(database: QueryDatabase, orderedIds: number[]): Promise<number> {
-  if (database.d1) return d1.reorderD1PingTasks(database.d1, orderedIds);
-  return sba.reorderSupabasePingTasks(database.env, orderedIds);
+  return d1.reorderD1PingTasks(database.d1, orderedIds);
 }
 
 export async function deletePingTask(database: QueryDatabase, id: number): Promise<t.PingTask | null> {
-  const deleted = database.d1
-    ? await d1.deleteD1PingTask(database.d1, id)
-    : await sba.deleteSupabasePingTask(database.env, id);
-  if (deleted && database.rollupD1) {
+  const deleted = await d1.deleteD1PingTask(database.d1, id);
+  if (deleted) {
     await rollupD1.deleteRollupForPingTask(database.rollupD1, id);
   }
   return deleted;
@@ -418,15 +363,10 @@ export async function getRecordsByTimeRangeAggregated(
   limit = 2000,
   sampleSec = 120,
 ): Promise<t.MonitorMetricsBucket[]> {
-  if (database.rollupD1 && bucketSec >= 1800) {
+  if (bucketSec >= 1800) {
     return rollupD1.queryHostRollupAggregated(database.rollupD1, client, start, end, bucketSec, limit);
   }
-  if (database.rollupD1) {
-    return sba.getSupabaseRecordsByTimeRangeAggregatedRaw(
-      database.env, client, start, end, bucketSec, limit, sampleSec, database.hyperdriveSession,
-    );
-  }
-  return sba.getSupabaseRecordsByTimeRangeAggregated(
+  return sba.getSupabaseRecordsByTimeRangeAggregatedRaw(
     database.env, client, start, end, bucketSec, limit, sampleSec, database.hyperdriveSession,
   );
 }
@@ -530,7 +470,6 @@ export async function getLatestRecordTimesForClients(
 
 export async function maintainHistory(database: QueryDatabase, now: string): Promise<t.HistoryMaintenanceResult> {
   const sbResult = await sba.maintainSupabaseHistory(database.env, now);
-  if (!database.rollupD1) return sbResult;
   const preserveRaw = await getSetting(database, 'rollup_preserve_time');
   const preserveHours = preserveRaw && /^\d+$/.test(preserveRaw) ? Number(preserveRaw) : 750;
   const d1Result = await rollupD1.pruneRollupD1(database.rollupD1, now, preserveHours);
@@ -548,9 +487,6 @@ export async function buildRollup(
   now: string,
   maxBuckets = 48,
 ): Promise<Record<string, unknown>> {
-  if (!database.rollupD1) {
-    return sba.buildSupabaseRollup(database.env, family, now, maxBuckets);
-  }
 
   const stepSec = 1800;
   const stepMs = stepSec * 1000;
@@ -660,10 +596,7 @@ export async function getPingRollupRangeWithStats(
   stepSec: number,
   limit = 1500,
 ): Promise<{ series: Record<string, t.PingHistoryRecord[]>; stats: Record<string, t.PingTaskStats> }> {
-  if (database.rollupD1) {
-    return rollupD1.queryPingRollupRangeWithStats(database.rollupD1, client, taskIds, start, end, stepSec, limit);
-  }
-  return sba.getSupabasePingRollupRangeWithStats(database.env, client, taskIds, start, end, stepSec, limit, database.hyperdriveSession);
+  return rollupD1.queryPingRollupRangeWithStats(database.rollupD1, client, taskIds, start, end, stepSec, limit);
 }
 
 
@@ -696,13 +629,11 @@ export async function deleteOldAuditLogs(
   beforeTime: string,
   options: t.DeleteOldRowsOptions = {},
 ): Promise<{ audit_logs: number; has_more: boolean }> {
-  if (database.d1) return d1.deleteD1OldAuditLogs(database.d1, beforeTime, options);
-  return sba.deleteSupabaseOldAuditLogs(database.env, beforeTime, options);
+  return d1.deleteD1OldAuditLogs(database.d1, beforeTime, options);
 }
 
 export async function getHistoryMaintenanceStatus(database: QueryDatabase): Promise<t.HistoryMaintenanceStatus> {
   const sbStatus = await sba.getSupabaseHistoryMaintenanceStatus(database.env);
-  if (!database.rollupD1) return sbStatus;
   const nowMs = Date.parse(sbStatus.checked_at) || Date.now();
   const d1Rollups = await rollupD1.getRollupD1Watermarks(database.rollupD1, nowMs);
   return {
@@ -712,8 +643,7 @@ export async function getHistoryMaintenanceStatus(database: QueryDatabase): Prom
 }
 
 export async function listAgentPolicies(database: QueryDatabase): Promise<t.AgentPolicyRow[]> {
-  if (database.d1) return d1.listD1AgentPolicies(database.d1);
-  return sba.listSupabaseAgentPolicies(database.env);
+  return d1.listD1AgentPolicies(database.d1);
 }
 
 export async function setAgentPolicy(
@@ -722,8 +652,7 @@ export async function setAgentPolicy(
   scopeId: string,
   patch: Record<string, unknown> | null,
 ): Promise<t.AgentPolicyRow & { deleted?: boolean }> {
-  if (database.d1) return d1.setD1AgentPolicy(database.d1, scope, scopeId, patch);
-  return sba.setSupabaseAgentPolicy(database.env, scope, scopeId, patch);
+  return d1.setD1AgentPolicy(database.d1, scope, scopeId, patch);
 }
 
 type AlertRulesCacheEntry = { rules: t.AlertRule[]; expiresAt: number };
@@ -761,17 +690,13 @@ export async function listAlertRules(database: QueryDatabase, fresh = false): Pr
       return cached.rules;
     }
   }
-  const rules = database.d1
-    ? await d1.listD1AlertRules(database.d1)
-    : await sba.listSupabaseAlertRules(database.env);
+  const rules = await d1.listD1AlertRules(database.d1);
   store.set(scope, { rules, expiresAt: Date.now() + getAlertRulesCacheTtlMs() });
   return rules;
 }
 
 export async function createAlertRule(database: QueryDatabase, rule: t.AlertRuleInput): Promise<t.AlertRule> {
-  const created = database.d1
-    ? await d1.createD1AlertRule(database.d1, rule)
-    : await sba.createSupabaseAlertRule(database.env, rule);
+  const created = await d1.createD1AlertRule(database.d1, rule);
   invalidateAlertRulesCache(database);
   return created;
 }
@@ -781,24 +706,19 @@ export async function updateAlertRule(
   id: number,
   patch: t.AlertRuleInput,
 ): Promise<t.AlertRule | null> {
-  const updated = database.d1
-    ? await d1.updateD1AlertRule(database.d1, id, patch)
-    : await sba.updateSupabaseAlertRule(database.env, id, patch);
+  const updated = await d1.updateD1AlertRule(database.d1, id, patch);
   invalidateAlertRulesCache(database);
   return updated;
 }
 
 export async function deleteAlertRule(database: QueryDatabase, id: number): Promise<boolean> {
-  const deleted = database.d1
-    ? await d1.deleteD1AlertRule(database.d1, id)
-    : await sba.deleteSupabaseAlertRule(database.env, id);
+  const deleted = await d1.deleteD1AlertRule(database.d1, id);
   invalidateAlertRulesCache(database);
   return deleted;
 }
 
 export async function listAlertStates(database: QueryDatabase, ruleId?: number): Promise<t.AlertState[]> {
-  if (database.d1) return d1.listD1AlertStates(database.d1, ruleId);
-  return sba.listSupabaseAlertStates(database.env, ruleId);
+  return d1.listD1AlertStates(database.d1, ruleId);
 }
 
 export async function upsertAlertState(
@@ -808,8 +728,7 @@ export async function upsertAlertState(
   lastNotified?: string | null,
   state?: Record<string, unknown> | null,
 ): Promise<void> {
-  if (database.d1) return d1.upsertD1AlertState(database.d1, ruleId, client, lastNotified, state);
-  return sba.upsertSupabaseAlertState(database.env, ruleId, client, lastNotified, state);
+  return d1.upsertD1AlertState(database.d1, ruleId, client, lastNotified, state);
 }
 
 export async function pruneClientReferences(database: QueryDatabase, uuid: string): Promise<t.ClientReferenceCleanupResult> {
@@ -817,10 +736,7 @@ export async function pruneClientReferences(database: QueryDatabase, uuid: strin
 }
 
 export async function pruneClientReferencesForClients(database: QueryDatabase, uuids: string[]): Promise<t.ClientReferenceCleanupResult> {
-  if (database.d1) {
-    return d1.pruneD1ClientReferencesForClients(database.d1, uuids);
-  }
-  return sba.pruneSupabaseClientReferencesForClients(database.env, uuids);
+  return d1.pruneD1ClientReferencesForClients(database.d1, uuids);
 }
 
 export async function listAuditLogsPaged(
@@ -829,8 +745,7 @@ export async function listAuditLogsPaged(
   limit: number = 50,
   filter: t.AuditLogsFilter = {},
 ): Promise<t.AuditLogsPage> {
-  if (database.d1) return d1.listD1AuditLogsPaged(database.d1, page, limit, filter);
-  return sba.listSupabaseAuditLogsPaged(database.env, page, limit, filter);
+  return d1.listD1AuditLogsPaged(database.d1, page, limit, filter);
 }
 
 export async function insertAuditLog(
@@ -841,7 +756,6 @@ export async function insertAuditLog(
   level = 'info',
 ): Promise<void> {
   const redactedDetail = redactDatabaseSecrets(detail);
-  if (database.d1) return d1.insertD1AuditLog(database.d1, user, action, redactedDetail, level);
-  return sba.insertSupabaseAuditLog(database.env, user, action, redactedDetail, level);
+  return d1.insertD1AuditLog(database.d1, user, action, redactedDetail, level);
 }
 

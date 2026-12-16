@@ -449,10 +449,6 @@ export function reorderSupabasePingTasks(env: SupabaseApiEnv, ids: number[]): Pr
   return callSupabaseRpc<number>(env, 'cfm_reorder_ping_tasks', { input_ids: ids });
 }
 
-export function deleteSupabasePingTask(env: SupabaseApiEnv, id: number): Promise<PingTask | null> {
-  return callSupabaseRpc<PingTask | null>(env, 'cfm_delete_ping_task', { input_id: id }).then(task => task ? normalizePingTask(task) : null);
-}
-
 export function maintainSupabaseHistory(env: SupabaseApiEnv, now: string): Promise<HistoryMaintenanceResult> {
   return callSupabaseRpc<HistoryMaintenanceResult>(
     env,
@@ -463,17 +459,6 @@ export function maintainSupabaseHistory(env: SupabaseApiEnv, now: string): Promi
   );
 }
 
-
-export function buildSupabaseRollup(
-  env: SupabaseApiEnv,
-  family: 'host' | 'ping',
-  now: string,
-  maxBuckets = 48,
-): Promise<Record<string, unknown>> {
-  return callSupabaseRpc<Record<string, unknown>>(env, 'cfm_build_rollup', {
-    input_family: family, input_now: now, input_max_buckets: maxBuckets,
-  }, fetch, { timeoutMs: LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS });
-}
 
 export function deleteSupabaseOldAuditLogs(
   env: SupabaseApiEnv,
@@ -757,33 +742,6 @@ export function getSupabaseRecordsByTimeRangeAggregatedRaw(
   );
 }
 
-export function getSupabaseRecordsByTimeRangeAggregated(
-  env: SupabaseApiEnv,
-  client: string,
-  start: string,
-  end: string,
-  bucketSec: number,
-  limit = 2000,
-  sampleSec = 120,
-  hyperdriveSession?: HyperdriveSession,
-): Promise<MonitorMetricsBucket[]> {
-  return callReadRpcPreferHyperdrive<MonitorMetricsBucket[]>(
-    env,
-    'cfm_records_range_aggregated',
-    'SELECT public.cfm_records_range_aggregated($1, $2, $3, $4, $5, $6) AS result',
-    [client, start, end, bucketSec, limit, sampleSec],
-    {
-      input_client: client,
-      input_start: start,
-      input_end: end,
-      input_bucket_sec: bucketSec,
-      input_limit: limit,
-      input_sample_sec: sampleSec,
-    },
-    hyperdriveSession,
-  );
-}
-
 /** monitor 主题契约的节点流量：批量取 day_* / total_*。 */
 export function getSupabaseTrafficTotals(
   env: SupabaseApiEnv,
@@ -878,33 +836,6 @@ export function getSupabasePingStatsForTasksRange(
       input_task_ids: taskIds,
       input_start: start,
       input_end: end,
-    },
-    hyperdriveSession,
-  );
-}
-
-export function getSupabasePingRollupRangeWithStats(
-  env: SupabaseApiEnv,
-  client: string,
-  taskIds: number[],
-  start: string | undefined,
-  end: string | undefined,
-  stepSec: number,
-  limit = 1500,
-  hyperdriveSession?: HyperdriveSession,
-): Promise<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }> {
-  return callReadRpcPreferHyperdrive<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }>(
-    env,
-    'cfm_ping_rollup_range_with_stats',
-    `SELECT public.cfm_ping_rollup_range_with_stats($1, ${taskIdsJsonbLiteral(taskIds)}, $2, $3, $4, $5) AS result`,
-    [client, start ?? null, end ?? null, stepSec, limit],
-    {
-      input_client: client,
-      input_task_ids: taskIds,
-      input_start: start,
-      input_end: end,
-      input_step_sec: stepSec,
-      input_limit: limit,
     },
     hyperdriveSession,
   );

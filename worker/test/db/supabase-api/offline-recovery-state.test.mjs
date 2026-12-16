@@ -3,21 +3,62 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { BUNDLED_SUPABASE_MIGRATIONS } from '../../../src/generated/supabase-migrations.ts';
 import { applyApplicationMigrations, applyMigration, createTestDatabase, rpc } from '../../../../scripts/test-support/postgres.mjs';
+import { createD1Database } from '../../../../scripts/test-support/d1.mjs';
+import { createWorkerLoader } from '../../../test-support/worker-module.mjs';
 
 const migration = await readFile(new URL('../../../../supabase/migrations/2_functions.sql', import.meta.url), 'utf8');
 const generated = BUNDLED_SUPABASE_MIGRATIONS.find(({ version }) => version === '2_functions')?.sql;
 assert.ok(generated);
 
 for (const source of [migration, generated]) {
-  assert.match(
-    source,
-    /last_notified\s*=\s*case\s+when\s+input_last_notified\s+is\s+null\s+then\s+alert_state\.last_notified\s+else\s+nullif\(input_last_notified,\s*''\)::timestamptz\s+end/i,
-  );
+  // 告警状态已迁到 D1：Supabase 函数里不应再有 alert_state 相关逻辑。
+  assert.doesNotMatch(source, /alert_state|alert_rules/i);
   assert.deepEqual([...source.matchAll(/drop\s+(?:function|table|index)\s+if\s+exists\s+([^;]+);/gi)], []);
   assert.match(source, /where n\.nspname = 'public' and p\.prokind = 'f'[\s\S]*?revoke all on function %s from public, anon, authenticated[\s\S]*?grant execute on function %s to service_role/i);
 }
+assert.equal(generated.replace(/\r\n/g, '\n').trim(), migration.replace(/\r\n/g, '\n').replace(/^\s*begin\s*;\s*/i, '').replace(/\s*commit\s*;\s*$/i, '').trim(),
+  'bundled 2_functions must match supabase/migrations/2_functions.sql (run npm run build:migrations)');
 
-test('alert_state upsert RPC keeps its effective privileges and clears last_notified on recovery', async () => {
+const loader = createWorkerLoader({ db: null });
+const d1 = loader.load('worker/src/db/d1/client.ts');
+
+test('alert_state upsert keeps last_notified unless given and clears it on recovery', async t => {
+  const database = createD1Database();
+  t.after(() => database.close());
+  await d1.createD1Client(database, { uuid: 'offline-gate', name: 'Synthetic offline node' });
+  const rule = await d1.createD1AlertRule(database, {
+    kind: 'offline',
+    name: 'Synthetic offline rule',
+    enabled: true,
+    scope: { mode: 'all', ids: [] },
+    params: { grace_period_sec: 300 },
+  });
+  const readState = () => {
+    const [row] = database.query("select last_notified, state from alert_state where rule_id = ? and client = 'offline-gate'", rule.id);
+    return { last_notified: row.last_notified, state: JSON.parse(row.state) };
+  };
+
+  await d1.upsertD1AlertState(database, rule.id, 'offline-gate', '2026-09-09T00:00:01Z', { offline_since: '2026-09-08T23:54:01Z' });
+  const offlineState = readState();
+  assert.equal(offlineState.last_notified, '2026-09-09T00:00:01Z');
+  assert.equal(offlineState.state.offline_since, '2026-09-08T23:54:01Z');
+
+  // 不传 last_notified（undefined）时保留已有时间戳。
+  await d1.upsertD1AlertState(database, rule.id, 'offline-gate', undefined, { offline_since: '2026-09-08T23:54:01Z', streak: 2 });
+  const preservedState = readState();
+  assert.equal(preservedState.last_notified, '2026-09-09T00:00:01Z');
+  assert.equal(preservedState.state.streak, 2);
+
+  // 传空字符串表示确认恢复：last_notified 清为 NULL。
+  await d1.upsertD1AlertState(database, rule.id, 'offline-gate', '', { month_key: '2026-09', month_offline_ms: 360000 });
+  const recoveredState = readState();
+  assert.equal(recoveredState.last_notified, null,
+    'confirmed recovery stores NULL, not an empty timestamp or the old outage marker');
+  assert.equal(recoveredState.state.month_key, '2026-09');
+  assert.equal(Number(recoveredState.state.month_offline_ms), 360000);
+});
+
+test('Supabase RPCs keep their effective privileges across migration replay', async () => {
   const database = await createTestDatabase({ migrate: false });
   try {
     for (let install = 0; install < 2; install++) {
@@ -34,7 +75,7 @@ test('alert_state upsert RPC keeps its effective privileges and clears last_noti
         exists (select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner)))
           where grantee = 0 and privilege_type = 'EXECUTE') as public_execute
         from pg_proc p
-        where p.oid = to_regprocedure('public.cfm_upsert_alert_state(bigint,text,text,jsonb)')`);
+        where p.oid = to_regprocedure('public.cfm_history_prune(timestamptz,integer)')`);
       assert.deepEqual(rows, [{
         anon_execute: false,
         authenticated_execute: false,
@@ -43,61 +84,14 @@ test('alert_state upsert RPC keeps its effective privileges and clears last_noti
       }]);
     }
 
+    assert.equal((await database.query(
+      "select to_regprocedure('public.cfm_upsert_alert_state(bigint,text,text,jsonb)') as fn")).rows[0].fn, null);
+
     for (const role of ['anon', 'authenticated']) {
       await database.exec(`set role ${role}`);
       try {
-        await assert.rejects(rpc(database, 'cfm_upsert_alert_state', {
-          input_rule_id: 1,
-          input_client: 'offline-gate',
-          input_last_notified: '',
-          input_state: {},
-        }), { code: '42501' });
+        await assert.rejects(rpc(database, 'cfm_history_prune'), { code: '42501' });
       } finally { await database.exec('reset role'); }
     }
-
-    await database.exec(`set role service_role;
-      insert into clients(uuid, name) values ('offline-gate', 'Synthetic offline node');
-      insert into alert_rules(kind, name, enabled, scope, params)
-        values ('offline', 'Synthetic offline rule', 1, '{"mode":"all","ids":[]}'::jsonb, '{"grace_period_sec":300}'::jsonb);`);
-    const ruleId = Number((await database.query("select id from alert_rules where name = 'Synthetic offline rule'")).rows[0].id);
-
-    const readState = async () => (await database.query(
-      "select last_notified, state from alert_state where rule_id = $1 and client = 'offline-gate'",
-      [ruleId],
-    )).rows[0];
-
-    await rpc(database, 'cfm_upsert_alert_state', {
-      input_rule_id: ruleId,
-      input_client: 'offline-gate',
-      input_last_notified: '2026-09-09T00:00:01Z',
-      input_state: { offline_since: '2026-09-08T23:54:01Z' },
-    });
-    const offlineState = await readState();
-    assert.equal(offlineState.last_notified.toISOString(), '2026-09-09T00:00:01.000Z');
-    assert.equal(offlineState.state.offline_since, '2026-09-08T23:54:01Z');
-
-    // Passing null for input_last_notified preserves the existing timestamp.
-    await rpc(database, 'cfm_upsert_alert_state', {
-      input_rule_id: ruleId,
-      input_client: 'offline-gate',
-      input_last_notified: null,
-      input_state: { offline_since: '2026-09-08T23:54:01Z', streak: 2 },
-    });
-    const preservedState = await readState();
-    assert.equal(preservedState.last_notified.toISOString(), '2026-09-09T00:00:01.000Z');
-    assert.equal(preservedState.state.streak, 2);
-
-    // Passing empty string clears last_notified to NULL upon recovery.
-    await rpc(database, 'cfm_upsert_alert_state', {
-      input_rule_id: ruleId,
-      input_client: 'offline-gate',
-      input_last_notified: '',
-      input_state: { month_key: '2026-09', month_offline_ms: 360000 },
-    });
-    const recoveredState = await readState();
-    assert.equal(recoveredState.last_notified, null,
-      'confirmed recovery stores NULL, not an empty timestamp or the old outage marker');
-    assert.equal(recoveredState.state.month_key, '2026-09');
-    assert.equal(Number(recoveredState.state.month_offline_ms), 360000);
   } finally { await database.close(); }
 });

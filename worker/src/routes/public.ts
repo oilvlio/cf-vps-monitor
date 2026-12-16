@@ -194,11 +194,13 @@ export function invalidatePublicMetadataCache(
   publicClientsSnapshotEpoch += 1;
   publicClientsSnapshotCache = null;
   publicClientsSnapshotPending = null;
-  void deleteMetaKv(
-    env?.META_KV,
-    [META_KV_KEYS.publicClients, META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings],
-    waitUntil,
-  );
+  if (env?.META_KV) {
+    void deleteMetaKv(
+      env.META_KV,
+      [META_KV_KEYS.publicClients, META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings],
+      waitUntil,
+    );
+  }
 }
 
 function publicJsonResponse(c: PublicContext, value: unknown, maxAgeSeconds: number, cacheState: string): Response {
@@ -245,7 +247,7 @@ export async function hasAdminSession(c: PublicContext): Promise<boolean> {
 }
 
 export async function refreshPublicClientsKv(
-  env: { META_KV?: KVNamespace },
+  env: { META_KV: KVNamespace },
   database: db.QueryDatabase,
   waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<PublicClient[]> {
@@ -267,7 +269,7 @@ export async function getPublicClientsSnapshot(c: PublicContext, database: db.Qu
   if (!force && publicClientsSnapshotPending) return publicClientsSnapshotPending;
 
   const epoch = publicClientsSnapshotEpoch;
-  const kv = c?.env?.META_KV;
+  const kv = c.env.META_KV;
   const waitUntil = c ? waitUntilFrom(c) : undefined;
   const pending = (async (): Promise<PublicClientsSnapshot> => {
     let publicClients = !force

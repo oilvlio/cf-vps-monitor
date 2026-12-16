@@ -8,7 +8,6 @@ const TASK = 11;
 const BASE_MS = Math.floor((Date.now() - 60 * 60 * 1000) / (30 * 60 * 1000)) * 30 * 60 * 1000;
 const BASE = new Date(BASE_MS).toISOString();
 const END = new Date(BASE_MS + 2 * 60 * 60 * 1000).toISOString();
-const LATER = new Date(BASE_MS + 4 * 60 * 60 * 1000).toISOString();
 
 const RPC_ARGS = {
   cfm_insert_monitor_record: {
@@ -20,12 +19,6 @@ const RPC_ARGS = {
     input_results: [{ taskId: String(TASK), value: 12 }],
   },
 
-  cfm_build_rollup: { input_family: 'ping', input_now: LATER, input_max_buckets: 4 },
-
-  cfm_records_range_aggregated: {
-    input_client: CLIENT, input_start: BASE, input_end: END,
-    input_bucket_sec: 900, input_limit: 10, input_sample_sec: 120,
-  },
   cfm_records_range_aggregated_raw: {
     input_client: CLIENT, input_start: BASE, input_end: END,
     input_bucket_sec: 900, input_limit: 10, input_sample_sec: 120,
@@ -43,10 +36,6 @@ const RPC_ARGS = {
     input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
     input_bucket_sec: 1800, input_limit: 10,
   },
-  cfm_ping_rollup_range_with_stats: {
-    input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
-    input_step_sec: 1800, input_limit: 10,
-  },
   cfm_ping_stats_for_tasks_range: {
     input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
   },
@@ -55,10 +44,9 @@ const RPC_ARGS = {
   cfm_history_prune: { input_now: new Date().toISOString() },
 
   cfm_delete_clients: { input_uuids: ['smoke-missing-client'] },
-  cfm_delete_ping_task: { input_id: 999_999 },
 };
 
-const HISTORY_RPC_NAME = /^cfm_(?:insert_monitor_record|insert_ping_snapshot|records_range_[a-z_]+|latest_record_times_for_clients|load_metric_window_stats|ping_records_for_tasks_range[a-z_]*|ping_rollup_range(?:_with_stats)?|ping_stats_[a-z_]+|build_rollup|history_maintenance_status|delete_clients|delete_ping_task)$/;
+const HISTORY_RPC_NAME = /^cfm_(?:insert_monitor_record|insert_ping_snapshot|records_range_[a-z_]+|latest_record_times_for_clients|load_metric_window_stats|ping_records_for_tasks_range[a-z_]*|ping_stats_[a-z_]+|history_maintenance_status|delete_clients)$/;
 
 async function workerHistoryRpcs() {
   const source = await readFile(
@@ -75,12 +63,7 @@ async function workerHistoryRpcs() {
 test('every Worker history RPC executes against a fresh PGlite database', async () => {
   const database = await createTestDatabase();
   try {
-    await database.exec(`
-      insert into public.clients (uuid, name) values ('${CLIENT}', 'Smoke');
-      insert into public.ping_tasks (id, name, target, clients)
-        values (${TASK}, 'smoke', 'example.com', '["${CLIENT}"]');
-    `);
-
+    // clients / ping_tasks 已迁到 D1；这里的 RPC 只读写 Supabase 的时序表，无需预置节点。
     const used = await workerHistoryRpcs();
     const missing = used.filter(name => !Object.hasOwn(RPC_ARGS, name));
     assert.deepEqual(missing, [], `add minimal arguments for new Worker history RPC(s): ${missing.join(', ')}`);

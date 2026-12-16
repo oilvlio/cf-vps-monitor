@@ -1,754 +1,7 @@
--- 函数（RPC）终态。一次性从真实 Postgres 目录生成，之后手工维护。
--- 每个函数仅保留一份定义；历史导出器已加防覆盖保护，不用于日常更新。
--- 结构在 1_schema.sql；不要在这里新增表/列 DDL。
+-- CF VPS Monitor - Supabase 最终态函数（RPC），仅保留时序、流量与保留期维护函数。
+-- 业务元数据（D1 DB）与 30 分钟聚合（D1 ROLLUP_DB）不再在 Supabase 建表或保留兼容函数。
 set local search_path = public;
 
-CREATE OR REPLACE FUNCTION public.cfm_settings_by_keys(input_keys text[])
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
-  from settings
-   where input_keys is null or key = any(input_keys);
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_set_settings(input_settings jsonb)
- RETURNS void
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  if input_settings is null or jsonb_typeof(input_settings) <> 'object' then
-    raise exception 'input_settings must be a JSON object';
-  end if;
-
-  if exists (
-    select 1 from jsonb_each_text(input_settings) incoming
-    where incoming.key in ('telegram_bot_token','telegram_chat_id','webhook_url','webhook_secret',
-      'webhook_password','webhook_headers_json','webhook_body_template','webhook_username','turnstile_secret_key')
-      and incoming.value <> '' and incoming.value not like 'enc:settings:v1:%'
-  ) then
-    raise exception 'encrypted credential update must use Worker settings API';
-  end if;
-
-  insert into settings (key, value)
-  select key, value
-  from jsonb_each_text(input_settings)
-  on conflict (key) do update set value = excluded.value;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_public_clients()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data)), '[]'::jsonb)
-  from (
-    select
-      uuid, name, cpu_name, virtualization, arch, cpu_cores, os,
-      kernel_version, gpu_name, ipv4, ipv6, region, public_remark,
-      mem_total, swap_total, disk_total, version, price, billing_cycle,
-      auto_renewal, currency, expired_at, "group", tags,
-      traffic_limit, traffic_limit_type, traffic_reset_day, sort_order, created_at, updated_at
-    from clients
-    order by sort_order asc, lower(name) asc, created_at asc
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_admin_clients()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data)), '[]'::jsonb)
-  from (
-    select
-      uuid, ''::text as token, ''::text as token_hash,
-      token_last_used_at, token_last_used_ip, token_rotated_at,
-      name, cpu_name, virtualization, arch, cpu_cores, os,
-      kernel_version, gpu_name, ipv4, ipv6, region, public_remark,
-      mem_total, swap_total, disk_total, version, price, billing_cycle,
-      auto_renewal, currency, expired_at, "group", tags,
-      traffic_limit, traffic_limit_type, traffic_reset_day, sort_order, created_at, updated_at
-    from clients
-    order by sort_order asc, lower(name) asc, created_at asc
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_scheduled_clients()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(
-    jsonb_build_object(
-      'uuid', uuid,
-      'name', name,
-      'created_at', created_at,
-      'expired_at', expired_at
-    )
-    order by sort_order asc, lower(name) asc, created_at asc
-  ), '[]'::jsonb)
-  from (
-    select uuid, name, created_at, expired_at, sort_order
-    from clients
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_scheduled_clients_by_ids(input_uuids jsonb)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with ids as (
-    select distinct on (uuid) uuid, ord
-    from jsonb_array_elements_text(coalesce(input_uuids, '[]'::jsonb)) with ordinality as item(uuid, ord)
-    where trim(uuid) <> ''
-    order by uuid, ord
-  )
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by ids.ord), '[]'::jsonb)
-  from ids
-  join lateral (
-    select uuid, name, created_at, expired_at
-    from clients
-    where clients.uuid = ids.uuid
-  ) row_data on true;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_client(input_uuid text)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select to_jsonb(row_data)
-  from (
-    select *
-    from clients
-    where uuid = input_uuid
-    limit 1
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_clients_by_ids(input_uuids jsonb)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with ids as (
-    select distinct on (uuid) uuid, ord
-    from jsonb_array_elements_text(coalesce(input_uuids, '[]'::jsonb)) with ordinality as item(uuid, ord)
-    where trim(uuid) <> ''
-    order by uuid, ord
-  )
-  select coalesce(jsonb_agg(to_jsonb(c) order by ids.ord), '[]'::jsonb)
-  from ids
-  join clients c on c.uuid = ids.uuid;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_client_ids()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(uuid), '[]'::jsonb)
-  from clients;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_create_enrollment(input_uuid text, input_hash text)
- RETURNS boolean LANGUAGE plpgsql SET search_path TO 'public' AS $function$
-begin
-  perform 1 from clients where uuid = input_uuid for update;
-  if not found then return false; end if;
-  delete from enrollment_tokens where client = input_uuid or expires_at <= now();
-  insert into enrollment_tokens(token_hash, client, expires_at)
-    values (input_hash, input_uuid, now() + interval '10 minutes');
-  return true;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_enroll(input_hash text, input_token_hash text)
- RETURNS boolean LANGUAGE plpgsql SET search_path TO 'public' AS $function$
-declare target text;
-begin
-  if input_token_hash !~ '^sha256:[0-9a-f]{64}$' then return false; end if;
-  select client into target from enrollment_tokens where token_hash = input_hash;
-  if target is null then return false; end if;
-  perform 1 from clients where uuid = target for update;
-  if not found then return false; end if;
-  update enrollment_tokens set used_at = now()
-    where token_hash = input_hash and used_at is null and expires_at > now();
-  if not found then return false; end if;
-  update clients set pending_token_hash = input_token_hash where uuid = target;
-  return true;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_client_create_conflict(input_uuid text, input_token_hash text)
- RETURNS text
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select case
-    when exists (select 1 from clients where uuid = input_uuid) then 'uuid'
-    when exists (
-      select 1
-      from clients
-      where token_hash = input_token_hash and input_token_hash <> ''
-    ) then 'token'
-    else null
-  end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_create_client(input_client jsonb)
- RETURNS jsonb
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  insert into clients (
-    uuid, token_hash, token_rotated_at, name, sort_order,
-    traffic_limit_type, traffic_reset_day
-  )
-  values (
-    coalesce(nullif(input_client->>'uuid', ''), gen_random_uuid()::text),
-    case when input_client ? 'token_hash' and input_client->>'token_hash' ~ '^sha256:[0-9a-f]{64}$'
-      then input_client->>'token_hash' else null end,
-    now(),
-    coalesce(input_client->>'name', ''),
-    coalesce((input_client->>'sort_order')::integer, (select coalesce(max(sort_order), 0) + 1 from clients)),
-    coalesce(nullif(input_client->>'traffic_limit_type', ''), 'sum'),
-    least(greatest(coalesce((input_client->>'traffic_reset_day')::smallint, 1), 1), 31)
-  )
-  returning to_jsonb(clients);
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_agent_client_identity_by_token(input_token_hash text)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  update clients set token_hash = pending_token_hash, pending_token_hash = null,
-    token_rotated_at = now(), updated_at = now()
-  where pending_token_hash = input_token_hash and input_token_hash <> '';
-  return (select to_jsonb(row_data)
-  from (
-    select uuid, token_last_used_ip, token_rotated_at, created_at, name, "group"
-    from clients
-    where token_hash = input_token_hash and input_token_hash <> ''
-    limit 1
-  ) row_data);
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_mark_client_token_used(input_uuid text, input_ip text DEFAULT ''::text)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  target_uuid text;
-  previous_value text;
-  updated_count integer;
-  normalized_ip text := left(coalesce(trim(input_ip), ''), 128);
-begin
-  -- 在同一个事务内锁定并读取更新前的 IP，作为来源 IP 变化的权威「旧值」。
-  -- 节流窗口（15 分钟）内不更新，直接返回 updated=false，previous_ip 无意义。
-  select uuid, token_last_used_ip
-    into target_uuid, previous_value
-  from clients
-  where uuid = input_uuid
-    and (
-      token_last_used_at is null
-      or token_last_used_at < now() - interval '15 minutes'
-    )
-  for update;
-
-  if target_uuid is null then
-    return jsonb_build_object('updated', false, 'previous_ip', null);
-  end if;
-
-  update clients
-  set token_last_used_at = now(),
-      token_last_used_ip = case when normalized_ip <> '' then normalized_ip else token_last_used_ip end
-  where uuid = input_uuid;
-  get diagnostics updated_count = row_count;
-
-  return jsonb_build_object(
-    'updated', updated_count > 0,
-    'previous_ip', nullif(previous_value, '')
-  );
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_rotate_client_token(input_uuid text, input_token_hash text)
- RETURNS jsonb
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  update clients
-  set pending_token_hash = null,
-      token_hash = input_token_hash,
-      token_last_used_at = null,
-      token_last_used_ip = '',
-      token_rotated_at = now(),
-      updated_at = now()
-  where uuid = input_uuid
-  returning to_jsonb(clients);
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_update_client_returning(input_uuid text, input_patch jsonb)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  row_data clients%rowtype;
-begin
-  if input_patch is null or jsonb_typeof(input_patch) <> 'object' then
-    return null;
-  end if;
-
-  update clients
-  set
-    name = case when input_patch ? 'name' then coalesce(input_patch->>'name', '') else name end,
-    cpu_name = case when input_patch ? 'cpu_name' then coalesce(input_patch->>'cpu_name', '') else cpu_name end,
-    virtualization = case when input_patch ? 'virtualization' then coalesce(input_patch->>'virtualization', '') else virtualization end,
-    arch = case when input_patch ? 'arch' then coalesce(input_patch->>'arch', '') else arch end,
-    cpu_cores = case when input_patch ? 'cpu_cores' then coalesce((input_patch->>'cpu_cores')::integer, 0) else cpu_cores end,
-    os = case when input_patch ? 'os' then coalesce(input_patch->>'os', '') else os end,
-    kernel_version = case when input_patch ? 'kernel_version' then coalesce(input_patch->>'kernel_version', '') else kernel_version end,
-    gpu_name = case when input_patch ? 'gpu_name' then coalesce(input_patch->>'gpu_name', '') else gpu_name end,
-    ipv4 = case when input_patch ? 'ipv4' then coalesce(input_patch->>'ipv4', '') else ipv4 end,
-    ipv6 = case when input_patch ? 'ipv6' then coalesce(input_patch->>'ipv6', '') else ipv6 end,
-    region = case when input_patch ? 'region' then coalesce(input_patch->>'region', '') else region end,
-    public_remark = case when input_patch ? 'public_remark' then coalesce(input_patch->>'public_remark', '') else public_remark end,
-    mem_total = case when input_patch ? 'mem_total' then coalesce((input_patch->>'mem_total')::double precision, 0) else mem_total end,
-    swap_total = case when input_patch ? 'swap_total' then coalesce((input_patch->>'swap_total')::double precision, 0) else swap_total end,
-    disk_total = case when input_patch ? 'disk_total' then coalesce((input_patch->>'disk_total')::double precision, 0) else disk_total end,
-    version = case when input_patch ? 'version' then coalesce(input_patch->>'version', '') else version end,
-    price = case when input_patch ? 'price' then coalesce((input_patch->>'price')::double precision, 0) else price end,
-    billing_cycle = case when input_patch ? 'billing_cycle' then coalesce((input_patch->>'billing_cycle')::smallint, 0) else billing_cycle end,
-    auto_renewal = case when input_patch ? 'auto_renewal' then case when lower(coalesce(input_patch->>'auto_renewal', '')) in ('true', '1') then 1 else 0 end else auto_renewal end,
-    currency = case when input_patch ? 'currency' then coalesce(input_patch->>'currency', '$') else currency end,
-    expired_at = case when input_patch ? 'expired_at' then nullif(input_patch->>'expired_at', '')::timestamptz else expired_at end,
-    "group" = case when input_patch ? 'group' then coalesce(input_patch->>'group', '') else "group" end,
-    tags = case when input_patch ? 'tags' then coalesce(input_patch->>'tags', '') else tags end,
-    traffic_limit = case when input_patch ? 'traffic_limit' then coalesce((input_patch->>'traffic_limit')::bigint, 0) else traffic_limit end,
-    traffic_limit_type = case when input_patch ? 'traffic_limit_type' then coalesce(input_patch->>'traffic_limit_type', 'sum') else traffic_limit_type end,
-    traffic_reset_day = case when input_patch ? 'traffic_reset_day'
-      then least(greatest(coalesce((input_patch->>'traffic_reset_day')::smallint, 1), 1), 31)
-      else traffic_reset_day end,
-    sort_order = case when input_patch ? 'sort_order' then coalesce((input_patch->>'sort_order')::integer, 0) else sort_order end,
-    updated_at = now()
-  where uuid = input_uuid
-  returning * into row_data;
-
-  if not found then
-    return null;
-  end if;
-  return to_jsonb(row_data);
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_update_client(input_uuid text, input_patch jsonb)
- RETURNS boolean
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  select public.cfm_update_client_returning(input_uuid, input_patch) is not null;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_delete_clients(input_uuids jsonb)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  ids text[];
-  removed integer := 0;
-  host_deleted integer := 0;
-  ping_deleted integer := 0;
-begin
-  select coalesce(array_agg(distinct trim(item)), array[]::text[])
-  into ids
-  from jsonb_array_elements_text(coalesce(input_uuids, '[]'::jsonb)) item
-  where trim(item) <> '';
-
-  if coalesce(array_length(ids, 1), 0) = 0 then
-    return jsonb_build_object(
-      'removed', 0,
-      'deleted_records', jsonb_build_object(
-        'host_rollup', 0, 'ping_rollup', 0
-      )
-    );
-  end if;
-
-  -- Delete the parent first. That statement waits for any in-flight rollup
-  -- holding a KEY SHARE lock on these clients, so the dependent deletes below
-  -- run with a fresh snapshot and remove the rows that rollup just committed.
-  delete from clients where uuid = any(ids);
-  get diagnostics removed = row_count;
-
-  delete from host_rollup where client = any(ids);
-  get diagnostics host_deleted = row_count;
-
-  delete from ping_rollup where client = any(ids);
-  get diagnostics ping_deleted = row_count;
-
-  return jsonb_build_object(
-    'removed', removed,
-    'deleted_records', jsonb_build_object(
-      'host_rollup', host_deleted,
-      'ping_rollup', ping_deleted
-    )
-  );
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_prune_client_references(input_uuids jsonb)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  remove_ids text[] := '{}';
-  ping_tasks_updated integer := 0;
-  alert_rules_updated integer := 0;
-  agent_policy_deleted integer := 0;
-begin
-  select coalesce(array_agg(distinct trim(uuid)), '{}')
-  into remove_ids
-  from jsonb_array_elements_text(coalesce(input_uuids, '[]'::jsonb)) as item(uuid)
-  where trim(uuid) <> '';
-
-  if array_length(remove_ids, 1) is null then
-    return jsonb_build_object(
-      'ping_tasks_updated', 0,
-      'alert_rules_updated', 0,
-      'agent_policy_deleted', 0
-    );
-  end if;
-
-  with candidates as (
-    select p.id,
-      (
-        select coalesce(jsonb_agg(client), '[]'::jsonb)
-        from jsonb_array_elements_text(p.clients) as item(client)
-        where not (client = any(remove_ids))
-      ) as next_clients
-    from ping_tasks p
-    where p.all_clients = 0
-      and exists (
-        select 1
-        from jsonb_array_elements_text(p.clients) as item(client)
-        where client = any(remove_ids)
-      )
-  ), updated as (
-    update ping_tasks p
-    set clients = candidates.next_clients
-    from candidates
-    where p.id = candidates.id
-      and p.clients is distinct from candidates.next_clients
-    returning 1
-  )
-  select count(*)::integer into ping_tasks_updated from updated;
-
-  with candidates as (
-    select r.id,
-      jsonb_set(
-        r.scope,
-        '{ids}',
-        (
-          select coalesce(jsonb_agg(client), '[]'::jsonb)
-          from jsonb_array_elements_text(coalesce(r.scope->'ids', '[]'::jsonb)) as item(client)
-          where not (client = any(remove_ids))
-        )
-      ) as next_scope
-    from alert_rules r
-    where r.scope->>'mode' = 'servers'
-      and exists (
-        select 1
-        from jsonb_array_elements_text(coalesce(r.scope->'ids', '[]'::jsonb)) as item(client)
-        where client = any(remove_ids)
-      )
-  ), updated as (
-    update alert_rules r
-    set scope = candidates.next_scope, updated_at = now()
-    from candidates
-    where r.id = candidates.id
-      and r.scope is distinct from candidates.next_scope
-    returning 1
-  )
-  select count(*)::integer into alert_rules_updated from updated;
-
-  delete from agent_policy
-  where scope = 'server' and scope_id = any(remove_ids);
-  get diagnostics agent_policy_deleted = row_count;
-
-  return jsonb_build_object(
-    'ping_tasks_updated', ping_tasks_updated,
-    'alert_rules_updated', alert_rules_updated,
-    'agent_policy_deleted', agent_policy_deleted
-  );
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_reorder_clients(input_uuids jsonb)
- RETURNS integer
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  input_count integer;
-  existing_count integer;
-  updated_count integer;
-begin
-  with input_order as (
-    select uuid, min(ord)::integer as ord
-    from jsonb_array_elements_text(coalesce(input_uuids, '[]'::jsonb)) with ordinality as item(uuid, ord)
-    where trim(uuid) <> ''
-    group by uuid
-  )
-  select count(*) into input_count from input_order;
-  if input_count = 0 then
-    return 0;
-  end if;
-
-  with input_order as (
-    select uuid, min(ord)::integer as ord
-    from jsonb_array_elements_text(coalesce(input_uuids, '[]'::jsonb)) with ordinality as item(uuid, ord)
-    where trim(uuid) <> ''
-    group by uuid
-  )
-  select count(*) into existing_count
-  from clients c
-  join input_order i on i.uuid = c.uuid;
-  if existing_count <> input_count then
-    raise exception 'Client uuid does not exist';
-  end if;
-
-  with input_order as (
-    select uuid, min(ord)::integer as ord
-    from jsonb_array_elements_text(coalesce(input_uuids, '[]'::jsonb)) with ordinality as item(uuid, ord)
-    where trim(uuid) <> ''
-    group by uuid
-  ),
-  final_order as (
-    select uuid, ord as sort_order
-    from input_order
-    union all
-    select c.uuid, (input_count + row_number() over (order by c.sort_order asc, lower(c.name) asc, c.created_at asc))::integer
-    from clients c
-    where not exists (select 1 from input_order i where i.uuid = c.uuid)
-  ),
-  updated as (
-    update clients c
-    set sort_order = f.sort_order,
-        updated_at = now()
-    from final_order f
-    where c.uuid = f.uuid
-      and c.sort_order is distinct from f.sort_order
-    returning c.uuid
-  )
-  select count(*) into updated_count from updated;
-
-  return updated_count;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_create_ping_task(input_task jsonb)
- RETURNS jsonb
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  insert into ping_tasks (name, clients, all_clients, type, target, interval_sec, timeout_ms, sort_order)
-  values (
-    coalesce(input_task->>'name', ''),
-    case when jsonb_typeof(input_task->'clients') = 'array' then input_task->'clients' else '[]'::jsonb end,
-    case when coalesce((input_task->>'all_clients')::boolean, false) then 1 else 0 end,
-    coalesce(input_task->>'type', 'icmp'),
-    coalesce(input_task->>'target', ''),
-    coalesce((input_task->>'interval_sec')::integer, 60),
-    least(greatest(coalesce((input_task->>'timeout_ms')::integer, 3000), 100), 5000),
-    coalesce(nullif((input_task->>'sort_order')::integer, 0), (select coalesce(max(sort_order), 0) + 1 from ping_tasks))
-  )
-  returning to_jsonb(ping_tasks.*);
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_update_ping_task(input_id integer, input_task jsonb)
- RETURNS jsonb
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  update ping_tasks
-  set
-    name = coalesce(input_task->>'name', name),
-    clients = case when jsonb_typeof(input_task->'clients') = 'array' then input_task->'clients' else clients end,
-    all_clients = case when input_task ? 'all_clients' then case when coalesce((input_task->>'all_clients')::boolean, false) then 1 else 0 end else all_clients end,
-    type = coalesce(input_task->>'type', type),
-    target = coalesce(input_task->>'target', target),
-    interval_sec = coalesce((input_task->>'interval_sec')::integer, interval_sec),
-    timeout_ms = least(greatest(coalesce((input_task->>'timeout_ms')::integer, timeout_ms), 100), 5000)
-  where id = input_id
-  returning to_jsonb(ping_tasks.*);
-$function$;
-
--- Apply one editor delta in a single transaction.
--- Lock current task rows in ID order; never write a membership array read by a Worker.
-CREATE OR REPLACE FUNCTION public.cfm_set_client_ping_assignment(
-  input_client text, input_desired jsonb, input_base jsonb
-)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  desired bigint[];
-  base bigint[];
-  changed_ids bigint[];
-  task ping_tasks%rowtype;
-  updated jsonb := '[]'::jsonb;
-  task_id bigint;
-begin
-  if input_client is null or trim(input_client) = ''
-    or jsonb_typeof(input_desired) is distinct from 'array'
-    or jsonb_typeof(input_base) is distinct from 'array' then
-    return jsonb_build_object('ok', false, 'status', 400, 'error', '任务列表格式不对');
-  end if;
-  select coalesce(array_agg(distinct value::bigint), '{}'::bigint[]) into desired from jsonb_array_elements_text(input_desired);
-  select coalesce(array_agg(distinct value::bigint), '{}'::bigint[]) into base from jsonb_array_elements_text(input_base);
-  select coalesce(array_agg(id), '{}'::bigint[]) into changed_ids from (
-    (select unnest(desired) as id except select unnest(base))
-    union (select unnest(base) except select unnest(desired))
-  ) delta;
-  if cardinality(changed_ids) > 40 then
-    return jsonb_build_object('ok', false, 'status', 400, 'error', '一次最多调整 40 个任务');
-  end if;
-
-  perform 1 from clients where uuid = input_client for update;
-  if not found then
-    return jsonb_build_object('ok', false, 'status', 404, 'error', '服务器不存在，可能已被删除');
-  end if;
-  perform id from ping_tasks where id = any(changed_ids) order by id for update;
-
-  -- Validate the complete request before changing any row.
-  foreach task_id in array changed_ids loop
-    select * into task from ping_tasks where id = task_id;
-    if not found then
-      if task_id = any(desired) then
-        return jsonb_build_object('ok', false, 'status', 400, 'error', '有任务已被删除，请刷新后重试');
-      end if;
-      continue;
-    end if;
-    if task.all_clients <> 0 then
-      return jsonb_build_object('ok', false, 'status', 400, 'error', '全局任务不能按服务器调整');
-    end if;
-    if task_id = any(desired) and not (task.clients ? input_client) and jsonb_array_length(task.clients) >= 500 then
-      return jsonb_build_object('ok', false, 'status', 400, 'error', '任务最多绑定 500 台服务器');
-    end if;
-  end loop;
-
-  for task in select * from ping_tasks where id = any(changed_ids) order by id loop
-    if task.id = any(desired) and not (task.clients ? input_client) then
-      update ping_tasks set clients = clients || jsonb_build_array(input_client) where id = task.id returning * into task;
-      updated := updated || jsonb_build_array(to_jsonb(task));
-    elsif not (task.id = any(desired)) and task.clients ? input_client then
-      update ping_tasks set clients = clients - input_client where id = task.id returning * into task;
-      updated := updated || jsonb_build_array(to_jsonb(task));
-    end if;
-  end loop;
-  return jsonb_build_object('ok', true, 'tasks', updated);
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_reorder_ping_tasks(input_ids jsonb)
- RETURNS integer
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  input_id integer;
-  final_id integer;
-  final_ids integer[] := '{}';
-  changed_count integer := 0;
-  next_order integer := 1;
-  old_order integer;
-begin
-  -- 必须按传入顺序取值：DISTINCT 不保证保序（实际会被改写成按 id 升序，导致手动排序「保存后又回退」），
-  -- 因此用 WITH ORDINALITY + ORDER BY ord 取原顺序，再在循环里去重（保留首次出现的位置）。
-  for input_id in
-    select value::integer
-    from jsonb_array_elements_text(case when jsonb_typeof(input_ids) = 'array' then input_ids else '[]'::jsonb end) with ordinality as item(value, ord)
-    where value ~ '^[0-9]+$' and value::integer > 0
-    order by ord
-  loop
-    if not (input_id = any(final_ids)) then
-      final_ids := array_append(final_ids, input_id);
-    end if;
-  end loop;
-
-  if cardinality(final_ids) = 0 then
-    return 0;
-  end if;
-
-  if exists (
-    select 1
-    from unnest(final_ids) id
-    where not exists (select 1 from ping_tasks where ping_tasks.id = id)
-  ) then
-    raise exception 'Ping task id does not exist';
-  end if;
-
-  for final_id in
-    select id
-    from ping_tasks
-    where not (id = any(final_ids))
-    order by sort_order asc, id asc
-  loop
-    final_ids := array_append(final_ids, final_id);
-  end loop;
-
-  foreach final_id in array final_ids loop
-    select sort_order into old_order from ping_tasks where id = final_id;
-    if old_order is distinct from next_order then
-      update ping_tasks set sort_order = next_order where id = final_id;
-      changed_count := changed_count + 1;
-    end if;
-    next_order := next_order + 1;
-  end loop;
-
-  return changed_count;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_delete_ping_task(input_id integer)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-declare
-  removed jsonb;
-begin
-  -- Parent first: waits for an in-flight rollup holding KEY SHARE, so the
-  -- dependent deletes below see and remove the rows it committed.
-  delete from public.ping_tasks where id = input_id returning to_jsonb(ping_tasks.*) into removed;
-
-  delete from public.ping_rollup where task_id = input_id;
-
-  return removed;
-end;
-$function$;
 
 CREATE OR REPLACE FUNCTION cfm_internal.setting_hours(input_key text, input_default integer, input_min integer, input_max integer)
  RETURNS integer
@@ -781,77 +34,114 @@ AS $function$
   end;
 $function$;
 
--- Reads are split at the raw retention boundary: raw is authoritative for
--- `time >= now - R_raw`, rollups for anything older. Align to the 30-minute
--- base bucket so a read bucket never straddles the two sources.
-CREATE OR REPLACE FUNCTION cfm_internal.read_raw_from(p_retention_key text, p_start timestamp with time zone)
- RETURNS timestamp with time zone
+CREATE OR REPLACE FUNCTION cfm_internal.raw_write_allowed(p_parent regclass, p_time timestamp with time zone)
+ RETURNS boolean
  LANGUAGE sql
  STABLE
  SET search_path TO 'pg_catalog', 'public', 'pg_temp'
 AS $function$
-  select greatest(
-    coalesce(p_start, '-infinity'::timestamptz),
-    date_bin(
-      interval '30 minutes',
-      now() - make_interval(hours => cfm_internal.retention_hours(p_retention_key)),
-      timestamptz '1970-01-01'
-    )
-  );
+  select p_time >= now() - make_interval(hours => cfm_internal.retention_hours(
+    case when p_parent = 'public.ping_snapshots'::regclass then 'ping_record_preserve_time'
+    else 'record_preserve_time' end)) and p_time <= now() + interval '1 day';
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_history_prune(input_now timestamp with time zone DEFAULT now(), input_batch integer DEFAULT 5000)
+CREATE OR REPLACE FUNCTION public.cfm_set_settings(input_settings jsonb)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'public'
+AS $function$
+begin
+  if input_settings is null or jsonb_typeof(input_settings) <> 'object' then
+    raise exception 'input_settings must be a JSON object';
+  end if;
+
+  if exists (
+    select 1 from jsonb_each_text(input_settings) incoming
+    where incoming.key in ('telegram_bot_token','telegram_chat_id','webhook_url','webhook_secret',
+      'webhook_password','webhook_headers_json','webhook_body_template','webhook_username','turnstile_secret_key')
+      and incoming.value <> '' and incoming.value not like 'enc:settings:v1:%'
+  ) then
+    raise exception 'encrypted credential update must use Worker settings API';
+  end if;
+
+  insert into settings (key, value)
+  select key, value
+  from jsonb_each_text(input_settings)
+  on conflict (key) do update set value = excluded.value;
+end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_delete_clients(input_uuids jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SET search_path TO 'public'
+AS $function$
+declare
+  ids text[];
+begin
+  select coalesce(array_agg(distinct trim(item)), array[]::text[])
+  into ids
+  from jsonb_array_elements_text(coalesce(input_uuids, '[]'::jsonb)) item
+  where trim(item) <> '';
+
+  if coalesce(array_length(ids, 1), 0) > 0 then
+    delete from public.traffic_daily where client = any(ids);
+    delete from public.traffic_counter_state where client = any(ids);
+    delete from public.records where client = any(ids);
+    delete from public.ping_snapshots where client = any(ids);
+  end if;
+
+  return jsonb_build_object(
+    'removed', coalesce(array_length(ids, 1), 0),
+    'deleted_records', jsonb_build_object(
+      'host_rollup', 0, 'ping_rollup', 0
+    )
+  );
+end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.cfm_history_prune(input_now timestamp with time zone DEFAULT now(), input_batch integer DEFAULT 10000)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'public', 'pg_temp'
 AS $function$
 declare
-  fam record;
-  client_id text;
-  cutoff timestamptz;
-  n integer;
-  total bigint := 0;
-  counts jsonb := '{}'::jsonb;
-  family_total bigint;
-  safe_batch integer := least(greatest(coalesce(input_batch,5000),1),50000);
+  rec_cutoff timestamptz := input_now - make_interval(hours => cfm_internal.retention_hours('record_preserve_time'));
+  ping_cutoff timestamptz := input_now - make_interval(hours => cfm_internal.retention_hours('ping_record_preserve_time'));
+  safe_batch integer := least(greatest(coalesce(input_batch, 10000), 1), 50000);
+  rec_deleted integer := 0;
+  ping_deleted integer := 0;
   result jsonb;
 begin
   if not pg_try_advisory_xact_lock(hashtext('cfm_history_prune')) then
-    return jsonb_build_object('deleted_rows',0,'deleted',counts);
+    return jsonb_build_object('deleted_rows', 0, 'deleted', '{}'::jsonb);
   end if;
-  for fam in select * from (values
-    ('records','time','record_preserve_time'),
-    ('ping_snapshots','time','ping_record_preserve_time'),
-    ('host_rollup','bucket_start','rollup_preserve_time'),
-    ('ping_rollup','bucket_start','rollup_preserve_time')
-  ) as v(tbl,col,retention_key) loop
-    cutoff := input_now - make_interval(hours => cfm_internal.retention_hours(fam.retention_key));
-    family_total := 0;
-    -- Probe by client so the existing primary keys serve the expiry check.
-    -- Only clients with eligible rows enter the write path.
-    for client_id in execute format(
-      'select c.uuid from public.clients c cross join lateral
-        (select 1 from public.%I h where h.client=c.uuid and h.%I < $1 limit 1) expired
-       order by c.uuid', fam.tbl,fam.col) using cutoff loop
-      -- Exactly one capped deletion per node/table. No retry loop, backlog
-      -- scan or continuation state; the next scheduled prune makes progress.
-      execute format('delete from public.%I where ctid in
-        (select ctid from public.%I where client=$1 and %I < $2 limit $3)',
-        fam.tbl,fam.tbl,fam.col) using client_id,cutoff,safe_batch;
-      get diagnostics n = row_count;
-      family_total := family_total+n;
-    end loop;
-    total := total+family_total;
-    counts := counts || jsonb_build_object(fam.tbl,family_total);
-  end loop;
-  result := jsonb_build_object('deleted_rows',total,'deleted',counts);
-  if total = 0 then
-    return result;
+
+  -- 没有过期行时不发 DELETE：空闲的定时清理不应产生任何写语句。
+  if exists (select 1 from public.records where time < rec_cutoff) then
+    delete from public.records where ctid in (
+      select ctid from public.records where time < rec_cutoff order by time asc limit safe_batch
+    );
+    get diagnostics rec_deleted = row_count;
   end if;
-  insert into public.settings(key,value) values ('history_last_prune',
-    (result || jsonb_build_object('checked_at',input_now))::text)
-  on conflict(key) do update set value=excluded.value;
+
+  if exists (select 1 from public.ping_snapshots where time < ping_cutoff) then
+    delete from public.ping_snapshots where ctid in (
+      select ctid from public.ping_snapshots where time < ping_cutoff order by time asc limit safe_batch
+    );
+    get diagnostics ping_deleted = row_count;
+  end if;
+
+  result := jsonb_build_object(
+    'deleted_rows', rec_deleted + ping_deleted,
+    'deleted', jsonb_build_object('records', rec_deleted, 'ping_snapshots', ping_deleted)
+  );
+  if rec_deleted + ping_deleted > 0 then
+    insert into public.settings(key, value) values ('history_last_prune',
+      (result || jsonb_build_object('checked_at', input_now))::text)
+    on conflict(key) do update set value = excluded.value;
+  end if;
   return result;
 end;
 $function$;
@@ -863,94 +153,15 @@ CREATE OR REPLACE FUNCTION public.cfm_history_maintenance_status()
  SET search_path TO 'pg_catalog', 'public', 'pg_temp'
 AS $function$
   select jsonb_build_object(
-    'checked_at',statement_timestamp(),
-    'retention',jsonb_build_object(
-      'records',now()-make_interval(hours=>cfm_internal.retention_hours('record_preserve_time')),
-      'ping_snapshots',now()-make_interval(hours=>cfm_internal.retention_hours('ping_record_preserve_time')),
-      'rollups',now()-make_interval(hours=>cfm_internal.retention_hours('rollup_preserve_time'))),
-    'rollups',(select jsonb_object_agg(f.family,jsonb_build_object(
-      'watermark',rs.watermark,
-      'lag_seconds',case when rs.watermark is null then null else greatest(0,extract(epoch from now()-rs.watermark))::bigint end))
-      from (values ('host'),('ping')) f(family) left join cfm_internal.rollup_state rs using(family)),
-    'last_prune',(select value::jsonb from public.settings where key='history_last_prune'));
-$function$;
-
-
-
-
-CREATE OR REPLACE FUNCTION public.cfm_delete_old_audit_logs(input_before_time text, input_max_batches integer DEFAULT 200)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  delete_limit integer := least(greatest(coalesce(input_max_batches, 200), 1), 1000) * 100;
-  audit_logs_deleted integer;
-begin
-  with doomed as (
-    select id from audit_logs where time < input_before_time::timestamptz order by time, id limit delete_limit
-  ), deleted as (
-    delete from audit_logs where id in (select id from doomed) returning 1
-  )
-  select count(*)::integer into audit_logs_deleted from deleted;
-
-  return jsonb_build_object('audit_logs', audit_logs_deleted,
-    'has_more', exists(select 1 from audit_logs where time < input_before_time::timestamptz));
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_audit_logs_paged(input_page integer DEFAULT 1, input_limit integer DEFAULT 50, input_action text DEFAULT NULL::text, input_search text DEFAULT NULL::text)
- RETURNS jsonb
- LANGUAGE plpgsql
- STABLE
- SET search_path TO 'public'
-AS $function$
-declare
-  safe_page integer := greatest(coalesce(input_page, 1), 1);
-  safe_limit integer := least(greatest(coalesce(input_limit, 50), 1), 500);
-  action_filter text := nullif(trim(coalesce(input_action, '')), '');
-  search_text text := left(trim(coalesce(input_search, '')), 200);
-  search_pattern text := null;
-begin
-  -- 关键词当字面量匹配：转义 LIKE 通配符（反斜杠、% 和 _），否则搜 "_" 会命中所有行。
-  if search_text <> '' then
-    search_pattern := '%' || replace(replace(replace(search_text, '\', '\\'), '%', '\%'), '_', '\_') || '%';
-  end if;
-
-  return (
-  with rows as (
-    select id, time, "user", action, detail, level
-    from audit_logs
-    where (action_filter is null or action = action_filter)
-      and (
-        search_pattern is null
-        or id::text ilike search_pattern
-        or "user" ilike search_pattern
-        or action ilike search_pattern
-        or detail ilike search_pattern
-      )
-    order by time desc, id desc
-    limit safe_limit + 1
-    offset (safe_page - 1) * safe_limit
-  ),
-  limited as (
-    select *
-    from rows
-    order by time desc, id desc
-    limit safe_limit
-  )
-  select jsonb_build_object(
-    'logs', coalesce((select jsonb_agg(to_jsonb(limited) order by time desc, id desc) from limited), '[]'::jsonb),
-    'total', (safe_page - 1) * safe_limit + (select count(*) from limited) + case when (select count(*) from rows) > safe_limit then 1 else 0 end,
-    'has_more', (select count(*) from rows) > safe_limit,
-    -- 动作下拉框的候选项：必须来自全表，而不是当前页，否则筛选后下拉框只剩被选中的那一项。
-    'actions', coalesce((
-      select jsonb_agg(a.action order by a.action)
-      from (select distinct action from audit_logs where action <> '') a
-    ), '[]'::jsonb)
-  )
+    'checked_at', statement_timestamp(),
+    'retention', jsonb_build_object(
+      'records', now() - make_interval(hours => cfm_internal.retention_hours('record_preserve_time')),
+      'ping_snapshots', now() - make_interval(hours => cfm_internal.retention_hours('ping_record_preserve_time')),
+      'rollups', now() - make_interval(hours => cfm_internal.retention_hours('rollup_preserve_time'))
+    ),
+    'rollups', '{}'::jsonb,
+    'last_prune', (select value::jsonb from public.settings where key = 'history_last_prune')
   );
-end;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_load_metric_window_stats(input_clients jsonb, input_start text, input_end text, input_metric text, input_threshold double precision)
@@ -994,17 +205,6 @@ AS $function$
     from samples
     group by client
   ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION cfm_internal.raw_write_allowed(p_parent regclass, p_time timestamp with time zone)
- RETURNS boolean
- LANGUAGE sql
- STABLE
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-  select p_time >= now() - make_interval(hours => cfm_internal.retention_hours(
-    case when p_parent = 'public.ping_snapshots'::regclass then 'ping_record_preserve_time'
-    else 'record_preserve_time' end)) and p_time <= now() + interval '1 day';
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_insert_ping_snapshot(input_client text, input_time text, input_results jsonb)
@@ -1076,320 +276,6 @@ AS $function$
       limit 1
     ) latest
   ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_public_ping_tasks()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data)), '[]'::jsonb)
-  from (
-    select id, name, clients, all_clients, type, target, interval_sec, timeout_ms, sort_order
-    from ping_tasks
-    order by sort_order asc, id asc
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_users_count()
- RETURNS integer
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select count(*)::integer
-  from users;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_update_user_password_rotate_session(input_uuid text, input_passwd text)
- RETURNS jsonb
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  update users
-  set passwd = input_passwd,
-      session_version = session_version + 1,
-      password_changed_at = now(),
-      updated_at = now()
-  where uuid = input_uuid
-  returning to_jsonb(users);
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_validate_admin_session(user_uuid text, expected_session_version integer)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select to_jsonb(row_data)
-  from (
-    select uuid, username, session_version
-    from users
-    where uuid = user_uuid
-      and session_version = expected_session_version
-    limit 1
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_create_initial_admin(p_uuid text, p_username text, p_password_hash text)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  if nullif(trim(coalesce(p_uuid, '')), '') is null
-    or nullif(trim(coalesce(p_username, '')), '') is null
-    or coalesce(p_password_hash, '') = ''
-  then
-    raise exception 'user uuid, username, and password hash are required';
-  end if;
-
-  lock table public.users in share row exclusive mode;
-  if exists (select 1 from public.users) then
-    return false;
-  end if;
-  insert into public.users (uuid, username, passwd, password_changed_at)
-  values (p_uuid, p_username, p_password_hash, now());
-  return true;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_insert_audit_log(input_user text, input_action text, input_detail text, input_level text DEFAULT 'info'::text)
- RETURNS void
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  insert into audit_logs ("user", action, detail, level)
-  values (
-    coalesce(input_user, ''),
-    coalesce(input_action, ''),
-    coalesce(input_detail, ''),
-    coalesce(nullif(input_level, ''), 'info')
-  );
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_update_user_username_rotate_session(input_uuid text, input_username text)
- RETURNS jsonb
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  update users
-  set username = input_username,
-      session_version = session_version + 1,
-      updated_at = now()
-  where uuid = input_uuid
-  returning to_jsonb(users);
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_login_user(input_username text)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select to_jsonb(row_data)
-  from (
-    select uuid, username, passwd, session_version, password_changed_at,
-           totp_secret_enc, totp_enabled_at, totp_last_used_step, recovery_code_hashes,
-           created_at, updated_at
-    from users
-    where username = input_username
-    limit 1
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_user_by_uuid(input_uuid text)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select to_jsonb(row_data)
-  from (
-    select uuid, username, passwd, session_version, password_changed_at,
-           totp_secret_enc, totp_enabled_at, totp_last_used_step, recovery_code_hashes,
-           created_at, updated_at
-    from users
-    where uuid = input_uuid
-    limit 1
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_enable_user_totp(input_uuid text, input_secret_enc text, input_recovery_code_hashes jsonb, input_used_step bigint)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  updated_user users%rowtype;
-begin
-  if nullif(trim(coalesce(input_uuid, '')), '') is null
-    or nullif(trim(coalesce(input_secret_enc, '')), '') is null
-    or input_used_step < 0
-    or jsonb_typeof(input_recovery_code_hashes) is distinct from 'array'
-    or jsonb_array_length(input_recovery_code_hashes) <> 8
-  then
-    raise exception 'invalid TOTP enrollment data';
-  end if;
-
-  update users
-  set totp_secret_enc = input_secret_enc,
-      totp_enabled_at = now(),
-      totp_last_used_step = input_used_step,
-      recovery_code_hashes = input_recovery_code_hashes,
-      session_version = session_version + 1,
-      updated_at = now()
-  where uuid = input_uuid
-  returning * into updated_user;
-
-  if not found then
-    return null;
-  end if;
-  return to_jsonb(updated_user);
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_disable_user_totp(input_uuid text)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  updated_user users%rowtype;
-begin
-  update users
-  set totp_secret_enc = null,
-      totp_enabled_at = null,
-      totp_last_used_step = -1,
-      recovery_code_hashes = '[]'::jsonb,
-      session_version = session_version + 1,
-      updated_at = now()
-  where uuid = input_uuid
-  returning * into updated_user;
-
-  if not found then
-    return null;
-  end if;
-  return to_jsonb(updated_user);
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_replace_user_recovery_codes(input_uuid text, input_recovery_code_hashes jsonb)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  updated_user users%rowtype;
-begin
-  if jsonb_typeof(input_recovery_code_hashes) is distinct from 'array'
-    or jsonb_array_length(input_recovery_code_hashes) <> 8
-  then
-    raise exception 'exactly eight recovery code hashes are required';
-  end if;
-
-  update users
-  set recovery_code_hashes = input_recovery_code_hashes,
-      session_version = session_version + 1,
-      updated_at = now()
-  where uuid = input_uuid
-    and totp_enabled_at is not null
-  returning * into updated_user;
-
-  if not found then
-    return null;
-  end if;
-  return to_jsonb(updated_user);
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_consume_totp_step(input_uuid text, input_step bigint)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  if input_step < 0 then
-    return false;
-  end if;
-
-  update users
-  set totp_last_used_step = input_step,
-      updated_at = now()
-  where uuid = input_uuid
-    and totp_enabled_at is not null
-    and totp_secret_enc is not null
-    and totp_last_used_step < input_step;
-
-  return found;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_consume_recovery_code(input_uuid text, input_code_hash text)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  if input_code_hash !~ '^[A-Za-z0-9_-]{43}$' then
-    return false;
-  end if;
-
-  update users
-  set recovery_code_hashes = recovery_code_hashes - input_code_hash,
-      updated_at = now()
-  where uuid = input_uuid
-    and totp_enabled_at is not null
-    and recovery_code_hashes ? input_code_hash;
-
-  return found;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_recover_single_admin(input_uuid text, input_username text, input_passwd text)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  user_count integer;
-  target_uuid text;
-  recovered users%rowtype;
-begin
-  if nullif(trim(coalesce(input_uuid, '')), '') is null
-    or nullif(trim(coalesce(input_username, '')), '') is null
-    or coalesce(input_passwd, '') = ''
-  then
-    raise exception 'user uuid, username, and password hash are required';
-  end if;
-
-  select count(*)::integer into user_count from users;
-
-  if user_count = 0 then
-    insert into users (uuid, username, passwd, password_changed_at)
-    values (input_uuid, input_username, input_passwd, now())
-    returning * into recovered;
-  elsif user_count = 1 then
-    select uuid into target_uuid from users limit 1;
-    update users
-    set username = input_username,
-        passwd = input_passwd,
-        session_version = session_version + 1,
-        password_changed_at = now(),
-        totp_secret_enc = null,
-        totp_enabled_at = null,
-        totp_last_used_step = -1,
-        recovery_code_hashes = '[]'::jsonb,
-        updated_at = now()
-    where uuid = target_uuid
-    returning * into recovered;
-  else
-    raise exception 'admin recovery supports exactly one admin user';
-  end if;
-
-  return to_jsonb(recovered);
-end;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_ping_records_for_tasks_range(input_client text, input_task_ids jsonb, input_start text DEFAULT NULL::text, input_end text DEFAULT NULL::text, input_limit integer DEFAULT 1000)
@@ -1825,81 +711,6 @@ begin
 end;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_records_range_aggregated(input_client text, input_start text, input_end text, input_bucket_sec integer DEFAULT 60, input_limit integer DEFAULT 2000, input_sample_sec integer DEFAULT 60)
- RETURNS jsonb
- LANGUAGE plpgsql
- STABLE
- SET search_path TO 'public'
-AS $function$
-declare
-  -- 桶宽上限给到一天：monitor 兼容层的 step 可达 10080（7 天窗口 + points 下限 60），
-  -- 桶宽被压到 3600 时 SQL 的桶和适配器的网格对不上。
-  safe_bucket integer := least(greatest(coalesce(input_bucket_sec, 60), 60), 86400);
-  safe_limit integer := least(greatest(coalesce(input_limit, 2000), 1), 4000);
-  safe_sample integer := least(greatest(coalesce(input_sample_sec, 60), 3), 3600);
-  raw_from timestamptz := cfm_internal.read_raw_from('record_preserve_time', input_start::timestamptz);
-begin
-  -- Short high-resolution windows (< 30 min bucket) read raw records when raw
-  -- retention covers the window start; coarser windows (>= 1800s) and expired
-  -- windows read host_rollup directly with no raw backfill or UNION ALL.
-  if safe_bucket < 1800
-    and input_start is not null
-    and raw_from <= input_start::timestamptz
-    and exists (select 1 from public.records r where r.client = input_client
-      and r.time <= input_start::timestamptz + make_interval(secs => safe_sample)) then
-    return public.cfm_records_range_aggregated_raw(
-      input_client, input_start, input_end, input_bucket_sec, input_limit, input_sample_sec);
-  end if;
-  return coalesce((
-    with rollup_buckets as (
-      select
-        (floor(extract(epoch from h.bucket_start) / safe_bucket)::bigint * safe_bucket) as bucket_ts,
-        sum(h.sample_count)::integer as samples,
-        sum(h.sum_cpu) / nullif(sum(h.sample_count), 0) as cpu,
-        max(h.max_cpu) as cpu_max,
-        cast(sum(h.sum_ram) / nullif(sum(h.sample_count), 0) as bigint) as mem_used,
-        cast(sum(case when h.disk_samples is not null then h.sum_disk else 0 end) / nullif(sum(coalesce(h.disk_samples, 0)), 0) as bigint) as disk_used,
-        cast(sum(h.sum_swap) / nullif(sum(h.sample_count), 0) as bigint) as swap_used,
-        cast(sum(h.sum_net_in) / nullif(sum(h.sample_count), 0) as bigint) as net_rx,
-        cast(sum(h.sum_net_out) / nullif(sum(h.sample_count), 0) as bigint) as net_tx,
-        max(h.max_net_in) as net_rx_max,
-        max(h.max_net_out) as net_tx_max,
-        cast(round(sum(h.sum_connections) / nullif(sum(h.sample_count), 0)) as bigint) as tcp,
-        cast(round(sum(h.sum_connections_udp) / nullif(sum(h.sample_count), 0)) as bigint) as udp,
-        cast(round(sum(h.sum_process_count) / nullif(sum(h.sample_count), 0)) as bigint) as procs
-      from public.host_rollup h
-      where h.client = input_client
-        and h.bucket_start >= input_start::timestamptz
-        and h.bucket_start <= input_end::timestamptz - interval '30 minutes'
-      group by bucket_ts
-    ),
-    limited as (
-      select * from rollup_buckets order by bucket_ts desc limit safe_limit
-    )
-    select jsonb_agg(jsonb_build_object(
-      'ts', bucket_ts,
-      'samples', samples,
-      'minutes', least(safe_bucket / 60, greatest(1, round(samples * safe_sample / 60.0)::integer)),
-      'cpu', cpu,
-      'cpu_max', cpu_max,
-      'mem_used', mem_used,
-      'disk_used', disk_used,
-      'net_rx', net_rx,
-      'net_tx', net_tx,
-      'net_rx_max', net_rx_max,
-      'net_tx_max', net_tx_max,
-      'swap_used', swap_used,
-      'tcp', tcp,
-      'udp', udp,
-      'procs', procs
-    ) order by bucket_ts asc)
-    from limited
-  ), '[]'::jsonb);
-end;
-$function$;
-
--- Best-effort Worker fallback when the rollup-backed aggregate RPC is unavailable.
--- It intentionally reads only raw rows and returns the identical JSON shape.
 CREATE OR REPLACE FUNCTION public.cfm_records_range_aggregated_raw(input_client text, input_start text, input_end text, input_bucket_sec integer DEFAULT 60, input_limit integer DEFAULT 2000, input_sample_sec integer DEFAULT 60)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1997,547 +808,6 @@ AS $function$
   left join latest l on l.client = a.client;
 $function$;
 
-CREATE OR REPLACE FUNCTION cfm_internal.rollup_range(p_family text, p_from timestamp with time zone, p_to timestamp with time zone, p_client text DEFAULT NULL::text, p_task_id integer DEFAULT NULL::integer)
- RETURNS integer
- LANGUAGE plpgsql
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-declare
-  inserted integer := 0;
-begin
-  if p_to <= p_from then
-    return 0;
-  end if;
-
-  if p_family = 'host' then
-    insert into public.host_rollup(
-      client, bucket_start, sample_count,
-      sum_cpu, min_cpu, max_cpu,
-      sum_ram, min_ram, max_ram,
-      sum_disk, min_disk, max_disk,
-      sum_swap, min_swap, max_swap,
-      sum_net_in, min_net_in, max_net_in,
-      sum_net_out, min_net_out, max_net_out,
-      sum_connections, min_connections, max_connections,
-      sum_connections_udp, min_connections_udp, max_connections_udp,
-      sum_process_count, min_process_count, max_process_count,
-      first_time, last_time, disk_samples
-    )
-    select
-      r.client,
-      date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01'),
-      count(*)::integer,
-      sum(r.cpu), min(r.cpu), max(r.cpu),
-      sum(r.ram), min(r.ram), max(r.ram),
-      coalesce(sum(r.disk), 0), min(r.disk), max(r.disk),
-      sum(r.swap), min(r.swap), max(r.swap),
-      sum(r.net_in), min(r.net_in), max(r.net_in),
-      sum(r.net_out), min(r.net_out), max(r.net_out),
-      sum(r.connections), min(r.connections), max(r.connections),
-      sum(r.connections_udp), min(r.connections_udp), max(r.connections_udp),
-      sum(r.process_count), min(r.process_count), max(r.process_count),
-      min(r.time), max(r.time),
-      count(r.disk)::integer
-    from public.records r
-    where r.time >= p_from and r.time < p_to
-      and (p_client is null or r.client = p_client)
-    group by r.client, date_bin(interval '30 minutes', r.time, timestamptz '1970-01-01')
-    on conflict (client, bucket_start) do update set
-      sample_count = excluded.sample_count,
-      sum_cpu = excluded.sum_cpu, min_cpu = excluded.min_cpu, max_cpu = excluded.max_cpu,
-      sum_ram = excluded.sum_ram, min_ram = excluded.min_ram, max_ram = excluded.max_ram,
-      sum_disk = excluded.sum_disk, min_disk = excluded.min_disk, max_disk = excluded.max_disk,
-      sum_swap = excluded.sum_swap, min_swap = excluded.min_swap, max_swap = excluded.max_swap,
-      sum_net_in = excluded.sum_net_in, min_net_in = excluded.min_net_in, max_net_in = excluded.max_net_in,
-      sum_net_out = excluded.sum_net_out, min_net_out = excluded.min_net_out, max_net_out = excluded.max_net_out,
-      sum_connections = excluded.sum_connections,
-      min_connections = excluded.min_connections, max_connections = excluded.max_connections,
-      sum_connections_udp = excluded.sum_connections_udp,
-      min_connections_udp = excluded.min_connections_udp, max_connections_udp = excluded.max_connections_udp,
-      sum_process_count = excluded.sum_process_count,
-      min_process_count = excluded.min_process_count, max_process_count = excluded.max_process_count,
-      first_time = excluded.first_time, last_time = excluded.last_time,
-      disk_samples = excluded.disk_samples;
-    get diagnostics inserted = row_count;
-
-  elsif p_family = 'ping' then
-    delete from public.ping_rollup
-    where bucket_start >= p_from and bucket_start < p_to
-      and bucket_start + make_interval(secs=>bucket_sec) <= p_to
-      and (bucket_sec=360 or bucket_start >= (select min(s.time)
-        from public.ping_snapshots s where s.client=ping_rollup.client))
-      and (p_client is null or client = p_client)
-      and (p_task_id is null or task_id = p_task_id);
-
-    with expanded as (
-      select s.client, s.time, t.id as task_id, item.value as raw_value
-      from public.ping_snapshots s
-      cross join lateral jsonb_each_text(
-        case when jsonb_typeof(s.values_json) = 'object' then s.values_json else '{}'::jsonb end
-      ) item
-      join public.ping_tasks t
-        on t.id = case when item.key ~ '^[0-9]{1,9}$' then item.key::integer end
-      join public.clients c on c.uuid = s.client
-      where s.time >= p_from and s.time < p_to
-        and not exists (select 1 from public.ping_rollup old
-          where old.client=s.client and old.task_id=t.id and old.bucket_sec=1800
-            and s.time >= old.bucket_start and s.time < old.bucket_start + interval '30 minutes')
-        and (p_client is null or s.client = p_client)
-        and (p_task_id is null or t.id = p_task_id)
-      for key share of t, c
-    ), typed as (
-      select client, time, task_id,
-        case when raw_value ~ '^-?[0-9]{1,10}$'
-          then case when raw_value::numeric between -2147483648 and 2147483647
-            then raw_value::integer end
-        end as value
-      from expanded
-    )
-    insert into public.ping_rollup(
-      client, task_id, bucket_start, sample_count, success_count, loss_count,
-      sum_latency, min_latency, max_latency
-    )
-    select
-      client, task_id,
-      date_bin(interval '6 minutes', time, timestamptz '1970-01-01'),
-      count(*)::integer,
-      count(*) filter (where value >= 0)::integer,
-      count(*) filter (where value < 0)::integer,
-      coalesce(sum(value) filter (where value >= 0), 0),
-      min(value) filter (where value >= 0),
-      max(value) filter (where value >= 0)
-    from typed
-    where value is not null
-    group by client, task_id, date_bin(interval '6 minutes', time, timestamptz '1970-01-01')
-    on conflict (client, task_id, bucket_start) do update set
-      bucket_sec = 360,
-      sample_count = excluded.sample_count,
-      success_count = excluded.success_count,
-      loss_count = excluded.loss_count,
-      sum_latency = excluded.sum_latency,
-      min_latency = excluded.min_latency,
-      max_latency = excluded.max_latency;
-    get diagnostics inserted = row_count;
-
-  else
-    raise exception 'unknown rollup family: %', p_family using errcode = '22023';
-  end if;
-
-  return inserted;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_build_rollup(input_family text, input_now timestamp with time zone DEFAULT now(), input_max_buckets integer DEFAULT 48)
- RETURNS jsonb
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-AS $function$
-declare
-  fam text := lower(coalesce(input_family, ''));
-  step interval := case when lower(input_family)='ping' then interval '6 minutes' else interval '30 minutes' end;
-  max_buckets integer := least(greatest(coalesce(input_max_buckets, 48), 1), 96);
-  retention_hours integer;
-  watermark timestamptz;
-  earliest timestamptz;
-  work_from timestamptz;
-  work_to timestamptz;
-  floor_now timestamptz;
-  buckets integer := 0;
-  failed_buckets integer := 0;
-begin
-  if fam not in ('host', 'ping') then
-    raise exception 'unknown rollup family: %', input_family using errcode = '22023';
-  end if;
-
-  perform pg_advisory_xact_lock(hashtext('cfm_build_rollup:' || fam));
-
-
-  retention_hours := cfm_internal.retention_hours('rollup_preserve_time');
-  floor_now := date_bin(step, input_now, timestamptz '1970-01-01');
-
-  select rs.watermark into watermark
-  from cfm_internal.rollup_state rs
-  where rs.family = fam
-  for update;
-
-  if watermark is null then
-    if fam = 'host' then
-      select min(r.time) into earliest from public.records r;
-    else
-      select min(s.time) into earliest from public.ping_snapshots s;
-    end if;
-
-    watermark := greatest(
-      date_bin(step, coalesce(earliest, input_now), timestamptz '1970-01-01'),
-      date_bin(step, input_now - make_interval(hours => retention_hours), timestamptz '1970-01-01')
-    );
-
-    insert into cfm_internal.rollup_state(family, watermark)
-    values (fam, watermark)
-    on conflict (family) do nothing;
-
-    select rs.watermark into watermark
-    from cfm_internal.rollup_state rs
-    where rs.family = fam
-    for update;
-  end if;
-
-  work_to := least(floor_now, watermark + max_buckets * step);
-
-  if work_to > watermark then
-    work_from := watermark;
-    begin
-      perform cfm_internal.rollup_range(fam, work_from, work_to);
-    exception when others then
-      -- A failed pass leaves the watermark unchanged. The next scheduled pass
-      -- retries from that fixed bucket; late samples are intentionally not
-      -- recomputed after the watermark has moved.
-      failed_buckets := 1;
-      work_to := watermark;
-    end;
-    buckets := floor(extract(epoch from (work_to - watermark)) / extract(epoch from step))::integer;
-    update cfm_internal.rollup_state
-    set watermark = work_to, updated_at = input_now
-    where family = fam;
-  end if;
-
-  select rs.watermark into watermark
-  from cfm_internal.rollup_state rs
-  where rs.family = fam;
-
-  return jsonb_build_object(
-    'family', fam,
-    'watermark', watermark,
-    'buckets', buckets,
-    'failed_buckets', failed_buckets,
-    'has_more', watermark < floor_now
-  );
-end;
-$function$;
-
-
-CREATE OR REPLACE FUNCTION public.cfm_ping_rollup_range_with_stats(input_client text, input_task_ids jsonb, input_start text DEFAULT NULL::text, input_end text DEFAULT NULL::text, input_step_sec integer DEFAULT 360, input_limit integer DEFAULT 1500)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with args as (
-    select
-      input_client as client,
-      coalesce(input_start::timestamptz, now() - interval '30 days') as start_at,
-      coalesce(input_end::timestamptz, now()) as end_at,
-      least(86400::numeric, ceil(greatest(coalesce(input_step_sec, 360), 360)::numeric / 360) * 360)::integer as step_sec,
-      least(greatest(coalesce(input_limit, 1500), 1), 2000) as lim
-  ), ids as (
-    select distinct value::integer as task_id
-    from jsonb_array_elements_text(case when jsonb_typeof(input_task_ids) = 'array' then input_task_ids else '[]'::jsonb end) x(value)
-    where value ~ '^[0-9]{1,9}$' and value::integer > 0
-  ), base as materialized (
-    select
-      r.task_id,
-      r.bucket_start,
-      r.sample_count,
-      r.success_count,
-      r.loss_count,
-      r.sum_latency,
-      r.min_latency,
-      r.max_latency
-    from ping_rollup r
-    cross join args a
-    join ids i on i.task_id = r.task_id
-    where r.client = a.client
-      and r.bucket_start >= a.start_at
-      and r.bucket_start <= a.end_at - interval '6 minutes'
-      and r.bucket_start + make_interval(secs => r.bucket_sec) <= a.end_at
-      and a.step_sec % r.bucket_sec = 0
-  ), grouped as (
-    select
-      b.task_id,
-      date_bin(make_interval(secs => a.step_sec), b.bucket_start, timestamptz '1970-01-01') as bucket_start,
-      sum(b.sample_count)::integer as sample_count,
-      sum(b.success_count)::integer as success_count,
-      sum(b.loss_count)::integer as loss_count,
-      coalesce(sum(b.sum_latency) / nullif(sum(b.success_count), 0), -1) as value,
-      min(b.min_latency) as min_latency,
-      max(b.max_latency) as max_latency
-    from base b
-    cross join args a
-    group by b.task_id, a.step_sec, date_bin(make_interval(secs => a.step_sec), b.bucket_start, timestamptz '1970-01-01')
-  ), ranked as (
-    select *, row_number() over (partition by task_id order by bucket_start desc) as rn
-    from grouped
-  ), series_json as (
-    select coalesce(jsonb_object_agg(task_id::text, rows), '{}'::jsonb) as data
-    from (
-      select task_id, jsonb_agg(jsonb_build_object(
-        'time', bucket_start,
-        'task_id', task_id,
-        'value', value,
-        'sample_count', sample_count,
-        'success_count', success_count,
-        'loss_count', loss_count,
-        'min_latency', min_latency,
-        'max_latency', max_latency
-      ) order by bucket_start) as rows
-      from ranked
-      cross join args
-      where rn <= args.lim
-      group by task_id
-    ) t
-  ), stats_agg as (
-    select
-      task_id,
-      sum(sample_count)::integer as samples,
-      sum(success_count)::integer as success_count,
-      sum(loss_count)::integer as loss_count
-    from base
-    group by task_id
-  ), stats_json as (
-    select coalesce(jsonb_object_agg(task_id::text, jsonb_build_object(
-      'samples', samples,
-      'success_count', success_count,
-      'loss_count', loss_count
-    )), '{}'::jsonb) as data
-    from stats_agg
-  )
-  select jsonb_build_object(
-    'series', (select data from series_json),
-    'stats', (select data from stats_json)
-  );
-$function$;
-
-
-
-
-
-
--- Agent 分层策略覆盖 RPC
-CREATE OR REPLACE FUNCTION public.cfm_agent_policies()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by scope, scope_id), '[]'::jsonb)
-  from (
-    select scope, scope_id, patch, updated_at
-    from agent_policy
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_set_agent_policy(
-  input_scope text,
-  input_scope_id text DEFAULT ''::text,
-  input_patch jsonb DEFAULT '{}'::jsonb
-)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  normalized_scope text := trim(coalesce(input_scope, ''));
-  normalized_id text := case when trim(coalesce(input_scope, '')) = 'global' then '' else trim(coalesce(input_scope_id, '')) end;
-  row_data agent_policy%rowtype;
-begin
-  if normalized_scope not in ('global', 'server') then
-    raise exception 'invalid policy scope' using errcode = '22023';
-  end if;
-  if normalized_scope <> 'global' and normalized_id = '' then
-    raise exception 'scope_id is required for non-global policy' using errcode = '22023';
-  end if;
-
-  if input_patch is null or jsonb_typeof(input_patch) = 'null'
-     or (jsonb_typeof(input_patch) = 'object' and input_patch = '{}'::jsonb) then
-    delete from agent_policy where scope = normalized_scope and scope_id = normalized_id;
-    return jsonb_build_object('scope', normalized_scope, 'scope_id', normalized_id, 'patch', '{}'::jsonb, 'deleted', true);
-  end if;
-
-  if jsonb_typeof(input_patch) <> 'object' then
-    raise exception 'patch must be a JSON object' using errcode = '22023';
-  end if;
-
-  insert into agent_policy (scope, scope_id, patch, updated_at)
-  values (normalized_scope, normalized_id, input_patch, now())
-  on conflict (scope, scope_id) do update set
-    patch = excluded.patch,
-    updated_at = now()
-  returning * into row_data;
-
-  return to_jsonb(row_data);
-end;
-$function$;
-
--- 统一告警规则与运行态 RPC
-CREATE OR REPLACE FUNCTION public.cfm_alert_rules()
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by id asc), '[]'::jsonb)
-  from (
-    select id, kind, name, enabled <> 0 as enabled, scope, params, created_at, updated_at
-    from alert_rules
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_create_alert_rule(input_rule jsonb)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  created alert_rules%rowtype;
-begin
-  insert into alert_rules (kind, name, enabled, scope, params)
-  values (
-    coalesce(input_rule->>'kind', 'offline'),
-    coalesce(input_rule->>'name', ''),
-    case when coalesce((input_rule->>'enabled')::boolean, true) then 1 else 0 end,
-    case when jsonb_typeof(input_rule->'scope') = 'object' then input_rule->'scope' else '{"mode":"all","ids":[]}'::jsonb end,
-    case when jsonb_typeof(input_rule->'params') = 'object' then input_rule->'params' else '{}'::jsonb end
-  )
-  returning * into created;
-
-  return jsonb_build_object(
-    'id', created.id,
-    'kind', created.kind,
-    'name', created.name,
-    'enabled', created.enabled <> 0,
-    'scope', created.scope,
-    'params', created.params,
-    'created_at', created.created_at,
-    'updated_at', created.updated_at
-  );
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_update_alert_rule(input_id bigint, input_patch jsonb)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  updated alert_rules%rowtype;
-begin
-  update alert_rules
-  set
-    name = case when input_patch ? 'name' then coalesce(input_patch->>'name', '') else name end,
-    enabled = case when input_patch ? 'enabled' then case when coalesce((input_patch->>'enabled')::boolean, false) then 1 else 0 end else enabled end,
-    scope = case when input_patch ? 'scope' and jsonb_typeof(input_patch->'scope') = 'object' then input_patch->'scope' else scope end,
-    params = case when input_patch ? 'params' and jsonb_typeof(input_patch->'params') = 'object' then input_patch->'params' else params end,
-    updated_at = now()
-  where id = input_id
-  returning * into updated;
-
-  if not found then
-    return null;
-  end if;
-
-  return jsonb_build_object(
-    'id', updated.id,
-    'kind', updated.kind,
-    'name', updated.name,
-    'enabled', updated.enabled <> 0,
-    'scope', updated.scope,
-    'params', updated.params,
-    'created_at', updated.created_at,
-    'updated_at', updated.updated_at
-  );
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_delete_alert_rule(input_id bigint)
- RETURNS boolean
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-begin
-  delete from alert_rules where id = input_id;
-  return found;
-end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_alert_states(input_rule_id bigint DEFAULT NULL::bigint)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by rule_id asc, client asc), '[]'::jsonb)
-  from (
-    select rule_id, client, last_notified, state, updated_at
-    from alert_state
-    where input_rule_id is null or rule_id = input_rule_id
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_upsert_alert_state(
-  input_rule_id bigint,
-  input_client text,
-  input_last_notified text DEFAULT NULL::text,
-  input_state jsonb DEFAULT NULL::jsonb
-)
- RETURNS void
- LANGUAGE sql
- SET search_path TO 'public'
-AS $function$
-  insert into alert_state (rule_id, client, last_notified, state, updated_at)
-  values (
-    input_rule_id,
-    input_client,
-    nullif(input_last_notified, '')::timestamptz,
-    coalesce(input_state, '{}'::jsonb),
-    now()
-  )
-  on conflict (rule_id, client) do update set
-    last_notified = case when input_last_notified is null then alert_state.last_notified else nullif(input_last_notified, '')::timestamptz end,
-    state = case when input_state is null then alert_state.state else input_state end,
-    updated_at = now();
-$function$;
-
--- 函数权限：public 一律收回，只授权给服务端角色。
--- 用遍历代替逐函数样板：新增 public RPC 会自动收回 PUBLIC 执行权并授权给
--- service_role，不会因为漏写一行而暴露给 anon / authenticated。
-do $$
-declare
-  fn record;
-begin
-  for fn in
-    select format('%I.%I(%s)', n.nspname, p.proname,
-      pg_get_function_identity_arguments(p.oid)) as signature
-    from pg_proc p
-    join pg_namespace n on n.oid = p.pronamespace
-    where n.nspname = 'public' and p.prokind = 'f'
-      and p.proname like 'cfm\_%'
-  loop
-    execute format('revoke all on function %s from public, anon, authenticated', fn.signature);
-    execute format('grant execute on function %s to service_role', fn.signature);
-  end loop;
-
-  -- cfm_internal 默认只允许 owner；需要的调用方在下面显式授权。
-  for fn in
-    select format('%I.%I(%s)', n.nspname, p.proname,
-      pg_get_function_identity_arguments(p.oid)) as signature
-    from pg_proc p
-    join pg_namespace n on n.oid = p.pronamespace
-    where n.nspname = 'cfm_internal' and p.prokind = 'f'
-  loop
-    execute format('revoke all on function %s from public, anon, authenticated', fn.signature);
-  end loop;
-end $$;
-
--- cfm_internal 允许被服务端角色调用的函数。
-grant execute on function cfm_internal.setting_hours(text, integer, integer, integer) to service_role;
-grant execute on function cfm_internal.retention_hours(text) to service_role;
-grant execute on function cfm_internal.read_raw_from(text, timestamp with time zone) to service_role;
-
-
-
-notify pgrst, 'reload schema';
-
 CREATE OR REPLACE FUNCTION public.cfm_traffic_month(
   input_clients jsonb,
   input_from date,
@@ -2571,9 +841,6 @@ AS $function$
   )), '{}'::jsonb)
   from monthly m;
 $function$;
-
-revoke all on function public.cfm_traffic_month(jsonb, date, date) from public, anon, authenticated;
-grant execute on function public.cfm_traffic_month(jsonb, date, date) to service_role;
 
 CREATE OR REPLACE FUNCTION public.cfm_persist_client_report(
   input_client text,
@@ -2639,10 +906,6 @@ begin
   );
 end;
 $function$;
-
-revoke all on function public.cfm_persist_client_report(text, jsonb, jsonb, jsonb, text, text) from public, anon, authenticated;
-grant execute on function public.cfm_persist_client_report(text, jsonb, jsonb, jsonb, text, text) to service_role;
-
 
 CREATE OR REPLACE FUNCTION public.cfm_persist_client_reports_batch(
   input_reports jsonb DEFAULT '[]'::jsonb
@@ -2796,16 +1059,16 @@ begin
     select
       rr.client,
       rr.observed_at,
-      item ->> 'taskId' as task_key,
-      round((item ->> 'value')::numeric)::integer as task_val,
+      elem.val ->> 'taskId' as task_key,
+      round((elem.val ->> 'value')::numeric)::integer as task_val,
       rr.ord
     from raw_rounds rr
-    cross join lateral jsonb_array_elements(rr.results_arr) as item
+    cross join lateral jsonb_array_elements(rr.results_arr) as elem(val)
     where rr.observed_at >= min_ping_at and rr.observed_at <= max_allowed_at
-      and (item ->> 'taskId') ~ '^[0-9]{1,9}$'
-      and (item ->> 'value') is not null
-      and (item ->> 'value') ~ '^-?[0-9]+(\.[0-9]+)?$'
-      and (item ->> 'value')::numeric between -2147483648 and 2147483647
+      and (elem.val ->> 'taskId') ~ '^[0-9]{1,9}$'
+      and (elem.val ->> 'value') is not null
+      and (elem.val ->> 'value') ~ '^-?[0-9]+(\.[0-9]+)?$'
+      and (elem.val ->> 'value')::numeric between -2147483648 and 2147483647
   ),
   merged_snapshots as (
     select
@@ -2889,7 +1152,35 @@ begin
 end;
 $function$;
 
-revoke all on function public.cfm_persist_client_reports_batch(jsonb) from public, anon, authenticated;
-grant execute on function public.cfm_persist_client_reports_batch(jsonb) to service_role;
+do $$
+declare
+  fn record;
+begin
+  for fn in
+    select format('%I.%I(%s)', n.nspname, p.proname,
+      pg_get_function_identity_arguments(p.oid)) as signature
+    from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.prokind = 'f'
+      and p.proname like 'cfm\_%'
+  loop
+    execute format('revoke all on function %s from public, anon, authenticated', fn.signature);
+    execute format('grant execute on function %s to service_role', fn.signature);
+  end loop;
+
+  for fn in
+    select format('%I.%I(%s)', n.nspname, p.proname,
+      pg_get_function_identity_arguments(p.oid)) as signature
+    from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'cfm_internal' and p.prokind = 'f'
+  loop
+    execute format('revoke all on function %s from public, anon, authenticated', fn.signature);
+  end loop;
+end $$;
+
+grant execute on function cfm_internal.setting_hours(text, integer, integer, integer) to service_role;
+grant execute on function cfm_internal.retention_hours(text) to service_role;
+grant execute on function cfm_internal.raw_write_allowed(regclass, timestamp with time zone) to service_role;
 
 notify pgrst, 'reload schema';

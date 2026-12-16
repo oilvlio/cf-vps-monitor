@@ -2,14 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 
-test('meta-kv gracefully handles missing binding, reads/writes, and invalidates', async () => {
+test('meta-kv requires binding, reads/writes, and invalidates', async () => {
   const loader = createWorkerLoader({ db: null });
   const { META_KV_KEYS, readMetaKv, writeMetaKv, deleteMetaKv } = loader.load('worker/src/monitor/cache/meta-kv.ts');
 
-  // Unbound KV returns null / resolves cleanly
-  assert.equal(await readMetaKv(undefined, META_KV_KEYS.publicClients, 60_000, 60), null);
-  await writeMetaKv(undefined, META_KV_KEYS.publicClients, [{ uuid: 'a' }], 300);
-  await deleteMetaKv(undefined, [META_KV_KEYS.publicClients]);
+  await assert.rejects(readMetaKv(undefined, META_KV_KEYS.publicClients, 60_000, 60), /META_KV binding is required/);
+  await assert.rejects(writeMetaKv(undefined, META_KV_KEYS.publicClients, [{ uuid: 'a' }], 300), /META_KV binding is required/);
+  await assert.rejects(deleteMetaKv(undefined, [META_KV_KEYS.publicClients]), /META_KV binding is required/);
 
   const store = new Map();
   const fakeKv = {

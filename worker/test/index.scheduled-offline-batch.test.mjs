@@ -7,14 +7,20 @@ import * as templates from '../src/utils/notification-templates.ts';
 import { doesAlertScopeMatchClient } from '../src/policy/resolve.ts';
 import { buildAdminSettings } from '../src/settings/schema.ts';
 import { liveDataStub } from '../src/utils/live-data-object.ts';
-import { createTestDatabase, rpc } from '../../scripts/test-support/postgres.mjs';
+import { createD1Database } from '../../scripts/test-support/d1.mjs';
+import { createWorkerLoader } from '../test-support/worker-module.mjs';
 import { loadTypeScriptFunctions } from '../../scripts/test-support/typescript.mjs';
 
 test('single runScheduled invocation processes 10 simultaneous offline nodes', async () => {
-  const database = await createTestDatabase();
+  // 业务元数据（clients/alert_*/settings）在 D1；这里用 SQLite 替身运行生产的 D1 访问层。
+  const database = createD1Database();
+  const rollupDatabase = createD1Database();
+  const d1 = createWorkerLoader({ db: null }).load('worker/src/db/d1/client.ts');
+  const rollupD1 = createWorkerLoader({ db: null }).load('worker/src/db/d1/rollup-client.ts');
   const originalFetch = globalThis.fetch;
   const base = Date.parse('2026-12-01T00:00:00Z');
   const attempted = new Set();
+  const supabaseRpcCalls = [];
   class ClockDate extends Date {
     constructor(value) { super(value === undefined ? base : value); }
     static now() { return base; }
@@ -41,9 +47,11 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
   };
   const queries = await loadTypeScriptFunctions(new URL('../src/db/queries.ts', import.meta.url), null, {
     sba,
+    d1,
+    rollupD1,
     redactDatabaseSecrets: value => value,
   });
-  const connection = { provider: 'supabase-api', env };
+  const connection = { env, d1: database, rollupD1: rollupDatabase, metaKv: {} };
   const health = async (db, component, status) => {
     await queries.getSetting(db, `health:${component}`);
     await queries.setSetting(db, `health:${component}`, JSON.stringify({ status }));
@@ -51,12 +59,12 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.url ?? String(input));
     if (url.hostname === 'synthetic.supabase.test') {
+      // Supabase 只剩时序/流量 RPC；本测试不关心其结果，只记录调用。
       const name = url.pathname.split('/').at(-1);
-      const body = JSON.parse(init.body);
-      const value = name === 'cfm_settings_by_keys'
-        ? (await database.query('select cfm_settings_by_keys($1::text[]) as value', [body.input_keys])).rows[0].value
-        : await rpc(database, name, body);
-      return value === undefined ? new Response(null, { status: 204 }) : Response.json(value);
+      supabaseRpcCalls.push(name);
+      // 所有节点都从未上报过记录：最近记录时间为空数组。
+      if (name === 'cfm_latest_record_times_for_clients' || name === 'cfm_records_range_aggregated_raw') return Response.json([]);
+      return new Response(null, { status: 204 });
     }
     if (url.hostname === 'notify.example.com') {
       const message = JSON.parse(init.body).message;
@@ -69,15 +77,21 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
   };
 
   try {
-    await database.query(
-      "insert into settings(key,value) values ('maintenance_last_cleanup_at',$1),('notification_method','webhook'),('webhook_url','https://notify.example.com/hook'),('webhook_retry_count','1') on conflict(key) do update set value=excluded.value",
-      [new Date(base).toISOString()],
-    );
-    await database.exec(`
-      insert into clients(uuid,name,created_at)
-        select 'node-'||n,'Node '||n,'2026-01-01' from generate_series(1,10) n;
+    await d1.ensureD1Schema(database);
+    for (const [key, value] of [
+      ['maintenance_last_cleanup_at', new Date(base).toISOString()],
+      ['notification_method', 'webhook'],
+      ['webhook_url', 'https://notify.example.com/hook'],
+      ['webhook_retry_count', '1'],
+    ]) {
+      database.exec(`insert into settings(key,value) values ('${key}','${value}')
+        on conflict(key) do update set value=excluded.value`);
+    }
+    database.exec(`
+      with recursive n(n) as (select 1 union all select n+1 from n where n < 10)
+      insert into clients(uuid,name,created_at) select 'node-'||n,'Node '||n,'2026-01-01' from n;
       insert into alert_rules(kind,name,enabled,scope,params)
-        values ('offline','Batch Offline',1,'{"mode":"all","ids":[]}'::jsonb,'{"grace_period_sec":30,"confirm_rounds":1,"notify_never_reported":true}'::jsonb);
+        values ('offline','Batch Offline',1,'{"mode":"all","ids":[]}','{"grace_period_sec":30,"confirm_rounds":1,"notify_never_reported":true}');
     `);
     const functions = await loadTypeScriptFunctions(new URL('../src/index.ts', import.meta.url), null, {
       ...dispatch,
@@ -88,6 +102,8 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
       db: queries,
       getDatabase: () => connection,
       buildAdminSettings,
+      refreshPublicClientsKv: async () => {},
+      refreshMetricsMetaKv: async () => {},
       liveDataStub,
       bestEffortRecordHealthEvent: health,
       errorDetail: error => String(error),
@@ -104,12 +120,13 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
     await functions.runScheduled(env);
 
     assert.equal(attempted.size, 10, 'all 10 offline nodes must be notified in one runScheduled call');
-    const notifiedCount = (await database.query(
-      'select count(*)::integer as count from alert_state where last_notified is not null',
-    )).rows[0].count;
+    const notifiedCount = database.query(
+      'select count(*) as count from alert_state where last_notified is not null',
+    )[0].count;
     assert.equal(notifiedCount, 10, 'all 10 alert_state rows must advance last_notified');
   } finally {
     globalThis.fetch = originalFetch;
-    await database.close();
+    database.close();
+    rollupDatabase.close();
   }
 });

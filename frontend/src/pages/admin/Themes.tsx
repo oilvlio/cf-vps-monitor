@@ -30,21 +30,27 @@ export default function AdminThemes() {
     let active = true;
     async function detectBundledTheme() {
       try {
-        const indexRes = await fetch('/mt/index.html', { method: 'HEAD' });
-        if (!indexRes.ok) {
+        // Check Worker response header on '/' instead of '/mt/index.html' directly,
+        // because static-asset SPA fallback returns 200 '/index.html' when '/mt/' is absent.
+        const rootRes = await fetch('/', { method: 'HEAD', cache: 'no-store' });
+        const themeHeader = rootRes.headers.get('X-Third-Party-Theme');
+        if (!rootRes.ok || themeHeader !== 'bundled') {
           if (active) setThemeState(emptyState);
           return;
         }
         let name = '';
         let short = '';
-        let version = '';
-        const manifestRes = await fetch('/mt/theme.json').catch(() => null);
-        if (manifestRes?.ok) {
+        let version = rootRes.headers.get('X-Third-Party-Theme-Version') || '';
+        const manifestRes = await fetch('/mt/theme.json', { cache: 'no-store' }).catch(() => null);
+        const contentType = (manifestRes?.headers.get('Content-Type') || '').toLowerCase();
+        if (manifestRes?.ok && contentType.includes('json')) {
           const manifest = await manifestRes.json().catch(() => null) as Record<string, unknown> | null;
           if (manifest && typeof manifest === 'object') {
             name = typeof manifest.name === 'string' ? manifest.name : '';
             short = typeof manifest.short === 'string' ? manifest.short : '';
-            version = typeof manifest.version === 'string' ? manifest.version : '';
+            if (typeof manifest.version === 'string' && manifest.version) {
+              version = manifest.version;
+            }
           }
         }
         if (active) {

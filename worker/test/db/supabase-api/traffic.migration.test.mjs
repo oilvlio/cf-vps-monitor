@@ -21,9 +21,8 @@ function sample(ts, interfaces, { boot = 1_780_000_000, scope = 'scope-a', offse
 }
 
 async function setup() {
-  const database = await createTestDatabase();
-  await database.exec(`insert into clients (uuid, name) values ('c1', 'node-1'), ('c2', 'node-2');`);
-  return database;
+  // 节点元数据已迁到 D1，Supabase 只保存按 client 文本键存放的流量时序，不再有 clients 表。
+  return createTestDatabase();
 }
 
 const apply = (database, samples, range = RANGE, client = 'c1') =>
@@ -273,7 +272,7 @@ test('an empty call only reads: it never creates state', async () => {
   }
 });
 
-test('nodes are isolated, an unknown node is rejected, deleting a node removes its traffic', async () => {
+test('nodes are isolated, deleting a node removes its traffic', async () => {
   const database = await setup();
   try {
     await apply(database, [sample(BASE + 1 * HOUR, { eth0: [0, 0] })], RANGE, 'c1');
@@ -282,8 +281,8 @@ test('nodes are isolated, an unknown node is rejected, deleting a node removes i
     await apply(database, [sample(BASE + 2 * HOUR, { eth0: [7, 0] })], RANGE, 'c2');
     assert.equal((await days(database, 'c1'))[0].up, 500);
     assert.equal((await days(database, 'c2'))[0].up, 7);
-    await assert.rejects(() => apply(database, [sample(BASE + HOUR, { eth0: [1, 1] })], RANGE, 'ghost'), /violates foreign key/);
-    await database.exec(`delete from clients where uuid = 'c1'`);
+    // 外键已移除：未知节点由 Worker 在 D1 侧校验，这里只验证 RPC 删除节点时清理流量。
+    await rpc(database, 'cfm_delete_clients', { input_uuids: ['c1'] });
     assert.deepEqual(await days(database, 'c1'), []);
     assert.equal((await database.query(`select count(*)::int as n from traffic_counter_state where client = 'c1'`)).rows[0].n, 0);
     assert.equal((await days(database, 'c2'))[0].up, 7);

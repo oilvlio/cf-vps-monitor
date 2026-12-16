@@ -113,15 +113,14 @@ export function clearMetricsMetaCache(
   monitorRecordSampleCache.clear();
   pingTasksPending = null;
   recordSamplePending = null;
-  void deleteMetaKv(env?.META_KV, [META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings], waitUntil);
+  if (env?.META_KV) void deleteMetaKv(env.META_KV, [META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings], waitUntil);
 }
 
 export async function refreshMetricsMetaKv(
-  env: { META_KV?: KVNamespace },
+  env: { META_KV: KVNamespace },
   database: db.QueryDatabase,
   waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<void> {
-  if (!env.META_KV) return;
   const [tasks, settings] = await Promise.all([
     db.listPingTasks(database),
     recordSampleSeconds(database),
@@ -134,7 +133,7 @@ export async function refreshMetricsMetaKv(
 
 async function cachedPingTasks(
   database: db.QueryDatabase,
-  kv?: KVNamespace,
+  kv: KVNamespace,
   waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<{ tasks: Awaited<ReturnType<typeof db.listPingTasks>>; hit: boolean }> {
   const cached = monitorPingTasksCache.get(METRICS_META_CACHE_KEY);
@@ -175,7 +174,7 @@ async function cachedPingTasks(
 
 async function cachedRecordSampleSeconds(
   database: db.QueryDatabase,
-  kv?: KVNamespace,
+  kv: KVNamespace,
   waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<{ value: HistorySettings; hit: boolean }> {
   const cached = monitorRecordSampleCache.get(METRICS_META_CACHE_KEY);
@@ -233,7 +232,7 @@ export type MonitorMetricsMeta = {
 export async function loadMonitorMetricsMeta(
   database: db.QueryDatabase,
   series: string,
-  kv?: KVNamespace,
+  kv: KVNamespace,
   waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<MonitorMetricsMeta> {
   const metaAt = performance.now();
@@ -256,6 +255,9 @@ export type LoadMetricsArgs = {
   /** Nominal range before the route snaps the start to the output grid. */
   rangeMs?: number;
   prefetchedMeta?: MonitorMetricsMeta;
+  /** 未预取 meta 时回退读取所用的 META_KV 与 waitUntil。 */
+  kv: KVNamespace;
+  waitUntil?: (task: Promise<unknown>) => void;
 };
 
 export type LoadMetricsResult = {
@@ -274,7 +276,7 @@ export async function loadMonitorMetrics(
 
   // 任务列表与落库间隔互不依赖，并行取；命中缓存时不再触达数据库。
   const { pingTasksResult, sampleResult, metaMs } = args.prefetchedMeta
-    ?? await loadMonitorMetricsMeta(database, series);
+    ?? await loadMonitorMetricsMeta(database, series, args.kv, args.waitUntil);
   const tasks = monitorTasksForClient(pingTasksResult.tasks, uuid);
   const taskIds = monitorTaskIds(tasks);
   const taskOrder = new Map(taskIds.map((taskId, index) => [taskId, index]));

@@ -177,8 +177,7 @@ function ensureMetaKvNamespaceId(sourceToml) {
   const createResult = runWrangler(['kv', 'namespace', 'create', title]);
   const createdId = extractProvisionedId(createResult.stdout) || extractProvisionedId(createResult.stderr);
   if (createResult.status !== 0 || !createdId) {
-    console.warn(`Warning: could not auto-create KV namespace "${title}"; deploying without META_KV.`);
-    return '';
+    throw new Error(`Could not auto-create KV namespace "${title}" for required META_KV binding.`);
   }
   return createdId;
 }
@@ -211,8 +210,7 @@ function ensureNamedD1Database(sourceToml, binding, defaultSuffix, envIdKey, env
   const createResult = runWrangler(['d1', 'create', title]);
   const createdId = extractProvisionedId(createResult.stdout) || extractProvisionedId(createResult.stderr);
   if (createResult.status !== 0 || !createdId) {
-    console.warn(`Warning: could not auto-create D1 database "${title}"; deploying without ${binding}.`);
-    return null;
+    throw new Error(`Could not auto-create D1 database "${title}" for required ${binding} binding.`);
   }
   return { binding, id: createdId, name: title };
 }

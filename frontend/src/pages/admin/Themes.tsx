@@ -102,7 +102,7 @@ export default function AdminThemes() {
           <p className="sa-muted" style={{ fontSize: 12.5, lineHeight: 1.6, margin: 0 }}>
             第三方主题在前端构建阶段由 <code>scripts/fetch-third-party-theme.mjs</code> 拉取并写入{' '}
             <code>frontend/dist/mt/</code>，由环境变量 <code>THEME_URL</code>、<code>tag</code>（或{' '}
-            <code>THEME_TAG</code>）与 <code>sha256</code>（或 <code>THEME_SHA256</code>）决定。如需切换或更新主题，请修改构建环境变量后重新构建并部署。
+            <code>THEME_TAG</code>）与可选的 <code>sha256</code>（或 <code>THEME_SHA256</code>；未填时自动使用 GitHub Release 提供的 digest 校验）决定。如需切换或更新主题，请修改构建环境变量后重新构建并部署。
           </p>
         </div>
       </Card>

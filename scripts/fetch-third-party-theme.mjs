@@ -256,6 +256,89 @@ function shouldRewriteTextFile(relativePath) {
   return lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.css') || lower.endsWith('.html');
 }
 
+/**
+ * Parse a GitHub Releases download URL into the corresponding GitHub REST API metadata URL and asset name.
+ */
+export function resolveGitHubReleaseAssetInfo(downloadUrl) {
+  let url;
+  try {
+    url = new URL(downloadUrl);
+  } catch {
+    return null;
+  }
+  if (url.hostname !== 'github.com') return null;
+  const parts = url.pathname.split('/').filter(Boolean);
+  if (parts.length < 6 || parts[2] !== 'releases') return null;
+
+  const owner = parts[0];
+  const repo = parts[1];
+  if (parts[3] === 'latest' && parts[4] === 'download' && parts.length >= 6) {
+    const assetName = decodeURIComponent(parts.slice(5).join('/'));
+    return {
+      apiUrl: `https://api.github.com/repos/${owner}/${repo}/releases/latest`,
+      assetName,
+    };
+  }
+  if (parts[3] === 'download' && parts.length >= 6) {
+    const tag = parts[4];
+    const assetName = decodeURIComponent(parts.slice(5).join('/'));
+    return {
+      apiUrl: `https://api.github.com/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(tag)}`,
+      assetName,
+    };
+  }
+  return null;
+}
+
+async function fetchGitHubReleaseAssetSha256(downloadUrl, { env = process.env, fetchImpl = globalThis.fetch, log = console.log } = {}) {
+  const info = resolveGitHubReleaseAssetInfo(downloadUrl);
+  if (!info) return '';
+
+  const headers = {
+    'Accept': 'application/vnd.github+json',
+    'User-Agent': 'cf-vps-monitor-build',
+  };
+  const token = (env.GITHUB_TOKEN || env.GH_TOKEN || '').trim();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let response;
+  try {
+    response = await fetchImpl(info.apiUrl, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers,
+    });
+  } catch (error) {
+    log(`[third-party-theme] Warning: could not query GitHub Release API for SHA-256 (${error instanceof Error ? error.message : String(error)})`);
+    return '';
+  }
+
+  if (!response.ok) {
+    log(`[third-party-theme] Warning: GitHub Release API returned ${response.status} for ${info.apiUrl}; skipping automatic SHA-256 verification.`);
+    return '';
+  }
+
+  let release;
+  try {
+    release = await response.json();
+  } catch {
+    log(`[third-party-theme] Warning: invalid JSON from GitHub Release API ${info.apiUrl}; skipping automatic SHA-256 verification.`);
+    return '';
+  }
+
+  const assets = Array.isArray(release?.assets) ? release.assets : [];
+  const asset = assets.find((item) => item && item.name === info.assetName);
+  const digest = typeof asset?.digest === 'string' ? asset.digest.trim() : '';
+  const match = /^sha256:([a-f0-9]{64})$/i.exec(digest);
+  if (!match) {
+    log(`[third-party-theme] Warning: release asset "${info.assetName}" has no sha256 digest in GitHub Release API; skipping automatic verification.`);
+    return '';
+  }
+  return match[1].toLowerCase();
+}
+
 export async function fetchAndInstallThirdPartyTheme({
   root = defaultRoot,
   env = process.env,
@@ -278,6 +361,14 @@ export async function fetchAndInstallThirdPartyTheme({
     return { installed: false, files: 0 };
   }
 
+  let expectedSha256 = resolved.sha256;
+  if (!expectedSha256) {
+    expectedSha256 = await fetchGitHubReleaseAssetSha256(resolved.downloadUrl, { env, fetchImpl, log });
+    if (expectedSha256) {
+      log(`[third-party-theme] Using GitHub Release digest for verification (sha256:${expectedSha256.slice(0, 12)})`);
+    }
+  }
+
   log(`[third-party-theme] Fetching ${resolved.downloadUrl}`);
   const response = await fetchImpl(resolved.downloadUrl, {
     redirect: 'follow',
@@ -298,8 +389,8 @@ export async function fetchAndInstallThirdPartyTheme({
   }
 
   const actualSha256 = createHash('sha256').update(archiveBytes).digest('hex');
-  if (resolved.sha256 && actualSha256 !== resolved.sha256) {
-    throw new Error(`Theme archive SHA-256 mismatch: expected ${resolved.sha256}, got ${actualSha256}`);
+  if (expectedSha256 && actualSha256 !== expectedSha256) {
+    throw new Error(`Theme archive SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}`);
   }
 
   const files = extractThemeArchive(archiveBytes);

@@ -1223,6 +1223,90 @@ func TestExecuteTCPPingExcludesDNSResolutionTime(t *testing.T) {
 	}
 }
 
+func TestMeasurePingWithRetry(t *testing.T) {
+	threshold := 1000 * time.Millisecond
+	if got := pingRetryDropThresholdMS(threshold); got != 800 {
+		t.Fatalf("pingRetryDropThresholdMS(1s) = %v, want 800", got)
+	}
+	if got := pingRetryDropThresholdMS(2000 * time.Millisecond); got != 1600 {
+		t.Fatalf("pingRetryDropThresholdMS(2s) = %v, want 1600", got)
+	}
+	if got := pingAttemptTimeout(1000 * time.Millisecond); got != 3*time.Second {
+		t.Fatalf("pingAttemptTimeout(1s) = %s, want 3s", got)
+	}
+	if got := pingAttemptTimeout(5000 * time.Millisecond); got != 5*time.Second {
+		t.Fatalf("pingAttemptTimeout(5s) = %s, want 5s", got)
+	}
+
+	runSequence := func(pingType string, thr time.Duration, seq []float64, failAt int) (float64, error, int) {
+		calls := 0
+		val, err := measurePingWithRetry(context.Background(), pingType, thr, func() (float64, error) {
+			idx := calls
+			calls++
+			if idx == failAt {
+				return -1, errors.New("probe failed")
+			}
+			return seq[idx], nil
+		})
+		return val, err, calls
+	}
+
+	t.Run("normal latency returns immediately", func(t *testing.T) {
+		got, err, calls := runSequence("tcp", threshold, []float64{50}, -1)
+		if err != nil || got != 50 || calls != 1 {
+			t.Fatalf("got=(%v,%v,calls=%d), want (50,nil,1)", got, err, calls)
+		}
+	})
+	t.Run("tcp drop over 80 percent marks packet loss", func(t *testing.T) {
+		got, err, calls := runSequence("tcp", threshold, []float64{1100, 100}, -1)
+		if err == nil || got != -1 || calls != 2 {
+			t.Fatalf("got=(%v,%v,calls=%d), want (-1,err,2)", got, err, calls)
+		}
+	})
+	t.Run("tcp drop within 80 percent uses retry latency", func(t *testing.T) {
+		got, err, calls := runSequence("tcp", threshold, []float64{1100, 350}, -1)
+		if err != nil || got != 350 || calls != 2 {
+			t.Fatalf("got=(%v,%v,calls=%d), want (350,nil,2)", got, err, calls)
+		}
+	})
+	t.Run("tcp retries up to 3 times then uses recovered latency", func(t *testing.T) {
+		got, err, calls := runSequence("tcp", threshold, []float64{1200, 1150, 1100, 500}, -1)
+		if err != nil || got != 500 || calls != 4 {
+			t.Fatalf("got=(%v,%v,calls=%d), want (500,nil,4)", got, err, calls)
+		}
+	})
+	t.Run("tcp remains high after 3 retries marks packet loss", func(t *testing.T) {
+		got, err, calls := runSequence("tcp", threshold, []float64{1200, 1150, 1100, 1050}, -1)
+		if err == nil || got != -1 || calls != 4 {
+			t.Fatalf("got=(%v,%v,calls=%d), want (-1,err,4)", got, err, calls)
+		}
+	})
+	t.Run("custom timeout scales 80 percent threshold", func(t *testing.T) {
+		// 2000ms * 0.8 = 1600ms; drop = 1500ms <= 1600ms -> keep retry latency
+		got, err, calls := runSequence("tcp", 2000*time.Millisecond, []float64{2200, 700}, -1)
+		if err != nil || got != 700 || calls != 2 {
+			t.Fatalf("got=(%v,%v,calls=%d), want (700,nil,2)", got, err, calls)
+		}
+		// drop = 1700ms > 1600ms -> packet loss
+		got, err, calls = runSequence("tcp", 2000*time.Millisecond, []float64{2200, 500}, -1)
+		if err == nil || got != -1 || calls != 2 {
+			t.Fatalf("got=(%v,%v,calls=%d), want (-1,err,2)", got, err, calls)
+		}
+	})
+	t.Run("retry error marks packet loss", func(t *testing.T) {
+		got, err, calls := runSequence("tcp", threshold, []float64{1100, 100}, 1)
+		if err == nil || got != -1 || calls != 2 {
+			t.Fatalf("got=(%v,%v,calls=%d), want (-1,err,2)", got, err, calls)
+		}
+	})
+	t.Run("icmp retry uses recovered latency without tcp drop check", func(t *testing.T) {
+		got, err, calls := runSequence("icmp", threshold, []float64{1100, 50}, -1)
+		if err != nil || got != 50 || calls != 2 {
+			t.Fatalf("got=(%v,%v,calls=%d), want (50,nil,2)", got, err, calls)
+		}
+	})
+}
+
 func TestNormalizePingTimeout(t *testing.T) {
 	cases := []struct {
 		name string

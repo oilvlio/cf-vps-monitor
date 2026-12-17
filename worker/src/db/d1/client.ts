@@ -247,7 +247,7 @@ const D1_SCHEMA_STATEMENTS: readonly string[] = [
     type TEXT NOT NULL DEFAULT 'icmp',
     target TEXT NOT NULL,
     interval_sec INTEGER NOT NULL DEFAULT 60,
-    timeout_ms INTEGER NOT NULL DEFAULT 3000 CHECK (timeout_ms BETWEEN 100 AND 5000),
+    timeout_ms INTEGER NOT NULL DEFAULT 1000 CHECK (timeout_ms BETWEEN 100 AND 5000),
     sort_order INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_ping_tasks_sort_order ON ping_tasks(sort_order, id)`,
@@ -1575,7 +1575,7 @@ function normalizePingTaskRow(row: Record<string, unknown>): PingTask {
     type: String(row.type ?? 'icmp'),
     target: String(row.target ?? ''),
     interval_sec: Number(row.interval_sec ?? 60),
-    timeout_ms: Number(row.timeout_ms ?? 3000),
+    timeout_ms: Number(row.timeout_ms ?? 1000),
     sort_order: Number(row.sort_order ?? 0),
   };
 }
@@ -1592,7 +1592,7 @@ export async function createD1PingTask(d1: D1DatabaseLike, task: PingTask): Prom
   await ensureD1Schema(d1);
   const maxRow = await d1.prepare('SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM ping_tasks').first<{ next_order: number }>();
   const sortOrder = task.sort_order && task.sort_order > 0 ? Math.trunc(task.sort_order) : Number(maxRow?.next_order ?? 1);
-  const timeoutMs = Math.min(Math.max(Math.trunc(Number(task.timeout_ms ?? 3000)), 100), 5000);
+  const timeoutMs = Math.min(Math.max(Math.trunc(Number(task.timeout_ms ?? 1000)), 100), 5000);
   const res = await d1
     .prepare(
       `INSERT INTO ping_tasks (name, clients, all_clients, type, target, interval_sec, timeout_ms, sort_order)

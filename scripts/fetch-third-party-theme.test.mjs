@@ -8,6 +8,7 @@ import { gzipSync } from 'node:zlib';
 import {
   extractThemeArchive,
   fetchAndInstallThirdPartyTheme,
+  resolveGitHubReleaseAssetInfo,
   resolveThemeDownload,
   rewriteThemeAssetPaths,
   transformThemeIndexHtml,
@@ -148,6 +149,70 @@ test('fetchAndInstallThirdPartyTheme installs into frontend/dist/mt/ and verifie
     const cleaned = await fetchAndInstallThirdPartyTheme({ root, env: {}, log: () => {} });
     assert.equal(cleaned.installed, false);
     assert.equal(existsSync(join(root, 'frontend/dist/mt')), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveGitHubReleaseAssetInfo parses latest and tagged release URLs', () => {
+  assert.deepEqual(
+    resolveGitHubReleaseAssetInfo('https://github.com/o/r/releases/latest/download/theme.tar.gz'),
+    {
+      apiUrl: 'https://api.github.com/repos/o/r/releases/latest',
+      assetName: 'theme.tar.gz',
+    },
+  );
+  assert.deepEqual(
+    resolveGitHubReleaseAssetInfo('https://github.com/o/r/releases/download/v1.2.3/theme.tar.gz'),
+    {
+      apiUrl: 'https://api.github.com/repos/o/r/releases/tags/v1.2.3',
+      assetName: 'theme.tar.gz',
+    },
+  );
+  assert.equal(resolveGitHubReleaseAssetInfo('https://example.com/theme.tar.gz'), null);
+});
+
+test('fetchAndInstallThirdPartyTheme auto-verifies sha256 from GitHub Release API digest', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cfm-theme-digest-test-'));
+  try {
+    const archive = makeArchive([
+      ['dist/index.html', '<html><head><title>Auto</title></head><body></body></html>'],
+    ]);
+    const sha256 = createHash('sha256').update(archive).digest('hex');
+
+    const result = await fetchAndInstallThirdPartyTheme({
+      root,
+      env: { THEME_URL: 'https://github.com/o/r', tag: 'v2.0.0' },
+      fetchImpl: async (url) => {
+        if (url === 'https://api.github.com/repos/o/r/releases/tags/v2.0.0') {
+          return new Response(JSON.stringify({
+            assets: [{ name: 'theme.tar.gz', digest: `sha256:${sha256}` }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        assert.equal(url, 'https://github.com/o/r/releases/download/v2.0.0/theme.tar.gz');
+        return new Response(archive, { status: 200 });
+      },
+      log: () => {},
+    });
+    assert.equal(result.installed, true);
+    assert.equal(result.sha256, sha256);
+
+    await assert.rejects(
+      () => fetchAndInstallThirdPartyTheme({
+        root,
+        env: { THEME_URL: 'https://github.com/o/r' },
+        fetchImpl: async (url) => {
+          if (url === 'https://api.github.com/repos/o/r/releases/latest') {
+            return new Response(JSON.stringify({
+              assets: [{ name: 'theme.tar.gz', digest: `sha256:${'0'.repeat(64)}` }],
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          return new Response(archive, { status: 200 });
+        },
+        log: () => {},
+      }),
+      /SHA-256 mismatch/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

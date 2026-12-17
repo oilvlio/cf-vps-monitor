@@ -62,9 +62,10 @@ func setAgentRequestHeaders(req *http.Request) {
 	req.Header.Set("User-Agent", "cf-vps-monitor-agent/"+Version)
 }
 
-// Ping 任务的超时是探测的硬期限，超过即记为丢包（-1），与服务端下发的
-// timeout_ms 语义一致。DNS 解析单独限时，不计入延迟，也不受任务超时影响。
-const defaultPingTimeoutMS = 3000
+// Ping 任务的超时是探测的高延迟阈值（默认 1000ms），与服务端下发的 timeout_ms 一致；
+// 首次超过阈值后最多补测 3 次，TCP 补测回到阈值内且较首测下降超过阈值的 80% 时记为丢包（-1）。
+// DNS 解析单独限时，不计入延迟，也不受任务超时影响。
+const defaultPingTimeoutMS = 1000
 const minPingTimeoutMS = 100
 const maxPingTimeoutMS = 5000
 const pingResolveTimeout = 3 * time.Second

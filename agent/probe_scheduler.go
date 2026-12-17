@@ -138,8 +138,6 @@ func (s *pingReportState) runPingProbe(ctx context.Context, task PingTask, run *
 	switch strings.ToLower(task.Type) {
 	case "icmp":
 		value = executeICMPPingWithContext(ctx, task.Target, task.TimeoutMS)
-	case "http", "https":
-		value = executeHTTPPingWithContext(ctx, task.Target, task.TimeoutMS)
 	default:
 		value = executeTCPPingWithContext(ctx, task.Target, task.TimeoutMS)
 	}

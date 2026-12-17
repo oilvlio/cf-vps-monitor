@@ -44,14 +44,14 @@ interface PingTask {
   name: string;
   clients: string[];
   all_clients: boolean;
-  type: 'icmp' | 'tcp' | 'http' | string;
+  type: 'icmp' | 'tcp' | string;
   target: string;
   interval_sec: number;
   timeout_ms: number;
   sort_order?: number;
 }
 
-const DEFAULT_PING_TIMEOUT_MS = 3000;
+const DEFAULT_PING_TIMEOUT_MS = 1000;
 const MIN_PING_TIMEOUT_MS = 100;
 const MAX_PING_TIMEOUT_MS = 5000;
 
@@ -126,7 +126,7 @@ function TaskDialog({
       target: '',
       timeout_ms: String(DEFAULT_PING_TIMEOUT_MS),
       clients: [],
-      all_clients: true,
+      all_clients: false,
     });
   }, [open, editingTask]);
 
@@ -216,14 +216,14 @@ function TaskDialog({
           label="类型"
           value={String(formData.type || 'icmp')}
           onChange={(value) => setFormData({ ...formData, type: value })}
-          options={[{ value: 'icmp', label: 'ICMP Ping' }, { value: 'tcp', label: 'TCP Ping' }, { value: 'http', label: 'HTTP Ping' }]}
+          options={[{ value: 'icmp', label: 'ICMP Ping' }, { value: 'tcp', label: 'TCP Ping' }]}
         />
         <div className="sa-form-span">
           <FormInput
             label="目标地址"
             value={String(formData.target || '')}
             onChange={(value) => setFormData({ ...formData, target: value })}
-            hint="ICMP 示例 1.1.1.1；TCP 示例 1.1.1.1:443；HTTP 示例 https://example.com"
+            hint="ICMP 示例 1.1.1.1；TCP 示例 1.1.1.1:443"
           />
         </div>
         <FormInput
@@ -233,7 +233,7 @@ function TaskDialog({
           max={MAX_PING_TIMEOUT_MS}
           value={String(formData.timeout_ms ?? DEFAULT_PING_TIMEOUT_MS)}
           onChange={(value) => setFormData({ ...formData, timeout_ms: value })}
-          hint={`${MIN_PING_TIMEOUT_MS}–${MAX_PING_TIMEOUT_MS} ms；超过即按丢包记录，默认 ${DEFAULT_PING_TIMEOUT_MS}`}
+          hint={`${MIN_PING_TIMEOUT_MS}–${MAX_PING_TIMEOUT_MS} ms；超过阈值将最多补测 3 次，默认 ${DEFAULT_PING_TIMEOUT_MS}`}
           tip="这是任务的默认超时；也可在下方按服务器单独覆写，或在「服务器视图 → 分配任务」中调整。"
         />
       </div>

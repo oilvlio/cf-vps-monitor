@@ -1,6 +1,6 @@
 import type { PingTask } from '../db/queries';
 
-export const PING_TASK_TYPES = ['icmp', 'tcp', 'http'] as const;
+export const PING_TASK_TYPES = ['icmp', 'tcp'] as const;
 export const MIN_PING_INTERVAL_SEC = 60;
 export const MAX_PING_INTERVAL_SEC = 86_400;
 export const MAX_PING_TASK_NAME_LENGTH = 128;
@@ -9,8 +9,8 @@ export const MAX_PING_TASK_CLIENTS = 500;
 // 任务本身的注册上限。每个任务都会在每个绑定节点上按最小 60 秒周期探测，
 // 不限制任务数量等于允许一条管理操作放大成无上限的探测负载。
 export const MAX_PING_TASKS = 100;
-/** 探测硬期限：超过即按丢包记录，单位毫秒。与 Agent 侧 clamps 保持一致。 */
-export const DEFAULT_PING_TIMEOUT_MS = 3000;
+/** 探测高延迟阈值（毫秒）；超过阈值后 Agent 最多补测 3 次。与 Agent 侧 clamps 保持一致。 */
+export const DEFAULT_PING_TIMEOUT_MS = 1000;
 export const MIN_PING_TIMEOUT_MS = 100;
 export const MAX_PING_TIMEOUT_MS = 5000;
 
@@ -109,7 +109,7 @@ function isBlockedIpv6(host: string): boolean {
   let normalized = host.toLowerCase().replace(/^\[|\]$/g, '');
   if (!normalized.includes(':')) return false;
   try {
-    // ICMP accepts bare IPs, unlike the URL-based TCP/HTTP paths. Normalize
+    // ICMP accepts bare IPs, unlike the URL-based TCP path. Normalize
     // equivalent IPv6 spellings before checking the address boundary.
     normalized = new URL(`http://[${normalized}]/`).hostname.slice(1, -1);
   } catch {
@@ -162,22 +162,6 @@ function validateTcpTarget(target: string): string | null {
   }
 }
 
-function validateHttpTarget(target: string): string | null {
-  try {
-    const url = new URL(target);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      return 'HTTP 目标必须使用 http:// 或 https://';
-    }
-    if (!url.hostname) return 'HTTP 目标必须包含 host';
-    if (url.username || url.password) return 'HTTP 目标不能包含用户名或密码';
-    const boundaryError = validateNetworkBoundary(url.hostname);
-    if (boundaryError) return boundaryError;
-    return null;
-  } catch {
-    return 'HTTP 目标必须是有效 URL';
-  }
-}
-
 function validateIcmpTarget(target: string): string | null {
   if (/\s/.test(target)) return 'ICMP 目标不能包含空白字符';
   if (target.includes('://')) return 'ICMP 目标必须是主机名或 IP';
@@ -196,8 +180,6 @@ function validateTarget(type: PingTaskType, target: string): string | null {
   switch (type) {
     case 'tcp':
       return validateTcpTarget(target);
-    case 'http':
-      return validateHttpTarget(target);
     case 'icmp':
       return validateIcmpTarget(target);
   }
@@ -219,7 +201,7 @@ export function validatePingTaskInput(
 
   const typeValue = String(body.type ?? 'icmp').trim().toLowerCase();
   if (!isPingTaskType(typeValue)) {
-    errors.push('Ping 类型必须是 icmp、tcp 或 http');
+    errors.push('Ping 类型必须是 icmp 或 tcp');
   }
   const type: PingTaskType = isPingTaskType(typeValue) ? typeValue : 'icmp';
 

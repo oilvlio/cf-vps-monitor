@@ -2,13 +2,9 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"math"
 	"net"
-	"net/http"
-	"net/http/httptrace"
-	"net/url"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -24,7 +20,7 @@ type PingTask struct {
 	Type        string `json:"type"`
 	Target      string `json:"target"`
 	IntervalSec int    `json:"interval_sec"`
-	// TimeoutMS 是该任务在目标节点上的探测硬期限；超过即按丢包上报。
+	// TimeoutMS 是该任务的高延迟阈值（毫秒）；超过阈值后按 komari-agent 方式最多补测 3 次。
 	// 老服务端不下发该字段时按 defaultPingTimeoutMS 处理。
 	TimeoutMS  int      `json:"timeout_ms"`
 	Clients    []string `json:"clients"`
@@ -244,14 +240,6 @@ func normalizeTCPTargetAddress(target string) (string, string, string, error) {
 	return "", "", "", err
 }
 
-func dialPublicTCP(ctx context.Context, network, host, port string, timeout time.Duration) (net.Conn, error) {
-	ips, err := resolvePublicIPsForPing(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	return dialResolvedTCP(ctx, network, ips, port, timeout)
-}
-
 func dialResolvedTCP(ctx context.Context, network string, ips []net.IP, port string, timeout time.Duration) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: timeout}
 	var lastErr error
@@ -303,8 +291,87 @@ func parseICMPRTTMillis(output []byte) (float64, bool) {
 	return value, true
 }
 
+const (
+	pingHighLatencyRetries = 3
+	pingRetryDropRatio     = 0.8
+	minPingAttemptTimeout  = 3 * time.Second
+)
+
+func pingAttemptTimeout(threshold time.Duration) time.Duration {
+	if threshold > minPingAttemptTimeout {
+		return threshold
+	}
+	return minPingAttemptTimeout
+}
+
+func pingRetryDropThresholdMS(threshold time.Duration) float64 {
+	return float64(threshold) / float64(time.Millisecond) * pingRetryDropRatio
+}
+
+// measurePingWithRetry 按 komari-agent 的高延迟补测机制判定单次探测结果：
+// 首次测量超过 threshold 时最多补测 pingHighLatencyRetries 次；
+// 若补测回到阈值内且对 TCP 而言较首测下降超过阈值的 80%，则判定为重传/丢包(-1)。
+func measurePingWithRetry(parent context.Context, pingType string, threshold time.Duration, measure func() (float64, error)) (float64, error) {
+	latency, err := measure()
+	if err != nil {
+		return -1, err
+	}
+	thresholdMS := float64(threshold) / float64(time.Millisecond)
+	if latency <= thresholdMS || pingHighLatencyRetries <= 0 {
+		return latency, nil
+	}
+	firstLatency := latency
+	dropThresholdMS := pingRetryDropThresholdMS(threshold)
+	for i := 0; i < pingHighLatencyRetries; i++ {
+		if parent.Err() != nil {
+			return -1, parent.Err()
+		}
+		second, err2 := measure()
+		if err2 != nil {
+			return -1, err2
+		}
+		if second <= thresholdMS {
+			if pingType == "tcp" && firstLatency-second > dropThresholdMS {
+				return -1, fmt.Errorf("suspicious retransmission detected (first=%.1fms, retry=%.1fms, drop=%.1fms > %.1fms)", firstLatency, second, firstLatency-second, dropThresholdMS)
+			}
+			return second, nil
+		}
+		if i == pingHighLatencyRetries-1 {
+			return -1, fmt.Errorf("latency remains above %s after %d retries (last=%.1fms)", threshold, pingHighLatencyRetries, second)
+		}
+	}
+	return -1, fmt.Errorf("latency remains above %s after %d retries", threshold, pingHighLatencyRetries)
+}
+
+func executeICMPProbeOnce(parent context.Context, target string, ips []net.IP, timeout time.Duration) (float64, error) {
+	var lastOutput []byte
+	var lastErr error
+	for _, ip := range ips {
+		if parent.Err() != nil {
+			return -1, parent.Err()
+		}
+		program, args, err := icmpPingCommand(runtime.GOOS, ip, timeout)
+		if err != nil {
+			logWarnThrottled("icmp-command", "[probe] ICMP command unavailable for %q: %v", target, err)
+			return -1, err
+		}
+		started := time.Now()
+		output, err := runBoundedCommand(parent, timeout, program, args...)
+		elapsed := time.Since(started)
+		if err == nil {
+			if rtt, ok := parseICMPRTTMillis(output); ok {
+				return rtt, nil
+			}
+			// 假 ping/精简输出没有 RTT 字段时退回进程耗时，保持向后兼容。
+			return float64(elapsed) / float64(time.Millisecond), nil
+		}
+		lastOutput, lastErr = output, err
+	}
+	return -1, fmt.Errorf("%v: %s", lastErr, strings.TrimSpace(string(lastOutput)))
+}
+
 func executeICMPPingWithContext(parent context.Context, target string, timeoutMS int) float64 {
-	timeout := normalizePingTimeout(timeoutMS)
+	threshold := normalizePingTimeout(timeoutMS)
 	// DNS 只用于取得目标 IP，不参与延迟计时；单独限时避免域名解析无限挂起。
 	resolveCtx, cancelResolve := context.WithTimeout(parent, pingResolveTimeout)
 	ips, err := resolvePublicIPsForPing(resolveCtx, target)
@@ -313,61 +380,56 @@ func executeICMPPingWithContext(parent context.Context, target string, timeoutMS
 		logWarnThrottled("icmp-resolve-"+target, "[probe] ICMP target resolution failed for %q: %v", target, err)
 		return -1
 	}
-	var lastOutput []byte
-	var lastErr error
-	for _, ip := range ips {
-		if parent.Err() != nil {
-			return -1
-		}
-		program, args, err := icmpPingCommand(runtime.GOOS, ip, timeout)
-		if err != nil {
-			logWarnThrottled("icmp-command", "[probe] ICMP command unavailable for %q: %v", target, err)
-			return -1
-		}
-		started := time.Now()
-		output, err := runBoundedCommand(parent, timeout, program, args...)
-		elapsed := time.Since(started)
-		if err == nil && elapsed <= timeout {
-			if rtt, ok := parseICMPRTTMillis(output); ok {
-				return rtt
-			}
-			// 假 ping/精简输出没有 RTT 字段时退回进程耗时，保持向后兼容。
-			return float64(elapsed) / float64(time.Millisecond)
-		}
-		lastOutput, lastErr = output, err
-	}
-	// 单次探测超时是每轮例行的可自愈失败；按 DEBUG 记录，避免刷屏。
-	logDebugf("[probe] ICMP ping failed for %q (timeout %s): %v: %s", target, timeout, lastErr, strings.TrimSpace(string(lastOutput)))
-	return -1
-}
-
-// executeTCPPingWithContext 是调度器实际使用的 TCP 延迟测量。
-// 连接耗时超过任务 timeout_ms 即按丢包(-1)上报，不再做 >1000ms 的补测。
-func executeTCPPingWithContext(ctx context.Context, target string, timeoutMS int) float64 {
-	timeout := normalizePingTimeout(timeoutMS)
-	value, err := executeTCPProbeWithContext(ctx, target, timeout)
+	value, err := measurePingWithRetry(parent, "icmp", threshold, func() (float64, error) {
+		return executeICMPProbeOnce(parent, target, ips, threshold)
+	})
 	if err != nil {
-		if ctx.Err() == nil {
-			// 单次连接超时同样属于可自愈的例行失败。
-			logDebugf("[probe] TCP ping failed for %q (timeout %s): %v", target, timeout, err)
+		if parent.Err() == nil {
+			// 单次探测超时是每轮例行的可自愈失败；按 DEBUG 记录，避免刷屏。
+			logDebugf("[probe] ICMP ping failed for %q (threshold %s): %v", target, threshold, err)
 		}
 		return -1
 	}
 	return value
 }
 
-func executeTCPProbeWithContext(parent context.Context, target string, timeout time.Duration) (float64, error) {
+// executeTCPPingWithContext 是调度器实际使用的 TCP 延迟测量。
+// 单次拨号采用至少 3s 的上限以便捕获超过 timeout_ms 的高延迟并触发补测；
+// 首次测量超过 timeout_ms 后最多补测 3 次，补测回到阈值内且下降超过阈值 80% 时记丢包(-1)。
+func executeTCPPingWithContext(ctx context.Context, target string, timeoutMS int) float64 {
+	threshold := normalizePingTimeout(timeoutMS)
+	attemptTimeout := pingAttemptTimeout(threshold)
 	address, host, port, err := normalizeTCPTargetAddress(target)
 	if err != nil {
-		return -1, err
+		if ctx.Err() == nil {
+			logDebugf("[probe] TCP ping failed for %q (threshold %s): %v", target, threshold, err)
+		}
+		return -1
 	}
 	// 名称解析不计入 TCP 连接延迟，也不占用任务超时预算。
-	resolveCtx, cancelResolve := context.WithTimeout(parent, pingResolveTimeout)
+	resolveCtx, cancelResolve := context.WithTimeout(ctx, pingResolveTimeout)
 	ips, err := resolvePublicIPsForPing(resolveCtx, host)
 	cancelResolve()
 	if err != nil {
-		return -1, fmt.Errorf("DNS resolution for %s: %w", address, err)
+		if ctx.Err() == nil {
+			logDebugf("[probe] TCP ping failed for %q (threshold %s): DNS resolution for %s: %v", target, threshold, address, err)
+		}
+		return -1
 	}
+	value, err := measurePingWithRetry(ctx, "tcp", threshold, func() (float64, error) {
+		return dialTCPProbeWithContext(ctx, address, ips, port, attemptTimeout)
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			// 单次连接超时或重传判定同样属于可自愈的例行失败。
+			logDebugf("[probe] TCP ping failed for %q (threshold %s): %v", target, threshold, err)
+		}
+		return -1
+	}
+	return value
+}
+
+func dialTCPProbeWithContext(parent context.Context, address string, ips []net.IP, port string, timeout time.Duration) (float64, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	started := time.Now()
@@ -377,97 +439,7 @@ func executeTCPProbeWithContext(parent context.Context, target string, timeout t
 		return -1, fmt.Errorf("TCP connect to %s: %w", address, err)
 	}
 	_ = conn.Close()
-	if elapsed > timeout {
-		return -1, fmt.Errorf("TCP connect to %s exceeded %s", address, timeout)
-	}
 	return float64(elapsed) / float64(time.Millisecond), nil
-}
-
-
-func executeHTTPPingWithContext(parent context.Context, target string, timeoutMS int) float64 {
-	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-		target = "https://" + target
-	}
-	parsed, err := url.Parse(target)
-	if err != nil || parsed.Hostname() == "" {
-		return -1
-	}
-	timeout := normalizePingTimeout(timeoutMS)
-	ctx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
-
-	// 与 TCP/ICMP 对齐：只统计连接（含 TLS）到首字节的时间，DNS 解析不计入延迟。
-	var connectStart, firstByte time.Time
-	trace := &httptrace.ClientTrace{
-		ConnectStart: func(_, _ string) {
-			if connectStart.IsZero() {
-				connectStart = time.Now()
-			}
-		},
-		GotFirstResponseByte: func() {
-			if firstByte.IsZero() {
-				firstByte = time.Now()
-			}
-		},
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
-	if err != nil {
-		return -1
-	}
-	request = request.WithContext(httptrace.WithClientTrace(ctx, trace))
-	started := time.Now()
-	client := &http.Client{Timeout: timeout, Transport: sharedPublicHTTPTransport()}
-	response, err := client.Do(request)
-	if err != nil {
-		return -1
-	}
-	defer response.Body.Close()
-	if response.StatusCode >= 400 {
-		return -1
-	}
-	elapsed := time.Since(started)
-	if !connectStart.IsZero() {
-		elapsed = time.Since(connectStart)
-		if !firstByte.IsZero() && firstByte.After(connectStart) {
-			elapsed = firstByte.Sub(connectStart)
-		}
-	}
-	if elapsed > timeout {
-		return -1
-	}
-	return float64(elapsed) / float64(time.Millisecond)
-}
-
-var (
-	publicHTTPTransportOnce   sync.Once
-	publicHTTPTransportShared *http.Transport
-)
-
-func sharedPublicHTTPTransport() *http.Transport {
-	publicHTTPTransportOnce.Do(func() {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.Proxy = nil
-		transport.DisableKeepAlives = true
-		transport.MaxIdleConns = 0
-		transport.TLSClientConfig = &tls.Config{
-			ClientSessionCache: tls.NewLRUClientSessionCache(64),
-		}
-		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(address)
-			if err != nil {
-				return nil, err
-			}
-			timeout := defaultPingTimeoutMS * time.Millisecond
-			if deadline, ok := ctx.Deadline(); ok {
-				if remaining := time.Until(deadline); remaining > 0 {
-					timeout = remaining
-				}
-			}
-			return dialPublicTCP(ctx, network, host, port, timeout)
-		}
-		publicHTTPTransportShared = transport
-	})
-	return publicHTTPTransportShared
 }
 
 // ==================== Original Functions (Enhanced) ====================

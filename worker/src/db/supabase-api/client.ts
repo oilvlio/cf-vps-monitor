@@ -260,7 +260,7 @@ export async function getSupabaseLoadMetricWindowStatsForClients(
   const rows = await callReadRpcPreferHyperdrive<Array<LoadMetricWindowStats & { client: string }>>(
     env,
     'cfm_load_metric_window_stats',
-    'SELECT public.cfm_load_metric_window_stats($1::jsonb, $2, $3, $4, $5) AS result',
+    'SELECT public.cfm_load_metric_window_stats($1::text::jsonb, $2, $3, $4, $5) AS result',
     [JSON.stringify(clients), start, end, metric, threshold],
     {
       input_clients: clients,
@@ -346,7 +346,7 @@ export async function persistSupabaseClientReportsBatch(
   }> | null>(
     env,
     'cfm_persist_client_reports_batch',
-    'SELECT public.cfm_persist_client_reports_batch($1::jsonb) AS result',
+    'SELECT public.cfm_persist_client_reports_batch($1::text::jsonb) AS result',
     [JSON.stringify(payload)],
     { input_reports: payload },
     hyperdriveSession,
@@ -370,7 +370,7 @@ export function getSupabaseLatestRecordTimesForClients(
   return callReadRpcPreferHyperdrive<Array<{ client: string; last_time: string }>>(
     env,
     'cfm_latest_record_times_for_clients',
-    'SELECT public.cfm_latest_record_times_for_clients($1::jsonb) AS result',
+    'SELECT public.cfm_latest_record_times_for_clients($1::text::jsonb) AS result',
     [JSON.stringify(clients)],
     { input_clients: clients },
   );
@@ -474,7 +474,7 @@ export function getSupabaseTrafficTotals(
   return callReadRpcPreferHyperdrive<Record<string, MonitorTrafficTotals>>(
     env,
     'cfm_traffic_totals',
-    'SELECT public.cfm_traffic_totals($1::jsonb) AS result',
+    'SELECT public.cfm_traffic_totals($1::text::jsonb) AS result',
     [JSON.stringify(clientList)],
     { input_clients: clientList },
     hyperdriveSession,
@@ -493,7 +493,7 @@ export function getSupabaseTrafficMonth(
   return callReadRpcPreferHyperdrive<Record<string, MonitorTrafficMonth>>(
     env,
     'cfm_traffic_month',
-    'SELECT public.cfm_traffic_month($1::jsonb, $2::date, $3::date) AS result',
+    'SELECT public.cfm_traffic_month($1::text::jsonb, $2::date, $3::date) AS result',
     [JSON.stringify(clientList), from, to],
     {
       input_clients: clientList,

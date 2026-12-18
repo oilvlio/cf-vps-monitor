@@ -352,7 +352,7 @@ export async function persistClientReportsBatch(
   database: QueryDatabase,
   inputs: PersistClientReportInput[],
 ): Promise<PersistClientReportsBatchItemResult[]> {
-  return sba.persistSupabaseClientReportsBatch(database.env, inputs);
+  return sba.persistSupabaseClientReportsBatch(database.env, inputs, database.hyperdriveSession);
 }
 
 export async function getRecordsByTimeRangeAggregated(
@@ -636,7 +636,7 @@ export async function deleteOldAuditLogs(
 }
 
 export async function getHistoryMaintenanceStatus(database: QueryDatabase): Promise<t.HistoryMaintenanceStatus> {
-  const sbStatus = await sba.getSupabaseHistoryMaintenanceStatus(database.env);
+  const sbStatus = await sba.getSupabaseHistoryMaintenanceStatus(database.env, database.hyperdriveSession);
   const nowMs = Date.parse(sbStatus.checked_at) || Date.now();
   const d1Rollups = await rollupD1.getRollupD1Watermarks(database.rollupD1, nowMs);
   return {

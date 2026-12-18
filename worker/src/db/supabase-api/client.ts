@@ -323,6 +323,7 @@ function normalizePersistClientReportResult(raw: {
 export async function persistSupabaseClientReportsBatch(
   env: SupabaseApiEnv,
   inputs: PersistClientReportInput[],
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<PersistClientReportsBatchItemResult[]> {
   if (inputs.length === 0) return [];
   const payload = inputs.map(input => ({
@@ -335,7 +336,7 @@ export async function persistSupabaseClientReportsBatch(
     traffic_to: input.trafficTo ?? null,
   }));
 
-  const rawResults = await callSupabaseRpc<Array<{
+  const rawResults = await callWriteRpcPreferHyperdrive<Array<{
     client?: unknown;
     ok?: unknown;
     error?: unknown;
@@ -345,8 +346,10 @@ export async function persistSupabaseClientReportsBatch(
   }> | null>(
     env,
     'cfm_persist_client_reports_batch',
+    'SELECT public.cfm_persist_client_reports_batch($1::jsonb) AS result',
+    [JSON.stringify(payload)],
     { input_reports: payload },
-    fetch,
+    hyperdriveSession,
     { timeoutMs: LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS },
   );
   if (!Array.isArray(rawResults)) return [];
@@ -410,6 +413,28 @@ async function callReadRpcPreferHyperdrive<T>(
     }
   }
   return callSupabaseRpc<T>(env, functionName, rpcPayload);
+}
+
+/**
+ * 写 RPC 优先走 Hyperdrive 直连，不在失败时静默回退 Supabase REST：
+ * 若连接在 SQL 已提交后断开或超时，回退重试会重复提交写操作。
+ */
+async function callWriteRpcPreferHyperdrive<T>(
+  env: SupabaseApiEnv,
+  functionName: string,
+  sqlText: string,
+  sqlParams: unknown[],
+  rpcPayload: Record<string, unknown>,
+  hyperdriveSession?: HyperdriveSession,
+  rpcOptions: SupabaseRpcOptions = {},
+): Promise<T> {
+  if (hyperdriveSession) {
+    return hyperdriveSession.query<T>(sqlText, sqlParams);
+  }
+  if (env.HYPERDRIVE) {
+    return callHyperdriveQuery<T>(env.HYPERDRIVE, sqlText, sqlParams);
+  }
+  return callSupabaseRpc<T>(env, functionName, rpcPayload, fetch, rpcOptions);
 }
 
 export function getSupabaseRecordsByTimeRangeAggregatedRaw(
@@ -584,6 +609,16 @@ export async function applySupabaseTrafficSamples(
   return { up: toCount(result?.up), down: toCount(result?.down), applied: toCount(result?.applied) };
 }
 
-export function getSupabaseHistoryMaintenanceStatus(env: SupabaseApiEnv): Promise<Omit<HistoryMaintenanceStatus, 'rollups'>> {
-  return callSupabaseRpc<Omit<HistoryMaintenanceStatus, 'rollups'>>(env, 'cfm_history_maintenance_status');
+export function getSupabaseHistoryMaintenanceStatus(
+  env: SupabaseApiEnv,
+  hyperdriveSession?: HyperdriveSession,
+): Promise<Omit<HistoryMaintenanceStatus, 'rollups'>> {
+  return callReadRpcPreferHyperdrive<Omit<HistoryMaintenanceStatus, 'rollups'>>(
+    env,
+    'cfm_history_maintenance_status',
+    'SELECT public.cfm_history_maintenance_status() AS result',
+    [],
+    {},
+    hyperdriveSession,
+  );
 }

@@ -61,6 +61,7 @@ type RuntimeBindings = {
   CURRENT_GIT_COMMIT?: string;
   CF_MONITOR_AGENT_REPOSITORY?: string;
   DO_LOCATION_HINT?: string;
+  LIVE_DATA_OBJECT_ID?: string;
   META_KV: KVNamespace;
   HYPERDRIVE?: Hyperdrive;
   DB: D1DatabaseLike;
@@ -597,7 +598,7 @@ async function fetchOfflineLiveness(
 ): Promise<Record<string, { lastSeen: number | null; offline: boolean; streak: number }> | null> {
   if (items.length === 0) return {};
   try {
-    const stub = liveDataStub(env.LIVE_DATA, env.DO_LOCATION_HINT);
+    const stub = await liveDataStub(env);
     const response = await stub.fetch('https://do/offline-evaluate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1035,5 +1036,5 @@ export default {
 };
 
 // 导出 Durable Object
-export { LiveDataDO, normalizeViewerTtlMs } from './do/live-data';
-export { RateLimitDO } from './do/rate-limit';
+export { LiveDataDOv2, normalizeViewerTtlMs } from './do/live-data';
+export { RateLimitDOv2 } from './do/rate-limit';

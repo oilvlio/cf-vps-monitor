@@ -20,12 +20,12 @@ function fixture() {
       updateClient: async () => {},
     },
   });
-  const { LiveDataDO } = loader.load('worker/src/do/live-data.ts');
-  const object = new LiveDataDO(storage.state, {});
+  const { LiveDataDOv2 } = loader.load('worker/src/do/live-data.ts');
+  const object = new LiveDataDOv2(storage.state, {});
   return {
     object,
     storage,
-    cold: () => new LiveDataDO(storage.state, {}),
+    cold: () => new LiveDataDOv2(storage.state, {}),
     get now() { return now; },
     advance: ms => { now += ms; },
   };

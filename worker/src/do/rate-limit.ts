@@ -13,7 +13,7 @@ interface LockoutEntry {
   revision: string;
 }
 
-export class RateLimitDO {
+export class RateLimitDOv2 {
   private state: DurableObjectState;
   private sweepCounter = 0;
   private cleanupCursor = '';

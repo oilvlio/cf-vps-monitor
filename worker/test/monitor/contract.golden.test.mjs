@@ -80,6 +80,7 @@ const env = {
   META_KV,
   LIVE_DATA: {
     idFromName: () => 'global',
+    idFromString: () => 'global',
     get: () => ({
       fetch: async (request) => {
         const parsedUrl = new URL(typeof request === 'string' ? request : request.url);

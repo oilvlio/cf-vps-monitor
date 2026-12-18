@@ -44,19 +44,19 @@ namespace_id = "4039122"
 
 [[durable_objects.bindings]]
 name = "LIVE_DATA"
-class_name = "LiveDataDO"
+class_name = "LiveDataDOv2"
 
 [[durable_objects.bindings]]
 name = "RATE_LIMIT"
-class_name = "RateLimitDO"
+class_name = "RateLimitDOv2"
 
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["LiveDataDO"]
+[exports.LiveDataDOv2]
+type = "durable-object"
+storage = "sqlite"
 
-[[migrations]]
-tag = "v2"
-new_sqlite_classes = ["RateLimitDO"]
+[exports.RateLimitDOv2]
+type = "durable-object"
+storage = "sqlite"
 
 [vars]
 SUPABASE_URL = "https://PROJECT_REF.supabase.co"

@@ -292,7 +292,7 @@ export function normalizeViewerTtlMs(value: unknown): number {
   return Math.min(Math.max(ttlMs, VIEWER_MIN_TTL_MS), VIEWER_MAX_TTL_MS);
 }
 
-export class LiveDataDO {
+export class LiveDataDOv2 {
   private state: DurableObjectState;
   private env: LiveDataEnv;
   private sessions: Map<string, WebSocket>; // WebSocket 连接
@@ -2234,6 +2234,8 @@ export class LiveDataDO {
   // HTTP 请求处理（用于 Agent 上报数据）
   async fetch(request: Request): Promise<Response> {
     await this.stateReady;
+    const url = new URL(request.url);
+
     if (!(this as { __coloLogged?: boolean }).__coloLogged) {
       (this as { __coloLogged?: boolean }).__coloLogged = true;
       fetch('https://www.cloudflare.com/cdn-cgi/trace')
@@ -2241,7 +2243,6 @@ export class LiveDataDO {
         .then(t => console.log('[LIVE_DATA colo]', t.match(/colo=(\w+)/)?.[1]))
         .catch(() => {});
     }
-    const url = new URL(request.url);
 
     if (request.method === 'POST' && url.pathname === '/client-meta') {
       return this.updateClientMeta(request);

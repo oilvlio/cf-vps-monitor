@@ -278,7 +278,7 @@ function hideAdminClientToken(client: db.Client): Omit<db.Client, 'token_hash'> 
 }
 
 function liveDataStub(c: AdminContext) {
-  return liveDataObjectStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
+  return liveDataObjectStub(c.env);
 }
 
 
@@ -315,7 +315,7 @@ async function syncLiveClientMeta(
   client: LiveClientMeta,
   networkOverrides?: Partial<Record<'ipv4' | 'ipv6' | 'region', string>>,
 ): Promise<void> {
-  const stub = liveDataStub(c);
+  const stub = await liveDataStub(c);
   await stub.fetch(new Request('https://do/client-meta', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -329,7 +329,7 @@ async function syncLiveClientMeta(
 }
 
 async function removeLiveClient(c: AdminContext, uuid: string): Promise<void> {
-  const stub = liveDataStub(c);
+  const stub = await liveDataStub(c);
   await stub.fetch(new Request('https://do/client-remove', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -338,7 +338,7 @@ async function removeLiveClient(c: AdminContext, uuid: string): Promise<void> {
 }
 
 async function disconnectLiveClient(c: AdminContext, uuid: string): Promise<void> {
-  const stub = liveDataStub(c);
+  const stub = await liveDataStub(c);
   await stub.fetch(new Request('https://do/client-remove', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -373,7 +373,7 @@ async function postLiveDataRefreshWithRetry(stub: DurableObjectStub, path: strin
 
 async function refreshLivePingTasks(c: AdminContext): Promise<void> {
   try {
-    const stub = liveDataObjectStub(c.env.LIVE_DATA);
+    const stub = await liveDataObjectStub(c.env);
     await postLiveDataRefreshWithRetry(stub, '/policy-refresh');
   } catch {
     // Admin writes should not fail if refresh signalling is unavailable.
@@ -382,7 +382,7 @@ async function refreshLivePingTasks(c: AdminContext): Promise<void> {
 
 async function broadcastLiveMetadataChanged(c: AdminContext, detail: Record<string, unknown>): Promise<void> {
   try {
-    const stub = liveDataObjectStub(c.env.LIVE_DATA);
+    const stub = await liveDataObjectStub(c.env);
     await stub.fetch(new Request('https://do/metadata-refresh', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -551,7 +551,7 @@ async function runAgentTokenHygieneProbe(database: AppDatabase, checkedAt: strin
 
 async function runDoProbe(c: AdminContext, checkedAt: string): Promise<HealthEvent> {
   try {
-    const stub = liveDataObjectStub(c.env.LIVE_DATA);
+    const stub = await liveDataObjectStub(c.env);
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort('durable object fetch timed out'), 3_000);
     const response = await (async () => {
@@ -1298,7 +1298,7 @@ adminRoutes.post('/settings', async (c) => {
     const recordPersistenceSettingsChanged =
       changedKeys.some((key) => RECORD_PERSISTENCE_SETTING_KEYS.has(key));
     if (recordPersistenceSettingsChanged) {
-      const stub = liveDataObjectStub(c.env.LIVE_DATA);
+      const stub = await liveDataObjectStub(c.env);
       background.push(postLiveDataRefreshWithRetry(stub, '/policy-refresh'));
     }
     background.push(db.insertAuditLog(database, c.get('username')!, 'settings_edit', `修改系统设置: ${changedKeys.join(',')}`));
@@ -1329,7 +1329,7 @@ async function computePolicyImpact(
   if (affected.length === 0) return { total: 0, offline: 0 };
   let offline = 0;
   try {
-    const stub = liveDataObjectStub(c.env.LIVE_DATA);
+    const stub = await liveDataObjectStub(c.env);
     const resp = await stub.fetch('https://do/offline-evaluate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1395,7 +1395,7 @@ async function handlePutAgentPolicy(c: AdminContext, scope: db.PolicyScope, scop
     invalidateAdminPublicMetadata(c).catch(() => undefined);
     clearMetricsMetaCache(c.env, adminWaitUntil(c));
   }
-  const stub = liveDataObjectStub(c.env.LIVE_DATA);
+  const stub = await liveDataObjectStub(c.env);
   c.executionCtx?.waitUntil(
     Promise.all([
       postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch((error) => {
@@ -1455,7 +1455,7 @@ adminRoutes.get('/servers/:uuid/effective-policy', async (c) => {
     public_ip_probe_status: null,
   };
   try {
-    const stub = liveDataObjectStub(c.env.LIVE_DATA);
+    const stub = await liveDataObjectStub(c.env);
     const resp = await stub.fetch(`https://do/client-runtime-status?uuid=${encodeURIComponent(uuid)}`);
     if (resp.ok) {
       runtimeStatus = await resp.json() as Record<string, unknown>;
@@ -1483,7 +1483,7 @@ adminRoutes.post('/servers/:uuid/actions/push-policy', async (c) => {
   const database = getDatabase(c.env);
   const allowed = await getAllowedClientIds(database);
   if (!allowed.has(uuid)) return c.json({ error: '节点不存在' }, 404);
-  const stub = liveDataObjectStub(c.env.LIVE_DATA);
+  const stub = await liveDataObjectStub(c.env);
   const resp = await stub.fetch('https://do/push-policy', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1499,7 +1499,7 @@ adminRoutes.post('/servers/:uuid/actions/report-now', async (c) => {
   const database = getDatabase(c.env);
   const allowed = await getAllowedClientIds(database);
   if (!allowed.has(uuid)) return c.json({ error: '节点不存在' }, 404);
-  const stub = liveDataObjectStub(c.env.LIVE_DATA);
+  const stub = await liveDataObjectStub(c.env);
   const resp = await stub.fetch('https://do/report-now', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1529,7 +1529,7 @@ adminRoutes.post('/alert-rules', async (c) => {
     }
     const created = await db.createAlertRule(database, validated.rule);
     if (created.kind === 'ip_change') {
-      const stub = liveDataObjectStub(c.env.LIVE_DATA);
+      const stub = await liveDataObjectStub(c.env);
       c.executionCtx?.waitUntil(postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch(() => undefined));
     }
     return c.json(created, 201);
@@ -1563,7 +1563,7 @@ adminRoutes.put('/alert-rules/:id', async (c) => {
     const updated = await db.updateAlertRule(database, id, validated.rule);
     if (!updated) return c.json({ error: '告警规则不存在' }, 404);
     if (updated.kind === 'ip_change') {
-      const stub = liveDataObjectStub(c.env.LIVE_DATA);
+      const stub = await liveDataObjectStub(c.env);
       c.executionCtx?.waitUntil(postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch(() => undefined));
     }
     return c.json(updated);
@@ -1583,7 +1583,7 @@ adminRoutes.delete('/alert-rules/:id', async (c) => {
   const deleted = await db.deleteAlertRule(database, id);
   if (!deleted) return c.json({ error: '告警规则不存在' }, 404);
   if (existing?.kind === 'ip_change') {
-    const stub = liveDataObjectStub(c.env.LIVE_DATA);
+    const stub = await liveDataObjectStub(c.env);
     c.executionCtx?.waitUntil(postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch(() => undefined));
   }
   return c.json({ success: true });

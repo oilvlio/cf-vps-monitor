@@ -210,7 +210,7 @@ monitorCompatRoutes.get('/nodes', async (c) => {
     throw new ReadUnavailableError();
   }
   const doStarted = performance.now();
-  const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
+  const stub = await liveDataStub(c.env);
   const doResponse = await stub.fetch(new Request(`https://do/monitor-nodes?admin=${isAdmin ? '1' : '0'}`));
   if (!doResponse.ok) {
     throw new ReadUnavailableError();

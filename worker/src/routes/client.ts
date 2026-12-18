@@ -83,7 +83,7 @@ clientRoutes.post('/enroll', async (c) => {
   const enrolledUuid = await db.getEnrollmentClientUuid(database, body.enrollment).catch(() => null);
   invalidateAgentClientAuthCache();
   if (enrolledUuid) {
-    const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
+    const stub = await liveDataStub(c.env);
     await stub.fetch(new Request('https://do/client-remove', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -246,7 +246,7 @@ async function updateLiveReport(
     reportBody = { report };
   }
   if (!report) return { persisted: false };
-  const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
+  const stub = await liveDataStub(c.env);
   const response = await stub.fetch(new Request('https://do/client-report', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -472,7 +472,7 @@ clientRoutes.get('/report', clientIdentityAuth, async (c) => {
     return c.json({ error: 'Invalid WebSocket Origin' }, 403);
   }
 
-  const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
+  const stub = await liveDataStub(c.env);
 
   const url = new URL(c.req.url);
   url.pathname = '/';
@@ -490,7 +490,7 @@ clientRoutes.get('/policy', clientIdentityAuth, async (c) => {
   const group = c.get('clientGroup') || '';
   try {
     if (c.env.LIVE_DATA && uuid) {
-      const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
+      const stub = await liveDataStub(c.env);
       const doResponse = await stub.fetch(
         new Request(`https://do/agent-policy?uuid=${encodeURIComponent(uuid)}&group=${encodeURIComponent(group)}`),
       );

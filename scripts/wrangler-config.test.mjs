@@ -136,6 +136,25 @@ test('worker logs stay error-only at the deploy config', () => {
   }
 });
 
+test('all Wrangler configs declare DO lifecycle with exports instead of migrations', () => {
+  for (const [label, toml] of [['root', deployToml], ['worker/', workerToml], ['example', exampleToml]]) {
+    assert.match(toml, /name = "LIVE_DATA"\s*\nclass_name = "LiveDataDOv2"/, `${label}: LIVE_DATA must bind LiveDataDOv2`);
+    assert.match(toml, /name = "RATE_LIMIT"\s*\nclass_name = "RateLimitDOv2"/, `${label}: RATE_LIMIT must bind RateLimitDOv2`);
+    assert.match(
+      toml,
+      /\[exports\.LiveDataDOv2\]\s*\ntype = "durable-object"\s*\nstorage = "sqlite"/,
+      `${label}: LiveDataDOv2 must be declared as a live sqlite export`,
+    );
+    assert.match(
+      toml,
+      /\[exports\.RateLimitDOv2\]\s*\ntype = "durable-object"\s*\nstorage = "sqlite"/,
+      `${label}: RateLimitDOv2 must be declared as a live sqlite export`,
+    );
+    assert.doesNotMatch(toml, /\[\[migrations\]\]/, `${label}: migrations cannot be mixed with exports`);
+    assert.doesNotMatch(toml, /\[exports\.(?:LiveDataDO|RateLimitDO)\]/, `${label}: no stale legacy class tombstones should remain`);
+  }
+});
+
 test('all Wrangler configs agree on placement and public deployment flags', async () => {
   const example = await readFile(join(root, 'worker/wrangler.example.toml'), 'utf8');
   for (const toml of [deployToml, workerToml, example]) {

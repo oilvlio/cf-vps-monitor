@@ -101,7 +101,7 @@ wsRoutes.get('/ws', async (c) => {
   if (admin) url.searchParams.set('admin', '1');
   if (gzip) url.searchParams.set('gzip', '1');
 
-  const stub = liveDataStub(c.env.LIVE_DATA, c.env.DO_LOCATION_HINT);
+  const stub = await liveDataStub(c.env);
   const forwarded = new Request(url.toString(), c.req.raw);
   forwarded.headers.delete('X-CF-Monitor-Admin-Token');
   if (admin) forwarded.headers.set('X-CF-Monitor-Admin-Token', getAdminSessionToken(c) || '');

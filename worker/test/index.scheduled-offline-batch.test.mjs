@@ -31,6 +31,7 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
     SUPABASE_SECRET_KEY: 'sb_secret_synthetic',
     LIVE_DATA: {
       idFromName: value => value,
+      idFromString: value => value,
       get: () => ({
         fetch: async (_url, init) => {
           const items = JSON.parse(init.body).clients;

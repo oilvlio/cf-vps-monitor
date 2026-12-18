@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 
 test('Agent report GET stays a real route: missing token 401, missing Upgrade 400', async () => {
-  const env = { LIVE_DATA: { idFromName: value => value, get: () => ({ fetch: async () => Response.json({}) }) } };
+  const env = { LIVE_DATA: { idFromName: value => value, idFromString: value => value, get: () => ({ fetch: async () => Response.json({}) }) } };
   const loader = createWorkerLoader({ db: {
     getClientIdentityByToken: async () => ({ uuid: 'node', name: 'node' }),
     getClient: async () => ({ uuid: 'node', name: 'node', region: '' }),

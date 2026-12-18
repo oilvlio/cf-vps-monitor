@@ -255,10 +255,13 @@ export async function getSupabaseLoadMetricWindowStatsForClients(
   end: string,
   metric: LoadNotificationMetric,
   threshold: number,
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<Map<string, LoadMetricWindowStats>> {
-  const rows = await callSupabaseRpc<Array<LoadMetricWindowStats & { client: string }>>(
+  const rows = await callReadRpcPreferHyperdrive<Array<LoadMetricWindowStats & { client: string }>>(
     env,
     'cfm_load_metric_window_stats',
+    'SELECT public.cfm_load_metric_window_stats($1::jsonb, $2, $3, $4, $5) AS result',
+    [JSON.stringify(clients), start, end, metric, threshold],
     {
       input_clients: clients,
       input_start: start,
@@ -266,6 +269,7 @@ export async function getSupabaseLoadMetricWindowStatsForClients(
       input_metric: metric,
       input_threshold: threshold,
     },
+    hyperdriveSession,
   );
   return new Map(rows.map(row => [row.client, {
     samples: Number(row.samples || 0),
@@ -439,10 +443,17 @@ export function getSupabaseRecordsByTimeRangeAggregatedRaw(
 export function getSupabaseTrafficTotals(
   env: SupabaseApiEnv,
   clients: readonly string[],
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<Record<string, MonitorTrafficTotals>> {
-  return callSupabaseRpc<Record<string, MonitorTrafficTotals>>(env, 'cfm_traffic_totals', {
-    input_clients: [...clients],
-  });
+  const clientList = [...clients];
+  return callReadRpcPreferHyperdrive<Record<string, MonitorTrafficTotals>>(
+    env,
+    'cfm_traffic_totals',
+    'SELECT public.cfm_traffic_totals($1::jsonb) AS result',
+    [JSON.stringify(clientList)],
+    { input_clients: clientList },
+    hyperdriveSession,
+  );
 }
 
 /** monitor 主题契约的自然月流量：批量取 rx / tx。 */
@@ -451,12 +462,21 @@ export function getSupabaseTrafficMonth(
   clients: readonly string[],
   from: string,
   to: string,
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<Record<string, MonitorTrafficMonth>> {
-  return callSupabaseRpc<Record<string, MonitorTrafficMonth>>(env, 'cfm_traffic_month', {
-    input_clients: [...clients],
-    input_from: from,
-    input_to: to,
-  });
+  const clientList = [...clients];
+  return callReadRpcPreferHyperdrive<Record<string, MonitorTrafficMonth>>(
+    env,
+    'cfm_traffic_month',
+    'SELECT public.cfm_traffic_month($1::jsonb, $2::date, $3::date) AS result',
+    [JSON.stringify(clientList), from, to],
+    {
+      input_clients: clientList,
+      input_from: from,
+      input_to: to,
+    },
+    hyperdriveSession,
+  );
 }
 
 export function getSupabasePingRecordsForTasksRange(

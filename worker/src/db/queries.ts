@@ -421,7 +421,7 @@ export async function getTrafficTotals(
   }
 
   // 不跨请求共享在途 fetch Promise（Workers 运行时禁止跨请求 await I/O）；仅缓存纯 JSON 结果。
-  const value = await sba.getSupabaseTrafficTotals(database.env, clients);
+  const value = await sba.getSupabaseTrafficTotals(database.env, clients, database.hyperdriveSession);
   cache.delete(key);
   cache.set(key, { at: Date.now(), value });
   if (cache.size > TRAFFIC_TOTALS_CACHE_MAX_ENTRIES) {
@@ -452,7 +452,7 @@ export async function getTrafficMonth(
   }
 
   // 不跨请求共享在途 fetch Promise（Workers 运行时禁止跨请求 await I/O）；仅缓存纯 JSON 结果。
-  const value = await sba.getSupabaseTrafficMonth(database.env, clients, from, to);
+  const value = await sba.getSupabaseTrafficMonth(database.env, clients, from, to, database.hyperdriveSession);
   cache.delete(key);
   cache.set(key, { at: Date.now(), value });
   if (cache.size > TRAFFIC_TOTALS_CACHE_MAX_ENTRIES) {
@@ -622,7 +622,9 @@ export async function getLoadMetricWindowStatsForClients(
   metric: t.LoadNotificationMetric,
   threshold: number,
 ): Promise<Map<string, t.LoadMetricWindowStats>> {
-  return sba.getSupabaseLoadMetricWindowStatsForClients(database.env, clients, start, end, metric, threshold);
+  return sba.getSupabaseLoadMetricWindowStatsForClients(
+    database.env, clients, start, end, metric, threshold, database.hyperdriveSession,
+  );
 }
 
 export async function deleteOldAuditLogs(

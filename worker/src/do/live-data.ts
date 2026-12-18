@@ -10,6 +10,7 @@
 
 import { normalizeMonitorReport, toMonitorRecord, type MonitorReportPayload } from '../utils/monitor-report';
 import * as db from '../db/queries';
+import { createHyperdriveSession } from '../db/hyperdrive';
 import { getDatabase, type DatabaseProviderEnv } from '../db/provider';
 import { validatePingResults } from '../utils/ping-result';
 import {
@@ -788,12 +789,19 @@ export class LiveDataDOv2 {
         this.monitorNaturalMonthStart = monthWindow.start;
         if (database && uuids.length > 0) {
           // getTrafficTotals / getTrafficMonth 自带 10s 缓存，这里再按 60s 节流，热路径上不会每帧查库。
-          const [totals, monthTotals] = await Promise.all([
-            db.getTrafficTotals(database, uuids),
-            db.getTrafficMonth(database, uuids, monthWindow.start, monthWindow.end),
-          ]);
-          this.monitorTrafficTotals = totals;
-          this.monitorTrafficMonth = monthTotals;
+          // 两个并发查询共用同一个 Hyperdrive 会话（延迟建连，全部命中缓存时不建连）。
+          const hyperdriveSession = database.env.HYPERDRIVE ? createHyperdriveSession(database.env.HYPERDRIVE) : undefined;
+          const trafficDatabase = hyperdriveSession ? { ...database, hyperdriveSession } : database;
+          try {
+            const [totals, monthTotals] = await Promise.all([
+              db.getTrafficTotals(trafficDatabase, uuids),
+              db.getTrafficMonth(trafficDatabase, uuids, monthWindow.start, monthWindow.end),
+            ]);
+            this.monitorTrafficTotals = totals;
+            this.monitorTrafficMonth = monthTotals;
+          } finally {
+            await hyperdriveSession?.close();
+          }
         }
         this.monitorStaticNodes = this.buildMonitorStaticNodes();
         this.monitorDataRefreshedAt = now;

@@ -362,7 +362,8 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
         return { busy: true as const };
       }
       const loaded = await pending;
-      monitorHistoryCache.set(cacheKey, loaded.payload);
+      // 与匿名边缘缓存分档 TTL 对齐，避免登录态长窗口每隔 10s 就穿透回数据库聚合。
+      monitorHistoryCache.set(cacheKey, loaded.payload, anonCacheSeconds * 1000);
       return {
         notFound: false as const,
         memoryHit: false as const,

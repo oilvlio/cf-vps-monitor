@@ -19,9 +19,6 @@ head_sampling_rate = 1
 invocation_logs = false
 head_sampling_rate = 1
 
-[placement]
-mode = "smart"
-
 [triggers]
 crons = ["*/2 * * * *", "*/6 * * * *", "*/30 * * * *", "17 3 * * *"]
 

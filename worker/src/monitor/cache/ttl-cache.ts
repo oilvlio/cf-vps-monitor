@@ -41,8 +41,9 @@ export class TtlCache<V> {
 
   private pruneExpired(now: number): void {
     for (const [key, entry] of this.entries) {
-      if (entry.expiresAt > now) break;
-      this.deleteEntry(key, entry);
+      if (entry.expiresAt <= now) {
+        this.deleteEntry(key, entry);
+      }
     }
   }
 
@@ -56,7 +57,7 @@ export class TtlCache<V> {
     return entry.value;
   }
 
-  set(key: string, value: V): void {
+  set(key: string, value: V, ttlMs = this.ttlMs): void {
     const now = Date.now();
     const existing = this.entries.get(key);
     if (existing) this.deleteEntry(key, existing);
@@ -77,7 +78,7 @@ export class TtlCache<V> {
       this.deleteEntry(oldest[0], oldest[1]);
     }
 
-    this.entries.set(key, { value, expiresAt: now + this.ttlMs, bytes });
+    this.entries.set(key, { value, expiresAt: now + ttlMs, bytes });
     this.totalBytes += bytes;
   }
 

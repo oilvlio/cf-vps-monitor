@@ -155,12 +155,12 @@ test('all Wrangler configs declare DO lifecycle with exports instead of migratio
   }
 });
 
-test('all Wrangler configs agree on placement and public deployment flags', async () => {
+test('all Wrangler configs agree on public deployment flags and omit placement', async () => {
   const example = await readFile(join(root, 'worker/wrangler.example.toml'), 'utf8');
   for (const toml of [deployToml, workerToml, example]) {
     const top = toml.split(/^\[/m)[0];
     assert.equal(booleanValue(top, 'workers_dev'), true);
     assert.equal(booleanValue(top, 'preview_urls'), true);
-    assert.equal(stringValue(tableSection(toml, 'placement'), 'mode'), 'smart');
+    assert.doesNotMatch(toml, /^\[placement\]/m);
   }
 });

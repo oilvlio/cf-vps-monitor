@@ -230,12 +230,11 @@ AS $function$
       s.client,
       i.tid as task_id,
       s.time,
-      (item.value)::double precision as value,
+      (s.values_json ->> i.tid::text)::double precision as value,
       row_number() over (partition by i.tid order by s.time desc) as rn
     from ping_snapshots s
     cross join args a
-    cross join lateral jsonb_each_text(s.values_json) item
-    join ids i on item.key ~ '^[0-9]{1,9}$' and i.tid = item.key::integer
+    join ids i on s.values_json ? i.tid::text
     where s.client = a.client
       and (a.start_at is null or s.time >= a.start_at)
       and (a.end_at is null or s.time <= a.end_at)
@@ -290,11 +289,10 @@ AS $function$
     select
       i.tid as task_id,
       floor(extract(epoch from s.time) / a.safe_bucket)::bigint * a.safe_bucket as bucket_start,
-      (item.value)::integer as raw_value
+      (s.values_json ->> i.tid::text)::integer as raw_value
     from ping_snapshots s
     cross join args a
-    cross join lateral jsonb_each_text(s.values_json) item
-    join ids i on item.key ~ '^[0-9]{1,9}$' and i.tid = item.key::integer
+    join ids i on s.values_json ? i.tid::text
     where s.client = a.client
       and (a.start_at is null or s.time >= a.start_at)
       and (a.end_at is null or s.time <= a.end_at)

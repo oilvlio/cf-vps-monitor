@@ -2234,6 +2234,13 @@ export class LiveDataDO {
   // HTTP 请求处理（用于 Agent 上报数据）
   async fetch(request: Request): Promise<Response> {
     await this.stateReady;
+    if (!(this as { __coloLogged?: boolean }).__coloLogged) {
+      (this as { __coloLogged?: boolean }).__coloLogged = true;
+      fetch('https://www.cloudflare.com/cdn-cgi/trace')
+        .then(r => r.text())
+        .then(t => console.log('[LIVE_DATA colo]', t.match(/colo=(\w+)/)?.[1]))
+        .catch(() => {});
+    }
     const url = new URL(request.url);
 
     if (request.method === 'POST' && url.pathname === '/client-meta') {

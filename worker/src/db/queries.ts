@@ -6,6 +6,7 @@ import * as d1 from './d1/client';
 import * as rollupD1 from './d1/rollup-client';
 import type * as t from './types';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
+import { PING_ROLLUP_BUCKET_SEC } from '../utils/history-bucket';
 
 export type QueryDatabase = AppDatabase;
 
@@ -363,7 +364,7 @@ export async function getRecordsByTimeRangeAggregated(
   limit = 2000,
   sampleSec = 120,
 ): Promise<t.MonitorMetricsBucket[]> {
-  if (bucketSec >= 1800) {
+  if (bucketSec >= PING_ROLLUP_BUCKET_SEC) {
     return rollupD1.queryHostRollupAggregated(database.rollupD1, client, start, end, bucketSec, limit);
   }
   return sba.getSupabaseRecordsByTimeRangeAggregatedRaw(
@@ -488,7 +489,7 @@ export async function buildRollup(
   maxBuckets = 48,
 ): Promise<Record<string, unknown>> {
 
-  const stepSec = 1800;
+  const stepSec = PING_ROLLUP_BUCKET_SEC;
   const stepMs = stepSec * 1000;
   const safeMaxBuckets = Math.min(Math.max(Math.floor(maxBuckets || 48), 1), 96);
   const nowMs = Date.parse(now) || Date.now();

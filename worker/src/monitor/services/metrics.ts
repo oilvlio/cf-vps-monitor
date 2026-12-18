@@ -284,7 +284,7 @@ export async function loadMonitorMetrics(
   const rangeMs = args.rangeMs ?? Date.parse(end) - Date.parse(start);
   const endMs = Date.parse(end);
   const pingPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.pingHours, endMs, Date.now(), 360).plan;
-  const hostPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.hostHours, endMs, Date.now(), 1800).plan;
+  const hostPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.hostHours, endMs, Date.now(), 360).plan;
   let step = Math.max(args.step,
     series === 'metrics' ? hostPlan.stepSec : series === 'ping' ? pingPlan.stepSec
       : Math.max(hostPlan.stepSec, pingPlan.stepSec));

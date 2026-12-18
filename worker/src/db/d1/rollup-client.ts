@@ -7,8 +7,8 @@ import type {
   PingTaskStats,
 } from '../types';
 
-const ROLLUP_SCHEMA_STATEMENTS: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS host_rollup (
+function createHostRollupSql(tableName: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${tableName} (
     client TEXT NOT NULL,
     ts INTEGER NOT NULL,
     samples INTEGER NOT NULL,
@@ -26,8 +26,11 @@ const ROLLUP_SCHEMA_STATEMENTS: readonly string[] = [
     udp INTEGER NOT NULL,
     procs INTEGER NOT NULL,
     PRIMARY KEY (client, ts)
-  )`,
-  `CREATE TABLE IF NOT EXISTS ping_rollup (
+  ) WITHOUT ROWID`;
+}
+
+function createPingRollupSql(tableName: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${tableName} (
     client TEXT NOT NULL,
     task_id INTEGER NOT NULL,
     ts INTEGER NOT NULL,
@@ -38,7 +41,12 @@ const ROLLUP_SCHEMA_STATEMENTS: readonly string[] = [
     min_latency REAL,
     max_latency REAL,
     PRIMARY KEY (client, task_id, ts)
-  )`,
+  ) WITHOUT ROWID`;
+}
+
+const ROLLUP_SCHEMA_STATEMENTS: readonly string[] = [
+  createHostRollupSql('host_rollup'),
+  createPingRollupSql('ping_rollup'),
   `CREATE TABLE IF NOT EXISTS rollup_state (
     family TEXT PRIMARY KEY,
     watermark TEXT NOT NULL,
@@ -46,7 +54,71 @@ const ROLLUP_SCHEMA_STATEMENTS: readonly string[] = [
   )`,
 ];
 
+const ROTATION_FAMILY = 'rotation';
+const ROTATION_INTERVAL_SEC = 15 * 86400; // 每 15 天轮换一次，双表留存 15~30 天
+const ROTATION_META_TTL_MS = 5 * 60 * 1000;
+
+interface RollupRotationMeta {
+  rotationSec: number | null;
+  hasHostOld: boolean;
+  hasPingOld: boolean;
+  checkedAt: number;
+}
+
 const rollupSchemaInitPromises = new WeakMap<object, Promise<void>>();
+const rollupRotationMetaCache = new WeakMap<object, RollupRotationMeta>();
+
+function isWithoutRowidTableSql(sql: string | null | undefined): boolean {
+  return typeof sql === 'string' && /WITHOUT\s+ROWID/i.test(sql);
+}
+
+async function migrateTableToWithoutRowid(
+  d1: D1DatabaseLike,
+  tableName: 'host_rollup' | 'ping_rollup' | 'host_rollup_old' | 'ping_rollup_old',
+  createSqlFn: (name: string) => string,
+  columns: string,
+): Promise<void> {
+  const tempName = `${tableName}_new`;
+  await d1.prepare(`DROP TABLE IF EXISTS ${tempName}`).run();
+  await d1.prepare(createSqlFn(tempName)).run();
+  await d1.prepare(`INSERT OR IGNORE INTO ${tempName} (${columns}) SELECT ${columns} FROM ${tableName}`).run();
+  await d1.prepare(`DROP TABLE ${tableName}`).run();
+  await d1.prepare(`ALTER TABLE ${tempName} RENAME TO ${tableName}`).run();
+}
+
+const HOST_ROLLUP_COLUMNS =
+  'client, ts, samples, minutes, cpu, cpu_max, mem_used, disk_used, net_rx, net_tx, net_rx_max, net_tx_max, swap_used, tcp, udp, procs';
+const PING_ROLLUP_COLUMNS =
+  'client, task_id, ts, sample_count, success_count, loss_count, sum_latency, min_latency, max_latency';
+
+async function loadRollupRotationMeta(d1: D1DatabaseLike, force = false): Promise<RollupRotationMeta> {
+  const key = d1 as unknown as object;
+  const cached = rollupRotationMetaCache.get(key);
+  const now = Date.now();
+  if (!force && cached && now - cached.checkedAt < ROTATION_META_TTL_MS) {
+    return cached;
+  }
+
+  const tablesRes = await d1
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('host_rollup_old', 'ping_rollup_old')`,
+    )
+    .all<{ name: string }>();
+  const names = new Set((tablesRes?.results ?? []).map(r => r.name));
+  const rotRow = await d1
+    .prepare('SELECT watermark FROM rollup_state WHERE family = ? LIMIT 1')
+    .bind(ROTATION_FAMILY)
+    .first<{ watermark: string }>();
+  const wmMs = rotRow?.watermark ? Date.parse(rotRow.watermark) : NaN;
+  const meta: RollupRotationMeta = {
+    rotationSec: Number.isFinite(wmMs) ? Math.floor(wmMs / 1000) : null,
+    hasHostOld: names.has('host_rollup_old'),
+    hasPingOld: names.has('ping_rollup_old'),
+    checkedAt: now,
+  };
+  rollupRotationMetaCache.set(key, meta);
+  return meta;
+}
 
 async function ensureRollupD1Schema(d1: D1DatabaseLike): Promise<void> {
   const key = d1 as unknown as object;
@@ -56,6 +128,20 @@ async function ensureRollupD1Schema(d1: D1DatabaseLike): Promise<void> {
       for (const sql of ROLLUP_SCHEMA_STATEMENTS) {
         await d1.prepare(sql).run();
       }
+      const existing = await d1
+        .prepare(
+          `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('host_rollup', 'ping_rollup', 'host_rollup_old', 'ping_rollup_old')`,
+        )
+        .all<{ name: string; sql?: string }>();
+      for (const row of existing?.results ?? []) {
+        if (isWithoutRowidTableSql(row.sql)) continue;
+        if (row.name === 'host_rollup' || row.name === 'host_rollup_old') {
+          await migrateTableToWithoutRowid(d1, row.name, createHostRollupSql, HOST_ROLLUP_COLUMNS);
+        } else if (row.name === 'ping_rollup' || row.name === 'ping_rollup_old') {
+          await migrateTableToWithoutRowid(d1, row.name, createPingRollupSql, PING_ROLLUP_COLUMNS);
+        }
+      }
+      await loadRollupRotationMeta(d1, true);
     })().catch(error => {
       rollupSchemaInitPromises.delete(key);
       throw error;
@@ -65,7 +151,7 @@ async function ensureRollupD1Schema(d1: D1DatabaseLike): Promise<void> {
   await pending;
 }
 
-const BUCKET_SEC = 1800; // 30 分钟统一桶粒度
+const BUCKET_SEC = 360; // 6 分钟统一桶粒度（与 Cron */6 及 Ping rollup 阈值对齐）
 
 // 只读 rollup 查询使用 D1 Sessions API（first-unconstrained）以命中就近只读副本；
 // schema 初始化、水位线读写和写入/清理路径继续直接走主库 binding，避免弱一致读影响写逻辑。
@@ -84,7 +170,7 @@ export async function getRollupWatermark(d1: D1DatabaseLike, family: 'host' | 'p
 
 export async function setRollupWatermark(
   d1: D1DatabaseLike,
-  family: 'host' | 'ping',
+  family: 'host' | 'ping' | typeof ROTATION_FAMILY,
   watermark: string,
   nowIso: string,
 ): Promise<void> {
@@ -107,12 +193,16 @@ export async function upsertHostRollupBuckets(
   buckets: MonitorMetricsBucket[],
 ): Promise<number> {
   await ensureRollupD1Schema(d1);
+  const meta = await loadRollupRotationMeta(d1);
   let count = 0;
   for (const b of buckets) {
     if (!Number.isFinite(b.ts) || b.samples <= 0) continue;
+    const ts = Math.floor(b.ts);
+    const targetTable =
+      meta.hasHostOld && meta.rotationSec !== null && ts < meta.rotationSec ? 'host_rollup_old' : 'host_rollup';
     await d1
       .prepare(
-        `INSERT INTO host_rollup (
+        `INSERT INTO ${targetTable} (
            client, ts, samples, minutes, cpu, cpu_max, mem_used, disk_used,
            net_rx, net_tx, net_rx_max, net_tx_max, swap_used, tcp, udp, procs
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -134,7 +224,7 @@ export async function upsertHostRollupBuckets(
       )
       .bind(
         client,
-        Math.floor(b.ts),
+        ts,
         Math.floor(b.samples),
         Math.floor(b.minutes),
         Number(b.cpu ?? 0),
@@ -162,6 +252,7 @@ export async function upsertPingRollupBuckets(
   seriesByTask: Record<string, PingHistoryRecord[]>,
 ): Promise<number> {
   await ensureRollupD1Schema(d1);
+  const meta = await loadRollupRotationMeta(d1);
   let count = 0;
   for (const [taskIdStr, rows] of Object.entries(seriesByTask)) {
     const taskId = Number(taskIdStr);
@@ -177,10 +268,12 @@ export async function upsertPingRollupBuckets(
       const sumLatency = r.value >= 0 && successCount > 0 ? Number(r.value) * successCount : 0;
       const minLatency = r.min_latency === null || r.min_latency === undefined ? null : Number(r.min_latency);
       const maxLatency = r.max_latency === null || r.max_latency === undefined ? null : Number(r.max_latency);
+      const targetTable =
+        meta.hasPingOld && meta.rotationSec !== null && ts < meta.rotationSec ? 'ping_rollup_old' : 'ping_rollup';
 
       await d1
         .prepare(
-          `INSERT INTO ping_rollup (
+          `INSERT INTO ${targetTable} (
              client, task_id, ts, sample_count, success_count, loss_count,
              sum_latency, min_latency, max_latency
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -215,6 +308,21 @@ export async function queryHostRollupAggregated(
 
   const safeBucket = Math.min(Math.max(Math.floor(bucketSec || BUCKET_SEC), BUCKET_SEC), 86400);
   const safeLimit = Math.min(Math.max(Math.floor(limit || 2000), 1), 4000);
+  const maxEndSec = endSec - BUCKET_SEC;
+  const meta = await loadRollupRotationMeta(d1);
+  const includeOld = meta.hasHostOld && (meta.rotationSec === null || startSec < meta.rotationSec);
+
+  const sourceSql = includeOld
+    ? `(
+         SELECT ${HOST_ROLLUP_COLUMNS} FROM host_rollup WHERE client = ? AND ts >= ? AND ts <= ?
+         UNION ALL
+         SELECT ${HOST_ROLLUP_COLUMNS} FROM host_rollup_old WHERE client = ? AND ts >= ? AND ts <= ?
+       )`
+    : 'host_rollup';
+  const sourceWhere = includeOld ? '' : 'WHERE client = ? AND ts >= ? AND ts <= ?';
+  const bindParams: unknown[] = includeOld
+    ? [safeBucket, safeBucket, client, startSec, maxEndSec, client, startSec, maxEndSec, safeLimit]
+    : [safeBucket, safeBucket, client, startSec, maxEndSec, safeLimit];
 
   const { results } = await getRollupReadDb(d1)
     .prepare(
@@ -235,13 +343,13 @@ export async function queryHostRollupAggregated(
          CAST(ROUND(SUM(tcp * samples) / NULLIF(SUM(samples), 0)) AS INTEGER) AS tcp,
          CAST(ROUND(SUM(udp * samples) / NULLIF(SUM(samples), 0)) AS INTEGER) AS udp,
          CAST(ROUND(SUM(procs * samples) / NULLIF(SUM(samples), 0)) AS INTEGER) AS procs
-       FROM host_rollup
-       WHERE client = ? AND ts >= ? AND ts <= ?
+       FROM ${sourceSql}
+       ${sourceWhere}
        GROUP BY bucket_ts
        ORDER BY bucket_ts DESC
        LIMIT ?`,
     )
-    .bind(safeBucket, safeBucket, client, startSec, endSec - BUCKET_SEC, safeLimit)
+    .bind(...bindParams)
     .all<Record<string, unknown>>();
 
   return results.reverse().map(row => ({
@@ -289,6 +397,23 @@ export async function queryPingRollupRangeWithStats(
   );
   const safeLimit = Math.min(Math.max(Math.floor(limit || 1500), 1), 2000);
   const placeholders = uniqueIds.map(() => '?').join(', ');
+  const maxEndSec = endSec - BUCKET_SEC;
+  const meta = await loadRollupRotationMeta(d1);
+  const includeOld = meta.hasPingOld && (meta.rotationSec === null || startSec < meta.rotationSec);
+
+  const sourceSql = includeOld
+    ? `(
+         SELECT ${PING_ROLLUP_COLUMNS} FROM ping_rollup WHERE client = ? AND task_id IN (${placeholders}) AND ts >= ? AND ts <= ?
+         UNION ALL
+         SELECT ${PING_ROLLUP_COLUMNS} FROM ping_rollup_old WHERE client = ? AND task_id IN (${placeholders}) AND ts >= ? AND ts <= ?
+       )`
+    : 'ping_rollup';
+  const sourceWhere = includeOld
+    ? ''
+    : `WHERE client = ? AND task_id IN (${placeholders}) AND ts >= ? AND ts <= ?`;
+  const bindParams: unknown[] = includeOld
+    ? [safeStep, safeStep, client, ...uniqueIds, startSec, maxEndSec, client, ...uniqueIds, startSec, maxEndSec]
+    : [safeStep, safeStep, client, ...uniqueIds, startSec, maxEndSec];
 
   const { results } = await getRollupReadDb(d1)
     .prepare(
@@ -301,12 +426,12 @@ export async function queryPingRollupRangeWithStats(
          SUM(sum_latency) AS sum_latency,
          MIN(min_latency) AS min_latency,
          MAX(max_latency) AS max_latency
-       FROM ping_rollup
-       WHERE client = ? AND task_id IN (${placeholders}) AND ts >= ? AND ts <= ?
+       FROM ${sourceSql}
+       ${sourceWhere}
        GROUP BY task_id, bucket_ts
        ORDER BY task_id ASC, bucket_ts DESC`,
     )
-    .bind(safeStep, safeStep, client, ...uniqueIds, startSec, endSec - BUCKET_SEC)
+    .bind(...bindParams)
     .all<Record<string, unknown>>();
 
   const series: Record<string, PingHistoryRecord[]> = {};
@@ -352,18 +477,48 @@ export async function queryPingRollupRangeWithStats(
 export async function pruneRollupD1(
   d1: D1DatabaseLike,
   nowIso: string,
-  rollupPreserveHours = 750,
+  _rollupPreserveHours = 750,
 ): Promise<Pick<HistoryMaintenanceResult, 'deleted_rows' | 'deleted'>> {
   await ensureRollupD1Schema(d1);
   const nowSec = Math.floor(Date.parse(nowIso) / 1000);
-  const cutoffSec = nowSec - Math.min(Math.max(Math.floor(rollupPreserveHours || 750), 168), 750) * 3600;
-  const hostRes = await d1.prepare('DELETE FROM host_rollup WHERE ts < ?').bind(cutoffSec).run();
-  const pingRes = await d1.prepare('DELETE FROM ping_rollup WHERE ts < ?').bind(cutoffSec).run();
-  const hostDeleted = hostRes.meta.changes ?? 0;
-  const pingDeleted = pingRes.meta.changes ?? 0;
+  if (!Number.isFinite(nowSec)) {
+    return { deleted_rows: 0, deleted: { host_rollup: 0, ping_rollup: 0 } };
+  }
+
+  const meta = await loadRollupRotationMeta(d1, true);
+  if (meta.rotationSec === null) {
+    await setRollupWatermark(d1, ROTATION_FAMILY, nowIso, nowIso);
+    rollupRotationMetaCache.set(d1 as unknown as object, {
+      ...meta,
+      rotationSec: nowSec,
+      checkedAt: Date.now(),
+    });
+    return { deleted_rows: 0, deleted: { host_rollup: 0, ping_rollup: 0 } };
+  }
+
+  if (nowSec - meta.rotationSec < ROTATION_INTERVAL_SEC) {
+    return { deleted_rows: 0, deleted: { host_rollup: 0, ping_rollup: 0 } };
+  }
+
+  // 每 15 天轮换一次：DROP 旧表（DDL，无逐行 DELETE 写入与全表扫描读），重命名当前表并重建 WITHOUT ROWID 新表
+  await d1.prepare('DROP TABLE IF EXISTS host_rollup_old').run();
+  await d1.prepare('ALTER TABLE host_rollup RENAME TO host_rollup_old').run();
+  await d1.prepare(createHostRollupSql('host_rollup')).run();
+
+  await d1.prepare('DROP TABLE IF EXISTS ping_rollup_old').run();
+  await d1.prepare('ALTER TABLE ping_rollup RENAME TO ping_rollup_old').run();
+  await d1.prepare(createPingRollupSql('ping_rollup')).run();
+
+  await setRollupWatermark(d1, ROTATION_FAMILY, nowIso, nowIso);
+  rollupRotationMetaCache.set(d1 as unknown as object, {
+    rotationSec: nowSec,
+    hasHostOld: true,
+    hasPingOld: true,
+    checkedAt: Date.now(),
+  });
   return {
-    deleted_rows: hostDeleted + pingDeleted,
-    deleted: { host_rollup: hostDeleted, ping_rollup: pingDeleted },
+    deleted_rows: 0,
+    deleted: { host_rollup: 0, ping_rollup: 0 },
   };
 }
 
@@ -371,19 +526,36 @@ export async function deleteRollupForClients(d1: D1DatabaseLike, uuids: string[]
   await ensureRollupD1Schema(d1);
   const ids = [...new Set(uuids.map(u => String(u ?? '').trim()).filter(Boolean))];
   if (ids.length === 0) return { host_rollup: 0, ping_rollup: 0 };
+  const meta = await loadRollupRotationMeta(d1);
   const placeholders = ids.map(() => '?').join(', ');
   const hostRes = await d1.prepare(`DELETE FROM host_rollup WHERE client IN (${placeholders})`).bind(...ids).run();
   const pingRes = await d1.prepare(`DELETE FROM ping_rollup WHERE client IN (${placeholders})`).bind(...ids).run();
+  let hostDeleted = hostRes.meta.changes ?? 0;
+  let pingDeleted = pingRes.meta.changes ?? 0;
+  if (meta.hasHostOld) {
+    const oldHostRes = await d1.prepare(`DELETE FROM host_rollup_old WHERE client IN (${placeholders})`).bind(...ids).run();
+    hostDeleted += oldHostRes.meta.changes ?? 0;
+  }
+  if (meta.hasPingOld) {
+    const oldPingRes = await d1.prepare(`DELETE FROM ping_rollup_old WHERE client IN (${placeholders})`).bind(...ids).run();
+    pingDeleted += oldPingRes.meta.changes ?? 0;
+  }
   return {
-    host_rollup: hostRes.meta.changes ?? 0,
-    ping_rollup: pingRes.meta.changes ?? 0,
+    host_rollup: hostDeleted,
+    ping_rollup: pingDeleted,
   };
 }
 
 export async function deleteRollupForPingTask(d1: D1DatabaseLike, taskId: number): Promise<number> {
   await ensureRollupD1Schema(d1);
+  const meta = await loadRollupRotationMeta(d1);
   const res = await d1.prepare('DELETE FROM ping_rollup WHERE task_id = ?').bind(taskId).run();
-  return res.meta.changes ?? 0;
+  let deleted = res.meta.changes ?? 0;
+  if (meta.hasPingOld) {
+    const oldRes = await d1.prepare('DELETE FROM ping_rollup_old WHERE task_id = ?').bind(taskId).run();
+    deleted += oldRes.meta.changes ?? 0;
+  }
+  return deleted;
 }
 
 export async function getRollupD1Watermarks(

@@ -7,7 +7,7 @@ import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 /**
  * 历史汇总生命周期门禁。
  *
- * 原始 records 在 Supabase（PGlite），30 分钟汇总在 D1 ROLLUP_DB，水位线也存 D1。
+ * 原始 records 在 Supabase（PGlite），6 分钟汇总在 D1 ROLLUP_DB，水位线也存 D1。
  * 这里运行生产的 buildRollup / D1 汇总层：Supabase 侧用真实的
  * cfm_records_range_aggregated_raw RPC，D1 侧用 SQLite 替身。
  * 所有断言都用显式 `now`，不依赖墙钟；PGlite 会话时区固定为 UTC。
@@ -55,11 +55,11 @@ async function setup() {
 
 const iso = (seconds) => new Date(seconds * 1000).toISOString();
 
-test('host rollup stores mergeable 30-minute statistics', async () => {
+test('host rollup stores mergeable 6-minute statistics', async () => {
   const env = await setup();
   try {
     await env.insertRecord('2026-09-01T00:00:00Z', 10);
-    await env.insertRecord('2026-09-01T00:10:00Z', 20);
+    await env.insertRecord('2026-09-01T00:03:00Z', 20);
     await env.insertRecord('2026-09-01T00:31:00Z', 30);
 
     const built = await env.build('2026-09-01T01:00:00Z');
@@ -93,9 +93,12 @@ test('the watermark advances through a cron gap and leaves later arrivals in raw
     await env.insertRecord('2026-09-01T00:05:00Z', 10);
     await env.insertRecord('2026-09-01T06:05:00Z', 60);
 
+    const first = await env.build('2026-09-01T07:00:00Z');
+    assert.equal(first.has_more, true, '7h at 6-minute grain exceeds one 48-bucket batch');
+    assert.equal(first.buckets, 48);
     const built = await env.build('2026-09-01T07:00:00Z');
     assert.equal(built.has_more, false);
-    assert.ok(built.buckets >= 12, 'all closed buckets since the watermark are processed');
+    assert.equal(first.buckets + built.buckets, 70, 'all closed buckets since the watermark are processed');
     assert.deepEqual(env.rows().map(row => iso(row.ts)), ['2026-09-01T00:00:00.000Z', '2026-09-01T06:00:00.000Z']);
 
     // 迟到样本落在已经越过的空档桶里。
@@ -118,7 +121,7 @@ test('late samples cannot change a completed host bucket', async () => {
     await env.insertRecord('2026-09-01T00:05:00Z', 10);
     await env.build('2026-09-01T01:00:00Z');
 
-    await env.insertRecord('2026-09-01T00:15:00Z', 30);
+    await env.insertRecord('2026-09-01T00:04:00Z', 30);
     const built = await env.build('2026-09-01T01:30:00Z');
     assert.equal(built.failed_buckets, 0);
 

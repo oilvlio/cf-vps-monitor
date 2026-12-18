@@ -1,6 +1,6 @@
 -- CF VPS Monitor - Supabase 最终态表结构（仅保留高频时序、流量与保留期配置）
 -- 业务元数据（clients、users、settings、ping_tasks、agent_policy、alert_*、audit_logs）在 D1 (DB)。
--- 30 分钟历史聚合（host_rollup、ping_rollup、rollup_state）在 D1 (ROLLUP_DB)。
+-- 6 分钟历史聚合（host_rollup、ping_rollup、rollup_state）在 D1 (ROLLUP_DB)。
 -- 本文件全部语句幂等；函数（RPC）在 2_functions.sql。
 set local search_path = public;
 

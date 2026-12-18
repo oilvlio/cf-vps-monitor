@@ -91,7 +91,11 @@ const HOST_ROLLUP_COLUMNS =
 const PING_ROLLUP_COLUMNS =
   'client, task_id, ts, sample_count, success_count, loss_count, sum_latency, min_latency, max_latency';
 
-async function loadRollupRotationMeta(d1: D1DatabaseLike, force = false): Promise<RollupRotationMeta> {
+async function loadRollupRotationMeta(
+  d1: D1DatabaseLike,
+  force = false,
+  readDb?: D1DatabaseSessionLike,
+): Promise<RollupRotationMeta> {
   const key = d1 as unknown as object;
   const cached = rollupRotationMetaCache.get(key);
   const now = Date.now();
@@ -99,13 +103,14 @@ async function loadRollupRotationMeta(d1: D1DatabaseLike, force = false): Promis
     return cached;
   }
 
-  const tablesRes = await d1
+  const runner = readDb ?? d1;
+  const tablesRes = await runner
     .prepare(
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('host_rollup_old', 'ping_rollup_old')`,
     )
     .all<{ name: string }>();
   const names = new Set((tablesRes?.results ?? []).map(r => r.name));
-  const rotRow = await d1
+  const rotRow = await runner
     .prepare('SELECT watermark FROM rollup_state WHERE family = ? LIMIT 1')
     .bind(ROTATION_FAMILY)
     .first<{ watermark: string }>();
@@ -345,7 +350,8 @@ export async function queryHostRollupAggregated(
   const safeLimit = Math.min(Math.max(Math.floor(limit || 2000), 1), 4000);
   const maxEndSec = endSec - BUCKET_SEC;
   return withRollupSchemaFallback(d1, async () => {
-    const meta = await loadRollupRotationMeta(d1);
+    const readDb = getRollupReadDb(d1);
+    const meta = await loadRollupRotationMeta(d1, false, readDb);
     const includeOld = meta.hasHostOld && (meta.rotationSec === null || startSec < meta.rotationSec);
 
   const sourceSql = includeOld
@@ -360,7 +366,7 @@ export async function queryHostRollupAggregated(
     ? [safeBucket, safeBucket, client, startSec, maxEndSec, client, startSec, maxEndSec, safeLimit]
     : [safeBucket, safeBucket, client, startSec, maxEndSec, safeLimit];
 
-  const { results } = await getRollupReadDb(d1)
+  const { results } = await readDb
     .prepare(
       `SELECT
          (ts / ?) * ? AS bucket_ts,
@@ -435,7 +441,8 @@ export async function queryPingRollupRangeWithStats(
   const placeholders = uniqueIds.map(() => '?').join(', ');
   const maxEndSec = endSec - BUCKET_SEC;
   return withRollupSchemaFallback(d1, async () => {
-    const meta = await loadRollupRotationMeta(d1);
+    const readDb = getRollupReadDb(d1);
+    const meta = await loadRollupRotationMeta(d1, false, readDb);
     const includeOld = meta.hasPingOld && (meta.rotationSec === null || startSec < meta.rotationSec);
 
   const sourceSql = includeOld
@@ -452,7 +459,7 @@ export async function queryPingRollupRangeWithStats(
     ? [safeStep, safeStep, client, ...uniqueIds, startSec, maxEndSec, client, ...uniqueIds, startSec, maxEndSec]
     : [safeStep, safeStep, client, ...uniqueIds, startSec, maxEndSec];
 
-  const { results } = await getRollupReadDb(d1)
+  const { results } = await readDb
     .prepare(
       `SELECT
          task_id,

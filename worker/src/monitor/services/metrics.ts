@@ -92,7 +92,7 @@ const PING_TASKS_KV_MAX_AGE_MS = 10 * 60_000;
 const PING_TASKS_KV_TTL_SEC = 15 * 60;
 const HISTORY_SETTINGS_KV_MAX_AGE_MS = 10 * 60_000;
 const HISTORY_SETTINGS_KV_TTL_SEC = 15 * 60;
-const META_KV_CACHE_TTL_SEC = 60;
+const META_KV_CACHE_TTL_SEC = 300;
 const METRICS_META_CACHE_KEY = 'value';
 const monitorPingTasksCache = new TtlCache<Awaited<ReturnType<typeof db.listPingTasks>>>(
   MONITOR_METRICS_META_CACHE_MS,

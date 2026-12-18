@@ -327,17 +327,39 @@ const D1_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(time)`,
 ];
 
+const D1_BATCH_CHUNK_SIZE = 100;
+
+export async function runD1Batch(
+  d1: D1DatabaseLike,
+  statements: D1PreparedStatementLike[],
+): Promise<void> {
+  if (statements.length === 0) return;
+  if (typeof d1.batch === 'function') {
+    for (let i = 0; i < statements.length; i += D1_BATCH_CHUNK_SIZE) {
+      await d1.batch(statements.slice(i, i + D1_BATCH_CHUNK_SIZE));
+    }
+    return;
+  }
+  for (const stmt of statements) {
+    await stmt.run();
+  }
+}
+
+export function isD1NoSuchTableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /no such table/i.test(message);
+}
+
 const d1SchemaInitPromises = new WeakMap<object, Promise<void>>();
 
 export async function ensureD1Schema(d1: D1DatabaseLike): Promise<void> {
   const key = d1 as unknown as object;
   let pending = d1SchemaInitPromises.get(key);
   if (!pending) {
-    pending = (async () => {
-      for (const sql of D1_SCHEMA_STATEMENTS) {
-        await d1.prepare(sql).run();
-      }
-    })().catch(error => {
+    pending = runD1Batch(
+      d1,
+      D1_SCHEMA_STATEMENTS.map(sql => d1.prepare(sql)),
+    ).catch(error => {
       d1SchemaInitPromises.delete(key);
       throw error;
     });
@@ -346,17 +368,31 @@ export async function ensureD1Schema(d1: D1DatabaseLike): Promise<void> {
   await pending;
 }
 
+async function withD1SchemaFallback<T>(
+  d1: D1DatabaseLike,
+  read: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (!isD1NoSuchTableError(error)) throw error;
+    await ensureD1Schema(d1);
+    return await read();
+  }
+}
+
 // ---------- Settings ----------
 
 export async function getD1SettingsByKeys(d1: D1DatabaseLike, keys: string[]): Promise<Record<string, string>> {
-  await ensureD1Schema(d1);
   const uniqueKeys = [...new Set(keys)].filter(Boolean);
   if (uniqueKeys.length === 0) return {};
   const placeholders = buildInPlaceholders(uniqueKeys.length);
-  const { results } = await d1
-    .prepare(`SELECT key, value FROM settings WHERE key IN (${placeholders})`)
-    .bind(...uniqueKeys)
-    .all<{ key: string; value: string }>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare(`SELECT key, value FROM settings WHERE key IN (${placeholders})`)
+      .bind(...uniqueKeys)
+      .all<{ key: string; value: string }>(),
+  );
   const out: Record<string, string> = {};
   for (const row of results) {
     out[String(row.key)] = String(row.value ?? '');
@@ -365,10 +401,11 @@ export async function getD1SettingsByKeys(d1: D1DatabaseLike, keys: string[]): P
 }
 
 export async function getD1AllSettings(d1: D1DatabaseLike): Promise<Record<string, string>> {
-  await ensureD1Schema(d1);
-  const { results } = await d1
-    .prepare('SELECT key, value FROM settings')
-    .all<{ key: string; value: string }>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare('SELECT key, value FROM settings')
+      .all<{ key: string; value: string }>(),
+  );
   const out: Record<string, string> = {};
   for (const row of results) {
     out[String(row.key)] = String(row.value ?? '');
@@ -731,10 +768,11 @@ export async function updateD1UserPasswordAndRotateSession(
 // ---------- Agent Policy ----------
 
 export async function listD1AgentPolicies(d1: D1DatabaseLike): Promise<AgentPolicyRow[]> {
-  await ensureD1Schema(d1);
-  const { results } = await d1
-    .prepare('SELECT scope, scope_id, patch, updated_at FROM agent_policy ORDER BY scope ASC, scope_id ASC')
-    .all<Record<string, unknown>>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare('SELECT scope, scope_id, patch, updated_at FROM agent_policy ORDER BY scope ASC, scope_id ASC')
+      .all<Record<string, unknown>>(),
+  );
   return results.map(normalizeAgentPolicyRow);
 }
 
@@ -1348,10 +1386,11 @@ export async function listD1Clients(d1: D1DatabaseLike): Promise<Client[]> {
 }
 
 export async function listD1PublicClientRows(d1: D1DatabaseLike): Promise<PublicClientRow[]> {
-  await ensureD1Schema(d1);
-  const { results } = await d1
-    .prepare('SELECT * FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC')
-    .all<Record<string, unknown>>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare('SELECT * FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC')
+      .all<Record<string, unknown>>(),
+  );
   return results.map(normalizePublicClientRow);
 }
 
@@ -1559,16 +1598,18 @@ export async function reorderD1Clients(d1: D1DatabaseLike, orderedUuids: string[
   const finalOrder = [...ids, ...rest];
   const currentOrder = new Map(all.map(c => [c.uuid, c.sort_order ?? 0]));
   const now = nowIso();
-  let updated = 0;
+  const statements: D1PreparedStatementLike[] = [];
   for (let i = 0; i < finalOrder.length; i += 1) {
     const id = finalOrder[i];
     const nextOrder = i + 1;
     if (currentOrder.get(id) !== nextOrder) {
-      await d1.prepare('UPDATE clients SET sort_order = ?, updated_at = ? WHERE uuid = ?').bind(nextOrder, now, id).run();
-      updated += 1;
+      statements.push(
+        d1.prepare('UPDATE clients SET sort_order = ?, updated_at = ? WHERE uuid = ?').bind(nextOrder, now, id),
+      );
     }
   }
-  return updated;
+  await runD1Batch(d1, statements);
+  return statements.length;
 }
 
 // ---------- Ping Tasks ----------
@@ -1588,10 +1629,11 @@ function normalizePingTaskRow(row: Record<string, unknown>): PingTask {
 }
 
 export async function listD1PingTasks(d1: D1DatabaseLike): Promise<PingTask[]> {
-  await ensureD1Schema(d1);
-  const { results } = await d1
-    .prepare('SELECT id, name, clients, all_clients, type, target, interval_sec, timeout_ms, sort_order FROM ping_tasks ORDER BY sort_order ASC, id ASC')
-    .all<Record<string, unknown>>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare('SELECT id, name, clients, all_clients, type, target, interval_sec, timeout_ms, sort_order FROM ping_tasks ORDER BY sort_order ASC, id ASC')
+      .all<Record<string, unknown>>(),
+  );
   return results.map(normalizePingTaskRow);
 }
 
@@ -1700,6 +1742,7 @@ export async function setD1ClientPingAssignment(
   }
 
   const updated: PingTask[] = [];
+  const statements: D1PreparedStatementLike[] = [];
   for (const taskId of changedIds) {
     const task = taskMap.get(taskId);
     if (!task) continue;
@@ -1711,10 +1754,13 @@ export async function setD1ClientPingAssignment(
       nextClients = task.clients.filter(c => c !== trimmedClient);
     }
     if (nextClients !== null) {
-      await d1.prepare('UPDATE ping_tasks SET clients = ? WHERE id = ?').bind(JSON.stringify(nextClients), taskId).run();
+      statements.push(
+        d1.prepare('UPDATE ping_tasks SET clients = ? WHERE id = ?').bind(JSON.stringify(nextClients), taskId),
+      );
       updated.push({ ...task, clients: nextClients });
     }
   }
+  await runD1Batch(d1, statements);
 
   return { ok: true, tasks: updated };
 }
@@ -1741,16 +1787,18 @@ export async function reorderD1PingTasks(d1: D1DatabaseLike, orderedIds: number[
     if (task.id && !seen.has(task.id)) finalIds.push(task.id);
   }
 
-  let changed = 0;
+  const statements: D1PreparedStatementLike[] = [];
   for (let i = 0; i < finalIds.length; i += 1) {
     const id = finalIds[i];
     const nextOrder = i + 1;
     if (existingMap.get(id) !== nextOrder) {
-      await d1.prepare('UPDATE ping_tasks SET sort_order = ? WHERE id = ?').bind(nextOrder, id).run();
-      changed += 1;
+      statements.push(
+        d1.prepare('UPDATE ping_tasks SET sort_order = ? WHERE id = ?').bind(nextOrder, id),
+      );
     }
   }
-  return changed;
+  await runD1Batch(d1, statements);
+  return statements.length;
 }
 
 export async function deleteD1PingTask(d1: D1DatabaseLike, id: number): Promise<PingTask | null> {

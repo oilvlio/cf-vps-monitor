@@ -74,10 +74,11 @@ test('rollup read queries use first-unconstrained D1 session while schema init s
     'first-unconstrained',
   ]);
   assert.equal(primaryQueries.filter((sql) => sql.startsWith('CREATE TABLE')).length, 0);
-  assert.equal(sessionQueries.length, 3);
-  assert.ok(sessionQueries[0].includes('FROM host_rollup'));
-  assert.ok(sessionQueries[1].includes('FROM ping_rollup'));
-  assert.ok(sessionQueries[2].includes('FROM rollup_state'));
+  assert.equal(sessionQueries.length, 4);
+  assert.ok(sessionQueries[0].includes('FROM sqlite_master'));
+  assert.ok(sessionQueries[1].includes('FROM host_rollup'));
+  assert.ok(sessionQueries[2].includes('FROM ping_rollup'));
+  assert.ok(sessionQueries[3].includes('FROM rollup_state'));
 });
 
 test('rollup write paths and build watermark read stay on primary binding', async () => {
@@ -170,7 +171,8 @@ test('rollup read queries initialize schema and retry once on no such table erro
   assert.equal(watermarks.host.watermark, null);
   assert.equal(watermarks.ping.watermark, null);
   assert.equal(primaryQueries.filter((sql) => sql.startsWith('CREATE TABLE')).length, 3);
-  assert.equal(sessionQueries.length, 3);
+  assert.equal(sessionQueries.length, 4);
+  assert.ok(sessionQueries[0].includes('FROM sqlite_master'));
 });
 
 test('rollup upserts execute via chunked d1.batch instead of per-row run()', async () => {

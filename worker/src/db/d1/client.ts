@@ -42,6 +42,13 @@ export interface D1DatabaseSessionLike {
 
 export interface D1DatabaseLike {
   prepare(query: string): D1PreparedStatementLike;
+  batch?<T = Record<string, unknown>>(statements: D1PreparedStatementLike[]): Promise<
+    Array<{
+      results?: T[];
+      success: boolean;
+      meta?: { changes?: number; last_row_id?: number };
+    }>
+  >;
   withSession?(constraintOrBookmark?: D1SessionConstraintLike | string): D1DatabaseSessionLike;
 }
 

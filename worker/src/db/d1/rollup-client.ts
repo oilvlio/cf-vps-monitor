@@ -159,6 +159,42 @@ function getRollupReadDb(d1: D1DatabaseLike): D1DatabaseSessionLike {
   return typeof d1.withSession === 'function' ? d1.withSession('first-unconstrained') : d1;
 }
 
+const D1_BATCH_CHUNK_SIZE = 100;
+
+async function runD1Batch(
+  d1: D1DatabaseLike,
+  statements: ReturnType<D1DatabaseLike['prepare']>[],
+): Promise<void> {
+  if (statements.length === 0) return;
+  if (typeof d1.batch === 'function') {
+    for (let i = 0; i < statements.length; i += D1_BATCH_CHUNK_SIZE) {
+      await d1.batch(statements.slice(i, i + D1_BATCH_CHUNK_SIZE));
+    }
+    return;
+  }
+  for (const stmt of statements) {
+    await stmt.run();
+  }
+}
+
+function isNoSuchTableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /no such table/i.test(message);
+}
+
+async function withRollupSchemaFallback<T>(
+  d1: D1DatabaseLike,
+  read: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (!isNoSuchTableError(error)) throw error;
+    await ensureRollupD1Schema(d1);
+    return await read();
+  }
+}
+
 export async function getRollupWatermark(d1: D1DatabaseLike, family: 'host' | 'ping'): Promise<string | null> {
   await ensureRollupD1Schema(d1);
   const row = await d1
@@ -194,14 +230,14 @@ export async function upsertHostRollupBuckets(
 ): Promise<number> {
   await ensureRollupD1Schema(d1);
   const meta = await loadRollupRotationMeta(d1);
-  let count = 0;
+  const statements: ReturnType<D1DatabaseLike['prepare']>[] = [];
   for (const b of buckets) {
     if (!Number.isFinite(b.ts) || b.samples <= 0) continue;
     const ts = Math.floor(b.ts);
     const targetTable =
       meta.hasHostOld && meta.rotationSec !== null && ts < meta.rotationSec ? 'host_rollup_old' : 'host_rollup';
-    await d1
-      .prepare(
+    statements.push(
+      d1.prepare(
         `INSERT INTO ${targetTable} (
            client, ts, samples, minutes, cpu, cpu_max, mem_used, disk_used,
            net_rx, net_tx, net_rx_max, net_tx_max, swap_used, tcp, udp, procs
@@ -239,11 +275,11 @@ export async function upsertHostRollupBuckets(
         Math.round(Number(b.tcp ?? 0)),
         Math.round(Number(b.udp ?? 0)),
         Math.round(Number(b.procs ?? 0)),
-      )
-      .run();
-    count += 1;
+      ),
+    );
   }
-  return count;
+  await runD1Batch(d1, statements);
+  return statements.length;
 }
 
 export async function upsertPingRollupBuckets(
@@ -253,7 +289,7 @@ export async function upsertPingRollupBuckets(
 ): Promise<number> {
   await ensureRollupD1Schema(d1);
   const meta = await loadRollupRotationMeta(d1);
-  let count = 0;
+  const statements: ReturnType<D1DatabaseLike['prepare']>[] = [];
   for (const [taskIdStr, rows] of Object.entries(seriesByTask)) {
     const taskId = Number(taskIdStr);
     if (!Number.isInteger(taskId) || taskId <= 0) continue;
@@ -271,8 +307,8 @@ export async function upsertPingRollupBuckets(
       const targetTable =
         meta.hasPingOld && meta.rotationSec !== null && ts < meta.rotationSec ? 'ping_rollup_old' : 'ping_rollup';
 
-      await d1
-        .prepare(
+      statements.push(
+        d1.prepare(
           `INSERT INTO ${targetTable} (
              client, task_id, ts, sample_count, success_count, loss_count,
              sum_latency, min_latency, max_latency
@@ -285,12 +321,12 @@ export async function upsertPingRollupBuckets(
              min_latency = excluded.min_latency,
              max_latency = excluded.max_latency`,
         )
-        .bind(client, taskId, ts, sampleCount, successCount, lossCount, sumLatency, minLatency, maxLatency)
-        .run();
-      count += 1;
+        .bind(client, taskId, ts, sampleCount, successCount, lossCount, sumLatency, minLatency, maxLatency),
+      );
     }
   }
-  return count;
+  await runD1Batch(d1, statements);
+  return statements.length;
 }
 
 export async function queryHostRollupAggregated(
@@ -301,7 +337,6 @@ export async function queryHostRollupAggregated(
   bucketSec: number,
   limit = 2000,
 ): Promise<MonitorMetricsBucket[]> {
-  await ensureRollupD1Schema(d1);
   const startSec = Math.floor(Date.parse(start) / 1000);
   const endSec = Math.floor(Date.parse(end) / 1000);
   if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) return [];
@@ -309,8 +344,9 @@ export async function queryHostRollupAggregated(
   const safeBucket = Math.min(Math.max(Math.floor(bucketSec || BUCKET_SEC), BUCKET_SEC), 86400);
   const safeLimit = Math.min(Math.max(Math.floor(limit || 2000), 1), 4000);
   const maxEndSec = endSec - BUCKET_SEC;
-  const meta = await loadRollupRotationMeta(d1);
-  const includeOld = meta.hasHostOld && (meta.rotationSec === null || startSec < meta.rotationSec);
+  return withRollupSchemaFallback(d1, async () => {
+    const meta = await loadRollupRotationMeta(d1);
+    const includeOld = meta.hasHostOld && (meta.rotationSec === null || startSec < meta.rotationSec);
 
   const sourceSql = includeOld
     ? `(
@@ -368,7 +404,8 @@ export async function queryHostRollupAggregated(
     tcp: Number(row.tcp ?? 0),
     udp: Number(row.udp ?? 0),
     procs: Number(row.procs ?? 0),
-  }));
+    }));
+  });
 }
 
 export async function queryPingRollupRangeWithStats(
@@ -380,7 +417,6 @@ export async function queryPingRollupRangeWithStats(
   stepSec: number,
   limit = 1500,
 ): Promise<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }> {
-  await ensureRollupD1Schema(d1);
   const uniqueIds = [...new Set(taskIds.filter(id => Number.isInteger(id) && id > 0))];
   if (uniqueIds.length === 0) return { series: {}, stats: {} };
 
@@ -398,8 +434,9 @@ export async function queryPingRollupRangeWithStats(
   const safeLimit = Math.min(Math.max(Math.floor(limit || 1500), 1), 2000);
   const placeholders = uniqueIds.map(() => '?').join(', ');
   const maxEndSec = endSec - BUCKET_SEC;
-  const meta = await loadRollupRotationMeta(d1);
-  const includeOld = meta.hasPingOld && (meta.rotationSec === null || startSec < meta.rotationSec);
+  return withRollupSchemaFallback(d1, async () => {
+    const meta = await loadRollupRotationMeta(d1);
+    const includeOld = meta.hasPingOld && (meta.rotationSec === null || startSec < meta.rotationSec);
 
   const sourceSql = includeOld
     ? `(
@@ -468,10 +505,11 @@ export async function queryPingRollupRangeWithStats(
     }
   }
 
-  for (const key of Object.keys(series)) {
-    series[key].reverse();
-  }
-  return { series, stats };
+    for (const key of Object.keys(series)) {
+      series[key].reverse();
+    }
+    return { series, stats };
+  });
 }
 
 export async function pruneRollupD1(
@@ -562,10 +600,11 @@ export async function getRollupD1Watermarks(
   d1: D1DatabaseLike,
   nowMs: number,
 ): Promise<HistoryMaintenanceStatus['rollups']> {
-  await ensureRollupD1Schema(d1);
-  const { results } = await getRollupReadDb(d1)
-    .prepare('SELECT family, watermark FROM rollup_state')
-    .all<{ family: string; watermark: string }>();
+  const { results } = await withRollupSchemaFallback(d1, () =>
+    getRollupReadDb(d1)
+      .prepare('SELECT family, watermark FROM rollup_state')
+      .all<{ family: string; watermark: string }>(),
+  );
   const map = new Map(results.map(r => [r.family, r.watermark]));
   const out: HistoryMaintenanceStatus['rollups'] = {};
   for (const family of ['host', 'ping']) {

@@ -4,7 +4,7 @@
 
 import type { Bindings } from '../index';
 
-const LIVE_DATA_OBJECT_NAME = 'global-v2';
+const LIVE_DATA_OBJECT_NAME = 'global';
 
 function liveDataId(namespace: Bindings['LIVE_DATA']): DurableObjectId {
   return namespace.idFromName(LIVE_DATA_OBJECT_NAME);

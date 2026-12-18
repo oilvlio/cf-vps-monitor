@@ -7,7 +7,7 @@
 
 import type { Bindings } from '../index';
 
-const RATE_LIMIT_OBJECT_SUFFIX = '-v2';
+const RATE_LIMIT_OBJECT_SUFFIX = '';
 
 /** 已知限流对象的逻辑名。调用方只应使用这里的值。 */
 export const RATE_LIMIT_OBJECT_NAMES = {

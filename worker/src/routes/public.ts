@@ -102,6 +102,30 @@ const anonPublicSettingsEdgeCache = createAnonEdgeCache({
   header: 'X-CF-VPS-Monitor-Public-Settings-Cache',
   cachedAtHeader: 'X-CF-VPS-Monitor-Public-Settings-Cached-At',
 });
+const PUBLIC_SETTINGS_RAW_CACHE_URL = 'https://cf-monitor.internal/cache/public-settings/v1';
+const THIRD_PARTY_THEME_ROOT_CACHE_URL = 'https://cf-monitor.internal/cache/third-party-theme/root/v1';
+
+export function thirdPartyThemeRootCacheRequest(): Request {
+  return new Request(THIRD_PARTY_THEME_ROOT_CACHE_URL, { method: 'GET' });
+}
+
+function publicSettingsRawCacheRequest(): Request {
+  return new Request(PUBLIC_SETTINGS_RAW_CACHE_URL, { method: 'GET' });
+}
+
+export function purgeThirdPartyThemeRootCache(waitUntil?: (task: Promise<unknown>) => void): void {
+  if (typeof caches === 'undefined') return;
+  const task = caches.default.delete(thirdPartyThemeRootCacheRequest()).catch(() => false);
+  if (waitUntil) waitUntil(task);
+  else void task;
+}
+
+function purgePublicSettingsRawEdgeCache(waitUntil?: (task: Promise<unknown>) => void): void {
+  if (typeof caches === 'undefined') return;
+  const task = caches.default.delete(publicSettingsRawCacheRequest()).catch(() => false);
+  if (waitUntil) waitUntil(task);
+  else void task;
+}
 
 function waitUntilFrom(c: PublicContext): ((task: Promise<unknown>) => void) | undefined {
   try {
@@ -192,6 +216,8 @@ export function invalidatePublicMetadataCache(
   keys: readonly string[] = [META_CACHE_KEYS.publicClients, META_CACHE_KEYS.pingTasks, META_CACHE_KEYS.historySettings],
 ): void {
   publicSettingsCache = null;
+  purgePublicSettingsRawEdgeCache(waitUntil);
+  purgeThirdPartyThemeRootCache(waitUntil);
   if (keys.includes(META_CACHE_KEYS.publicClients)) {
     publicClientsSnapshotEpoch += 1;
     publicClientsSnapshotCache = null;
@@ -216,9 +242,26 @@ function publicJsonResponse(c: PublicContext, value: unknown, maxAgeSeconds: num
 
 
 
-export async function getPublicSettings(database: db.QueryDatabase, force = false): Promise<PublicSettings> {
+export async function getPublicSettings(
+  database: db.QueryDatabase,
+  force = false,
+  waitUntil?: (task: Promise<unknown>) => void,
+): Promise<PublicSettings> {
   const now = Date.now();
   if (!force && cacheIsFresh(publicSettingsCache, now)) return publicSettingsCache!.value;
+
+  if (!force && typeof caches !== 'undefined') {
+    try {
+      const edgeCached = await caches.default.match(publicSettingsRawCacheRequest());
+      if (edgeCached) {
+        const parsed = await edgeCached.json() as PublicSettings;
+        publicSettingsCache = { value: parsed, expiresAt: now + PUBLIC_METADATA_CACHE_MS };
+        return parsed;
+      }
+    } catch {
+      // 边缘缓存读取异常时直接回源，不影响正常请求。
+    }
+  }
 
   const [rawSettings, policies] = await Promise.all([
     db.getSettingsByKeys(database, PUBLIC_SETTING_KEYS, force),
@@ -227,6 +270,19 @@ export async function getPublicSettings(database: db.QueryDatabase, force = fals
   const globalResolved = await resolvePolicy({ policies });
   const settings = buildPublicSettings(rawSettings, globalResolved.effective);
   publicSettingsCache = { value: settings, expiresAt: now + PUBLIC_METADATA_CACHE_MS };
+  if (!force && typeof caches !== 'undefined') {
+    const task = caches.default.put(
+      publicSettingsRawCacheRequest(),
+      new Response(JSON.stringify(settings), {
+        headers: {
+          'Content-Type': 'application/json; charset=UTF-8',
+          'Cache-Control': `public, max-age=${PUBLIC_METADATA_CACHE_SECONDS}`,
+        },
+      }),
+    ).catch(() => undefined);
+    if (waitUntil) waitUntil(task);
+    else void task;
+  }
   return settings;
 }
 
@@ -965,8 +1021,33 @@ publicRoutes.get('/me', async (c) => {
   const limited = await guardPublicMetadata(c, 'me');
   if (limited) return limited;
 
-  const isAuthedSession = await hasAdminSession(c);
-  const meEdgeReq = !isAuthedSession
+  // 仅校验一次管理员会话（避免与后续响应组装重复跑 JWT 解析与边缘缓存查询）。
+  let sessionUser: { uuid: string; username: string } | null = null;
+  const token = getAdminSessionToken(c);
+  if (token) {
+    try {
+      const payload = await verifyAdminToken(token, c.env);
+      if (payload) {
+        if (await getAdminSessionEdgeCache(payload.userId, payload.sessionVersion)) {
+          sessionUser = { uuid: payload.userId, username: payload.username };
+        } else {
+          const user = await validateAdminSession(getDatabase(c.env), payload);
+          if (user) {
+            putAdminSessionEdgeCache(c, user);
+            sessionUser = { uuid: user.uuid, username: user.username };
+          }
+        }
+      }
+    } catch (error) {
+      if (error instanceof AuthConfigurationError) {
+        console.error('[auth] JWT_SECRET is missing or shorter than 32 bytes');
+        return c.json({ error: '服务端 JWT_SECRET 未正确配置' }, 500);
+      }
+      sessionUser = null;
+    }
+  }
+
+  const meEdgeReq = !sessionUser
     ? new Request(new URL('/api/me', c.req.url).toString(), { method: 'GET' })
     : null;
   if (meEdgeReq) {
@@ -985,47 +1066,24 @@ publicRoutes.get('/me', async (c) => {
   }
   let title = 'CF VPS Monitor';
   try {
-    const settings = await getPublicSettings(getDatabase(c.env));
+    const settings = await getPublicSettings(getDatabase(c.env), false, waitUntilFrom(c));
     if (typeof settings.site_title === 'string' && settings.site_title.trim() !== '') {
       title = settings.site_title;
     }
   } catch {
     // 数据库未就绪：站名退回默认值，不影响公开形状。
   }
-  const monitorFields = buildMonitorMe({ siteUrl: origin, siteName: title, authed: false });
-  const anonymous = () => {
-    const response = c.json(monitorFields);
+  if (!sessionUser) {
+    const response = c.json(buildMonitorMe({ siteUrl: origin, siteName: title, authed: false }));
     if (meEdgeReq) anonMeEdgeCache.put(waitUntilFrom(c), meEdgeReq, response);
     return response;
-  };
-  const authenticated = (uuid: string, username: string) => c.json({
+  }
+  return c.json({
     ...buildMonitorMe({ siteUrl: origin, siteName: title, authed: true }),
-    uuid,
-    username,
+    uuid: sessionUser.uuid,
+    username: sessionUser.username,
     csrf_token: ensureAdminCsrfCookie(c),
   });
-
-  const token = getAdminSessionToken(c);
-  if (!token) return anonymous();
-
-  try {
-    const payload = await verifyAdminToken(token, c.env);
-    if (!payload) return anonymous();
-    if (await getAdminSessionEdgeCache(payload.userId, payload.sessionVersion)) {
-      return authenticated(payload.userId, payload.username);
-    }
-    const database = getDatabase(c.env);
-    const user = await validateAdminSession(database, payload);
-    if (!user) return anonymous();
-    putAdminSessionEdgeCache(c, user);
-    return authenticated(user.uuid, user.username);
-  } catch (error) {
-    if (error instanceof AuthConfigurationError) {
-      console.error('[auth] JWT_SECRET is missing or shorter than 32 bytes');
-      return c.json({ error: '服务端 JWT_SECRET 未正确配置' }, 500);
-    }
-    return anonymous();
-  }
 });
 
 

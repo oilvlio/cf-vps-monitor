@@ -14,6 +14,29 @@ const BUILTIN_HTML = '<!doctype html><html><head><title>Builtin</title></head><b
 let hasBundledTheme = true;
 let siteTitle = '站点名';
 
+// 最小化的 Cache API 替身：按 URL 存取 Response，用于验证根页面边缘缓存。
+const edgeStore = new Map();
+const edgeCacheStats = { matches: 0, puts: 0 };
+const fakeCaches = {
+  default: {
+    match: async (request) => {
+      edgeCacheStats.matches += 1;
+      const hit = edgeStore.get(request.url);
+      return hit ? hit.clone() : undefined;
+    },
+    put: async (request, response) => {
+      edgeCacheStats.puts += 1;
+      edgeStore.set(request.url, response.clone());
+    },
+    delete: async (request) => edgeStore.delete(request.url),
+  },
+};
+const resetEdgeCache = () => {
+  edgeStore.clear();
+  edgeCacheStats.matches = 0;
+  edgeCacheStats.puts = 0;
+};
+
 const loader = createWorkerLoader({
   db: {
     getSettingsByKeys: async () => ({}),
@@ -21,8 +44,11 @@ const loader = createWorkerLoader({
   overrides: {
     'worker/src/routes/public.ts': {
       getPublicSettings: async () => ({ site_title: siteTitle }),
+      thirdPartyThemeRootCacheRequest: () =>
+        new Request('https://cf-monitor.internal/cache/third-party-theme/root/v1', { method: 'GET' }),
     },
   },
+  globals: { caches: fakeCaches },
 });
 
 const { thirdPartyThemeRoutes } = loader.load('worker/src/routes/third-party-theme.ts');
@@ -79,7 +105,8 @@ const get = (path, headers) => thirdPartyThemeRoutes.request(path, { method: 'GE
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('X-Third-Party-Theme'), 'bundled');
   assert.equal(res.headers.get('X-Third-Party-Theme-Version'), '2.0.0');
-  assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  assert.equal(res.headers.get('X-Third-Party-Theme-Cache'), 'miss');
+  assert.match(res.headers.get('Cache-Control'), /^public, max-age=60, s-maxage=60, stale-while-revalidate=120$/);
   const html = await res.text();
   assert.match(html, /<title>我的探针 &lt;Monitor&gt;<\/title>/);
   assert.match(html, /src="\/mt\/assets\/index\.js"/);
@@ -102,6 +129,31 @@ const get = (path, headers) => thirdPartyThemeRoutes.request(path, { method: 'GE
   assert.match(await spaRoute.text(), /<title>我的探针 &lt;Monitor&gt;<\/title>/);
 }
 
+// --- 根页面边缘缓存：第二次请求命中缓存，并保留主题响应头 ---
+{
+  hasBundledTheme = true;
+  siteTitle = '缓存站名';
+  resetEdgeCache();
+
+  const first = await get('/');
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('X-Third-Party-Theme-Cache'), 'miss');
+  await first.text();
+  assert.equal(edgeCacheStats.puts, 1);
+
+  // 命中缓存后即使标题变了也应返回缓存内容（失效由 purgeThirdPartyThemeRootCache 负责）。
+  siteTitle = '不应出现';
+  const second = await get('/');
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('X-Third-Party-Theme-Cache'), 'edge-hit');
+  assert.equal(second.headers.get('X-Third-Party-Theme'), 'bundled');
+  assert.equal(second.headers.get('X-Third-Party-Theme-Version'), '2.0.0');
+  assert.match(await second.text(), /<title>缓存站名<\/title>/);
+  assert.equal(edgeCacheStats.puts, 1);
+
+  resetEdgeCache();
+}
+
 // --- 内置路径始终走内置前端 ---
 {
   const adminRes = await get('/admin/servers', { Accept: 'text/html' });
@@ -115,6 +167,7 @@ const get = (path, headers) => thirdPartyThemeRoutes.request(path, { method: 'GE
 
 // --- 未打包第三方主题：/ 回落内置前端 ---
 {
+  resetEdgeCache();
   hasBundledTheme = false;
   const res = await get('/');
   assert.equal(res.status, 200);

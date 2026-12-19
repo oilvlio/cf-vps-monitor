@@ -125,6 +125,13 @@ const anonNodesEdgeCache = createAnonEdgeCache({
   header: NODES_CACHE_HEADER,
   cachedAtHeader: NODES_CACHED_AT_HEADER,
 });
+// 管理员 /api/nodes 仍不进共享边缘缓存，但保留极短 isolate 内存缓存以吸收连续刷新。
+const ADMIN_NODES_MEMORY_CACHE_MS = 3_000;
+const adminNodesCache = new TtlCache<{ admin: boolean; nodes: unknown[] }>(ADMIN_NODES_MEMORY_CACHE_MS, 2);
+
+export function clearAdminNodesCache(): void {
+  adminNodesCache.clear();
+}
 
 /** 固定缓存键：主题会在 URL 上带随机 query 绕过浏览器缓存，不能让它切碎边缘缓存。 */
 function anonNodesCacheRequest(c: MonitorContext): Request {
@@ -197,6 +204,12 @@ monitorCompatRoutes.get('/nodes', async (c) => {
   if (anonymous) {
     const cached = await anonNodesEdgeCache.get(anonNodesCacheRequest(c));
     if (cached) return cached;
+  } else {
+    const memCached = adminNodesCache.get('admin');
+    if (memCached) {
+      c.header(NODES_CACHE_HEADER, 'admin-memory-hit');
+      return jsonWithCache(c, memCached, 0);
+    }
   }
 
   // 限流现在走 Rate Limiting 绑定（本地计数，约 0ms），所以先挡超限请求再取数：
@@ -228,7 +241,10 @@ monitorCompatRoutes.get('/nodes', async (c) => {
   // The public theme home polls this endpoint while its store is hydrated.
   // Keep edge/browser caching short so a fresh Agent sample is not hidden
   // behind a stale nodes snapshot.
-  if (!anonymous || admin) return jsonWithCache(c, { admin, nodes }, 0);
+  if (!anonymous || admin) {
+    adminNodesCache.set('admin', { admin, nodes });
+    return jsonWithCache(c, { admin, nodes }, 0);
+  }
   // 匿名访客的浏览器缓存与边缘缓存用同一个 TTL，保证 preload 的响应能被主题复用。
   c.header(NODES_CACHE_HEADER, 'miss');
   const response = jsonWithCache(c, { admin, nodes }, NODES_ANON_CACHE_SECONDS);

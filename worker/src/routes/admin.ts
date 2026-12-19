@@ -43,6 +43,7 @@ import {
 import { META_CACHE_KEYS } from '../monitor/cache/meta-d1';
 import { invalidateAgentClientAuthCache } from './client';
 import { clearMetricsMetaCache } from '../monitor/services/metrics';
+import { clearAdminNodesCache } from './monitor-compat';
 import { getDatabase, type AppDatabase } from '../db/provider';
 import {
   bestEffortRecordHealthEvent,
@@ -203,6 +204,7 @@ function adminPingTasksEdgeCacheRequest(): Request {
 
 function invalidateAdminClientsCache(): void {
   adminClientsCache = null;
+  clearAdminNodesCache();
 }
 
 function invalidateAdminPingTasksCache(c?: AdminContext): void {

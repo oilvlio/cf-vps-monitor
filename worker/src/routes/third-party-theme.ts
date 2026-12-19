@@ -10,7 +10,7 @@ import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
 import { getDatabase } from '../db/provider';
 import { injectTitle, readThemeVersion } from '../utils/third-party-theme';
-import { getPublicSettings } from './public';
+import { getPublicSettings, thirdPartyThemeRootCacheRequest } from './public';
 
 type ThemeContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 
@@ -65,9 +65,34 @@ async function fallbackToBuiltIn(c: ThemeContext, reason: string): Promise<Respo
   });
 }
 
+const THIRD_PARTY_THEME_ROOT_CACHE_SECONDS = 60;
+
+function themeWaitUntil(c: ThemeContext): ((task: Promise<unknown>) => void) | undefined {
+  try {
+    const ctx = c.executionCtx;
+    return ctx?.waitUntil ? (task: Promise<unknown>) => ctx.waitUntil(task) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function serveRoot(c: ThemeContext): Promise<Response> {
   const assets = assetsBinding(c);
   if (!assets) return c.text('ASSETS binding is not configured', 503);
+
+  const cacheReq = thirdPartyThemeRootCacheRequest();
+  if (c.req.method === 'GET' && typeof caches !== 'undefined') {
+    try {
+      const cached = await caches.default.match(cacheReq);
+      if (cached) {
+        const headers = new Headers(cached.headers);
+        headers.set('X-Third-Party-Theme-Cache', 'edge-hit');
+        return new Response(cached.body, { status: cached.status, headers });
+      }
+    } catch {
+      // 边缘缓存读取异常时回退到正常渲染。
+    }
+  }
 
   const bundledIndex = await assets.fetch(new Request(new URL('/mt/index.html', c.req.url).toString(), {
     method: 'GET',
@@ -78,20 +103,28 @@ async function serveRoot(c: ThemeContext): Promise<Response> {
   }
 
   const html = await bundledIndex.text();
-  const publicSettings = await getPublicSettings(getDatabase(c.env)).catch(() => null);
+  const waitUntil = themeWaitUntil(c);
+  const publicSettings = await getPublicSettings(getDatabase(c.env), false, waitUntil).catch(() => null);
   const title = typeof publicSettings?.site_title === 'string' && publicSettings.site_title
     ? publicSettings.site_title
     : 'CF VPS Monitor';
   const body = injectTitle(html, title);
   const headers = new Headers({
     'Content-Type': 'text/html;charset=UTF-8',
-    'Cache-Control': 'no-store',
+    'Cache-Control': `public, max-age=${THIRD_PARTY_THEME_ROOT_CACHE_SECONDS}, s-maxage=${THIRD_PARTY_THEME_ROOT_CACHE_SECONDS}, stale-while-revalidate=${THIRD_PARTY_THEME_ROOT_CACHE_SECONDS * 2}`,
     'X-Content-Type-Options': 'nosniff',
     'X-Third-Party-Theme': 'bundled',
+    'X-Third-Party-Theme-Cache': 'miss',
   });
   const version = readThemeVersion(html);
   if (version) headers.set('X-Third-Party-Theme-Version', version);
-  return new Response(body, { status: 200, headers });
+  const response = new Response(body, { status: 200, headers });
+  if (c.req.method === 'GET' && typeof caches !== 'undefined') {
+    const task = caches.default.put(cacheReq, response.clone()).catch(() => undefined);
+    if (waitUntil) waitUntil(task);
+    else void task;
+  }
+  return response;
 }
 
 export const thirdPartyThemeRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();

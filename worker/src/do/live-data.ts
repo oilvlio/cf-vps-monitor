@@ -2244,12 +2244,26 @@ export class LiveDataDOv2 {
     await this.stateReady;
     const url = new URL(request.url);
 
-    if (!(this as { __coloLogged?: boolean }).__coloLogged) {
-      (this as { __coloLogged?: boolean }).__coloLogged = true;
-      fetch('https://www.cloudflare.com/cdn-cgi/trace')
-        .then(r => r.text())
-        .then(t => console.log('[LIVE_DATA colo]', t.match(/colo=(\w+)/)?.[1]))
-        .catch(() => {});
+    if (request.method === 'POST' && url.pathname === '/colo') {
+      try {
+        const traceResponse = await fetch('https://www.cloudflare.com/cdn-cgi/trace');
+        if (!traceResponse.ok) {
+          return new Response(JSON.stringify({ ok: false, error: `trace status ${traceResponse.status}` }), {
+            status: 502,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const traceText = await traceResponse.text();
+        const colo = traceText.match(/colo=(\w+)/)?.[1] ?? null;
+        return new Response(JSON.stringify({ ok: Boolean(colo), colo, checked_at: new Date().toISOString() }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      } catch (error) {
+        return new Response(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
     }
 
     if (request.method === 'POST' && url.pathname === '/client-meta') {

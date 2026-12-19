@@ -85,7 +85,7 @@ async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistoryS
   }
 }
 
-// ping 任务列表和落库间隔很少变化，但每次 metrics 都会各查一次 Supabase。
+// ping 任务列表和落库间隔很少变化，未命中缓存时每次 metrics 会各查一次 D1。
 // isolate 内缓存分别设为 120 秒和 300 秒，热路径上就能和区间查询并行、只留一次真正的数据库往返。
 const MONITOR_METRICS_META_CACHE_MS = 120_000;
 const MONITOR_HISTORY_SETTINGS_CACHE_MS = 300_000;

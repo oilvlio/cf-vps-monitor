@@ -2088,4 +2088,18 @@ adminRoutes.post('/test/sendMessage', async (c) => {
   }
 });
 
+adminRoutes.post('/live-data/colo', async (c) => {
+  try {
+    const stub = await liveDataStub(c);
+    const response = await stub.fetch(new Request('https://do/colo', { method: 'POST' }));
+    const data = await response.json() as { ok?: boolean; colo?: string | null; checked_at?: string; error?: string };
+    if (!response.ok || !data?.ok) {
+      return c.json({ ok: false, colo: null, error: data?.error || '查询 LIVE_DATA 机房失败' }, 502, { 'Cache-Control': 'no-store' });
+    }
+    return c.json({ ok: true, colo: data.colo ?? null, checked_at: data.checked_at ?? new Date().toISOString() }, 200, { 'Cache-Control': 'no-store' });
+  } catch (e: unknown) {
+    return c.json({ ok: false, colo: null, error: errorDetail(e) }, 500, { 'Cache-Control': 'no-store' });
+  }
+});
+
 export { adminRoutes };

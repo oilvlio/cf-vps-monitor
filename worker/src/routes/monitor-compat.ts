@@ -51,7 +51,7 @@ import {
 export { clearMetricsMetaCache as clearMonitorMetricsMetaCache };
 
 // 主题配置只在管理员保存时变化；按 isolate 缓存 5 秒，避免每次页面加载都查一次
-// Supabase。GET 仍然 no-store，管理员保存后会主动清掉本地缓存。
+// D1。匿名 GET 走 5s 边缘缓存，管理员 GET 返回 private, no-store；保存后会主动清掉本地与边缘缓存。
 type MonitorContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 
 const THEME_CONFIG_CACHE_MS = 5_000;
@@ -115,7 +115,7 @@ function jsonWithCache(c: MonitorContext, value: unknown, seconds: number): Resp
   return c.json(value);
 }
 
-// 匿名访客的 /api/nodes 边缘缓存：命中时整条链路（限流 + LIVE_DATA DO + Supabase）
+// 匿名访客的 /api/nodes 边缘缓存：命中时整条链路（限流 + LIVE_DATA DO + D1）
 // 都可以跳过。实时数字由 WebSocket 推送，几秒的静态元数据滞后对首页没有影响。
 const NODES_ANON_CACHE_SECONDS = 4;
 const NODES_CACHE_HEADER = 'X-CF-VPS-Monitor-Nodes-Cache';
@@ -191,7 +191,7 @@ monitorCompatRoutes.onError(readFailureResponse);
 monitorCompatRoutes.get('/nodes', async (c) => {
   const startedAt = performance.now();
   // 只有匿名访客能共享边缘缓存。带管理员会话的请求要保留 admin 位，必须绕过
-  // 缓存直达数据层。缓存命中时连限流一起跳过：命中本身不产生 DO/Supabase 成本。
+  // 缓存直达数据层。缓存命中时连限流一起跳过：命中本身不产生 DO/D1 成本。
   const isAdmin = await hasAdminSession(c);
   const anonymous = !isAdmin;
   if (anonymous) {
@@ -291,15 +291,14 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
     return c.body(null, 200);
   }
 
-  // 匿名请求先看边缘缓存；管理员会话可能带额外可见性，不读写共享缓存。
+  // 该接口对匿名与管理员返回完全相同的公开投影，统一走边缘缓存并跳过会话校验。
   // 非法数字 id 不进边缘缓存也不查节点快照，防止随机 id 撑爆缓存键空间。
-  const anonymous = !(await hasAdminSession(c));
-  const anonCacheSeconds = metricsAnonCacheSeconds(hours);
-  const anonMetricsEdgeCache = anonMetricsEdgeCaches.get(anonCacheSeconds)!;
-  const metricsCacheRequest = anonymous && isValidNumericId
+  const cacheSeconds = metricsAnonCacheSeconds(hours);
+  const anonMetricsEdgeCache = anonMetricsEdgeCaches.get(cacheSeconds)!;
+  const metricsCacheRequest = isValidNumericId
     ? anonMetricsCacheRequest(c, id, hours, step, series)
     : null;
-  const responseCacheSeconds = anonymous ? anonCacheSeconds : 0;
+  const responseCacheSeconds = cacheSeconds;
   const waitUntil = waitUntilFrom(c);
 
   const computeFreshMetrics = async (bypassMemoryCache: boolean) => {
@@ -327,7 +326,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
           notFound: true as const,
           snapshotMs,
           payload: { metrics: [], ping: [], step: 60, probes: {}, loss: {} } satisfies MonitorMetricsPayload,
-          cacheSeconds: anonymous ? 30 : 0,
+          cacheSeconds: 30,
         };
       }
       const uuid = client.uuid;
@@ -340,7 +339,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
       const end = new Date(endMs).toISOString();
 
       // 键里带 startSec：窗口起点一变（跨过 step 边界），旧桶自然失效。任务列表
-      // 不放进键里：它在缓存期内基本不变，提前命中比多查一次 Supabase 划算。
+      // 不放进键里：它在缓存期内基本不变，提前命中比多查一次数据库划算。
       const cacheKey = `${uuid}|${hours}|${step}|${series}|${startSec}`;
       if (!bypassMemoryCache) {
         const memoryCached = monitorHistoryCache.get(cacheKey);
@@ -362,8 +361,8 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
         return { busy: true as const };
       }
       const loaded = await pending;
-      // 与匿名边缘缓存分档 TTL 对齐，避免登录态长窗口每隔 10s 就穿透回数据库聚合。
-      monitorHistoryCache.set(cacheKey, loaded.payload, anonCacheSeconds * 1000);
+      // 与边缘缓存分档 TTL 对齐，避免长窗口在内存缓存过期后频繁穿透回数据库聚合。
+      monitorHistoryCache.set(cacheKey, loaded.payload, cacheSeconds * 1000);
       return {
         notFound: false as const,
         memoryHit: false as const,
@@ -403,7 +402,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
     return jsonWithCache(
       c,
       { metrics: [], ping: [], step: 60, probes: {}, loss: {} },
-      anonymous ? 30 : 0,
+      30,
     );
   }
 

@@ -543,8 +543,11 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 
     recordCalls.length = 0;
     const metricsResponse = await get(`/nodes/${ID1}/metrics?hours=1`);
-    assert.match(metricsResponse.headers.get('Cache-Control') ?? '', /private/);
-    assert.doesNotMatch(metricsResponse.headers.get('Cache-Control') ?? '', /public/);
+    assert.match(
+      metricsResponse.headers.get('Cache-Control') ?? '',
+      /public, max-age=10, s-maxage=10, stale-while-revalidate=20/,
+      'metrics 对匿名与管理员返回相同公开投影，应统一走共享边缘缓存',
+    );
     const metrics = await metricsResponse.json();
     assert.ok(metrics.metrics.length > 0);
     assert.ok(recordCalls.includes('node-1'));

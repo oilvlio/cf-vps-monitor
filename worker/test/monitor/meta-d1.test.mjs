@@ -4,6 +4,7 @@ import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 
 function createFakeD1() {
   const store = new Map();
+  const sessionConstraints = [];
   const makeStatement = (sql, params = []) => ({
     bind(...values) {
       return makeStatement(sql, values);
@@ -35,8 +36,17 @@ function createFakeD1() {
   });
   return {
     store,
+    sessionConstraints,
     prepare(sql) {
       return makeStatement(sql);
+    },
+    withSession(constraint) {
+      sessionConstraints.push(constraint);
+      return {
+        prepare(sql) {
+          return makeStatement(sql);
+        },
+      };
     },
   };
 }
@@ -65,4 +75,12 @@ test('meta-d1 requires binding, reads/writes, checks expiry, and invalidates', a
 
   await deleteMetaD1(fakeD1, [META_CACHE_KEYS.pingTasks]);
   assert.equal(await readMetaD1(fakeD1, META_CACHE_KEYS.pingTasks, 60_000), null);
+
+  // Only reads use first-unconstrained sessions (writes and deletes stay on primary)
+  assert.deepEqual(fakeD1.sessionConstraints, [
+    'first-unconstrained',
+    'first-unconstrained',
+    'first-unconstrained',
+    'first-unconstrained',
+  ]);
 });

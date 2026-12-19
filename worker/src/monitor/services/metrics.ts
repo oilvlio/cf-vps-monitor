@@ -89,10 +89,10 @@ async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistoryS
 // isolate 内缓存分别设为 120 秒和 300 秒，热路径上就能和区间查询并行、只留一次真正的数据库往返。
 const MONITOR_METRICS_META_CACHE_MS = 120_000;
 const MONITOR_HISTORY_SETTINGS_CACHE_MS = 300_000;
-const PING_TASKS_CACHE_MAX_AGE_MS = 10 * 60_000;
-const PING_TASKS_CACHE_TTL_SEC = 15 * 60;
-const HISTORY_SETTINGS_CACHE_MAX_AGE_MS = 10 * 60_000;
-const HISTORY_SETTINGS_CACHE_TTL_SEC = 15 * 60;
+const PING_TASKS_CACHE_MAX_AGE_MS = 60 * 60_000;
+const PING_TASKS_CACHE_TTL_SEC = 2 * 60 * 60;
+const HISTORY_SETTINGS_CACHE_MAX_AGE_MS = 60 * 60_000;
+const HISTORY_SETTINGS_CACHE_TTL_SEC = 2 * 60 * 60;
 const METRICS_META_CACHE_KEY = 'value';
 const monitorPingTasksCache = new TtlCache<Awaited<ReturnType<typeof db.listPingTasks>>>(
   MONITOR_METRICS_META_CACHE_MS,

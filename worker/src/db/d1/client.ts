@@ -333,6 +333,12 @@ const D1_SCHEMA_STATEMENTS: readonly string[] = [
   )`,
 ];
 
+// 只读查询使用 D1 Sessions API（first-unconstrained）以命中就近只读副本；
+// schema 初始化、鉴权/令牌/会话校验、告警去重状态及写入/修改后回读继续直接走主库 binding。
+export function getD1ReadSession(d1: D1DatabaseLike): D1DatabaseSessionLike {
+  return typeof d1.withSession === 'function' ? d1.withSession('first-unconstrained') : d1;
+}
+
 const D1_BATCH_CHUNK_SIZE = 100;
 
 export async function runD1Batch(
@@ -394,7 +400,7 @@ export async function getD1SettingsByKeys(d1: D1DatabaseLike, keys: string[]): P
   if (uniqueKeys.length === 0) return {};
   const placeholders = buildInPlaceholders(uniqueKeys.length);
   const { results } = await withD1SchemaFallback(d1, () =>
-    d1
+    getD1ReadSession(d1)
       .prepare(`SELECT key, value FROM settings WHERE key IN (${placeholders})`)
       .bind(...uniqueKeys)
       .all<{ key: string; value: string }>(),
@@ -775,7 +781,7 @@ export async function updateD1UserPasswordAndRotateSession(
 
 export async function listD1AgentPolicies(d1: D1DatabaseLike): Promise<AgentPolicyRow[]> {
   const { results } = await withD1SchemaFallback(d1, () =>
-    d1
+    getD1ReadSession(d1)
       .prepare('SELECT scope, scope_id, patch, updated_at FROM agent_policy ORDER BY scope ASC, scope_id ASC')
       .all<Record<string, unknown>>(),
   );
@@ -842,7 +848,7 @@ export async function setD1AgentPolicy(
 
 export async function listD1AlertRules(d1: D1DatabaseLike): Promise<AlertRule[]> {
   await ensureD1Schema(d1);
-  const { results } = await d1
+  const { results } = await getD1ReadSession(d1)
     .prepare('SELECT id, kind, name, enabled, scope, params, created_at, updated_at FROM alert_rules ORDER BY id ASC')
     .all<Record<string, unknown>>();
   return results.map(normalizeAlertRuleRow);
@@ -1077,8 +1083,9 @@ export async function listD1AuditLogsPaged(
 
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
   const offset = (safePage - 1) * safeLimit;
+  const readDb = getD1ReadSession(d1);
 
-  const { results: rawRows } = await d1
+  const { results: rawRows } = await readDb
     .prepare(
       `SELECT id, time, user, action, detail, level
        FROM audit_logs
@@ -1099,7 +1106,7 @@ export async function listD1AuditLogsPaged(
     level: String(row.level ?? 'info'),
   }));
 
-  const { results: actionRows } = await d1
+  const { results: actionRows } = await readDb
     .prepare("SELECT DISTINCT action FROM audit_logs WHERE action <> '' ORDER BY action ASC")
     .all<{ action: string }>();
 
@@ -1403,7 +1410,7 @@ export async function listD1Clients(d1: D1DatabaseLike): Promise<Client[]> {
 
 export async function listD1PublicClientRows(d1: D1DatabaseLike): Promise<PublicClientRow[]> {
   const { results } = await withD1SchemaFallback(d1, () =>
-    d1
+    getD1ReadSession(d1)
       .prepare('SELECT * FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC')
       .all<Record<string, unknown>>(),
   );
@@ -1412,7 +1419,7 @@ export async function listD1PublicClientRows(d1: D1DatabaseLike): Promise<Public
 
 export async function listD1ScheduledClientRows(d1: D1DatabaseLike): Promise<ScheduledClientRow[]> {
   await ensureD1Schema(d1);
-  const { results } = await d1
+  const { results } = await getD1ReadSession(d1)
     .prepare('SELECT uuid, name, created_at, expired_at, "group" FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC')
     .all<Record<string, unknown>>();
   return results.map(r => ({
@@ -1429,7 +1436,7 @@ export async function getD1ScheduledClientRowsByIds(d1: D1DatabaseLike, uuids: s
   const ids = normalizeIds(uuids);
   if (ids.length === 0) return [];
   const placeholders = buildInPlaceholders(ids.length);
-  const { results } = await d1
+  const { results } = await getD1ReadSession(d1)
     .prepare(`SELECT uuid, name, created_at, expired_at, "group" FROM clients WHERE uuid IN (${placeholders})`)
     .bind(...ids)
     .all<Record<string, unknown>>();
@@ -1646,7 +1653,7 @@ function normalizePingTaskRow(row: Record<string, unknown>): PingTask {
 
 export async function listD1PingTasks(d1: D1DatabaseLike): Promise<PingTask[]> {
   const { results } = await withD1SchemaFallback(d1, () =>
-    d1
+    getD1ReadSession(d1)
       .prepare('SELECT id, name, clients, all_clients, type, target, interval_sec, timeout_ms, sort_order FROM ping_tasks ORDER BY sort_order ASC, id ASC')
       .all<Record<string, unknown>>(),
   );

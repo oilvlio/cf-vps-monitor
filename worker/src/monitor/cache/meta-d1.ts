@@ -6,7 +6,7 @@
  * 跨 isolate 冷启动可直接单次主键查询命中，无需重复查表与投影计算。
  */
 
-import { ensureD1Schema, isD1NoSuchTableError, type D1DatabaseLike } from '../../db/d1/client';
+import { ensureD1Schema, getD1ReadSession, isD1NoSuchTableError, type D1DatabaseLike } from '../../db/d1/client';
 
 export const META_CACHE_KEYS = {
   publicClients: 'meta:v1:public-clients',
@@ -40,7 +40,7 @@ export async function readMetaD1<T>(
 ): Promise<T | null> {
   if (!d1) throw new Error('DB binding is required.');
   const row = await withMetaCacheTable(d1, () =>
-    d1
+    getD1ReadSession(d1)
       .prepare('SELECT value, updated_at, expires_at FROM meta_cache WHERE key = ?')
       .bind(key)
       .first<MetaCacheRow>(),

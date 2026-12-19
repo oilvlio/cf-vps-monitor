@@ -91,7 +91,10 @@ export async function deleteClients(database: QueryDatabase, uuids: string[]): P
   const [removed, rollupDeleted] = await Promise.all([
     d1.deleteD1Clients(database.d1, uuids),
     rollupD1.deleteRollupForClients(database.rollupD1, uuids),
-    sba.deleteSupabaseClients(database.env, uuids).catch(() => null),
+    sba.deleteSupabaseClients(database.env, uuids).catch((error) => {
+      console.warn('[db] failed to delete Supabase rows for clients:', error instanceof Error ? error.message : String(error));
+      return null;
+    }),
   ]);
   return {
     removed,
@@ -376,8 +379,8 @@ export async function getRecordsByTimeRangeAggregated(
  * monitor 主题契约：批量取节点的 day_* / total_* 流量。
  *
  * 首页每 30 秒、每个访客都会要这份数据，而它是只读聚合，短时间内的重复查询
- * 没有收益。这里按 isolate 缓存 10 秒，并合并同一时刻的并发请求：多个访客同时
- * 打开页面时只打一次 Supabase。失败不缓存，避免把一次网络抖动放大成 10 秒空值。
+ * 没有收益。这里按 isolate 缓存纯 JSON 结果 10 秒（不跨请求共享在途 fetch Promise）。
+ * 失败不缓存，避免把一次网络抖动放大成 10 秒空值。
  */
 const TRAFFIC_TOTALS_TTL_MS = 10_000;
 // 不同节点集合会产生不同的查询 key；单槽缓存会互相顶掉，留几条就能覆盖常见视角。
@@ -527,7 +530,9 @@ export async function buildRollup(
           const series = await sba.getSupabasePingRecordsForTasksRangeBucketed(
             database.env, clientId, taskIds, workFromIso, workToIso, stepSec, 2000, database.hyperdriveSession,
           );
-          await rollupD1.upsertPingRollupBuckets(database.rollupD1, clientId, series);
+          if (Object.values(series).some(rows => rows.length > 0)) {
+            await rollupD1.upsertPingRollupBuckets(database.rollupD1, clientId, series);
+          }
         }
       }
     }
@@ -610,7 +615,7 @@ export async function applyTrafficSamples(
   from: string,
   to: string,
 ): Promise<{ up: number; down: number; applied: number }> {
-  return sba.applySupabaseTrafficSamples(database.env, client, samples, from, to);
+  return sba.applySupabaseTrafficSamples(database.env, client, samples, from, to, database.hyperdriveSession);
 }
 
 

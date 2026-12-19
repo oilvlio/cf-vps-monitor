@@ -598,13 +598,21 @@ export async function applySupabaseTrafficSamples(
   samples: TrafficSamplePayload[],
   from: string,
   to: string,
+  hyperdriveSession?: HyperdriveSession,
 ): Promise<{ up: number; down: number; applied: number }> {
-  const result = await callSupabaseRpc<{ up?: unknown; down?: unknown; applied?: unknown } | null>(env, 'cfm_traffic_apply_samples', {
-    input_client: client,
-    input_samples: samples,
-    input_from: from,
-    input_to: to,
-  });
+  const result = await callWriteRpcPreferHyperdrive<{ up?: unknown; down?: unknown; applied?: unknown } | null>(
+    env,
+    'cfm_traffic_apply_samples',
+    'SELECT public.cfm_traffic_apply_samples($1, $2::text::jsonb, $3, $4) AS result',
+    [client, JSON.stringify(samples), from, to],
+    {
+      input_client: client,
+      input_samples: samples,
+      input_from: from,
+      input_to: to,
+    },
+    hyperdriveSession,
+  );
   const toCount = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0);
   return { up: toCount(result?.up), down: toCount(result?.down), applied: toCount(result?.applied) };
 }

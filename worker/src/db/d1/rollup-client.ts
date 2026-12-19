@@ -55,7 +55,16 @@ const ROLLUP_SCHEMA_STATEMENTS: readonly string[] = [
 ];
 
 const ROTATION_FAMILY = 'rotation';
-const ROTATION_INTERVAL_SEC = 15 * 86400; // 每 15 天轮换一次，双表留存 15~30 天
+const DEFAULT_ROLLUP_PRESERVE_HOURS = 750;
+const MIN_ROLLUP_PRESERVE_HOURS = 168;
+const MAX_ROLLUP_PRESERVE_HOURS = 750;
+
+function resolveRotationIntervalSec(preserveHours: number): number {
+  const raw = Math.floor(Number(preserveHours) || DEFAULT_ROLLUP_PRESERVE_HOURS);
+  const safeHours = Math.min(Math.max(raw, MIN_ROLLUP_PRESERVE_HOURS), MAX_ROLLUP_PRESERVE_HOURS);
+  // 双表轮换：周期取保留期的一半，使物理留存窗口落在 [0.5x, 1.0x] rollup_preserve_time 内。
+  return Math.max(3600, Math.floor((safeHours * 3600) / 2));
+}
 const ROTATION_META_TTL_MS = 5 * 60 * 1000;
 
 interface RollupRotationMeta {
@@ -104,16 +113,18 @@ async function loadRollupRotationMeta(
   }
 
   const runner = readDb ?? d1;
-  const tablesRes = await runner
-    .prepare(
-      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('host_rollup_old', 'ping_rollup_old')`,
-    )
-    .all<{ name: string }>();
+  const [tablesRes, rotRow] = await Promise.all([
+    runner
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('host_rollup_old', 'ping_rollup_old')`,
+      )
+      .all<{ name: string }>(),
+    runner
+      .prepare('SELECT watermark FROM rollup_state WHERE family = ? LIMIT 1')
+      .bind(ROTATION_FAMILY)
+      .first<{ watermark: string }>(),
+  ]);
   const names = new Set((tablesRes?.results ?? []).map(r => r.name));
-  const rotRow = await runner
-    .prepare('SELECT watermark FROM rollup_state WHERE family = ? LIMIT 1')
-    .bind(ROTATION_FAMILY)
-    .first<{ watermark: string }>();
   const wmMs = rotRow?.watermark ? Date.parse(rotRow.watermark) : NaN;
   const meta: RollupRotationMeta = {
     rotationSec: Number.isFinite(wmMs) ? Math.floor(wmMs / 1000) : null,
@@ -522,7 +533,7 @@ export async function queryPingRollupRangeWithStats(
 export async function pruneRollupD1(
   d1: D1DatabaseLike,
   nowIso: string,
-  _rollupPreserveHours = 750,
+  rollupPreserveHours = DEFAULT_ROLLUP_PRESERVE_HOURS,
 ): Promise<Pick<HistoryMaintenanceResult, 'deleted_rows' | 'deleted'>> {
   await ensureRollupD1Schema(d1);
   const nowSec = Math.floor(Date.parse(nowIso) / 1000);
@@ -541,11 +552,12 @@ export async function pruneRollupD1(
     return { deleted_rows: 0, deleted: { host_rollup: 0, ping_rollup: 0 } };
   }
 
-  if (nowSec - meta.rotationSec < ROTATION_INTERVAL_SEC) {
+  const rotationIntervalSec = resolveRotationIntervalSec(rollupPreserveHours);
+  if (nowSec - meta.rotationSec < rotationIntervalSec) {
     return { deleted_rows: 0, deleted: { host_rollup: 0, ping_rollup: 0 } };
   }
 
-  // 每 15 天轮换一次：DROP 旧表（DDL，无逐行 DELETE 写入与全表扫描读），重命名当前表并重建 WITHOUT ROWID 新表
+  // 按 rollup_preserve_time/2 轮换：DROP 旧表（DDL，无逐行 DELETE 写入与全表扫描读），重命名当前表并重建 WITHOUT ROWID 新表
   await d1.prepare('DROP TABLE IF EXISTS host_rollup_old').run();
   await d1.prepare('ALTER TABLE host_rollup RENAME TO host_rollup_old').run();
   await d1.prepare(createHostRollupSql('host_rollup')).run();

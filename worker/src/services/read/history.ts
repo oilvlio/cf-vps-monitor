@@ -23,7 +23,7 @@ export type PingHistoryQuery = {
 /**
  * 按计划读 Ping 绘图桶。
  *
- * - rollup：30 分钟（或 monitor 的整小时倍数）合并桶；
+ * - raw（本函数始终读取 Supabase 原始表；D1 rollup 请调用 loadPingRollupWithStats）；
  * - raw + stepSec>0：原始样本按 step 聚合计数、延迟分位数与极值；
  * - raw + stepSec=0：短窗口直接读原始行，不聚合。
  */
@@ -48,7 +48,7 @@ export type PingStatsQuery = {
   source: PingHistoryPlan['source'];
 };
 
-/** 整窗 Ping 统计：与绘图桶同源（rollup 窗口读 rollup 统计，raw 窗口扫原始样本）。 */
+/** 整窗 Ping 统计：读取 Supabase 原始样本（`source` 参数保留兼容，当前未切换数据源；D1 rollup 统计由 loadPingRollupWithStats 合并返回）。 */
 export function loadPingWindowStats(
   database: db.QueryDatabase,
   query: PingStatsQuery,
@@ -77,7 +77,7 @@ export type AggregatedHostHistoryQuery = {
   sampleSec: number;
 };
 
-/** monitor 的 host 历史：短窗读 raw，长窗/超期读 host_rollup（不回填、不做 UNION ALL）。 */
+/** monitor 的 host 历史：短窗读 Supabase raw，长窗/超期读 D1 host_rollup（不回填；跨轮换点时会 UNION ALL host_rollup_old）。 */
 export function loadAggregatedHostHistory(
   database: db.QueryDatabase,
   query: AggregatedHostHistoryQuery,

@@ -432,15 +432,15 @@ export async function setD1Settings(d1: D1DatabaseLike, settings: Record<string,
     }
   }
 
-  for (const [key, value] of entries) {
-    await d1
+  const statements = entries.map(([key, value]) =>
+    d1
       .prepare(
         `INSERT INTO settings (key, value) VALUES (?, ?)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
       )
-      .bind(key, String(value ?? ''))
-      .run();
-  }
+      .bind(key, String(value ?? '')),
+  );
+  await runD1Batch(d1, statements);
 }
 
 // ---------- Users ----------
@@ -1019,7 +1019,6 @@ export async function pruneD1ClientReferencesForClients(
     .prepare(`DELETE FROM agent_policy WHERE scope = 'server' AND scope_id IN (${placeholders})`)
     .bind(...ids)
     .run();
-  await deleteD1AlertStatesForClients(d1, ids);
 
   const tasks = await listD1PingTasks(d1);
   let pingTasksUpdated = 0;
@@ -1142,14 +1141,19 @@ export async function deleteD1OldAuditLogs(
     .bind(cutoffIso, deleteLimit)
     .run();
 
-  const remaining = await d1
-    .prepare('SELECT 1 AS found FROM audit_logs WHERE time < ? LIMIT 1')
-    .bind(cutoffIso)
-    .first<{ found: number }>();
+  const deleted = res.meta.changes ?? 0;
+  let hasMore = false;
+  if (deleted >= deleteLimit) {
+    const remaining = await d1
+      .prepare('SELECT 1 AS found FROM audit_logs WHERE time < ? LIMIT 1')
+      .bind(cutoffIso)
+      .first<{ found: number }>();
+    hasMore = Boolean(remaining?.found);
+  }
 
   return {
-    audit_logs: res.meta.changes ?? 0,
-    has_more: Boolean(remaining?.found),
+    audit_logs: deleted,
+    has_more: hasMore,
   };
 }
 
@@ -1328,33 +1332,39 @@ export async function getD1ClientIdentityByToken(d1: D1DatabaseLike, token: stri
   await ensureD1Schema(d1);
   const tokenHash = await hashAgentToken(token);
   if (!tokenHash) return null;
-  const now = nowIso();
-  await d1
-    .prepare(
-      `UPDATE clients
-       SET token_hash = pending_token_hash,
-           pending_token_hash = NULL,
-           token_rotated_at = ?,
-           updated_at = ?
-       WHERE pending_token_hash = ?`,
-    )
-    .bind(now, now, tokenHash)
-    .run();
 
   const row = await d1
     .prepare(
-      `SELECT uuid, token_last_used_ip, token_rotated_at, created_at, name, "group"
+      `SELECT uuid, token_last_used_ip, token_rotated_at, created_at, name, "group", pending_token_hash
        FROM clients
-       WHERE token_hash = ?
+       WHERE token_hash = ? OR pending_token_hash = ?
        LIMIT 1`,
     )
-    .bind(tokenHash)
+    .bind(tokenHash, tokenHash)
     .first<Record<string, unknown>>();
   if (!row) return null;
+
+  let tokenRotatedAt = row.token_rotated_at == null ? null : String(row.token_rotated_at);
+  if (row.pending_token_hash === tokenHash) {
+    const now = nowIso();
+    await d1
+      .prepare(
+        `UPDATE clients
+         SET token_hash = pending_token_hash,
+             pending_token_hash = NULL,
+             token_rotated_at = ?,
+             updated_at = ?
+         WHERE uuid = ? AND pending_token_hash = ?`,
+      )
+      .bind(now, now, String(row.uuid ?? ''), tokenHash)
+      .run();
+    tokenRotatedAt = now;
+  }
+
   return {
     uuid: String(row.uuid ?? ''),
     token_last_used_ip: String(row.token_last_used_ip ?? ''),
-    token_rotated_at: row.token_rotated_at == null ? null : String(row.token_rotated_at),
+    token_rotated_at: tokenRotatedAt,
     created_at: String(row.created_at ?? ''),
     name: String(row.name ?? ''),
     group: String(row.group ?? ''),

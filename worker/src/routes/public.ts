@@ -189,17 +189,16 @@ async function isFreshPublicMetadataRequest(c: PublicContext): Promise<boolean> 
 export function invalidatePublicMetadataCache(
   env?: { META_KV?: KVNamespace },
   waitUntil?: (task: Promise<unknown>) => void,
+  keys: readonly string[] = [META_KV_KEYS.publicClients, META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings],
 ): void {
   publicSettingsCache = null;
-  publicClientsSnapshotEpoch += 1;
-  publicClientsSnapshotCache = null;
-  publicClientsSnapshotPending = null;
-  if (env?.META_KV) {
-    void deleteMetaKv(
-      env.META_KV,
-      [META_KV_KEYS.publicClients, META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings],
-      waitUntil,
-    );
+  if (keys.includes(META_KV_KEYS.publicClients)) {
+    publicClientsSnapshotEpoch += 1;
+    publicClientsSnapshotCache = null;
+    publicClientsSnapshotPending = null;
+  }
+  if (env?.META_KV && keys.length > 0) {
+    void deleteMetaKv(env.META_KV, keys, waitUntil);
   }
 }
 

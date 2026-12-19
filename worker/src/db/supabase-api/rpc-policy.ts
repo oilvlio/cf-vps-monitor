@@ -9,7 +9,7 @@ export const LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS = 25_000;
 /** 读 RPC 最多尝试两次（一次原试 + 一次重试）。 */
 export const SUPABASE_RPC_READ_ATTEMPTS = 2;
 
-/** 两次读尝试之间的基础退避，第二次尝试翻倍。 */
+/** 两次读尝试之间的基础退避（当前仅重试一次，实际等待 1 × base；若增加尝试次数则按序号线性放大）。 */
 export const SUPABASE_RPC_RETRY_BASE_DELAY_MS = 150;
 
 const READ_RPC_NAMES = new Set([

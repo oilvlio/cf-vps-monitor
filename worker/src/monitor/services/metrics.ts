@@ -107,13 +107,18 @@ let metricsMetaEpoch = 0;
 export function clearMetricsMetaCache(
   env?: { META_KV?: KVNamespace },
   waitUntil?: (task: Promise<unknown>) => void,
+  keys: readonly string[] = [META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings],
 ): void {
   metricsMetaEpoch += 1;
-  monitorPingTasksCache.clear();
-  monitorRecordSampleCache.clear();
-  pingTasksPending = null;
-  recordSamplePending = null;
-  if (env?.META_KV) void deleteMetaKv(env.META_KV, [META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings], waitUntil);
+  if (keys.includes(META_KV_KEYS.pingTasks)) {
+    monitorPingTasksCache.clear();
+    pingTasksPending = null;
+  }
+  if (keys.includes(META_KV_KEYS.historySettings)) {
+    monitorRecordSampleCache.clear();
+    recordSamplePending = null;
+  }
+  if (env?.META_KV && keys.length > 0) void deleteMetaKv(env.META_KV, keys, waitUntil);
 }
 
 export async function refreshMetricsMetaKv(

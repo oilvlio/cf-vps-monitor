@@ -1,7 +1,7 @@
 /**
  * 元数据 KV 跨区缓存（必需绑定 `META_KV`）。
  *
- * `snapshot`（`clients` 公开投影）与 `meta`（`ping_tasks`、`settings`、`agent_policy`）
+ * `snapshot`（`clients` 公开投影）与 `meta`（`ping_tasks`、`history-settings`）
  * 变更极低频但读极高频，且不适合只依赖单区 DO 或 isolate 内存缓存。
  * 同步一份到 Cloudflare KV 后，LHR/LAX 等远端机房冷启动时可直接在边缘 PoP 命中
  * （或仅回源到 KV 存储），避免跨洋回源。

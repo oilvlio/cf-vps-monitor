@@ -5,10 +5,10 @@ import { isValidTelegramBotToken } from '../utils/telegram.ts';
  * 历史保留时间（小时）。
  * 默认值必须与 supabase/migrations/1_schema.sql 的 seed 一致（seed 写的是真实行，
  * 只对新装生效；存量部署保留各自已存的值，需要在后台「保留时间」里手动调整）。
- * host 原始层默认 30 天，Ping 原始层默认 7 天，汇总层默认 750 小时（上限 750 小时）。
+ * host 原始层默认 7 天（168 小时），Ping 原始层默认 7 天，汇总层默认 750 小时（上限 750 小时）。
  * monitor 兼容层的 history_days / hours 上限（MONITOR_HISTORY_DAYS）也跟随这个上限。
  */
-export const RECORD_RETENTION_DEFAULT_HOURS = 720;
+export const RECORD_RETENTION_DEFAULT_HOURS = 168;
 export const RECORD_RETENTION_MAX_HOURS = 720;
 export const RAW_RETENTION_MIN_HOURS = 48;
 export const PING_RAW_RETENTION_DEFAULT_HOURS = 168;

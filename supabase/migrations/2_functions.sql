@@ -29,7 +29,7 @@ AS $function$
       then cfm_internal.setting_hours('rollup_preserve_time', 750, 168, 750)
     when input_key = 'ping_record_preserve_time'
       then cfm_internal.setting_hours(input_key, 168, 48, 720)
-    else cfm_internal.setting_hours(coalesce(input_key, 'record_preserve_time'), 720, 48, 720)
+    else cfm_internal.setting_hours(coalesce(input_key, 'record_preserve_time'), 168, 48, 720)
   end;
 $function$;
 

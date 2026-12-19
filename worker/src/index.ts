@@ -9,8 +9,7 @@ import { APP_VERSION } from './utils/app-version';
 import { shortGitSha } from './utils/git-sha';
 
 // 路由模块
-import { publicRoutes, refreshPublicClientsKv } from './routes/public';
-import { refreshMetricsMetaKv } from './monitor/services/metrics';
+import { publicRoutes } from './routes/public';
 import { adminRoutes } from './routes/admin';
 import { clientRoutes } from './routes/client';
 import { wsRoutes } from './routes/websocket';
@@ -971,21 +970,8 @@ async function runScheduled(env: Bindings, cron?: string): Promise<void> {
         }
       }
       if (failures.length > 0) throw new Error(failures.join('; '));
-      // A failed pass leaves the fixed watermark unchanged and is retried by
-      // a later pass; late samples after the watermark are not re-aggregated.
-      const failedBuckets = Object.values(results).reduce(
-        (sum, value) => sum + (Number((value as { failed_buckets?: unknown })?.failed_buckets) || 0),
-        0,
-      );
-      if (failedBuckets > 0) {
-        await db.insertAuditLog(
-          context.database,
-          'system',
-          'cron_rollup_degraded',
-          `历史分桶本轮失败 ${failedBuckets} 个批次，固定水位将在后续任务重试`,
-          'warning',
-        );
-      }
+      // buildRollup 失败时直接抛出并保留固定水位，等待后续任务重试；
+      // 晚于水位的样本仍会作为原始数据写入，不会重新聚合。
       return results;
     }]);
   }
@@ -1000,13 +986,6 @@ async function runScheduled(env: Bindings, cron?: string): Promise<void> {
   }
   if (runMediumFreq) {
     steps.push(['cron_expiry', 'cron_expiry_error', '到期提醒检查', () => runExpiryCheck(context, now)]);
-    steps.push(['cron_meta_kv', 'cron_meta_kv_error', '元数据 KV 同步', async () => {
-      await Promise.all([
-        refreshPublicClientsKv(env, context.database),
-        refreshMetricsMetaKv(env, context.database),
-      ]);
-      return { synced: true };
-    }]);
   }
   for (const [component, action, label, step] of steps) {
     await runScheduledStep(context, component, action, label, step);

@@ -2,7 +2,7 @@
 -- 存放全部强一致、低频写业务数据：
 --   users、settings、agent_policy、clients、enrollment_tokens、ping_tasks、
 --   alert_rules、alert_state、audit_logs。
--- Worker 首次访问 D1 时会自动执行幂等建表，无需手动运行本文件。
+-- Worker 首次访问 D1 时会自动执行 worker/src/db/d1/client.ts 中镜像的 D1_SCHEMA_STATEMENTS 建表，改表时需同步更新两处。
 
 CREATE TABLE IF NOT EXISTS clients (
   uuid TEXT PRIMARY KEY,

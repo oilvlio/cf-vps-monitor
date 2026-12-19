@@ -61,7 +61,6 @@ type RuntimeBindings = {
   CF_MONITOR_AGENT_REPOSITORY?: string;
   DO_LOCATION_HINT?: string;
   LIVE_DATA_OBJECT_ID?: string;
-  META_KV: KVNamespace;
   HYPERDRIVE?: Hyperdrive;
   DB: D1DatabaseLike;
   ROLLUP_DB: D1DatabaseLike;

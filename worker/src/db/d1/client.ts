@@ -325,6 +325,12 @@ const D1_SCHEMA_STATEMENTS: readonly string[] = [
     level TEXT NOT NULL DEFAULT 'info'
   )`,
   `CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(time)`,
+  `CREATE TABLE IF NOT EXISTS meta_cache (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL DEFAULT 0
+  )`,
 ];
 
 const D1_BATCH_CHUNK_SIZE = 100;

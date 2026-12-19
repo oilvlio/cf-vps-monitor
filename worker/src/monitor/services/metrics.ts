@@ -19,7 +19,8 @@ import { resolveHistoryPlan, resolveHistoryWindow } from '../../utils/history-bu
 import { loadAggregatedHostHistory, loadPingHistory, loadPingRollupWithStats, loadPingWindowStats } from '../../services/read/history';
 import { RAW_RETENTION_MIN_HOURS, RECORD_RETENTION_DEFAULT_HOURS, RECORD_RETENTION_MAX_HOURS } from '../../settings/schema';
 import { TtlCache } from '../cache/ttl-cache';
-import { META_KV_KEYS, deleteMetaKv, readMetaKv, writeMetaKv } from '../cache/meta-kv';
+import type { D1DatabaseLike } from '../../db/d1/client';
+import { META_CACHE_KEYS, deleteMetaD1, readMetaD1, writeMetaD1 } from '../cache/meta-d1';
 import { ReadUnavailableError } from '../../services/read/failure';
 
 const monitorClientIndexes = new WeakMap<readonly PublicClient[], ReadonlyMap<number, PublicClient>>();
@@ -88,41 +89,40 @@ async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistoryS
 // isolate 内缓存分别设为 120 秒和 300 秒，热路径上就能和区间查询并行、只留一次真正的数据库往返。
 const MONITOR_METRICS_META_CACHE_MS = 120_000;
 const MONITOR_HISTORY_SETTINGS_CACHE_MS = 300_000;
-const PING_TASKS_KV_MAX_AGE_MS = 10 * 60_000;
-const PING_TASKS_KV_TTL_SEC = 15 * 60;
-const HISTORY_SETTINGS_KV_MAX_AGE_MS = 10 * 60_000;
-const HISTORY_SETTINGS_KV_TTL_SEC = 15 * 60;
-const META_KV_CACHE_TTL_SEC = 300;
+const PING_TASKS_CACHE_MAX_AGE_MS = 10 * 60_000;
+const PING_TASKS_CACHE_TTL_SEC = 15 * 60;
+const HISTORY_SETTINGS_CACHE_MAX_AGE_MS = 10 * 60_000;
+const HISTORY_SETTINGS_CACHE_TTL_SEC = 15 * 60;
 const METRICS_META_CACHE_KEY = 'value';
 const monitorPingTasksCache = new TtlCache<Awaited<ReturnType<typeof db.listPingTasks>>>(
   MONITOR_METRICS_META_CACHE_MS,
   1,
 );
 const monitorRecordSampleCache = new TtlCache<HistorySettings>(MONITOR_HISTORY_SETTINGS_CACHE_MS, 1);
-let pingTasksPending: Promise<{ tasks: Awaited<ReturnType<typeof db.listPingTasks>>; fromKv: boolean }> | null = null;
-let recordSamplePending: Promise<{ value: HistorySettings; fromKv: boolean }> | null = null;
+let pingTasksPending: Promise<{ tasks: Awaited<ReturnType<typeof db.listPingTasks>>; fromCache: boolean }> | null = null;
+let recordSamplePending: Promise<{ value: HistorySettings; fromCache: boolean }> | null = null;
 let metricsMetaEpoch = 0;
 
-/** 测试与管理员变更用：清空 metrics 的元数据缓存（传入 `env` 时同步清理 KV）。 */
+/** 测试与管理员变更用：清空 metrics 的元数据缓存（传入 `env` 时同步清理 D1 `meta_cache`）。 */
 export function clearMetricsMetaCache(
-  env?: { META_KV?: KVNamespace },
+  env?: { DB?: D1DatabaseLike },
   waitUntil?: (task: Promise<unknown>) => void,
-  keys: readonly string[] = [META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings],
+  keys: readonly string[] = [META_CACHE_KEYS.pingTasks, META_CACHE_KEYS.historySettings],
 ): void {
   metricsMetaEpoch += 1;
-  if (keys.includes(META_KV_KEYS.pingTasks)) {
+  if (keys.includes(META_CACHE_KEYS.pingTasks)) {
     monitorPingTasksCache.clear();
     pingTasksPending = null;
   }
-  if (keys.includes(META_KV_KEYS.historySettings)) {
+  if (keys.includes(META_CACHE_KEYS.historySettings)) {
     monitorRecordSampleCache.clear();
     recordSamplePending = null;
   }
-  if (env?.META_KV && keys.length > 0) void deleteMetaKv(env.META_KV, keys, waitUntil);
+  if (env?.DB && keys.length > 0) void deleteMetaD1(env.DB, keys, waitUntil);
 }
 
-export async function refreshMetricsMetaKv(
-  env: { META_KV: KVNamespace },
+export async function refreshMetricsMetaD1(
+  env: { DB: D1DatabaseLike },
   database: db.QueryDatabase,
   waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<void> {
@@ -131,14 +131,14 @@ export async function refreshMetricsMetaKv(
     recordSampleSeconds(database),
   ]);
   await Promise.all([
-    writeMetaKv(env.META_KV, META_KV_KEYS.pingTasks, tasks, PING_TASKS_KV_TTL_SEC, waitUntil),
-    writeMetaKv(env.META_KV, META_KV_KEYS.historySettings, settings, HISTORY_SETTINGS_KV_TTL_SEC, waitUntil),
+    writeMetaD1(env.DB, META_CACHE_KEYS.pingTasks, tasks, PING_TASKS_CACHE_TTL_SEC, waitUntil),
+    writeMetaD1(env.DB, META_CACHE_KEYS.historySettings, settings, HISTORY_SETTINGS_CACHE_TTL_SEC, waitUntil),
   ]);
 }
 
 async function cachedPingTasks(
   database: db.QueryDatabase,
-  kv: KVNamespace,
+  d1: D1DatabaseLike,
   waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<{ tasks: Awaited<ReturnType<typeof db.listPingTasks>>; hit: boolean }> {
   const cached = monitorPingTasksCache.get(METRICS_META_CACHE_KEY);
@@ -146,24 +146,23 @@ async function cachedPingTasks(
   if (!pingTasksPending) {
     const epoch = metricsMetaEpoch;
     const pending = (async () => {
-      const kvTasks = await readMetaKv<Awaited<ReturnType<typeof db.listPingTasks>>>(
-        kv,
-        META_KV_KEYS.pingTasks,
-        PING_TASKS_KV_MAX_AGE_MS,
-        META_KV_CACHE_TTL_SEC,
+      const cachedTasks = await readMetaD1<Awaited<ReturnType<typeof db.listPingTasks>>>(
+        d1,
+        META_CACHE_KEYS.pingTasks,
+        PING_TASKS_CACHE_MAX_AGE_MS,
       );
-      if (kvTasks !== null) {
+      if (cachedTasks !== null) {
         if (epoch === metricsMetaEpoch) {
-          monitorPingTasksCache.set(METRICS_META_CACHE_KEY, kvTasks);
+          monitorPingTasksCache.set(METRICS_META_CACHE_KEY, cachedTasks);
         }
-        return { tasks: kvTasks, fromKv: true };
+        return { tasks: cachedTasks, fromCache: true };
       }
       const tasks = await db.listPingTasks(database);
       if (epoch === metricsMetaEpoch) {
         monitorPingTasksCache.set(METRICS_META_CACHE_KEY, tasks);
-        void writeMetaKv(kv, META_KV_KEYS.pingTasks, tasks, PING_TASKS_KV_TTL_SEC, waitUntil);
+        void writeMetaD1(d1, META_CACHE_KEYS.pingTasks, tasks, PING_TASKS_CACHE_TTL_SEC, waitUntil);
       }
-      return { tasks, fromKv: false };
+      return { tasks, fromCache: false };
     })()
       .catch(() => { throw new ReadUnavailableError(); })
       .finally(() => {
@@ -174,12 +173,12 @@ async function cachedPingTasks(
     pingTasksPending = pending;
   }
   const result = await pingTasksPending;
-  return { tasks: result.tasks, hit: result.fromKv };
+  return { tasks: result.tasks, hit: result.fromCache };
 }
 
 async function cachedRecordSampleSeconds(
   database: db.QueryDatabase,
-  kv: KVNamespace,
+  d1: D1DatabaseLike,
   waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<{ value: HistorySettings; hit: boolean }> {
   const cached = monitorRecordSampleCache.get(METRICS_META_CACHE_KEY);
@@ -187,24 +186,23 @@ async function cachedRecordSampleSeconds(
   if (!recordSamplePending) {
     const epoch = metricsMetaEpoch;
     const pending = (async () => {
-      const kvSettings = await readMetaKv<HistorySettings>(
-        kv,
-        META_KV_KEYS.historySettings,
-        HISTORY_SETTINGS_KV_MAX_AGE_MS,
-        META_KV_CACHE_TTL_SEC,
+      const cachedSettings = await readMetaD1<HistorySettings>(
+        d1,
+        META_CACHE_KEYS.historySettings,
+        HISTORY_SETTINGS_CACHE_MAX_AGE_MS,
       );
-      if (kvSettings !== null) {
+      if (cachedSettings !== null) {
         if (epoch === metricsMetaEpoch) {
-          monitorRecordSampleCache.set(METRICS_META_CACHE_KEY, kvSettings);
+          monitorRecordSampleCache.set(METRICS_META_CACHE_KEY, cachedSettings);
         }
-        return { value: kvSettings, fromKv: true };
+        return { value: cachedSettings, fromCache: true };
       }
       const value = await recordSampleSeconds(database);
       if (epoch === metricsMetaEpoch) {
         monitorRecordSampleCache.set(METRICS_META_CACHE_KEY, value);
-        void writeMetaKv(kv, META_KV_KEYS.historySettings, value, HISTORY_SETTINGS_KV_TTL_SEC, waitUntil);
+        void writeMetaD1(d1, META_CACHE_KEYS.historySettings, value, HISTORY_SETTINGS_CACHE_TTL_SEC, waitUntil);
       }
-      return { value, fromKv: false };
+      return { value, fromCache: false };
     })()
       .finally(() => {
         if (recordSamplePending === pending) {
@@ -214,7 +212,7 @@ async function cachedRecordSampleSeconds(
     recordSamplePending = pending;
   }
   const result = await recordSamplePending;
-  return { value: result.value, hit: result.fromKv };
+  return { value: result.value, hit: result.fromCache };
 }
 
 const HISTORY_BUCKET_LIMIT = 1500;
@@ -237,13 +235,13 @@ export type MonitorMetricsMeta = {
 export async function loadMonitorMetricsMeta(
   database: db.QueryDatabase,
   series: string,
-  kv: KVNamespace,
+  d1: D1DatabaseLike,
   waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<MonitorMetricsMeta> {
   const metaAt = performance.now();
   const [pingTasksResult, sampleResult] = await Promise.all([
-    series === 'metrics' ? Promise.resolve({ tasks: [], hit: true }) : cachedPingTasks(database, kv, waitUntil),
-    cachedRecordSampleSeconds(database, kv, waitUntil),
+    series === 'metrics' ? Promise.resolve({ tasks: [], hit: true }) : cachedPingTasks(database, d1, waitUntil),
+    cachedRecordSampleSeconds(database, d1, waitUntil),
   ]);
   return {
     pingTasksResult,
@@ -260,8 +258,8 @@ export type LoadMetricsArgs = {
   /** Nominal range before the route snaps the start to the output grid. */
   rangeMs?: number;
   prefetchedMeta?: MonitorMetricsMeta;
-  /** 未预取 meta 时回退读取所用的 META_KV 与 waitUntil。 */
-  kv: KVNamespace;
+  /** 未预取 meta 时回退读取所用的 D1 `DB` 与 waitUntil。 */
+  d1: D1DatabaseLike;
   waitUntil?: (task: Promise<unknown>) => void;
 };
 
@@ -281,7 +279,7 @@ export async function loadMonitorMetrics(
 
   // 任务列表与落库间隔互不依赖，并行取；命中缓存时不再触达数据库。
   const { pingTasksResult, sampleResult, metaMs } = args.prefetchedMeta
-    ?? await loadMonitorMetricsMeta(database, series, args.kv, args.waitUntil);
+    ?? await loadMonitorMetricsMeta(database, series, args.d1, args.waitUntil);
   const tasks = monitorTasksForClient(pingTasksResult.tasks, uuid);
   const taskIds = monitorTaskIds(tasks);
   const taskOrder = new Map(taskIds.map((taskId, index) => [taskId, index]));

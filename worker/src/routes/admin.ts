@@ -40,7 +40,7 @@ import {
   mfaRateLimitBuckets,
   recordLoginFailure,
 } from './public';
-import { META_KV_KEYS } from '../monitor/cache/meta-kv';
+import { META_CACHE_KEYS } from '../monitor/cache/meta-d1';
 import { invalidateAgentClientAuthCache } from './client';
 import { clearMetricsMetaCache } from '../monitor/services/metrics';
 import { getDatabase, type AppDatabase } from '../db/provider';
@@ -718,7 +718,7 @@ adminRoutes.post('/clients/add', async (c) => {
     }
     const safeClient = hideAdminClientToken(createdClient);
     invalidateAdminClientsCache();
-    const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_KV_KEYS.publicClients]);
+    const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]);
     invalidateAgentClientAuthCache({ uuid });
     invalidateAllowedClientIdsCache();
     const networkOverrides: Partial<Record<'ipv4' | 'ipv6' | 'region', string>> = {};
@@ -767,7 +767,7 @@ adminRoutes.post('/clients/:uuid/edit', async (c) => {
     if (!updatedClient) return c.json({ error: '客户端不存在' }, 404);
     const safeClient = hideAdminClientToken(updatedClient);
     invalidateAdminClientsCache();
-    const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_KV_KEYS.publicClients]);
+    const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]);
     invalidateAgentClientAuthCache({ uuid });
     await timed(metrics, 'post_write_cache', async () => {
       await Promise.all([
@@ -803,7 +803,7 @@ adminRoutes.post('/clients/:uuid/remove', async (c) => {
       return c.json({ error: '客户端不存在', removed: 0 }, 404);
     }
     invalidateAdminClientsCache();
-    const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_KV_KEYS.publicClients]);
+    const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]);
     invalidateAgentClientAuthCache({ uuid });
     invalidateAllowedClientIdsCache();
     await timed(metrics, 'post_write_cache', async () => {
@@ -847,7 +847,7 @@ adminRoutes.post('/clients/:uuid/enrollment', async (c) => {
     invalidateAgentClientAuthCache({ uuid });
     await Promise.all([
       disconnectLiveClient(c, uuid).catch(() => undefined),
-      invalidateAdminPublicMetadata(c, [META_KV_KEYS.publicClients]).catch(() => undefined),
+      invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]).catch(() => undefined),
       purgeAdminClientsEdgeCache(c),
     ]);
   }
@@ -869,7 +869,7 @@ adminRoutes.post('/clients/:uuid/token/rotate', async (c) => {
 
   await db.rotateClientToken(database, uuid, null);
   invalidateAdminClientsCache();
-  const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_KV_KEYS.publicClients]);
+  const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]);
   invalidateAgentClientAuthCache({ uuid });
   await Promise.all([
     disconnectLiveClient(c, uuid).catch(() => undefined),
@@ -912,7 +912,7 @@ adminRoutes.post('/clients/reorder', async (c) => {
         }),
       ]);
     }
-    invalidateAdminPublicMetadata(c, [META_KV_KEYS.publicClients]).catch(() => undefined);
+    invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]).catch(() => undefined);
     await db.insertAuditLog(database, c.get('username')!, 'client_reorder', `调整客户端排序: ${existingUuids.join(',')}; missing=${missing.join(',')}`);
     return c.json({ success: true, updated, missing });
   } catch (error) {
@@ -946,7 +946,7 @@ adminRoutes.post('/clients/batch-remove', async (c) => {
     if (removed > 0) {
       invalidateAdminClientsCache();
       await purgeAdminClientsEdgeCache(c);
-      invalidateAdminPublicMetadata(c, [META_KV_KEYS.publicClients]).catch(() => undefined);
+      invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]).catch(() => undefined);
       invalidateAgentClientAuthCache();
       invalidateAllowedClientIdsCache();
       await refreshLivePingTasks(c);
@@ -1004,7 +1004,7 @@ adminRoutes.post('/ping/add', async (c) => {
 
     invalidateAdminPingTasksCache(c);
     purgeAdminPingTasksEdgeCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_KV_KEYS.pingTasks]);
+    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.pingTasks]);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_add', pingTaskAuditDetail('添加 Ping 任务', task)));
     setServerTiming(c, metrics);
@@ -1039,7 +1039,7 @@ adminRoutes.post('/ping/edit', async (c) => {
 
     invalidateAdminPingTasksCache(c);
     purgeAdminPingTasksEdgeCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_KV_KEYS.pingTasks]);
+    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.pingTasks]);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(
       database,
@@ -1087,7 +1087,7 @@ adminRoutes.post('/ping/assign', async (c) => {
     if (updated.length > 0) {
       invalidateAdminPingTasksCache(c);
       purgeAdminPingTasksEdgeCache(c);
-      clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_KV_KEYS.pingTasks]);
+      clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.pingTasks]);
       runAdminBackground(c, refreshLivePingTasks(c));
       runAdminBackground(c, db.insertAuditLog(
         database,
@@ -1125,7 +1125,7 @@ adminRoutes.post('/ping/reorder', async (c) => {
     const updated = await timed(metrics, 'db_reorder_ping', () => db.reorderPingTasks(database, ids));
     invalidateAdminPingTasksCache(c);
     purgeAdminPingTasksEdgeCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_KV_KEYS.pingTasks]);
+    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.pingTasks]);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_reorder', `调整 Ping 任务排序: ${ids.join(',')}`));
     setServerTiming(c, metrics);
@@ -1153,7 +1153,7 @@ adminRoutes.post('/ping/delete', async (c) => {
     if (!deleted) return c.json({ error: 'Ping 任务不存在' }, 404);
     invalidateAdminPingTasksCache(c);
     purgeAdminPingTasksEdgeCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_KV_KEYS.pingTasks]);
+    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.pingTasks]);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_delete', pingTaskAuditDetail(`删除 Ping 任务 ${id}`, deleted)));
     setServerTiming(c, metrics);
@@ -1293,7 +1293,7 @@ adminRoutes.post('/settings', async (c) => {
       invalidateAdminPublicMetadata(c, []).catch(() => undefined);
     }
     if (changedKeys.some(key => HISTORY_RETENTION_SETTING_KEYS.has(key))) {
-      clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_KV_KEYS.historySettings]);
+      clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.historySettings]);
     }
     const recordPersistenceSettingsChanged =
       changedKeys.some((key) => RECORD_PERSISTENCE_SETTING_KEYS.has(key));
@@ -1392,7 +1392,7 @@ async function handlePutAgentPolicy(c: AdminContext, scope: db.PolicyScope, scop
   const nextPatch = parsedBody === null || Object.keys(validated.patch).length === 0 ? null : validated.patch;
   const saved = await db.setAgentPolicy(database, scope, scopeId, nextPatch);
   if (scope === 'global') {
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_KV_KEYS.historySettings]);
+    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.historySettings]);
   }
   const stub = await liveDataObjectStub(c.env);
   c.executionCtx?.waitUntil(

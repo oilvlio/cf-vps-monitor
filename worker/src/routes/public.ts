@@ -45,7 +45,8 @@ import { buildMonitorMe } from '../monitor/contract';
 import { readFailureResponse } from '../services/read/failure';
 import { TtlCache } from '../monitor/cache/ttl-cache';
 import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
-import { META_KV_KEYS, deleteMetaKv, readMetaKv, writeMetaKv } from '../monitor/cache/meta-kv';
+import type { D1DatabaseLike } from '../db/d1/client';
+import { META_CACHE_KEYS, deleteMetaD1, readMetaD1, writeMetaD1 } from '../monitor/cache/meta-d1';
 
 const publicRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 publicRoutes.onError(readFailureResponse);
@@ -65,9 +66,8 @@ const LOGIN_IP_REQUEST_RATE_LIMIT_MAX = 20;
 const LOGIN_UNKNOWN_USER_DUMMY_HASH_MAX = 3;
 const PUBLIC_METADATA_CACHE_SECONDS = 30;
 const PUBLIC_METADATA_CACHE_MS = PUBLIC_METADATA_CACHE_SECONDS * 1000;
-const PUBLIC_CLIENTS_KV_MAX_AGE_MS = 5 * 60 * 1000;
-const PUBLIC_CLIENTS_KV_TTL_SEC = 10 * 60;
-const PUBLIC_CLIENTS_KV_CACHE_TTL_SEC = 300;
+const PUBLIC_CLIENTS_CACHE_MAX_AGE_MS = 5 * 60 * 1000;
+const PUBLIC_CLIENTS_CACHE_TTL_SEC = 10 * 60;
 const ADMIN_SESSION_EDGE_CACHE_SECONDS = 30;
 const LOGOUT_CLEAR_SITE_DATA_HEADER = '"cache"';
 // 迭代次数必须与 auth/password.ts 的 PBKDF2_ITERATIONS 保持一致，
@@ -187,18 +187,18 @@ async function isFreshPublicMetadataRequest(c: PublicContext): Promise<boolean> 
 }
 
 export function invalidatePublicMetadataCache(
-  env?: { META_KV?: KVNamespace },
+  env?: { DB?: D1DatabaseLike },
   waitUntil?: (task: Promise<unknown>) => void,
-  keys: readonly string[] = [META_KV_KEYS.publicClients, META_KV_KEYS.pingTasks, META_KV_KEYS.historySettings],
+  keys: readonly string[] = [META_CACHE_KEYS.publicClients, META_CACHE_KEYS.pingTasks, META_CACHE_KEYS.historySettings],
 ): void {
   publicSettingsCache = null;
-  if (keys.includes(META_KV_KEYS.publicClients)) {
+  if (keys.includes(META_CACHE_KEYS.publicClients)) {
     publicClientsSnapshotEpoch += 1;
     publicClientsSnapshotCache = null;
     publicClientsSnapshotPending = null;
   }
-  if (env?.META_KV && keys.length > 0) {
-    void deleteMetaKv(env.META_KV, keys, waitUntil);
+  if (env?.DB && keys.length > 0) {
+    void deleteMetaD1(env.DB, keys, waitUntil);
   }
 }
 
@@ -245,18 +245,18 @@ export async function hasAdminSession(c: PublicContext): Promise<boolean> {
   }
 }
 
-export async function refreshPublicClientsKv(
-  env: { META_KV: KVNamespace },
+export async function refreshPublicClientsD1(
+  env: { DB: D1DatabaseLike },
   database: db.QueryDatabase,
   waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<PublicClient[]> {
   const clients = await db.listPublicClientRows(database);
   const publicClients = clients.map(toPublicClient);
-  await writeMetaKv(
-    env.META_KV,
-    META_KV_KEYS.publicClients,
+  await writeMetaD1(
+    env.DB,
+    META_CACHE_KEYS.publicClients,
     publicClients,
-    PUBLIC_CLIENTS_KV_TTL_SEC,
+    PUBLIC_CLIENTS_CACHE_TTL_SEC,
     waitUntil,
   );
   return publicClients;
@@ -268,21 +268,20 @@ export async function getPublicClientsSnapshot(c: PublicContext, database: db.Qu
   if (!force && publicClientsSnapshotPending) return publicClientsSnapshotPending;
 
   const epoch = publicClientsSnapshotEpoch;
-  const kv = c.env.META_KV;
+  const d1 = c.env.DB;
   const waitUntil = c ? waitUntilFrom(c) : undefined;
   const pending = (async (): Promise<PublicClientsSnapshot> => {
     let publicClients = !force
-      ? await readMetaKv<PublicClient[]>(
-        kv,
-        META_KV_KEYS.publicClients,
-        PUBLIC_CLIENTS_KV_MAX_AGE_MS,
-        PUBLIC_CLIENTS_KV_CACHE_TTL_SEC,
+      ? await readMetaD1<PublicClient[]>(
+        d1,
+        META_CACHE_KEYS.publicClients,
+        PUBLIC_CLIENTS_CACHE_MAX_AGE_MS,
       )
       : null;
     if (!publicClients) {
       const clients = await db.listPublicClientRows(database);
       publicClients = clients.map(toPublicClient);
-      void writeMetaKv(kv, META_KV_KEYS.publicClients, publicClients, PUBLIC_CLIENTS_KV_TTL_SEC, waitUntil);
+      void writeMetaD1(d1, META_CACHE_KEYS.publicClients, publicClients, PUBLIC_CLIENTS_CACHE_TTL_SEC, waitUntil);
     }
     // 价格字段保持原值下发；各主题自行决定是否展示。
     const publicClientIds = new Set(publicClients.map(client => client.uuid));

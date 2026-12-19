@@ -157,31 +157,6 @@ function extractProvisionedId(output) {
   return uuidMatch ? uuidMatch[0] : '';
 }
 
-function ensureMetaKvNamespaceId(sourceToml) {
-  if (/binding\s*=\s*"META_KV"/.test(sourceToml)) return '';
-  const fromEnv = process.env.META_KV_NAMESPACE_ID?.trim();
-  if (fromEnv) return fromEnv;
-  if (isDryRun || !workerName) return '';
-
-  const title = `${workerName}-meta-kv`;
-  const listResult = runWrangler(['kv', 'namespace', 'list']);
-  if (listResult.status === 0 && listResult.stdout) {
-    try {
-      const items = JSON.parse(listResult.stdout);
-      const found = Array.isArray(items) ? items.find(item => item?.title === title && typeof item?.id === 'string') : null;
-      if (found) return found.id;
-    } catch {}
-  }
-
-  console.log(`Creating KV namespace "${title}" for META_KV...`);
-  const createResult = runWrangler(['kv', 'namespace', 'create', title]);
-  const createdId = extractProvisionedId(createResult.stdout) || extractProvisionedId(createResult.stderr);
-  if (createResult.status !== 0 || !createdId) {
-    throw new Error(`Could not auto-create KV namespace "${title}" for required META_KV binding.`);
-  }
-  return createdId;
-}
-
 function ensureHyperdriveId(sourceToml) {
   if (/binding\s*=\s*"HYPERDRIVE"/.test(sourceToml)) return '';
   return process.env.HYPERDRIVE_ID?.trim() || '';
@@ -263,10 +238,6 @@ function writeDeployConfig() {
     generated = /^\s*workers_dev\s*=/m.test(generated)
       ? generated.replace(/^\s*workers_dev\s*=.*$/m, `workers_dev = ${workersDevFlag}`)
       : `workers_dev = ${workersDevFlag}\n${generated}`;
-  }
-  const metaKvId = ensureMetaKvNamespaceId(source);
-  if (metaKvId) {
-    generated += `\n[[kv_namespaces]]\nbinding = "META_KV"\nid = "${metaKvId}"\n`;
   }
   const hyperdriveId = ensureHyperdriveId(source);
   if (hyperdriveId) {

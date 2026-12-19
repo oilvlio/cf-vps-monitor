@@ -308,14 +308,14 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
     const hyperdriveSession = c.env?.HYPERDRIVE ? createHyperdriveSession(c.env.HYPERDRIVE) : undefined;
     const database = hyperdriveSession ? { ...baseDatabase, hyperdriveSession } : baseDatabase;
     try {
-      // snapshot 与 meta（Ping 任务 + 采样/保留配置）互不依赖，并行读取（优先 isolate 内存 / KV）。
+      // snapshot 与 meta（Ping 任务 + 采样/保留配置）互不依赖，并行读取（优先 isolate 内存 / D1）。
       const [snapshotResult, prefetchedMeta] = await Promise.all([
         (async () => {
           const snapshotAt = performance.now();
           const value = await getPublicClientsSnapshot(c, database, false);
           return { value, ms: performance.now() - snapshotAt };
         })(),
-        loadMonitorMetricsMeta(database, series, c.env.META_KV, waitUntil),
+        loadMonitorMetricsMeta(database, series, c.env.DB, waitUntil),
       ]);
       const snapshot = snapshotResult.value;
       const snapshotMs = snapshotResult.ms;
@@ -357,7 +357,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
 
       // 任务列表、落库间隔与区间历史都由 services/metrics 装配。
       const pending = monitorMetricsQuota.run(cacheKey, () =>
-        loadMonitorMetrics(database, uuid, { start, end, step, series, rangeMs: hours * 3_600_000, prefetchedMeta, kv: c.env.META_KV, waitUntil }));
+        loadMonitorMetrics(database, uuid, { start, end, step, series, rangeMs: hours * 3_600_000, prefetchedMeta, d1: c.env.DB, waitUntil }));
       if (!pending) {
         return { busy: true as const };
       }

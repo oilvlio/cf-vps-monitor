@@ -52,7 +52,7 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
     rollupD1,
     redactDatabaseSecrets: value => value,
   });
-  const connection = { env, d1: database, rollupD1: rollupDatabase, metaKv: {} };
+  const connection = { env, d1: database, rollupD1: rollupDatabase };
   const health = async (db, component, status) => {
     await queries.getSetting(db, `health:${component}`);
     await queries.setSetting(db, `health:${component}`, JSON.stringify({ status }));
@@ -103,8 +103,8 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
       db: queries,
       getDatabase: () => connection,
       buildAdminSettings,
-      refreshPublicClientsKv: async () => {},
-      refreshMetricsMetaKv: async () => {},
+      refreshPublicClientsD1: async () => {},
+      refreshMetricsMetaD1: async () => {},
       liveDataStub,
       bestEffortRecordHealthEvent: health,
       errorDetail: error => String(error),

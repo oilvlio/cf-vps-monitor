@@ -34,7 +34,7 @@ async function setup() {
   const queries = loader.load('worker/src/db/queries.ts');
   const d1 = loader.load('worker/src/db/d1/client.ts');
   const rollupClient = loader.load('worker/src/db/d1/rollup-client.ts');
-  const database = { env: {}, d1: main, rollupD1: rollup, metaKv: {} };
+  const database = { env: {}, d1: main, rollupD1: rollup };
 
   await d1.createD1Client(main, { uuid: CLIENT, name: 'Lifecycle' });
   // 首次运行只会把水位线设为「当前桶的上一个桶」，这里显式铺到测试起点。

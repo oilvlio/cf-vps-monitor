@@ -1,7 +1,7 @@
 -- CF VPS Monitor - Cloudflare D1 主库 (DB) 表结构
 -- 存放全部强一致、低频写业务数据：
 --   users、settings、agent_policy、clients、enrollment_tokens、ping_tasks、
---   alert_rules、alert_state、audit_logs。
+--   alert_rules、alert_state、audit_logs、meta_cache。
 -- Worker 首次访问 D1 时会自动执行 worker/src/db/d1/client.ts 中镜像的 D1_SCHEMA_STATEMENTS 建表，改表时需同步更新两处。
 
 CREATE TABLE IF NOT EXISTS clients (
@@ -138,3 +138,10 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(time);
+
+CREATE TABLE IF NOT EXISTS meta_cache (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL DEFAULT '{}',
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL DEFAULT 0
+);

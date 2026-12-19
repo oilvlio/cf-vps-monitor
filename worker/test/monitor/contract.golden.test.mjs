@@ -69,15 +69,18 @@ const liveBody = {
   timestamp: NOW,
 };
 
-// META_KV 是必需绑定。这里用永远未命中的 KV，保证每次请求都走被测的数据库桩，缓存行为不影响断言。
-const META_KV = {
-  get: async () => null,
-  put: async () => {},
-  delete: async () => {},
+// DB 是必需绑定。这里用永远未命中的 D1 桩，保证每次请求都走被测的数据库桩，缓存行为不影响断言。
+const DB = {
+  prepare: () => ({
+    bind() { return this; },
+    first: async () => null,
+    all: async () => ({ results: [], success: true }),
+    run: async () => ({ success: true, meta: { changes: 0 } }),
+  }),
 };
 
 const env = {
-  META_KV,
+  DB,
   LIVE_DATA: {
     idFromName: () => 'global',
     idFromString: () => 'global',

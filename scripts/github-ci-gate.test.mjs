@@ -44,17 +44,42 @@ test('empty Workers build commit falls back to checkout HEAD and accepts green p
   assert.equal(result.repository, 'oilvlio/cf-vps-monitor');
 });
 
-test('a non-empty mismatched Workers build commit is still rejected', async () => {
+test('a mismatched Workers build commit (e.g. Deploy Hook) is ignored and HEAD is verified instead', async () => {
+  const logs = [];
+  const result = await runGithubCiGate({
+    root: '/repo',
+    env: { WORKERS_CI_COMMIT_SHA: '0'.repeat(40) },
+    run: makeGit(),
+    fetchImpl: makeFetch(),
+    now: () => 1,
+    sleep: async () => {},
+    log: message => logs.push(message),
+  });
+
+  assert.equal(result.sha, sha);
+  assert.ok(logs.some(message => /verifying the checked-out commit/.test(message)));
+});
+
+test('a mismatched Workers build commit does not bypass a failed CI run for HEAD', async () => {
+  const failedFetch = async () => new Response(JSON.stringify({
+    total_count: 1,
+    workflow_runs: [{
+      id: 49380410895, run_attempt: 1, head_sha: sha,
+      head_repository: { full_name: 'oilvlio/cf-vps-monitor' },
+      event: 'push', path: '.github/workflows/ci.yml',
+      status: 'completed', conclusion: 'failure',
+    }],
+  }), { status: 200 });
   await assert.rejects(
     () => runGithubCiGate({
       root: '/repo',
       env: { WORKERS_CI_COMMIT_SHA: '0'.repeat(40) },
       run: makeGit(),
-      fetchImpl: makeFetch(),
+      fetchImpl: failedFetch,
       now: () => 1,
       sleep: async () => {},
       log: () => {},
     }),
-    /the Workers build commit differs from Git HEAD/,
+    /completed with failure/,
   );
 });

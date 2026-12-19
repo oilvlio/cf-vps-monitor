@@ -115,16 +115,16 @@ export async function runGithubCiGate({
       return value.toLowerCase();
     };
     const sha = readCommit();
-    // Workers Builds normally provides this value, but retry builds have been
-    // observed to expose it as an empty string. In that case the checkout's
-    // own HEAD is still authoritative; the push CI lookup below validates it.
+    // WORKERS_CI_COMMIT_SHA is only advisory. Workers Builds exposes it as an empty
+    // string on retry builds and may report a different commit for Deploy Hook
+    // builds, which check out the branch HEAD. What gets built and published is the
+    // checkout itself, so its HEAD is authoritative: the push CI lookup below must
+    // succeed for exactly this SHA and the worktree must match it, so a mismatching
+    // hint can never let an unverified commit through.
     const reportedCommit = env.WORKERS_CI_COMMIT_SHA;
-    const hasReportedCommit = !(typeof reportedCommit === 'string' && reportedCommit.trim() === '');
-    if (hasReportedCommit
-        && (typeof reportedCommit !== 'string'
-          || !commitPattern.test(reportedCommit.trim())
-          || reportedCommit.trim().toLowerCase() !== sha)) {
-      fail('COMMIT_MISMATCH', 'the Workers build commit differs from Git HEAD.');
+    if (typeof reportedCommit === 'string' && reportedCommit.trim() !== ''
+        && reportedCommit.trim().toLowerCase() !== sha) {
+      log(`Workers build reported commit ${reportedCommit.trim().slice(0, 7)}, but the checkout is at ${sha.slice(0, 7)}; verifying the checked-out commit.`);
     }
     const repository = repositoryFromRemote(git(['remote', 'get-url', 'origin']));
     git(['diff', '--quiet', 'HEAD', '--']);

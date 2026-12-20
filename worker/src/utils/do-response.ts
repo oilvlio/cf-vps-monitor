@@ -5,7 +5,6 @@ export type LiveSnapshot = {
   last_known?: Record<string, unknown>;
   count: number;
   timestamp?: number;
-  metadata_version?: string;
 };
 
 export type RateLimitResult = {
@@ -42,6 +41,7 @@ function finiteNumber(value: unknown, fallback: number): number {
 }
 
 export async function readLiveSnapshot(response: Response): Promise<LiveSnapshot | null> {
+  if (!response.ok) return null;
   const value = await readJsonObject(response);
   if (
     !value ||
@@ -68,9 +68,6 @@ export async function readLiveSnapshot(response: Response): Promise<LiveSnapshot
   if (typeof value.timestamp === 'number' && Number.isFinite(value.timestamp)) {
     snapshot.timestamp = value.timestamp;
   }
-  if (typeof value.metadata_version === 'string' && value.metadata_version.trim() !== '') {
-    snapshot.metadata_version = value.metadata_version;
-  }
   return snapshot;
 }
 
@@ -78,13 +75,6 @@ export async function readClientReportResult(response: Response): Promise<Client
   const value = await readJsonObject(response);
   if (!value || typeof value.persisted !== 'boolean') return null;
   return { persisted: value.persisted };
-}
-
-export async function readAcceptedCount(response: Response): Promise<number | null> {
-  const value = await readJsonObject(response);
-  if (!value) return null;
-  const accepted = Number(value.accepted);
-  return Number.isFinite(accepted) && accepted >= 0 ? Math.floor(accepted) : null;
 }
 
 export async function readRateLimitResult(

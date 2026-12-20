@@ -2,132 +2,115 @@ export * from './types';
 
 import type { AppDatabase } from './provider';
 import * as sba from './supabase-api/client';
+import * as d1 from './d1/client';
+import * as rollupD1 from './d1/rollup-client';
 import type * as t from './types';
-import type { BackupData } from '../utils/backup';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
+import { PING_ROLLUP_BUCKET_SEC } from '../utils/history-bucket';
 
 export type QueryDatabase = AppDatabase;
 
-export async function getBackupConfigurationSnapshot(database: QueryDatabase): Promise<t.BackupConfigurationSnapshot> {
-  return sba.getSupabaseBackupConfigurationSnapshot(database.env);
+export function createEnrollment(database: QueryDatabase, uuid: string, code: string): Promise<boolean> {
+  return d1.createD1Enrollment(database.d1, uuid, code);
 }
+
+export function enrollClient(database: QueryDatabase, code: string, tokenHash: string): Promise<boolean> {
+  return d1.enrollD1Client(database.d1, code, tokenHash);
+}
+
+export function getEnrollmentClientUuid(database: QueryDatabase, code: string): Promise<string | null> {
+  return d1.getD1EnrollmentClientUuid(database.d1, code);
+}
+
+export function rotateClientToken(database: QueryDatabase, uuid: string, tokenHash: string | null = null): Promise<t.Client | null> {
+  return d1.rotateD1ClientToken(database.d1, uuid, tokenHash);
+}
+
 
 function filterSettings(settings: Record<string, string>, keys: string[]): Record<string, string> {
   return Object.fromEntries(keys.flatMap(key => key in settings ? [[key, settings[key]]] : []));
 }
 
 export async function getClient(database: QueryDatabase, uuid: string): Promise<t.Client | null> {
-  return sba.getSupabaseClient(database.env, uuid);
-}
-
-export async function clientExists(database: QueryDatabase, uuid: string): Promise<boolean> {
-  return sba.supabaseClientExists(database.env, uuid);
-}
-
-export async function getClientTokenMeta(database: QueryDatabase, uuid: string): Promise<t.ClientTokenMeta | null> {
-  return sba.getSupabaseClientTokenMeta(database.env, uuid);
+  return d1.getD1Client(database.d1, uuid);
 }
 
 export async function getClientsByIds(database: QueryDatabase, uuids: string[]): Promise<t.Client[]> {
-  return sba.getSupabaseClientsByIds(database.env, uuids);
+  return d1.getD1ClientsByIds(database.d1, uuids);
 }
 
-export async function getClientByToken(database: QueryDatabase, token: string, _fresh = false): Promise<t.Client | null> {
-  return sba.getSupabaseClientByToken(database.env, token);
-}
-
-export async function getClientIdentityByToken(database: QueryDatabase, token: string, _fresh = false): Promise<t.ClientIdentity | null> {
-  return sba.getSupabaseClientIdentityByToken(database.env, token);
-}
-
-export async function clientTokenExists(database: QueryDatabase, token: string): Promise<boolean> {
-  return sba.supabaseClientTokenExists(database.env, token);
+export async function getClientIdentityByToken(database: QueryDatabase, token: string): Promise<t.ClientIdentity | null> {
+  return d1.getD1ClientIdentityByToken(database.d1, token);
 }
 
 export async function getClientCreateConflict(database: QueryDatabase, uuid: string, token: string): Promise<'uuid' | 'token' | null> {
-  return sba.getSupabaseClientCreateConflict(database.env, uuid, token);
+  return d1.getD1ClientCreateConflict(database.d1, uuid, token);
 }
 
-export async function listClients(database: QueryDatabase, _fresh = false): Promise<t.Client[]> {
-  return sba.getSupabaseAdminClients(database.env);
+export async function listClients(database: QueryDatabase): Promise<t.Client[]> {
+  return d1.listD1Clients(database.d1);
 }
 
-export async function countClientCapacityTargets(database: QueryDatabase): Promise<t.ClientCapacityCounts> {
-  return sba.getSupabaseClientCapacityCounts(database.env);
-}
-
-export async function listPublicClientRows(database: QueryDatabase, _fresh = false): Promise<t.PublicClientRow[]> {
-  return sba.getSupabasePublicClients(database.env);
-}
-
-export async function getClientVisibility(database: QueryDatabase, uuid: string): Promise<t.ClientVisibility | null> {
-  return sba.getSupabaseClientVisibility(database.env, uuid);
+export async function listPublicClientRows(database: QueryDatabase): Promise<t.PublicClientRow[]> {
+  return d1.listD1PublicClientRows(database.d1);
 }
 
 export async function listScheduledClientRows(database: QueryDatabase): Promise<t.ScheduledClientRow[]> {
-  return sba.listSupabaseScheduledClientRows(database.env);
+  return d1.listD1ScheduledClientRows(database.d1);
 }
 
 export async function getScheduledClientRowsByIds(database: QueryDatabase, uuids: string[]): Promise<t.ScheduledClientRow[]> {
-  return sba.getSupabaseScheduledClientRowsByIds(database.env, uuids);
+  return d1.getD1ScheduledClientRowsByIds(database.d1, uuids);
 }
 
 export async function listClientIds(database: QueryDatabase): Promise<string[]> {
-  return sba.getSupabaseClientIds(database.env);
+  return d1.listD1ClientIds(database.d1);
 }
 
 export async function createClient(database: QueryDatabase, client: Partial<t.Client>): Promise<t.Client> {
-  return sba.createSupabaseClient(database.env, client);
+  return d1.createD1Client(database.d1, client);
 }
 
 export async function updateClient(database: QueryDatabase, uuid: string, data: Partial<t.Client> | Record<string, unknown>): Promise<boolean> {
-  return sba.updateSupabaseClient(database.env, uuid, data);
+  return d1.updateD1Client(database.d1, uuid, data);
 }
 
 export async function updateClientAndReturn(database: QueryDatabase, uuid: string, data: Partial<t.Client> | Record<string, unknown>): Promise<t.Client | null> {
-  return sba.updateSupabaseClientAndReturn(database.env, uuid, data);
+  return d1.updateD1ClientAndReturn(database.d1, uuid, data);
 }
 
-export async function rotateClientToken(database: QueryDatabase, uuid: string, token: string): Promise<t.Client | null> {
-  return sba.rotateSupabaseClientToken(database.env, uuid, token);
-}
-
-export async function markClientTokenUsed(database: QueryDatabase, uuid: string, ip = ''): Promise<boolean> {
-  return sba.markSupabaseClientTokenUsed(database.env, uuid, ip);
+export async function markClientTokenUsed(database: QueryDatabase, uuid: string, ip = ''): Promise<t.MarkClientTokenUsedResult> {
+  return d1.markD1ClientTokenUsed(database.d1, uuid, ip);
 }
 
 export async function deleteClient(database: QueryDatabase, uuid: string): Promise<t.DeleteClientsResult> {
-  return sba.deleteSupabaseClients(database.env, [uuid]);
+  return deleteClients(database, [uuid]);
 }
 
 export async function deleteClients(database: QueryDatabase, uuids: string[]): Promise<t.DeleteClientsResult> {
-  return sba.deleteSupabaseClients(database.env, uuids);
-}
-
-export async function updateClientsHidden(database: QueryDatabase, uuids: string[], hidden: boolean): Promise<number> {
-  return sba.updateSupabaseClientsHidden(database.env, uuids, hidden);
+  const [removed, rollupDeleted] = await Promise.all([
+    d1.deleteD1Clients(database.d1, uuids),
+    rollupD1.deleteRollupForClients(database.rollupD1, uuids),
+    sba.deleteSupabaseClients(database.env, uuids).catch((error) => {
+      console.warn('[db] failed to delete Supabase rows for clients:', error instanceof Error ? error.message : String(error));
+      return null;
+    }),
+  ]);
+  return {
+    removed,
+    deleted_records: {
+      host_rollup: rollupDeleted.host_rollup,
+      ping_rollup: rollupDeleted.ping_rollup,
+    },
+  };
 }
 
 export async function reorderClients(database: QueryDatabase, orderedUuids: string[]): Promise<number> {
-  return sba.reorderSupabaseClients(database.env, orderedUuids);
+  return d1.reorderD1Clients(database.d1, orderedUuids);
 }
 
 export async function countUsers(database: QueryDatabase): Promise<number> {
-  return sba.countSupabaseUsers(database.env);
-}
-
-export async function createUser(
-  database: QueryDatabase,
-  user: { uuid: string; username: string; hashedPassword: string },
-): Promise<boolean> {
-  return sba.createSupabaseUser(database.env, user);
-}
-
-export async function deleteUserIfMatches(
-  database: QueryDatabase,
-  user: { uuid: string; username: string; hashedPassword: string },
-): Promise<boolean> {
-  return sba.deleteSupabaseUserIfMatches(database.env, user);
+  return d1.countD1Users(database.d1);
 }
 
 export async function createInitialAdmin(
@@ -136,22 +119,30 @@ export async function createInitialAdmin(
   username: string,
   passwordHash: string,
 ): Promise<boolean> {
-  return sba.createSupabaseInitialAdmin(database.env, uuid, username, passwordHash);
+  return d1.createD1InitialAdmin(database.d1, uuid, username, passwordHash);
 }
 
 export async function recoverSingleAdmin(
   database: QueryDatabase,
   user: { uuid: string; username: string; hashedPassword: string },
 ): Promise<t.User> {
-  return sba.recoverSupabaseSingleAdmin(database.env, user);
+  return d1.recoverD1SingleAdmin(database.d1, user);
 }
 
 export async function getUserByUsername(database: QueryDatabase, username: string): Promise<t.User | null> {
-  return sba.getSupabaseLoginUser(database.env, username);
+  return d1.getD1UserByUsername(database.d1, username);
 }
 
 export async function getUserByUuid(database: QueryDatabase, uuid: string): Promise<t.User | null> {
-  return sba.getSupabaseUserByUuid(database.env, uuid);
+  return d1.getD1UserByUuid(database.d1, uuid);
+}
+
+export async function validateAdminSessionRecord(
+  database: QueryDatabase,
+  uuid: string,
+  sessionVersion: number,
+): Promise<Pick<t.User, 'uuid' | 'username' | 'session_version'> | null> {
+  return d1.validateD1AdminSession(database.d1, uuid, sessionVersion);
 }
 
 export async function enableUserTotp(
@@ -161,11 +152,11 @@ export async function enableUserTotp(
   recoveryCodeHashes: string[],
   usedStep: number,
 ): Promise<t.User | null> {
-  return sba.enableSupabaseUserTotp(database.env, uuid, secretEnc, recoveryCodeHashes, usedStep);
+  return d1.enableD1UserTotp(database.d1, uuid, secretEnc, recoveryCodeHashes, usedStep);
 }
 
 export async function disableUserTotp(database: QueryDatabase, uuid: string): Promise<t.User | null> {
-  return sba.disableSupabaseUserTotp(database.env, uuid);
+  return d1.disableD1UserTotp(database.d1, uuid);
 }
 
 export async function replaceUserRecoveryCodes(
@@ -173,292 +164,305 @@ export async function replaceUserRecoveryCodes(
   uuid: string,
   recoveryCodeHashes: string[],
 ): Promise<t.User | null> {
-  return sba.replaceSupabaseUserRecoveryCodes(database.env, uuid, recoveryCodeHashes);
+  return d1.replaceD1UserRecoveryCodes(database.d1, uuid, recoveryCodeHashes);
 }
 
 export async function consumeTotpStep(database: QueryDatabase, uuid: string, step: number): Promise<boolean> {
-  return sba.consumeSupabaseTotpStep(database.env, uuid, step);
+  return d1.consumeD1TotpStep(database.d1, uuid, step);
 }
 
 export async function consumeRecoveryCode(database: QueryDatabase, uuid: string, codeHash: string): Promise<boolean> {
-  return sba.consumeSupabaseRecoveryCode(database.env, uuid, codeHash);
-}
-export async function updateUserUsername(database: QueryDatabase, uuid: string, username: string): Promise<void> {
-  return sba.updateSupabaseUserUsername(database.env, uuid, username);
+  return d1.consumeD1RecoveryCode(database.d1, uuid, codeHash);
 }
 
 export async function updateUserUsernameAndRotateSession(database: QueryDatabase, uuid: string, username: string): Promise<t.User | null> {
-  return sba.updateSupabaseUserUsernameAndRotateSession(database.env, uuid, username);
+  return d1.updateD1UserUsernameAndRotateSession(database.d1, uuid, username);
 }
 
-export async function updateUserPassword(database: QueryDatabase, uuid: string, hashedPassword: string): Promise<void> {
-  return sba.updateSupabaseUserPassword(database.env, uuid, hashedPassword);
-}
 
 export async function updateUserPasswordAndRotateSession(
   database: QueryDatabase,
   uuid: string,
   hashedPassword: string,
 ): Promise<t.User | null> {
-  return sba.updateSupabaseUserPasswordAndRotateSession(database.env, uuid, hashedPassword);
+  return d1.updateD1UserPasswordAndRotateSession(database.d1, uuid, hashedPassword);
 }
 
-export async function rotateUserSession(database: QueryDatabase, uuid: string): Promise<t.User | null> {
-  return sba.rotateSupabaseUserSession(database.env, uuid);
+type SettingsCacheEntry = { value: string | undefined; expiresAt: number };
+type SettingsCacheStore = Map<string, Map<string, SettingsCacheEntry>>;
+
+function getSettingsCacheTtlMs(): number {
+  return 60_000;
 }
 
-export async function getLoginRateLimit(database: QueryDatabase, bucket: string): Promise<t.LoginRateLimit | null> {
-  return sba.getSupabaseLoginRateLimit(database.env, bucket);
+function getSettingsCacheMaxEntries(): number {
+  return 512;
 }
 
-export async function getLoginRateLimitsByBuckets(database: QueryDatabase, buckets: string[]): Promise<Map<string, t.LoginRateLimit>> {
-  const rows = await sba.getSupabaseLoginRateLimitsByBuckets(database.env, buckets);
-  return new Map(rows.map(row => [row.bucket, row]));
+function setBoundedSettingsCacheEntry(
+  cache: Map<string, SettingsCacheEntry>,
+  key: string,
+  entry: SettingsCacheEntry,
+  now: number,
+): void {
+  const maxEntries = getSettingsCacheMaxEntries();
+  if (!cache.has(key) && cache.size >= maxEntries) {
+    for (const [existingKey, existingEntry] of cache) {
+      if (existingEntry.expiresAt <= now) cache.delete(existingKey);
+    }
+    while (cache.size >= maxEntries) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, entry);
 }
 
-export async function recordLoginRateLimitFailures(database: QueryDatabase, buckets: string[], failedAt: string): Promise<void> {
-  return sba.recordSupabaseLoginFailures(database.env, buckets, failedAt);
+function getSettingsCacheStore(): SettingsCacheStore {
+  const holder = getSettingsCacheStore as typeof getSettingsCacheStore & { store?: SettingsCacheStore };
+  if (!holder.store) {
+    holder.store = new Map();
+  }
+  return holder.store;
 }
 
-export async function clearObservedLoginRateLimits(database: QueryDatabase, states: t.LoginRateLimit[]): Promise<void> {
-  if (states.length === 0) return;
-  return sba.clearSupabaseObservedLoginFailures(database.env, states);
+function settingsCacheScope(database: QueryDatabase): string {
+  const url = typeof (database.env as { SUPABASE_URL?: unknown })?.SUPABASE_URL === 'string'
+    ? (database.env as { SUPABASE_URL: string }).SUPABASE_URL.trim()
+    : '';
+  return url || 'default';
 }
 
-export async function setLoginRateLimit(database: QueryDatabase, state: t.LoginRateLimit): Promise<void> {
-  return sba.setSupabaseLoginRateLimit(database.env, state);
-}
-
-export async function setLoginRateLimits(database: QueryDatabase, states: t.LoginRateLimit[]): Promise<void> {
-  return sba.setSupabaseLoginRateLimits(database.env, states);
-}
-
-export async function clearLoginRateLimit(database: QueryDatabase, bucket: string): Promise<void> {
-  return sba.clearSupabaseLoginRateLimit(database.env, bucket);
-}
-
-export async function clearLoginRateLimits(database: QueryDatabase, buckets: string[]): Promise<void> {
-  return sba.clearSupabaseLoginRateLimits(database.env, buckets);
-}
-
-export async function deleteLoginRateLimitsBefore(database: QueryDatabase, beforeTime: string): Promise<void> {
-  return sba.deleteSupabaseLoginRateLimitsBefore(database.env, beforeTime);
-}
-
-export async function claimNotificationDelivery(
-  database: QueryDatabase, key: string, eventId: string, now: string, repeatMs: number,
-): Promise<t.NotificationDeliveryClaim> {
-  return sba.claimSupabaseNotificationDelivery(database.env, key, eventId, now, repeatMs);
-}
-
-export async function completeNotificationDelivery(
-  database: QueryDatabase, key: string, eventId: string, token: string, success: boolean, now: string, repeatMs: number,
-): Promise<boolean> {
-  return sba.completeSupabaseNotificationDelivery(database.env, key, eventId, token, success, now, repeatMs);
+function invalidateSettingsCache(database?: QueryDatabase, keys?: string[]): void {
+  const store = getSettingsCacheStore();
+  if (!database) {
+    store.clear();
+    return;
+  }
+  const cache = store.get(settingsCacheScope(database));
+  if (!cache) return;
+  if (!keys) {
+    cache.clear();
+    return;
+  }
+  for (const key of keys) cache.delete(key);
 }
 
 export async function getSetting(database: QueryDatabase, key: string): Promise<string | null> {
-  return (await sba.getSupabaseSettingsByKeys(database.env, [key]))[key] ?? null;
+  return (await getSettingsByKeys(database, [key]))[key] ?? null;
 }
 
-export async function getSettingsByKeys(database: QueryDatabase, keys: string[], _fresh = false): Promise<Record<string, string>> {
-  return filterSettings(await sba.getSupabaseSettingsByKeys(database.env, keys), keys);
-}
+export async function getSettingsByKeys(database: QueryDatabase, keys: string[], fresh = false): Promise<Record<string, string>> {
+  const uniqueKeys = [...new Set(keys)].filter(Boolean);
+  if (uniqueKeys.length === 0) return {};
 
-export async function getRawSettingsByKeys(database: QueryDatabase, keys: string[]): Promise<Record<string, string>> {
-  return filterSettings(await sba.getSupabaseSettingsByKeys(database.env, keys), keys);
+  const store = getSettingsCacheStore();
+  const scope = settingsCacheScope(database);
+  let cache = store.get(scope);
+  if (!cache) {
+    cache = new Map();
+    store.set(scope, cache);
+  }
+
+  const now = Date.now();
+  if (!fresh) {
+    const missing: string[] = [];
+    const hit: Record<string, string> = {};
+    for (const key of uniqueKeys) {
+      const entry = cache.get(key);
+      if (!entry || entry.expiresAt <= now) {
+        if (entry) cache.delete(key);
+        missing.push(key);
+      } else if (entry.value !== undefined) {
+        hit[key] = entry.value;
+      }
+    }
+    if (missing.length === 0) return hit;
+    const fetched = await d1.getD1SettingsByKeys(database.d1, missing);
+    const writeNow = Date.now();
+    const expiresAt = writeNow + getSettingsCacheTtlMs();
+    for (const key of missing) {
+      const value = key in fetched ? fetched[key] : undefined;
+      setBoundedSettingsCacheEntry(cache, key, { value, expiresAt }, writeNow);
+      if (value !== undefined) hit[key] = value;
+    }
+    return filterSettings(hit, uniqueKeys);
+  }
+
+  const fetched = await d1.getD1SettingsByKeys(database.d1, uniqueKeys);
+  const writeNow = Date.now();
+  const expiresAt = writeNow + getSettingsCacheTtlMs();
+  for (const key of uniqueKeys) {
+    setBoundedSettingsCacheEntry(cache, key, { value: key in fetched ? fetched[key] : undefined, expiresAt }, writeNow);
+  }
+  return filterSettings(fetched, uniqueKeys);
 }
 
 export async function setSetting(database: QueryDatabase, key: string, value: string): Promise<void> {
-  return sba.setSupabaseSettings(database.env, { [key]: value });
+  return setSettings(database, { [key]: value });
 }
 
 export async function setSettings(database: QueryDatabase, settings: Record<string, string>): Promise<void> {
-  return sba.setSupabaseSettings(database.env, settings);
+  await d1.setD1Settings(database.d1, settings);
+  const retentionUpdates = d1.pickRetentionSettings(settings);
+  if (Object.keys(retentionUpdates).length > 0) {
+    await sba.setSupabaseSettings(database.env, retentionUpdates);
+  }
+  invalidateSettingsCache(database, Object.keys(settings));
 }
 
-export async function getAllSettings(database: QueryDatabase, _fresh = false): Promise<Record<string, string>> {
-  return sba.getSupabasePublicSettings(database.env);
+export async function getAllSettings(database: QueryDatabase): Promise<Record<string, string>> {
+  return d1.getD1AllSettings(database.d1);
 }
 
-export async function listThemes(database: QueryDatabase): Promise<t.Theme[]> {
-  return sba.listSupabaseThemes(database.env);
+export async function listPingTasks(database: QueryDatabase): Promise<t.PingTask[]> {
+  return d1.listD1PingTasks(database.d1);
 }
 
-export async function getTheme(database: QueryDatabase, short: string): Promise<t.Theme | null> {
-  return sba.getSupabaseTheme(database.env, short);
-}
-
-export async function upsertTheme(
-  database: QueryDatabase,
-  theme: t.ThemeUpsertInput,
-  assets: t.ThemeAssetUpsertInput[],
-): Promise<void> {
-  return sba.upsertSupabaseTheme(database.env, theme, assets);
-}
-
-export async function updateThemeSettings(
-  database: QueryDatabase,
-  short: string,
-  configJson: string,
-  customCss: string,
-): Promise<boolean> {
-  return sba.updateSupabaseThemeSettings(database.env, short, configJson, customCss);
-}
-
-export async function deleteTheme(database: QueryDatabase, short: string): Promise<boolean> {
-  return sba.deleteSupabaseTheme(database.env, short);
-}
-
-export async function getThemeAsset(database: QueryDatabase, short: string, path: string): Promise<t.ThemeAsset | null> {
-  return sba.getSupabaseThemeAsset(database.env, short, path);
-}
-
-export async function getPingTask(database: QueryDatabase, id: number): Promise<t.PingTask | null> {
-  return sba.getSupabasePingTask(database.env, id);
-}
-
-export async function listPingTasks(database: QueryDatabase, _fresh = false): Promise<t.PingTask[]> {
-  return sba.getSupabasePublicPingTasks(database.env);
-}
-
-export async function listPingTaskEstimateRows(database: QueryDatabase): Promise<t.PingTaskEstimateRow[]> {
-  return sba.getSupabasePingTaskEstimateRows(database.env);
+export function setClientPingAssignment(
+  database: QueryDatabase, client: string, desired: number[], base: number[],
+): Promise<t.ClientPingAssignmentResult> {
+  return d1.setD1ClientPingAssignment(database.d1, client, desired, base);
 }
 
 export async function createPingTask(database: QueryDatabase, task: t.PingTask): Promise<t.PingTask> {
-  return sba.createSupabasePingTask(database.env, task);
+  return d1.createD1PingTask(database.d1, task);
 }
 
 export async function updatePingTaskAndReturn(database: QueryDatabase, id: number, task: Partial<t.PingTask>): Promise<t.PingTask | null> {
-  return sba.updateSupabasePingTaskAndReturn(database.env, id, task);
+  return d1.updateD1PingTaskAndReturn(database.d1, id, task);
 }
 
 export async function reorderPingTasks(database: QueryDatabase, orderedIds: number[]): Promise<number> {
-  return sba.reorderSupabasePingTasks(database.env, orderedIds);
+  return d1.reorderD1PingTasks(database.d1, orderedIds);
 }
 
 export async function deletePingTask(database: QueryDatabase, id: number): Promise<t.PingTask | null> {
-  return sba.deleteSupabasePingTask(database.env, id);
+  const deleted = await d1.deleteD1PingTask(database.d1, id);
+  if (deleted) {
+    await rollupD1.deleteRollupForPingTask(database.rollupD1, id);
+  }
+  return deleted;
 }
 
-export async function getWebsiteMonitor(database: QueryDatabase, id: number): Promise<t.WebsiteMonitor | null> {
-  return sba.getSupabaseWebsiteMonitor(database.env, id);
-}
+export type PersistClientReportPingRound = sba.PersistClientReportPingRound;
+export type PersistClientReportInput = sba.PersistClientReportInput;
+export type PersistClientReportResult = sba.PersistClientReportResult;
+export type PersistClientReportsBatchItemResult = sba.PersistClientReportsBatchItemResult;
 
-export async function listWebsiteMonitors(database: QueryDatabase, _fresh = false): Promise<t.WebsiteMonitor[]> {
-  return sba.listSupabaseWebsiteMonitors(database.env);
-}
-
-export async function listPublicWebsiteMonitors(database: QueryDatabase, checkLimit: number = 60, _fresh = false, periodHours = 24, includeHidden = false): Promise<t.PublicWebsiteMonitor[]> {
-  return sba.getSupabasePublicWebsites(database.env, periodHours, checkLimit, includeHidden);
-}
-
-export async function getPublicWebsiteMonitorById(database: QueryDatabase, id: number, checkLimit: number = 120, includeHidden = false): Promise<t.PublicWebsiteMonitor | null> {
-  return sba.getSupabasePublicWebsiteMonitorById(database.env, id, checkLimit, includeHidden);
-}
-
-export async function createWebsiteMonitor(database: QueryDatabase, monitor: t.WebsiteMonitorInput): Promise<t.WebsiteMonitor> {
-  return sba.createSupabaseWebsiteMonitor(database.env, monitor);
-}
-
-export async function updateWebsiteMonitor(database: QueryDatabase, id: number, monitor: Partial<t.WebsiteMonitorInput>): Promise<boolean> {
-  return sba.updateSupabaseWebsiteMonitor(database.env, id, monitor);
-}
-
-export async function updateWebsiteMonitorAndReturn(database: QueryDatabase, id: number, monitor: Partial<t.WebsiteMonitorInput>): Promise<t.WebsiteMonitor | null> {
-  return sba.updateSupabaseWebsiteMonitorAndReturn(database.env, id, monitor);
-}
-
-export async function deleteWebsiteMonitor(database: QueryDatabase, id: number): Promise<void> {
-  return sba.deleteSupabaseWebsiteMonitor(database.env, id);
-}
-
-export async function reorderWebsiteMonitors(database: QueryDatabase, orderedIds: number[]): Promise<number> {
-  return sba.reorderSupabaseWebsiteMonitors(database.env, orderedIds);
-}
-
-export async function setWebsiteMonitorVisibility(database: QueryDatabase, id: number, hidden: boolean): Promise<boolean> {
-  return sba.setSupabaseWebsiteMonitorVisibility(database.env, id, hidden);
-}
-
-export async function setWebsiteMonitorEnabled(database: QueryDatabase, id: number, enabled: boolean): Promise<boolean> {
-  return sba.setSupabaseWebsiteMonitorEnabled(database.env, id, enabled);
-}
-
-export async function listDueWebsiteMonitors(database: QueryDatabase, now: string, limit: number = 50): Promise<t.WebsiteMonitor[]> {
-  return sba.listSupabaseDueWebsiteMonitors(database.env, now, limit);
-}
-
-export async function recordWebsiteCheck(database: QueryDatabase, check: t.WebsiteCheckInput): Promise<t.WebsiteMonitor | null> {
-  return sba.recordSupabaseWebsiteCheck(database.env, check);
-}
-
-export async function listAgentWebsiteProbeTasks(
+export async function persistClientReportsBatch(
   database: QueryDatabase,
-  client: string,
-  now: string,
-  limit: number = 20,
-): Promise<t.WebsiteMonitor[]> {
-  return sba.listSupabaseAgentWebsiteProbeTasks(database.env, client, now, limit);
+  inputs: PersistClientReportInput[],
+): Promise<PersistClientReportsBatchItemResult[]> {
+  return sba.persistSupabaseClientReportsBatch(database.env, inputs, database.hyperdriveSession);
 }
 
-export async function listWebsiteChecks(database: QueryDatabase, monitorId: number, limit: number = 60): Promise<t.WebsiteCheck[]> {
-  return sba.listSupabaseWebsiteChecks(database.env, monitorId, limit);
-}
-
-export async function markWebsiteMonitorNotified(
-  database: QueryDatabase, id: number, time: string | null, expected: t.WebsiteNotificationExpectation,
-): Promise<boolean> {
-  return sba.markSupabaseWebsiteMonitorNotified(database.env, id, time, expected);
-}
-
-export async function insertRecord(database: QueryDatabase, record: t.MonitorRecord): Promise<void> {
-  return sba.insertSupabaseMonitorRecord(database.env, record);
-}
-
-export async function getRecentRecords(database: QueryDatabase, client: string, limit: number = 30): Promise<t.MonitorRecord[]> {
-  return sba.getSupabaseRecentRecords(database.env, client, limit);
-}
-
-export async function getRecordsByTimeRange(database: QueryDatabase, client: string, start: string, end: string): Promise<t.MonitorRecord[]> {
-  return sba.getSupabaseRecordsByTimeRange(database.env, client, start, end);
-}
-
-export async function getRecordsByTimeRangeLimited(
+export async function getRecordsByTimeRangeAggregated(
   database: QueryDatabase,
   client: string,
   start: string,
   end: string,
-  limit: number,
-): Promise<t.MonitorRecord[]> {
-  return sba.getSupabaseRecordsByTimeRangeLimited(database.env, client, start, end, limit);
+  bucketSec: number,
+  limit = 2000,
+  sampleSec = 120,
+): Promise<t.MonitorMetricsBucket[]> {
+  if (bucketSec >= PING_ROLLUP_BUCKET_SEC) {
+    return rollupD1.queryHostRollupAggregated(database.rollupD1, client, start, end, bucketSec, limit);
+  }
+  return sba.getSupabaseRecordsByTimeRangeAggregatedRaw(
+    database.env, client, start, end, bucketSec, limit, sampleSec, database.hyperdriveSession,
+  );
 }
 
-export async function getRecordsByTimeRangePaged(
+/**
+ * monitor 主题契约：批量取节点的 day_* / total_* 流量。
+ *
+ * 首页每 30 秒、每个访客都会要这份数据，而它是只读聚合，短时间内的重复查询
+ * 没有收益。这里按 isolate 缓存纯 JSON 结果 10 秒（不跨请求共享在途 fetch Promise）。
+ * 失败不缓存，避免把一次网络抖动放大成 10 秒空值。
+ */
+const TRAFFIC_TOTALS_TTL_MS = 10_000;
+// 不同节点集合会产生不同的查询 key；单槽缓存会互相顶掉，留几条就能覆盖常见视角。
+const TRAFFIC_TOTALS_CACHE_MAX_ENTRIES = 4;
+type TrafficTotals = Record<string, t.MonitorTrafficTotals>;
+type TrafficTotalsCacheEntry = { at: number; value: TrafficTotals };
+const trafficTotalsCache = new WeakMap<object, Map<string, TrafficTotalsCacheEntry>>();
+
+type TrafficMonth = Record<string, t.MonitorTrafficMonth>;
+type TrafficMonthCacheEntry = { at: number; value: TrafficMonth };
+const trafficMonthCache = new WeakMap<object, Map<string, TrafficMonthCacheEntry>>();
+
+function cacheFor<T>(bucket: WeakMap<object, Map<string, T>>, env: object): Map<string, T> {
+  let map = bucket.get(env);
+  if (!map) {
+    map = new Map();
+    bucket.set(env, map);
+  }
+  return map;
+}
+
+type TrafficTotalsLookup = { cached?: boolean };
+
+export async function getTrafficTotals(
   database: QueryDatabase,
-  client: string,
-  start: string,
-  end: string,
-  page: number = 1,
-  limit: number = 100,
-): Promise<t.PagedResult<t.MonitorRecord>> {
-  return sba.getSupabaseRecordsByTimeRangePaged(database.env, client, start, end, page, limit);
+  clients: readonly string[],
+  lookup?: TrafficTotalsLookup,
+): Promise<TrafficTotals> {
+  const env = database.env as unknown as object;
+  // 节点集合相同即同一份数据；排序让调用方传参顺序不影响命中。
+  const key = [...clients].sort().join('\n');
+
+  const cache = cacheFor(trafficTotalsCache, env);
+  const cached = cache.get(key);
+  if (cached && Date.now() - cached.at < TRAFFIC_TOTALS_TTL_MS) {
+    if (lookup) lookup.cached = true;
+    // Map 的插入顺序当 LRU：命中后移到末尾，避免热视角被冷视角挤掉。
+    cache.delete(key);
+    cache.set(key, cached);
+    return cached.value;
+  }
+
+  // 不跨请求共享在途 fetch Promise（Workers 运行时禁止跨请求 await I/O）；仅缓存纯 JSON 结果。
+  const value = await sba.getSupabaseTrafficTotals(database.env, clients, database.hyperdriveSession);
+  cache.delete(key);
+  cache.set(key, { at: Date.now(), value });
+  if (cache.size > TRAFFIC_TOTALS_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return value;
 }
 
-export async function getRecordsByTimeRangeCursor(
+export async function getTrafficMonth(
   database: QueryDatabase,
-  client: string,
-  start: string,
-  end: string,
-  cursor: string | undefined,
-  limit: number = 100,
-): Promise<t.PagedResult<t.MonitorRecord>> {
-  return sba.getSupabaseRecordsByTimeRangeCursor(database.env, client, start, end, cursor, limit);
-}
+  clients: readonly string[],
+  from: string,
+  to: string,
+  lookup?: TrafficTotalsLookup,
+): Promise<TrafficMonth> {
+  const env = database.env as unknown as object;
+  // 缓存 key 带上 from / to，跨月时自动失效。
+  const key = `${from}:${to}\n${[...clients].sort().join('\n')}`;
 
-export async function getLatestRecordTimes(database: QueryDatabase): Promise<Array<{ client: string; last_time: string }>> {
-  return sba.getSupabaseLatestRecordTimes(database.env);
+  const cache = cacheFor(trafficMonthCache, env);
+  const cached = cache.get(key);
+  if (cached && Date.now() - cached.at < TRAFFIC_TOTALS_TTL_MS) {
+    if (lookup) lookup.cached = true;
+    cache.delete(key);
+    cache.set(key, cached);
+    return cached.value;
+  }
+
+  // 不跨请求共享在途 fetch Promise（Workers 运行时禁止跨请求 await I/O）；仅缓存纯 JSON 结果。
+  const value = await sba.getSupabaseTrafficMonth(database.env, clients, from, to, database.hyperdriveSession);
+  cache.delete(key);
+  cache.set(key, { at: Date.now(), value });
+  if (cache.size > TRAFFIC_TOTALS_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return value;
 }
 
 export async function getLatestRecordTimesForClients(
@@ -468,124 +472,152 @@ export async function getLatestRecordTimesForClients(
   return sba.getSupabaseLatestRecordTimesForClients(database.env, clients);
 }
 
-export async function getLatestRecords(database: QueryDatabase): Promise<t.MonitorRecord[]> {
-  return sba.getSupabaseLatestRecords(database.env);
+export async function maintainHistory(database: QueryDatabase, now: string): Promise<t.HistoryMaintenanceResult> {
+  const sbResult = await sba.maintainSupabaseHistory(database.env, now);
+  const preserveRaw = await getSetting(database, 'rollup_preserve_time');
+  const preserveHours = preserveRaw && /^\d+$/.test(preserveRaw) ? Number(preserveRaw) : 750;
+  const d1Result = await rollupD1.pruneRollupD1(database.rollupD1, now, preserveHours);
+  return {
+    deleted_rows: sbResult.deleted_rows + d1Result.deleted_rows,
+    deleted: { ...sbResult.deleted, ...d1Result.deleted },
+  };
 }
 
-export async function getGPURecords(database: QueryDatabase, client: string, start?: string, end?: string, limit: number = 100): Promise<t.GPUHistoryRecord[]> {
-  return sba.getSupabaseGpuRecords(database.env, client, start, end, limit);
+export type RollupFamily = 'host' | 'ping';
+
+export async function buildRollup(
+  database: QueryDatabase,
+  family: RollupFamily,
+  now: string,
+  maxBuckets = 48,
+): Promise<Record<string, unknown>> {
+
+  const stepSec = PING_ROLLUP_BUCKET_SEC;
+  const stepMs = stepSec * 1000;
+  const safeMaxBuckets = Math.min(Math.max(Math.floor(maxBuckets || 48), 1), 96);
+  const nowMs = Date.parse(now) || Date.now();
+  const floorNowMs = Math.floor(nowMs / stepMs) * stepMs;
+
+  let watermark = await rollupD1.getRollupWatermark(database.rollupD1, family);
+  if (!watermark) {
+    watermark = new Date(floorNowMs - stepMs).toISOString();
+    await rollupD1.setRollupWatermark(database.rollupD1, family, watermark, new Date(nowMs).toISOString());
+  }
+
+  const watermarkMs = Date.parse(watermark);
+  const workToMs = Math.min(floorNowMs, watermarkMs + safeMaxBuckets * stepMs);
+  let buckets = 0;
+
+  if (workToMs > watermarkMs) {
+    const workFromIso = new Date(watermarkMs).toISOString();
+    const workToIso = new Date(workToMs - 1).toISOString();
+    const clientIds = await listClientIds(database);
+
+    if (family === 'host') {
+      for (const clientId of clientIds) {
+        const rows = await sba.getSupabaseRecordsByTimeRangeAggregatedRaw(
+          database.env, clientId, workFromIso, workToIso, stepSec, 2000, 60, database.hyperdriveSession,
+        );
+        if (rows.length > 0) {
+          await rollupD1.upsertHostRollupBuckets(database.rollupD1, clientId, rows);
+        }
+      }
+    } else {
+      const tasks = await listPingTasks(database);
+      const taskIds = tasks.map(task => task.id).filter((id): id is number => typeof id === 'number' && id > 0);
+      if (taskIds.length > 0) {
+        for (const clientId of clientIds) {
+          const series = await sba.getSupabasePingRecordsForTasksRangeBucketed(
+            database.env, clientId, taskIds, workFromIso, workToIso, stepSec, 2000, database.hyperdriveSession,
+          );
+          if (Object.values(series).some(rows => rows.length > 0)) {
+            await rollupD1.upsertPingRollupBuckets(database.rollupD1, clientId, series);
+          }
+        }
+      }
+    }
+
+    buckets = Math.floor((workToMs - watermarkMs) / stepMs);
+    watermark = new Date(workToMs).toISOString();
+    await rollupD1.setRollupWatermark(database.rollupD1, family, watermark, new Date(nowMs).toISOString());
+  }
+
+  return {
+    family,
+    watermark,
+    buckets,
+    failed_buckets: 0,
+    has_more: workToMs < floorNowMs,
+  };
 }
 
-export async function getGPURecordsPaged(
+export async function getPingRecordsForTasksRange(
   database: QueryDatabase,
   client: string,
-  start?: string,
-  end?: string,
-  page: number = 1,
-  limit: number = 100,
-): Promise<t.PagedResult<t.GPUHistoryRecord>> {
-  return sba.getSupabaseGpuRecordsPaged(database.env, client, start, end, page, limit);
-}
-
-export async function getGPURecordsCursor(
-  database: QueryDatabase,
-  client: string,
+  taskIds: number[],
   start: string | undefined,
   end: string | undefined,
-  cursor: string | undefined,
-  limit: number = 100,
-): Promise<t.PagedResult<t.GPUHistoryRecord>> {
-  return sba.getSupabaseGpuRecordsCursor(database.env, client, start, end, cursor, limit);
-}
-
-export async function insertGPURecords(database: QueryDatabase, client: string, time: string, gpus: t.GPUInfo[]): Promise<void> {
-  return sba.insertSupabaseGpuRecords(database.env, client, time, gpus);
-}
-
-export async function deleteOldRecords(
-  database: QueryDatabase,
-  beforeTime: string,
-  options: t.DeleteOldRowsOptions = {},
-): Promise<{ records: number; gpu_records: number; gpu_snapshots: number; has_more: boolean }> {
-  return sba.deleteSupabaseOldRecords(database.env, beforeTime, options);
-}
-
-export async function deleteOldWebsiteChecks(
-  database: QueryDatabase,
-  beforeTime: string,
-  options: t.DeleteOldRowsOptions = {},
-): Promise<{ website_checks: number; has_more: boolean }> {
-  return sba.deleteSupabaseOldWebsiteChecks(database.env, beforeTime, options);
-}
-
-export async function deleteOldPingRecords(
-  database: QueryDatabase,
-  beforeTime: string,
-  options: t.DeleteOldRowsOptions = {},
-): Promise<{ ping_records: number; ping_snapshots: number; has_more: boolean }> {
-  return sba.deleteSupabaseOldPingRecords(database.env, beforeTime, options);
-}
-
-export async function clearAllRecords(
-  database: QueryDatabase,
-): Promise<t.ClearAllRecordsResult> {
-  return sba.clearSupabaseAllRecords(database.env);
-}
-
-export async function clearClientRecords(database: QueryDatabase, client: string): Promise<void> {
-  return sba.clearSupabaseClientRecords(database.env, client);
-}
-
-export async function insertPingSnapshot(database: QueryDatabase, client: string, time: string, results: t.PingSnapshotInput[]): Promise<void> {
-  return sba.insertSupabasePingSnapshot(database.env, client, time, results);
-}
-
-export async function getPingRecords(database: QueryDatabase, client: string, taskId: number, limit: number = 120): Promise<t.PingHistoryRecord[]> {
-  return sba.getSupabasePingRecords(database.env, client, taskId, limit);
-}
-
-export async function getPingRecordsForTasks(
-  database: QueryDatabase,
-  client: string,
-  taskIds: number[] | t.PingTaskHistoryRequest[],
-  limit: number = 120,
-  _baseIntervalSec?: number,
-  cursor?: string,
+  limit: number = 1000,
 ): Promise<Record<string, t.PingHistoryRecord[]>> {
-  return sba.getSupabasePingRecordsForTasks(database.env, client, taskIds, limit, cursor);
+  return sba.getSupabasePingRecordsForTasksRange(database.env, client, taskIds, start, end, limit, database.hyperdriveSession);
 }
 
-export async function getPingRecordsPaged(
+export async function getPingRecordsForTasksRangeBucketed(
   database: QueryDatabase,
   client: string,
-  taskId: number,
-  page: number = 1,
-  limit: number = 120,
-): Promise<t.PagedResult<t.PingHistoryRecord>> {
-  return sba.getSupabasePingRecordsPaged(database.env, client, taskId, page, limit);
+  taskIds: number[],
+  start: string | undefined,
+  end: string | undefined,
+  bucketSec: number,
+  limit = 1000,
+): Promise<Record<string, t.PingHistoryRecord[]>> {
+  return sba.getSupabasePingRecordsForTasksRangeBucketed(
+    database.env,
+    client,
+    taskIds,
+    start,
+    end,
+    bucketSec,
+    limit,
+    database.hyperdriveSession,
+  );
 }
 
-export async function getPingRecordsCursor(
+export async function getPingStatsForTasksRange(
   database: QueryDatabase,
   client: string,
-  taskId: number,
-  cursor: string | undefined,
-  limit: number = 120,
-): Promise<t.PagedResult<t.PingHistoryRecord>> {
-  return sba.getSupabasePingRecordsCursor(database.env, client, taskId, cursor, limit);
+  taskIds: number[],
+  start: string | undefined,
+  end: string | undefined,
+): Promise<Record<string, t.PingTaskStats>> {
+  return sba.getSupabasePingStatsForTasksRange(database.env, client, taskIds, start, end, database.hyperdriveSession);
 }
 
-export async function getLoadMetricWindowStats(
+export async function getPingRollupRangeWithStats(
   database: QueryDatabase,
   client: string,
-  start: string,
-  end: string,
-  metric: t.LoadNotificationMetric,
-  threshold: number,
-): Promise<t.LoadMetricWindowStats> {
-  const stats = await sba.getSupabaseLoadMetricWindowStatsForClients(database.env, [client], start, end, metric, threshold);
-  return stats.get(client) || { samples: 0, exceeded: 0, avg_value: 0 };
+  taskIds: number[],
+  start: string | undefined,
+  end: string | undefined,
+  stepSec: number,
+  limit = 1500,
+): Promise<{ series: Record<string, t.PingHistoryRecord[]>; stats: Record<string, t.PingTaskStats> }> {
+  return rollupD1.queryPingRollupRangeWithStats(database.rollupD1, client, taskIds, start, end, stepSec, limit);
 }
+
+
+export type TrafficSamplePayload = sba.TrafficSamplePayload;
+
+export async function applyTrafficSamples(
+  database: QueryDatabase,
+  client: string,
+  samples: TrafficSamplePayload[],
+  from: string,
+  to: string,
+): Promise<{ up: number; down: number; applied: number }> {
+  return sba.applySupabaseTrafficSamples(database.env, client, samples, from, to, database.hyperdriveSession);
+}
+
 
 export async function getLoadMetricWindowStatsForClients(
   database: QueryDatabase,
@@ -595,7 +627,9 @@ export async function getLoadMetricWindowStatsForClients(
   metric: t.LoadNotificationMetric,
   threshold: number,
 ): Promise<Map<string, t.LoadMetricWindowStats>> {
-  return sba.getSupabaseLoadMetricWindowStatsForClients(database.env, clients, start, end, metric, threshold);
+  return sba.getSupabaseLoadMetricWindowStatsForClients(
+    database.env, clients, start, end, metric, threshold, database.hyperdriveSession,
+  );
 }
 
 export async function deleteOldAuditLogs(
@@ -603,133 +637,123 @@ export async function deleteOldAuditLogs(
   beforeTime: string,
   options: t.DeleteOldRowsOptions = {},
 ): Promise<{ audit_logs: number; has_more: boolean }> {
-  return sba.deleteSupabaseOldAuditLogs(database.env, beforeTime, options);
+  return d1.deleteD1OldAuditLogs(database.d1, beforeTime, options);
 }
 
-export async function getStorageRowCounts(database: QueryDatabase): Promise<t.TableRowCounts> {
-  return sba.getSupabaseStorageRowCounts(database.env);
+export async function getHistoryMaintenanceStatus(database: QueryDatabase): Promise<t.HistoryMaintenanceStatus> {
+  const sbStatus = await sba.getSupabaseHistoryMaintenanceStatus(database.env, database.hyperdriveSession);
+  const nowMs = Date.parse(sbStatus.checked_at) || Date.now();
+  const d1Rollups = await rollupD1.getRollupD1Watermarks(database.rollupD1, nowMs);
+  return {
+    ...sbStatus,
+    rollups: d1Rollups,
+  };
 }
 
-export async function getBoundedStorageRowCounts(
+export async function listAgentPolicies(database: QueryDatabase): Promise<t.AgentPolicyRow[]> {
+  return d1.listD1AgentPolicies(database.d1);
+}
+
+export async function setAgentPolicy(
   database: QueryDatabase,
-  limit: number,
-): Promise<t.BoundedTableRowCounts> {
-  return sba.getSupabaseBoundedStorageRowCounts(database.env, limit);
+  scope: t.PolicyScope,
+  scopeId: string,
+  patch: Record<string, unknown> | null,
+): Promise<t.AgentPolicyRow & { deleted?: boolean }> {
+  return d1.setD1AgentPolicy(database.d1, scope, scopeId, patch);
 }
 
-export async function getHistoryStorageRowCounts(database: QueryDatabase): Promise<t.HistoryTableRowCounts> {
-  return sba.getSupabaseHistoryStorageRowCounts(database.env);
+type AlertRulesCacheEntry = { rules: t.AlertRule[]; expiresAt: number };
+
+function getAlertRulesCacheTtlMs(): number {
+  return 60_000;
 }
 
-export async function getHistoryStorageBytes(database: QueryDatabase): Promise<t.HistoryTableByteSizes> {
-  return sba.getSupabaseHistoryStorageBytes(database.env);
+function getAlertRulesCacheStore(): Map<string, AlertRulesCacheEntry> {
+  const holder = getAlertRulesCacheStore as typeof getAlertRulesCacheStore & {
+    store?: Map<string, AlertRulesCacheEntry>;
+  };
+  if (!holder.store) {
+    holder.store = new Map();
+  }
+  return holder.store;
 }
 
-export async function getHistoryStorageUsage(database: QueryDatabase): Promise<t.HistoryStorageUsage> {
-  return sba.getSupabaseHistoryStorageUsage(database.env);
+function invalidateAlertRulesCache(database?: QueryDatabase): void {
+  const store = getAlertRulesCacheStore();
+  if (!database) {
+    store.clear();
+    return;
+  }
+  store.delete(settingsCacheScope(database));
 }
 
-export async function getExpiredRowCounts(
+export async function listAlertRules(database: QueryDatabase, fresh = false): Promise<t.AlertRule[]> {
+  const store = getAlertRulesCacheStore();
+  const scope = settingsCacheScope(database);
+  const now = Date.now();
+  if (!fresh) {
+    const cached = store.get(scope);
+    if (cached && cached.expiresAt > now) {
+      return cached.rules;
+    }
+  }
+  const rules = await d1.listD1AlertRules(database.d1);
+  store.set(scope, { rules, expiresAt: Date.now() + getAlertRulesCacheTtlMs() });
+  return rules;
+}
+
+export async function createAlertRule(database: QueryDatabase, rule: t.AlertRuleInput): Promise<t.AlertRule> {
+  const created = await d1.createD1AlertRule(database.d1, rule);
+  invalidateAlertRulesCache(database);
+  return created;
+}
+
+export async function updateAlertRule(
   database: QueryDatabase,
-  beforeTimes: { records: string; ping_records: string; audit_logs: string },
-): Promise<t.TableRowCounts> {
-  return sba.getSupabaseExpiredRowCounts(database.env, beforeTimes);
+  id: number,
+  patch: t.AlertRuleInput,
+): Promise<t.AlertRule | null> {
+  const updated = await d1.updateD1AlertRule(database.d1, id, patch);
+  invalidateAlertRulesCache(database);
+  return updated;
 }
 
-export async function getOfflineNotification(database: QueryDatabase, client: string, _fresh = false): Promise<t.OfflineNotification | null> {
-  return sba.getSupabaseOfflineNotification(database.env, client);
+export async function deleteAlertRule(database: QueryDatabase, id: number): Promise<boolean> {
+  const deleted = await d1.deleteD1AlertRule(database.d1, id);
+  invalidateAlertRulesCache(database);
+  return deleted;
 }
 
-export async function listOfflineNotifications(database: QueryDatabase, _fresh = false): Promise<t.OfflineNotification[]> {
-  return sba.listSupabaseOfflineNotifications(database.env);
+export async function listAlertStates(database: QueryDatabase, ruleId?: number): Promise<t.AlertState[]> {
+  return d1.listD1AlertStates(database.d1, ruleId);
 }
 
-export async function setOfflineNotification(database: QueryDatabase, client: string, enable: boolean, gracePeriod: number): Promise<boolean> {
-  return (await sba.setSupabaseOfflineNotifications(database.env, [{ client, enable, grace_period: gracePeriod }])) > 0;
-}
-
-export async function setOfflineNotifications(database: QueryDatabase, items: t.OfflineNotificationUpdate[]): Promise<number> {
-  return sba.setSupabaseOfflineNotifications(database.env, items);
-}
-
-export async function markOfflineNotificationSent(database: QueryDatabase, client: string, time: string | null, token: string): Promise<boolean> {
-  return sba.markSupabaseOfflineNotificationSent(database.env, client, time, token);
-}
-
-export async function getExpiryNotification(database: QueryDatabase, client: string, _fresh = false): Promise<t.ExpiryNotification | null> {
-  return sba.getSupabaseExpiryNotification(database.env, client);
-}
-
-export async function listExpiryNotifications(database: QueryDatabase, _fresh = false): Promise<t.ExpiryNotification[]> {
-  return sba.listSupabaseExpiryNotifications(database.env);
-}
-
-export async function setExpiryNotification(database: QueryDatabase, client: string, enable: boolean, advanceDays: number): Promise<boolean> {
-  return (await sba.setSupabaseExpiryNotifications(database.env, [{ client, enable, advance_days: advanceDays }])) > 0;
-}
-
-export async function setExpiryNotifications(database: QueryDatabase, items: t.ExpiryNotificationUpdate[]): Promise<number> {
-  return sba.setSupabaseExpiryNotifications(database.env, items);
-}
-
-export async function markExpiryNotificationSent(database: QueryDatabase, client: string, time: string, token: string): Promise<boolean> {
-  return sba.markSupabaseExpiryNotificationSent(database.env, client, time, token);
-}
-
-export async function markLoadNotificationSent(
-  database: QueryDatabase, id: number, client: string, time: string, token: string,
-): Promise<boolean> {
-  return sba.markSupabaseLoadNotificationSent(database.env, id, client, time, token);
-}
-
-export async function cleanupNotificationDeliveryState(
-  database: QueryDatabase, now: string, options: t.NotificationDeliveryCleanupOptions = {},
-): Promise<t.NotificationDeliveryCleanupResult> {
-  return sba.cleanupSupabaseNotificationDeliveryState(database.env, now, options);
-}
-
-export async function listLoadNotifications(database: QueryDatabase, _fresh = false): Promise<t.LoadNotification[]> {
-  return sba.listSupabaseLoadNotifications(database.env);
-}
-
-export async function getLoadNotification(database: QueryDatabase, id: number, _fresh = false): Promise<t.LoadNotification | null> {
-  return sba.getSupabaseLoadNotification(database.env, id);
-}
-
-export async function createLoadNotification(database: QueryDatabase, data: t.LoadNotificationInput): Promise<void> {
-  return sba.createSupabaseLoadNotification(database.env, data);
-}
-
-export async function updateLoadNotification(database: QueryDatabase, id: number, data: t.LoadNotificationInput): Promise<boolean> {
-  return sba.updateSupabaseLoadNotification(database.env, id, data);
-}
-
-export async function deleteLoadNotification(database: QueryDatabase, id: number): Promise<void> {
-  return sba.deleteSupabaseLoadNotification(database.env, id);
+export async function upsertAlertState(
+  database: QueryDatabase,
+  ruleId: number,
+  client: string,
+  lastNotified?: string | null,
+  state?: Record<string, unknown> | null,
+): Promise<void> {
+  return d1.upsertD1AlertState(database.d1, ruleId, client, lastNotified, state);
 }
 
 export async function pruneClientReferences(database: QueryDatabase, uuid: string): Promise<t.ClientReferenceCleanupResult> {
-  return sba.pruneSupabaseClientReferences(database.env, uuid);
+  return pruneClientReferencesForClients(database, [uuid]);
 }
 
 export async function pruneClientReferencesForClients(database: QueryDatabase, uuids: string[]): Promise<t.ClientReferenceCleanupResult> {
-  return sba.pruneSupabaseClientReferencesForClients(database.env, uuids);
-}
-
-export async function cleanupOrphanClientData(database: QueryDatabase): Promise<t.OrphanClientDataCleanupResult> {
-  return sba.cleanupSupabaseOrphanClientData(database.env);
+  return d1.pruneD1ClientReferencesForClients(database.d1, uuids);
 }
 
 export async function listAuditLogsPaged(
   database: QueryDatabase,
   page: number = 1,
   limit: number = 50,
+  filter: t.AuditLogsFilter = {},
 ): Promise<t.AuditLogsPage> {
-  return sba.listSupabaseAuditLogsPaged(database.env, page, limit);
-}
-
-export async function restoreBackupData(database: QueryDatabase, backup: BackupData): Promise<void> {
-  return sba.restoreSupabaseBackupData(database.env, backup);
+  return d1.listD1AuditLogsPaged(database.d1, page, limit, filter);
 }
 
 export async function insertAuditLog(
@@ -739,14 +763,7 @@ export async function insertAuditLog(
   detail: string,
   level = 'info',
 ): Promise<void> {
-  return sba.insertSupabaseAuditLog(database.env, user, action, redactDatabaseSecrets(detail), level);
+  const redactedDetail = redactDatabaseSecrets(detail);
+  return d1.insertD1AuditLog(database.d1, user, action, redactedDetail, level);
 }
 
-export async function tryClaimAuditThrottle(
-  database: QueryDatabase,
-  key: string,
-  now: string,
-  throttleMs: number,
-): Promise<boolean> {
-  return sba.trySupabaseClaimAuditThrottle(database.env, key, now, throttleMs);
-}

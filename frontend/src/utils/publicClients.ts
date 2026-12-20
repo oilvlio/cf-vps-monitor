@@ -35,12 +35,6 @@ function booleanField(record: Record<string, unknown>, key: string, fallback = f
   return fallback;
 }
 
-function listItems(payload: unknown): unknown[] {
-  if (Array.isArray(payload)) return payload;
-  const record = asRecord(payload);
-  return Array.isArray(record?.data) ? record.data : [];
-}
-
 export function normalizePublicClient(payload: unknown): ClientInfo | null {
   const record = asRecord(payload);
   const uuid = typeof record?.uuid === 'string' ? record.uuid.trim() : '';
@@ -62,13 +56,14 @@ export function normalizePublicClient(payload: unknown): ClientInfo | null {
     disk_total: numberField(record, 'disk_total'),
     group: stringField(record, 'group'),
     tags: stringField(record, 'tags'),
-    hidden: booleanField(record, 'hidden'),
     price: numberField(record, 'price'),
     billing_cycle: numberField(record, 'billing_cycle'),
     currency: stringField(record, 'currency'),
-    expired_at: stringField(record, 'expired_at'),
+    auto_renewal: booleanField(record, 'auto_renewal'),
+    expired_at: typeof record.expired_at === 'string' ? record.expired_at : null,
     traffic_limit: numberField(record, 'traffic_limit'),
     traffic_limit_type: stringField(record, 'traffic_limit_type'),
+    traffic_reset_day: numberField(record, 'traffic_reset_day', 1),
     sort_order: numberField(record, 'sort_order'),
     gpu_name: stringField(record, 'gpu_name'),
     version: stringField(record, 'version'),
@@ -76,13 +71,6 @@ export function normalizePublicClient(payload: unknown): ClientInfo | null {
     virtualization: stringField(record, 'virtualization'),
     kernel_version: stringField(record, 'kernel_version'),
   };
-}
-
-export function normalizePublicClients(payload: unknown, options: { includeHidden?: boolean } = {}): ClientInfo[] {
-  return sortPublicClients(listItems(payload).flatMap((item) => {
-    const client = normalizePublicClient(item);
-    return client && (options.includeHidden || !client.hidden) ? [client] : [];
-  }));
 }
 
 export function sortPublicClients(clients: ClientInfo[]): ClientInfo[] {
@@ -98,7 +86,6 @@ export function comparePublicClients(a: ClientInfo, b: ClientInfo): number {
 export function mergePublicClientPatch(
   current: ClientInfo[],
   detail?: PublicClientPatchDetail,
-  options: { includeHidden?: boolean } = {},
 ): ClientInfo[] {
   const clientDelta = detail?.clients;
   if (!clientDelta) return current;
@@ -114,14 +101,8 @@ export function mergePublicClientPatch(
     const record = asRecord(raw);
     const uuid = typeof record?.uuid === 'string' ? record.uuid.trim() : '';
     if (!record || !uuid) continue;
-    if (!options.includeHidden && booleanField(record, 'hidden')) {
-      byUuid.delete(uuid);
-      remove.add(uuid);
-      continue;
-    }
-
     const normalized = normalizePublicClient(record);
-    if (!normalized || (!options.includeHidden && normalized.hidden)) continue;
+    if (!normalized) continue;
 
     const existing = byUuid.get(uuid);
     if (!existing) {

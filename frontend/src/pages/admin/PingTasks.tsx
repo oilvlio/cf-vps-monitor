@@ -1,36 +1,67 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
-  Badge,
-  Box,
-  Button,
-  Card,
-  Checkbox,
-  Dialog,
-  Flex,
-  Grid,
-  Heading,
-  Select,
-  Switch,
-  Table,
-  Tabs,
-  Text,
-  TextField,
-} from '@radix-ui/themes';
-import { Activity, ArrowDown, ArrowUp, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  arrayMove,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
+import { Activity, Globe, Grip, ListChecks, Pencil, Plus, Save, Search, Server, Trash2, Unlink } from 'lucide-react';
 import { toast } from 'sonner';
 import Loading from '../../components/Loading';
 import { useApi } from '../../contexts/AuthContext';
 import { useAdminAction } from '../../hooks/useAdminAction';
+import { sortClientsByAdminOrder } from '../../utils/adminNodeOrder';
+import { lockXClampYToBounds, type DragBounds } from '../../utils/dragModifiers';
+import {
+  Badge as SaBadge,
+  Button as SaButton,
+  Card as SaCard,
+  ConfirmDialog,
+  Checkbox as SaCheckbox,
+  Dialog as MinimalDialog,
+  FormInput,
+  FormSelect,
+  InfoTip,
+  Notice,
+  Segmented,
+  StatGrid,
+  Switch as SaSwitch,
+} from '../../components/ui/minimal';
 
 interface PingTask {
   id: number;
   name: string;
   clients: string[];
   all_clients: boolean;
-  type: 'icmp' | 'tcp' | 'http' | string;
+  type: 'icmp' | 'tcp' | string;
   target: string;
   interval_sec: number;
+  timeout_ms: number;
   sort_order?: number;
+}
+
+const DEFAULT_PING_TIMEOUT_MS = 1000;
+const MIN_PING_TIMEOUT_MS = 100;
+const MAX_PING_TIMEOUT_MS = 5000;
+
+function readTimeoutInput(value: unknown): number | null {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  const timeout = Number(text);
+  return Number.isInteger(timeout) && timeout >= MIN_PING_TIMEOUT_MS && timeout <= MAX_PING_TIMEOUT_MS
+    ? timeout
+    : Number.NaN;
 }
 
 interface ClientLite {
@@ -38,10 +69,15 @@ interface ClientLite {
   name: string;
   group?: string;
   region?: string;
+  sort_order?: number;
 }
 
-type TaskScopeFilter = 'all' | 'global' | 'selected';
+type TaskScopeFilter = 'all' | 'global' | 'selected' | 'unbound';
 type TaskViewMode = 'task' | 'server';
+
+function isUnboundTask(task: PingTask) {
+  return !task.all_clients && !task.clients?.length;
+}
 
 function getTaskScopeLabel(task: PingTask, clients: ClientLite[]) {
   if (task.all_clients) return '所有服务器';
@@ -77,6 +113,7 @@ function TaskDialog({
         name: editingTask.name,
         type: editingTask.type,
         target: editingTask.target,
+        timeout_ms: String(editingTask.timeout_ms ?? DEFAULT_PING_TIMEOUT_MS),
         clients: editingTask.clients || [],
         all_clients: editingTask.all_clients,
       });
@@ -87,8 +124,9 @@ function TaskDialog({
       name: '',
       type: 'icmp',
       target: '',
+      timeout_ms: String(DEFAULT_PING_TIMEOUT_MS),
       clients: [],
-      all_clients: true,
+      all_clients: false,
     });
   }, [open, editingTask]);
 
@@ -117,8 +155,9 @@ function TaskDialog({
       return;
     }
 
-    if (!allClients && selectedClients.length === 0) {
-      toast.error('请选择至少一个服务器，或启用所有服务器');
+    const timeoutMs = readTimeoutInput(formData.timeout_ms ?? DEFAULT_PING_TIMEOUT_MS);
+    if (timeoutMs === null || Number.isNaN(timeoutMs)) {
+      toast.error(`探测超时必须是 ${MIN_PING_TIMEOUT_MS} 到 ${MAX_PING_TIMEOUT_MS} 毫秒之间的整数`);
       return;
     }
 
@@ -128,6 +167,7 @@ function TaskDialog({
       name,
       type: String(formData.type || 'icmp'),
       target,
+      timeout_ms: timeoutMs,
       clients: allClients ? [] : selectedClients,
       all_clients: allClients,
     };
@@ -158,114 +198,260 @@ function TaskDialog({
   };
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Content aria-describedby={undefined} style={{ maxWidth: 620 }}>
-        <Dialog.Title>{editingTask ? '编辑 Ping 任务' : '添加 Ping 任务'}</Dialog.Title>
-        <Flex direction="column" gap="3" style={{ padding: '8px 0', maxHeight: 560, overflow: 'auto' }}>
-          <Grid columns={{ initial: '1', sm: '2' }} gap="3">
-            <label>
-              <Text size="2" weight="bold">名称</Text>
-              <TextField.Root
-                style={{ width: '100%', marginTop: 4 }}
-                value={String(formData.name || '')}
-                onChange={(event) => setFormData({ ...formData, name: event.target.value })}
-              />
-            </label>
-            <label>
-              <Text size="2" weight="bold">类型</Text>
-              <Select.Root
-                value={String(formData.type || 'icmp')}
-                onValueChange={(value) => setFormData({ ...formData, type: value })}
-              >
-                <Select.Trigger style={{ width: '100%', marginTop: 4 }} />
-                <Select.Content>
-                  <Select.Item value="icmp">ICMP Ping</Select.Item>
-                  <Select.Item value="tcp">TCP Ping</Select.Item>
-                  <Select.Item value="http">HTTP Ping</Select.Item>
-                </Select.Content>
-              </Select.Root>
-            </label>
-          </Grid>
+    <MinimalDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={editingTask ? '编辑探测任务' : '添加探测任务'}
+      size="lg"
+      footer={(
+        <>
+          <SaButton variant="outline" onClick={() => onOpenChange(false)}>取消</SaButton>
+          <SaButton onClick={handleSave} disabled={saving}>{saving ? '保存中...' : '保存'}</SaButton>
+        </>
+      )}
+    >
+      <div className="sa-form-grid">
+        <FormInput label="名称" value={String(formData.name || '')} onChange={(value) => setFormData({ ...formData, name: value })} />
+        <FormSelect
+          label="类型"
+          value={String(formData.type || 'icmp')}
+          onChange={(value) => setFormData({ ...formData, type: value })}
+          options={[{ value: 'icmp', label: 'ICMP Ping' }, { value: 'tcp', label: 'TCP Ping' }]}
+        />
+        <div className="sa-form-span">
+          <FormInput
+            label="目标地址"
+            value={String(formData.target || '')}
+            onChange={(value) => setFormData({ ...formData, target: value })}
+            hint="ICMP 示例 1.1.1.1；TCP 示例 1.1.1.1:443"
+          />
+        </div>
+        <FormInput
+          label="探测超时 (ms)"
+          type="number"
+          min={MIN_PING_TIMEOUT_MS}
+          max={MAX_PING_TIMEOUT_MS}
+          value={String(formData.timeout_ms ?? DEFAULT_PING_TIMEOUT_MS)}
+          onChange={(value) => setFormData({ ...formData, timeout_ms: value })}
+          hint={`${MIN_PING_TIMEOUT_MS}–${MAX_PING_TIMEOUT_MS} ms；超过阈值将最多补测 3 次，默认 ${DEFAULT_PING_TIMEOUT_MS}`}
+          tip="这是任务的默认超时；也可在下方按服务器单独覆写，或在「服务器视图 → 分配任务」中调整。"
+        />
+      </div>
 
-          <label>
-            <Text size="2" weight="bold">目标地址</Text>
-            <Text size="1" color="gray" style={{ display: 'block', marginTop: 2 }}>
-              ICMP 示例 1.1.1.1；TCP 示例 1.1.1.1:443；HTTP 示例 https://example.com
-            </Text>
-            <TextField.Root
-              style={{ width: '100%', marginTop: 4 }}
-              value={String(formData.target || '')}
-              onChange={(event) => setFormData({ ...formData, target: event.target.value })}
-            />
+      <div className="sa-box">
+        <div className="sa-box-head">
+          <div className="sa-box-title">
+            应用范围
+            <InfoTip text="可应用到所有服务器、绑定到指定服务器，也可暂不分配，稍后在「服务器视图」里按服务器勾选。" />
+          </div>
+          <label className="sa-pick-toggle is-on">
+            所有服务器
+            <SaSwitch checked={allClients} onCheckedChange={(value) => setFormData({ ...formData, all_clients: value })} aria-label="所有服务器" />
           </label>
+        </div>
 
-          <Box style={{ border: '1px solid var(--gray-5)', borderRadius: 8, padding: 12 }}>
-            <Flex direction="column" gap="3">
-              <Flex align="center" justify="between" gap="3">
-                <Flex direction="column">
-                  <Text size="2" weight="bold">应用范围</Text>
-                  <Text size="1" color="gray">支持应用到所有服务器，也支持绑定到指定服务器</Text>
-                </Flex>
-                <Flex align="center" gap="2">
-                  <Switch checked={allClients} onCheckedChange={(value) => setFormData({ ...formData, all_clients: value })} />
-                  <Text size="2">所有服务器</Text>
-                </Flex>
-              </Flex>
+        <div className="sa-chip-list">
+          <SaBadge variant={allClients ? 'success' : 'secondary'}>{allClients ? '全局任务' : '定向任务'}</SaBadge>
+          {!allClients && (
+            <SaBadge variant={selectedClients.length > 0 ? 'info' : 'warning'}>已选服务器 {selectedClients.length}</SaBadge>
+          )}
+        </div>
 
-              <Flex gap="2" wrap="wrap">
-                <Badge variant="soft" color={allClients ? 'green' : 'gray'}>
-                  {allClients ? '当前为全局任务' : '当前为定向任务'}
-                </Badge>
-                {!allClients && (
-                  <Badge variant="soft" color="blue">已选服务器 {selectedClients.length}</Badge>
-                )}
-              </Flex>
+        {!allClients && selectedClients.length === 0 && (
+          <Notice tone="warning">未选择服务器：任务会先保存，但暂不在任何服务器上运行。</Notice>
+        )}
 
-              {!allClients && (
-                <Grid columns={{ initial: '1', sm: '2' }} gap="2">
-                  {clients.map((client) => {
-                    const selected = selectedClients.includes(client.uuid);
-                    return (
-                      <Box
-                        key={client.uuid}
-                        style={{
-                          padding: 10,
-                          cursor: 'pointer',
-                          borderRadius: 6,
-                          border: selected ? '1px solid var(--blue-8)' : '1px solid var(--gray-5)',
-                          background: selected ? 'var(--blue-2)' : 'var(--color-panel-solid)',
-                        }}
-                        onClick={() => toggleClient(client.uuid)}
-                      >
-                        <Flex align="center" gap="2">
-                          <Checkbox
-                            checked={selected}
-                            onClick={(event) => event.stopPropagation()}
-                            onCheckedChange={() => toggleClient(client.uuid)}
-                          />
-                          <Flex direction="column" style={{ minWidth: 0 }}>
-                            <Text size="2" weight="medium" truncate>{client.name}</Text>
-                            <Text size="1" color="gray" truncate>
-                              {(client.group || '未分组') + (client.region ? ` / ${client.region}` : '')}
-                            </Text>
-                          </Flex>
-                        </Flex>
-                      </Box>
-                    );
-                  })}
-                </Grid>
-              )}
-            </Flex>
-          </Box>
-        </Flex>
-
-        <Flex gap="3" justify="end" mt="4">
-          <Button variant="soft" onClick={() => onOpenChange(false)}>取消</Button>
-          <Button onClick={handleSave} disabled={saving}>{saving ? '保存中...' : '保存'}</Button>
-        </Flex>
-      </Dialog.Content>
-    </Dialog.Root>
+        {!allClients && (
+          <div className="sa-pick-grid">
+            {clients.map((client) => {
+              const selected = selectedClients.includes(client.uuid);
+              return (
+                <div
+                  key={client.uuid}
+                  className={`sa-pick${selected ? ' is-selected' : ''}`}
+                  onClick={() => toggleClient(client.uuid)}
+                >
+                  <span onClick={(event) => event.stopPropagation()}>
+                    <SaCheckbox checked={selected} onCheckedChange={() => toggleClient(client.uuid)} aria-label={`选择 ${client.name}`} />
+                  </span>
+                  <span className="sa-pick-main">
+                    <span className="sa-pick-title"><span className="sa-ellipsis">{client.name}</span></span>
+                    <span className="sa-pick-sub">{(client.group || '未分组') + (client.region ? ` / ${client.region}` : '')}</span>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </MinimalDialog>
   );
+}
+
+function NodeTasksDialog({
+  client,
+  tasks,
+  onClose,
+  onSaved,
+}: {
+  client: ClientLite | null;
+  tasks: PingTask[];
+  onClose: () => void;
+  onSaved: (updated: PingTask[]) => void;
+}) {
+  const apiFetch = useApi();
+  const [saving, setSaving] = useState(false);
+  const [search, setSearch] = useState('');
+  const [chosen, setChosen] = useState<number[]>([]);
+  const [base, setBase] = useState<number[]>([]);
+  const clientUuid = client?.uuid ?? null;
+
+  useEffect(() => {
+    if (!clientUuid) return;
+    const initial = tasks
+      .filter((task) => !task.all_clients && task.clients?.includes(clientUuid))
+      .map((task) => task.id);
+    setBase(initial);
+    setChosen(initial);
+    setSearch('');
+  }, [clientUuid]);
+
+  const visibleTasks = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return tasks;
+    return tasks.filter((task) => [task.name, task.type].join(' ').toLowerCase().includes(query));
+  }, [tasks, search]);
+
+  const selectableVisible = visibleTasks.filter((task) => !task.all_clients);
+  const globalCount = tasks.filter((task) => task.all_clients).length;
+  const assignChanged = chosen.filter((id) => !base.includes(id)).length + base.filter((id) => !chosen.includes(id)).length;
+  const changed = assignChanged;
+
+  const toggle = (id: number) => {
+    setChosen((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id]);
+  };
+
+
+  const setVisible = (on: boolean) => {
+    const ids = new Set(selectableVisible.map((task) => task.id));
+    setChosen((current) => on
+      ? [...new Set([...current, ...ids])]
+      : current.filter((id) => !ids.has(id)));
+  };
+
+  const handleSave = async () => {
+    if (!client) return;
+    if (changed === 0) {
+      onClose();
+      return;
+    }
+
+    setSaving(true);
+    try {
+      let updatedTasks: PingTask[] = [];
+      if (assignChanged > 0) {
+        const result = await apiFetch('/admin/ping/assign', {
+          method: 'POST',
+          body: JSON.stringify({ client: client.uuid, tasks: chosen, base }),
+        });
+        if (!result.success) {
+          toast.error(result.error || '保存失败');
+          return;
+        }
+        updatedTasks = Array.isArray(result.tasks) ? result.tasks : [];
+        onSaved(updatedTasks);
+        setBase(chosen);
+      }
+
+      toast.success('监控任务已更新');
+      onClose();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <MinimalDialog
+      open={Boolean(client)}
+      onOpenChange={(open) => !open && onClose()}
+      title="分配监控任务"
+      description={client?.name}
+      size="md"
+      footer={(
+        <>
+          <span className="sa-muted sa-modal-footer-start">{changed > 0 ? `待保存 ${changed} 项改动` : '未作改动'}</span>
+          <SaButton variant="outline" onClick={onClose}>取消</SaButton>
+          <SaButton onClick={handleSave} disabled={saving || changed === 0}>{saving ? '保存中...' : '保存'}</SaButton>
+        </>
+      )}
+    >
+      <div className="sa-dialog-search">
+        <div className="sa-search">
+          <Search size={14} aria-hidden="true" />
+          <input
+            className="sa-input"
+            placeholder="搜索任务"
+            aria-label="搜索任务"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+          />
+        </div>
+        <SaButton variant="outline" size="sm" onClick={() => setVisible(true)} disabled={selectableVisible.length === 0}>全选</SaButton>
+        <SaButton variant="outline" size="sm" onClick={() => setVisible(false)} disabled={selectableVisible.length === 0}>清空</SaButton>
+      </div>
+
+      <div className="sa-pick-head">
+        任务
+        {globalCount > 0 && <InfoTip text="「全局」任务跟随所有服务器，不能在这里逐台取消；如需只在部分服务器运行，请在任务里关闭「所有服务器」。" />}
+      </div>
+
+      <div className="sa-pick-list sa-scroll-list">
+        {tasks.length === 0 ? (
+          <div className="sa-empty-block">暂无探测任务，请先添加任务</div>
+        ) : visibleTasks.length === 0 ? (
+          <div className="sa-empty-block">没有匹配的任务</div>
+        ) : visibleTasks.map((task) => {
+          const isGlobal = task.all_clients;
+          const selected = isGlobal || chosen.includes(task.id);
+          return (
+            <div
+              key={task.id}
+              className={`sa-pick${selected ? ' is-selected' : ''}${isGlobal ? ' is-disabled' : ''}`}
+              onClick={() => { if (!isGlobal) toggle(task.id); }}
+            >
+              <span onClick={(event) => event.stopPropagation()}>
+                <SaCheckbox
+                  checked={selected}
+                  disabled={isGlobal}
+                  onCheckedChange={() => { if (!isGlobal) toggle(task.id); }}
+                  aria-label={`选择 ${task.name}`}
+                />
+              </span>
+              <span className="sa-pick-main">
+                <span className="sa-pick-title">
+                  <span className="sa-ellipsis">{task.name}</span>
+                  <SaBadge variant="outline">{task.type.toUpperCase()}</SaBadge>
+                  {isGlobal && <SaBadge variant="success">全局</SaBadge>}
+                </span>
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </MinimalDialog>
+  );
+}
+
+function resolveProbeIntervalSec(policyResp: unknown): number | null {
+  if (!policyResp || typeof policyResp !== 'object') return null;
+  const obj = policyResp as Record<string, unknown>;
+  const effective = obj.effective as Record<string, unknown> | undefined;
+  const patch = obj.patch as Record<string, unknown> | undefined;
+  const raw = Number(effective?.['ping.intervalSec'] ?? patch?.['ping.intervalSec']);
+  if (!Number.isFinite(raw)) return 120;
+  return Math.min(3600, Math.max(60, Math.trunc(raw)));
 }
 
 function TaskRow({
@@ -273,59 +459,84 @@ function TaskRow({
   boundNames,
   onEdit,
   onDelete,
-  onMove,
-  canMoveUp,
-  canMoveDown,
+  dragDisabled,
 }: {
   task: PingTask;
   boundNames: string;
   onEdit: (task: PingTask) => void;
   onDelete: (task: PingTask) => void;
-  onMove: (task: PingTask, direction: 'up' | 'down') => void;
-  canMoveUp: boolean;
-  canMoveDown: boolean;
+  dragDisabled: boolean;
 }) {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id: task.id, disabled: dragDisabled });
+
+  const rowStyle = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    position: 'relative',
+    zIndex: isDragging ? 2 : undefined,
+  } as CSSProperties;
+
+  const scopeTitle = task.all_clients ? '默认应用到全部服务器' : (boundNames || '未分配服务器，暂不运行');
+
   return (
-    <Table.Row>
-      <Table.Cell>
-        <Flex direction="column" gap="1">
-          <Text size="2" weight="bold">{task.name}</Text>
-          <Text
-            className="admin-ping-task-scope"
-            size="1"
-            color="gray"
-            title={task.all_clients ? '默认应用到全部服务器' : (boundNames || '未绑定服务器')}
-          >
-            {task.all_clients ? '默认应用到全部服务器' : (boundNames || '未绑定服务器')}
-          </Text>
-        </Flex>
-      </Table.Cell>
-      <Table.Cell><Badge variant="soft">{task.type.toUpperCase()}</Badge></Table.Cell>
-      <Table.Cell><Text size="1" style={{ fontFamily: 'monospace' }}>{task.target}</Text></Table.Cell>
-      <Table.Cell>
-        {task.all_clients ? (
-          <Badge color="green">所有服务器</Badge>
-        ) : (
-          <Badge color="blue" variant="soft">{task.clients?.length || 0} 台服务器</Badge>
-        )}
-      </Table.Cell>
-      <Table.Cell>
-        <Flex gap="1" wrap="nowrap" style={{ whiteSpace: 'nowrap' }}>
-          <Button size="1" variant="soft" onClick={() => onMove(task, 'up')} disabled={!canMoveUp} title="上移" aria-label={`上移 ${task.name}`}>
-            <ArrowUp size={13} />
-          </Button>
-          <Button size="1" variant="soft" onClick={() => onMove(task, 'down')} disabled={!canMoveDown} title="下移" aria-label={`下移 ${task.name}`}>
-            <ArrowDown size={13} />
-          </Button>
-          <Button size="1" variant="soft" onClick={() => onEdit(task)}>
-            <Pencil size={13} /> 编辑
-          </Button>
-          <Button size="1" variant="soft" color="red" onClick={() => onDelete(task)}>
-            <Trash2 size={13} /> 删除
-          </Button>
-        </Flex>
-      </Table.Cell>
-    </Table.Row>
+    <tr ref={setNodeRef} style={rowStyle} className={`sa-tr admin-ping-task-row${isDragging ? ' is-dragging' : ''}`}>
+      <td className="sa-td-narrow">
+        <button
+          type="button"
+          className="admin-row-drag-handle"
+          title={dragDisabled ? '清除搜索 / 范围筛选后可拖拽排序' : '拖拽排序'}
+          aria-label={`拖拽排序 ${task.name}`}
+          disabled={dragDisabled}
+          {...attributes}
+          {...listeners}
+        >
+          <Grip size={15} />
+        </button>
+      </td>
+      <td className="sa-td-name">
+        <span className="sa-ellipsis admin-ping-task-name" title={task.name}>{task.name}</span>
+        <span className="admin-ping-mobile-meta">
+          <span className="sa-mono">{task.target}</span>
+          <span>{task.all_clients ? '所有服务器' : isUnboundTask(task) ? '未分配服务器' : `${task.clients?.length || 0} 台 · ${boundNames}`}</span>
+        </span>
+      </td>
+      <td><SaBadge variant="secondary">{task.type.toUpperCase()}</SaBadge></td>
+      <td><span className="sa-mono sa-ellipsis admin-ping-target" title={task.target}>{task.target}</span></td>
+      <td className="sa-col-md">
+        <span className="sa-muted">{task.timeout_ms ? `${task.timeout_ms} ms` : '-'}</span>
+      </td>
+      <td>
+        <span className="sa-scope-cell" title={scopeTitle}>
+          {task.all_clients ? (
+            <SaBadge variant="secondary">所有服务器</SaBadge>
+          ) : isUnboundTask(task) ? (
+            <SaBadge variant="warning">未分配</SaBadge>
+          ) : (
+            <>
+              <SaBadge variant="outline">{task.clients?.length || 0} 台</SaBadge>
+              <span className="sa-ellipsis sa-muted admin-ping-task-scope">{boundNames}</span>
+            </>
+          )}
+        </span>
+      </td>
+      <td className="sa-td-actions">
+        <span className="admin-row-actions">
+          <button type="button" className="admin-icon-button admin-row-action" aria-label={`编辑 ${task.name}`} title="编辑" onClick={() => onEdit(task)}>
+            <Pencil size={14} />
+          </button>
+          <button type="button" className="admin-icon-button admin-row-action admin-row-action-danger" aria-label={`删除 ${task.name}`} title="删除" onClick={() => onDelete(task)}>
+            <Trash2 size={14} />
+          </button>
+        </span>
+      </td>
+    </tr>
   );
 }
 
@@ -337,54 +548,93 @@ export default function AdminPingTasks() {
   const [clientsLoaded, setClientsLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [editingTask, setEditingTask] = useState<PingTask | null>(null);
-  const [deleteTask, setDeleteTask] = useState<PingTask | null>(null);
+  const [modal, setModal] = useState<
+    | { type: 'task'; task: PingTask | null }
+    | { type: 'delete'; task: PingTask }
+    | { type: 'assign'; client: ClientLite }
+    | null
+  >(null);
   const [viewMode, setViewMode] = useState<TaskViewMode>('task');
   const [taskSearch, setTaskSearch] = useState('');
   const [serverSearch, setServerSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<TaskScopeFilter>('all');
+  const [globalPolicyPatch, setGlobalPolicyPatch] = useState<Record<string, unknown>>({});
+  const [probeIntervalSec, setProbeIntervalSec] = useState<number>(120);
+  const [intervalDraft, setIntervalDraft] = useState<string>('120');
+  const [savingInterval, setSavingInterval] = useState(false);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const loadData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setLoadError(null);
     try {
-      const tasksData = await apiFetch('/admin/ping');
+      const [tasksData, generalSettings] = await Promise.all([
+        apiFetch('/admin/ping'),
+        apiFetch('/admin/agent-policy/global').catch(() => null),
+      ]);
       if (Array.isArray(tasksData)) setTasks(tasksData);
+      const resolvedInterval = resolveProbeIntervalSec(generalSettings) ?? 120;
+      const rawPatch = (generalSettings && typeof generalSettings === 'object' && 'patch' in generalSettings
+        ? (generalSettings as { patch?: Record<string, unknown> }).patch
+        : undefined) ?? {};
+      setGlobalPolicyPatch(rawPatch);
+      setProbeIntervalSec(resolvedInterval);
+      setIntervalDraft(String(resolvedInterval));
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Ping 任务加载失败';
+      const message = error instanceof Error ? error.message : '探测任务加载失败';
       setLoadError(message);
       toast.error(message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [apiFetch]);
 
-  const ensureClients = useCallback(async () => {
-    if (clientsLoaded) return;
+  const taskOrderRef = useRef(0);
+  const taskBodyRef = useRef<HTMLTableSectionElement | null>(null);
+  const taskDragBoundsRef = useRef<DragBounds | null>(null);
+  const taskDragModifiers = useMemo(() => [lockXClampYToBounds(() => taskDragBoundsRef.current)], []);
+  const handleTaskDragStart = useCallback(() => {
+    const rect = taskBodyRef.current?.getBoundingClientRect();
+    taskDragBoundsRef.current = rect ? { top: rect.top, bottom: rect.bottom } : null;
+  }, []);
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+
+  const refreshClients = useCallback(async () => {
     try {
       const clientsData = await apiFetch('/admin/clients');
       if (Array.isArray(clientsData)) {
-        setClients(clientsData);
+        setClients(sortClientsByAdminOrder(clientsData as ClientLite[]));
         setClientsLoaded(true);
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '服务器列表加载失败');
     }
-  }, [apiFetch, clientsLoaded]);
+  }, [apiFetch]);
+
+  const ensureClients = useCallback(async () => {
+    if (clientsLoaded) return;
+    await refreshClients();
+  }, [clientsLoaded, refreshClients]);
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData]);
 
   useEffect(() => {
-    if (viewMode === 'server') void ensureClients();
-  }, [ensureClients, viewMode]);
+    if (viewMode === 'server') void refreshClients();
+  }, [refreshClients, viewMode]);
+
+  useEffect(() => {
+    void ensureClients();
+  }, [ensureClients]);
 
   const scopedTasks = useMemo(() => {
     return tasks.filter((task) => {
       if (scopeFilter === 'global' && !task.all_clients) return false;
       if (scopeFilter === 'selected' && task.all_clients) return false;
+      if (scopeFilter === 'unbound' && !isUnboundTask(task)) return false;
       return true;
     });
   }, [tasks, scopeFilter]);
@@ -403,12 +653,14 @@ export default function AdminPingTasks() {
     });
   }, [scopedTasks, clients, taskSearch]);
 
+  const serverScopedTasks = scopeFilter === 'unbound' ? tasks : scopedTasks;
+
   const serverRows = useMemo(() => {
     return clients.map((client) => ({
       client,
-      boundTasks: scopedTasks.filter((task) => task.all_clients || task.clients?.includes(client.uuid)),
+      boundTasks: serverScopedTasks.filter((task) => task.all_clients || task.clients?.includes(client.uuid)),
     }));
-  }, [clients, scopedTasks]);
+  }, [clients, serverScopedTasks]);
 
   const filteredServerRows = useMemo(() => {
     const query = serverSearch.trim().toLowerCase();
@@ -423,46 +675,51 @@ export default function AdminPingTasks() {
   }, [serverRows, serverSearch]);
 
   const globalTaskCount = tasks.filter((task) => task.all_clients).length;
-  const selectedTaskCount = tasks.length - globalTaskCount;
+  const unboundTaskCount = tasks.filter(isUnboundTask).length;
+  const selectedTaskCount = tasks.length - globalTaskCount - unboundTaskCount;
   const activeSearch = viewMode === 'task' ? taskSearch : serverSearch;
   const currentResultCount = viewMode === 'task' ? filteredTasks.length : filteredServerRows.length;
 
-  const openAdd = () => {
-    setEditingTask(null);
-    setDialogOpen(true);
+  const openTaskModal = (task: PingTask | null) => {
+    setModal({ type: 'task', task });
     void ensureClients();
   };
 
-  const openEdit = (task: PingTask) => {
-    setEditingTask(task);
-    setDialogOpen(true);
-    void ensureClients();
+  const mergeUpdatedTasks = (updated: PingTask[]) => {
+    if (updated.length === 0) return;
+    setTasks((current) => current.map((item) => updated.find((task) => task.id === item.id) ?? item));
   };
 
   const handleDelete = () => runAction('ping:delete', async () => {
-    if (!deleteTask) return;
+    if (modal?.type !== 'delete') return;
+    const deletedId = modal.task.id;
     const result = await apiFetch('/admin/ping/delete', {
       method: 'POST',
-      body: JSON.stringify({ id: deleteTask.id }),
+      body: JSON.stringify({ id: deletedId }),
     });
     if (result.success) {
       toast.success('删除成功');
-      const deletedId = deleteTask.id;
-      setDeleteTask(null);
+      setModal(null);
       setTasks((current) => current.filter((task) => task.id !== deletedId));
     } else {
       toast.error(result.error || '删除失败');
     }
   });
 
-  const moveTask = async (task: PingTask, direction: 'up' | 'down') => {
-    const currentIndex = tasks.findIndex((item) => item.id === task.id);
-    if (currentIndex < 0) return;
-    const nextIndex = direction === 'up' ? currentIndex - 1 : currentIndex + 1;
-    if (nextIndex < 0 || nextIndex >= tasks.length) return;
+  const taskDragDisabled = Boolean(taskSearch.trim()) || scopeFilter !== 'all';
 
-    const nextTasks = [...tasks];
-    [nextTasks[currentIndex], nextTasks[nextIndex]] = [nextTasks[nextIndex], nextTasks[currentIndex]];
+  const handleTaskDragEnd = async (event: DragEndEvent) => {
+    taskDragBoundsRef.current = null;
+    const { active, over } = event;
+    if (!over || active.id === over.id || taskDragDisabled) return;
+
+    const oldIndex = tasks.findIndex((item) => item.id === active.id);
+    const newIndex = tasks.findIndex((item) => item.id === over.id);
+    if (oldIndex < 0 || newIndex < 0) return;
+
+    const previousTasks = tasks;
+    const nextTasks = arrayMove(tasks, oldIndex, newIndex);
+    const request = ++taskOrderRef.current;
     setTasks(nextTasks);
 
     try {
@@ -470,175 +727,263 @@ export default function AdminPingTasks() {
         method: 'POST',
         body: JSON.stringify({ ids: nextTasks.map((item) => item.id) }),
       });
+      if (taskOrderRef.current !== request) return;
 
       if (result.success) {
         toast.success('排序已更新');
       } else {
         toast.error(result.error || '排序失败');
-        loadData();
+        setTasks(previousTasks);
+        void loadData(true);
       }
     } catch (error) {
+      if (taskOrderRef.current !== request) return;
       toast.error(error instanceof Error ? error.message : '排序失败');
-      loadData();
+      setTasks(previousTasks);
+      void loadData(true);
+    }
+  };
+
+  const intervalDirty = intervalDraft.trim() !== String(probeIntervalSec);
+
+  const handleSaveInterval = async () => {
+    const parsed = Number(intervalDraft.trim());
+    if (!Number.isInteger(parsed) || parsed < 60 || parsed > 3600) {
+      toast.error('延迟探测间隔必须是 60 到 3600 秒之间的整数');
+      return;
+    }
+    setSavingInterval(true);
+    try {
+      await apiFetch('/admin/agent-policy/global', {
+        method: 'PUT',
+        body: JSON.stringify({ ...globalPolicyPatch, 'ping.intervalSec': parsed }),
+      });
+      setGlobalPolicyPatch((prev) => ({ ...prev, 'ping.intervalSec': parsed }));
+      setProbeIntervalSec(parsed);
+      setIntervalDraft(String(parsed));
+      toast.success('延迟探测间隔已更新并下发');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '保存探测间隔失败');
+    } finally {
+      setSavingInterval(false);
     }
   };
 
   if (loading) return <Loading />;
 
   return (
-    <Flex className="admin-ping-page" direction="column" gap="2">
-      {loadError && <Flex align="center" gap="2"><Text color="red" role="alert">{loadError}</Text><Button size="1" variant="soft" onClick={() => void loadData()}>重试</Button></Flex>}
-      <Flex className="admin-parent-title-row" justify="between" align="center" mb="3">
-        <Flex align="center" gap="2">
+    <div className="sa-scope admin-ping-page admin-dashboard-page">
+      <div className="admin-parent-title-row">
+        <div className="sa-page-title">
           <Activity size={20} />
-          <Heading size="5">延迟监测</Heading>
-          <Badge size="1" variant="soft" color="gray">{tasks.length} 个任务</Badge>
-        </Flex>
-      </Flex>
-
-      <Flex className="admin-subnav-action-row" justify="between" align="center" wrap="wrap" gap="3">
-        <Tabs.Root value={viewMode} onValueChange={(value) => setViewMode(value as TaskViewMode)}>
-          <Tabs.List className="admin-subnav-row">
-            <Tabs.Trigger value="task">任务视图</Tabs.Trigger>
-            <Tabs.Trigger value="server">服务器视图</Tabs.Trigger>
-          </Tabs.List>
-        </Tabs.Root>
-        <Button onClick={openAdd}><Plus size={16} /> 添加任务</Button>
-      </Flex>
-
-      <Card>
-        <div className="admin-ping-filter-toolbar">
-          <div className="admin-ping-filter-top-row">
-            <TextField.Root
-              className="admin-ping-search"
-              placeholder={viewMode === 'task' ? '搜索任务' : '搜索服务器'}
-              value={activeSearch}
-              onChange={(event) => {
-                if (viewMode === 'task') {
-                  setTaskSearch(event.target.value);
-                } else {
-                  setServerSearch(event.target.value);
-                }
-              }}
-            >
-              <TextField.Slot><Search size={14} /></TextField.Slot>
-            </TextField.Root>
-
-            <Select.Root value={scopeFilter} onValueChange={(value) => setScopeFilter(value as TaskScopeFilter)}>
-              <Select.Trigger className="admin-ping-scope-select" />
-              <Select.Content>
-                <Select.Item value="all">全部范围</Select.Item>
-                <Select.Item value="global">全局任务</Select.Item>
-                <Select.Item value="selected">定向任务</Select.Item>
-              </Select.Content>
-            </Select.Root>
-
-            <Flex className="admin-ping-filter-stats" gap="2" wrap="wrap" align="center">
-              <Badge variant="soft" color="blue">当前结果 {currentResultCount}</Badge>
-              <Badge variant="soft" color="green">全局 {globalTaskCount}</Badge>
-              <Badge variant="soft" color="amber">定向 {selectedTaskCount}</Badge>
-            </Flex>
-          </div>
+          <span>探测任务</span>
         </div>
-      </Card>
+      </div>
 
-      {viewMode === 'task' ? (
-        <Card style={{ overflowX: 'auto' }}>
-          <Table.Root>
-            <Table.Header>
-              <Table.Row>
-                <Table.ColumnHeaderCell>名称</Table.ColumnHeaderCell>
-                <Table.ColumnHeaderCell>类型</Table.ColumnHeaderCell>
-                <Table.ColumnHeaderCell>目标</Table.ColumnHeaderCell>
-                <Table.ColumnHeaderCell>应用范围</Table.ColumnHeaderCell>
-                <Table.ColumnHeaderCell width="220px">操作</Table.ColumnHeaderCell>
-              </Table.Row>
-            </Table.Header>
-            <Table.Body>
-              {filteredTasks.length === 0 ? (
-                <Table.Row>
-                  <Table.Cell colSpan={5}>
-                    <Text color="gray" align="center" style={{ display: 'block', padding: 24 }}>
-                      {taskSearch || scopeFilter !== 'all' ? '没有匹配的 Ping 任务' : '暂无 Ping 任务'}
-                    </Text>
-                  </Table.Cell>
-                </Table.Row>
-              ) : (
-                filteredTasks.map((task) => (
-                  <TaskRow
-                    key={task.id}
-                    task={task}
-                    boundNames={getTaskScopeLabel(task, clients)}
-                    onEdit={openEdit}
-                    onDelete={setDeleteTask}
-                    onMove={moveTask}
-                    canMoveUp={tasks.findIndex((item) => item.id === task.id) > 0}
-                    canMoveDown={tasks.findIndex((item) => item.id === task.id) < tasks.length - 1}
-                  />
-                ))
-              )}
-            </Table.Body>
-          </Table.Root>
-        </Card>
-      ) : (
-        <div className="admin-ping-server-grid">
-          {filteredServerRows.length === 0 ? (
-            <div className="admin-ping-server-empty">
-              <Text color="gray">
-                {serverSearch || scopeFilter !== 'all' ? '没有匹配的服务器' : '暂无服务器'}
-              </Text>
-            </div>
-          ) : (
-            filteredServerRows.map(({ client, boundTasks }) => (
-              <div className="admin-ping-server-card" key={client.uuid}>
-                <Flex className="admin-ping-server-card-head" justify="between" align="start" gap="2">
-                  <Box className="admin-ping-server-main">
-                    <Text className="admin-ping-server-name" size="2" weight="bold" title={client.name}>
-                      {client.name}
-                    </Text>
-                    <Flex className="admin-ping-server-meta" gap="1" wrap="wrap" align="center">
-                      <Badge size="1" variant="soft" color="gray">{client.group || '未分组'}</Badge>
-                      {client.region ? (
-                        <Badge size="1" variant="soft">{client.region}</Badge>
-                      ) : (
-                        <Text size="1" color="gray">无区域</Text>
-                      )}
-                    </Flex>
-                  </Box>
-                  <Badge className="admin-ping-server-count" size="1" variant="soft" color={boundTasks.length > 0 ? 'blue' : 'gray'}>
-                    {boundTasks.length} 项
-                  </Badge>
-                </Flex>
-
-                <div className="admin-ping-server-task-list">
-                  {boundTasks.length > 0 ? boundTasks.map((task) => (
-                    <Badge
-                      className="admin-ping-server-task-chip"
-                      key={task.id}
-                      size="1"
-                      variant="soft"
-                      color={task.all_clients ? 'green' : 'blue'}
-                      title={`${task.name} / ${task.type.toUpperCase()} / ${task.target}`}
-                    >
-                      {task.name}
-                    </Badge>
-                  )) : (
-                    <Text size="1" color="gray">暂无匹配任务</Text>
-                  )}
-                </div>
-              </div>
-            ))
-          )}
+      {loadError && (
+        <div className="sa-alert" role="alert">
+          <span>{loadError}</span>
+          <SaButton variant="outline" size="sm" onClick={() => void loadData()}>重试</SaButton>
         </div>
       )}
+
+      <StatGrid
+        label="探测任务概览"
+        items={[
+          { label: '任务总数', value: String(tasks.length), detail: `当前结果 ${currentResultCount}`, icon: <Activity /> },
+          { label: '全局任务', value: String(globalTaskCount), detail: '默认应用到全部服务器', icon: <Globe /> },
+          { label: '定向任务', value: String(selectedTaskCount), detail: '只在指定服务器运行', icon: <Server /> },
+          { label: '未分配', value: String(unboundTaskCount), detail: unboundTaskCount > 0 ? '尚未绑定服务器，暂不运行' : '没有闲置任务', icon: <Unlink /> },
+        ]}
+      />
+
+      <SaCard className="admin-ping-panel">
+        <div className="sa-toolbar admin-ping-filter-toolbar">
+          <div className="sa-toolbar-group">
+            <Segmented
+              label="视图"
+              value={viewMode}
+              onChange={(value) => setViewMode(value as TaskViewMode)}
+              options={[{ value: 'task', label: '任务视图' }, { value: 'server', label: '服务器视图' }]}
+            />
+            <div className="sa-search">
+              <Search size={14} aria-hidden="true" />
+              <input
+                className="sa-input admin-ping-search"
+                placeholder={viewMode === 'task' ? '搜索任务' : '搜索服务器'}
+                aria-label={viewMode === 'task' ? '搜索任务' : '搜索服务器'}
+                value={activeSearch}
+                onChange={(event) => {
+                  if (viewMode === 'task') {
+                    setTaskSearch(event.target.value);
+                  } else {
+                    setServerSearch(event.target.value);
+                  }
+                }}
+              />
+            </div>
+            <select
+              className="sa-input sa-select admin-ping-scope-select"
+              aria-label="范围筛选"
+              value={scopeFilter}
+              onChange={(event) => setScopeFilter(event.target.value as TaskScopeFilter)}
+            >
+              <option value="all">全部范围</option>
+              <option value="global">全局任务</option>
+              <option value="selected">定向任务</option>
+              <option value="unbound">未分配</option>
+            </select>
+          </div>
+          <div className="sa-toolbar-group">
+            <div className="admin-ping-interval-bar">
+              <span className="sa-form-label">探测间隔</span>
+              <InfoTip text="全局延迟探测周期（60–3600 秒），所有探测任务共用；单机覆盖可在「服务器 → 管理」中配置。" />
+              <input
+                type="number"
+                className="sa-input"
+                aria-label="延迟探测间隔（秒）"
+                min={60}
+                max={3600}
+                value={intervalDraft}
+                disabled={savingInterval}
+                onChange={(event) => setIntervalDraft(event.target.value)}
+                style={{ width: 72 }}
+              />
+              <span className="sa-aside">秒</span>
+              <SaButton
+                variant="outline"
+                size="sm"
+                disabled={savingInterval || !intervalDirty}
+                onClick={() => void handleSaveInterval()}
+              >
+                <Save size={13} /> {savingInterval ? '保存中…' : '保存'}
+              </SaButton>
+            </div>
+            <SaButton size="sm" onClick={() => openTaskModal(null)}><Plus size={16} /> 添加任务</SaButton>
+          </div>
+        </div>
+
+        {viewMode === 'task' ? (
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            modifiers={taskDragModifiers}
+            onDragStart={handleTaskDragStart}
+            onDragCancel={() => { taskDragBoundsRef.current = null; }}
+            onDragEnd={handleTaskDragEnd}
+          >
+            <div className="sa-table-scroll">
+              <table className="sa-table">
+                <thead>
+                  <tr>
+                    <th className="sa-td-narrow" aria-label="排序" />
+                    <th style={{ width: '20%', minWidth: 140 }}>名称</th>
+                    <th style={{ width: 72 }}>类型</th>
+                    <th style={{ width: '28%' }}>目标</th>
+                    <th className="sa-col-md" style={{ width: 96 }}>超时</th>
+                    <th style={{ width: '22%' }}>应用范围</th>
+                    <th className="sa-td-actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody ref={taskBodyRef}>
+                  <SortableContext items={filteredTasks.map((task) => task.id)} strategy={verticalListSortingStrategy}>
+                    {filteredTasks.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="sa-empty">
+                          {taskSearch || scopeFilter !== 'all' ? '没有匹配的探测任务' : '暂无探测任务'}
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredTasks.map((task) => (
+                        <TaskRow
+                          key={task.id}
+                          task={task}
+                          boundNames={getTaskScopeLabel(task, clients)}
+                          onEdit={openTaskModal}
+                          onDelete={(task) => setModal({ type: 'delete', task })}
+                          dragDisabled={taskDragDisabled}
+                        />
+                      ))
+                    )}
+                  </SortableContext>
+                </tbody>
+              </table>
+            </div>
+          </DndContext>
+        ) : (
+          <div className="sa-table-scroll">
+            <table className="sa-table">
+              <thead>
+                <tr>
+                  <th>服务器</th>
+                  <th className="sa-col-md">分组</th>
+                  <th>任务</th>
+                  <th className="sa-td-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredServerRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="sa-empty">
+                      {serverSearch || scopeFilter !== 'all' ? '没有匹配的服务器' : '暂无服务器'}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredServerRows.map(({ client, boundTasks }) => (
+                    <tr className="sa-tr admin-ping-server-row" key={client.uuid}>
+                      <td className="sa-td-server">
+                        <div className="sa-name-cell">
+                          <span className="sa-ellipsis admin-ping-server-name" title={client.name}>{client.name}</span>
+                          {client.region && <SaBadge variant="outline">{client.region}</SaBadge>}
+                        </div>
+                      </td>
+                      <td className="sa-col-md"><span className="sa-muted">{client.group || '未分组'}</span></td>
+                      <td>
+                        <div className="sa-chips">
+                          {boundTasks.length > 0 ? (
+                            <>
+                              <span className="sa-chip-count">{boundTasks.length} 项</span>
+                              {boundTasks.map((task) => {
+                                const effectiveTimeout = task.timeout_ms ?? DEFAULT_PING_TIMEOUT_MS;
+                                return (
+                                  <SaBadge
+                                    key={task.id}
+                                    variant={task.all_clients ? 'secondary' : 'outline'}
+                                    title={`${task.name} / ${task.type.toUpperCase()} / ${task.target} / 超时 ${effectiveTimeout} ms`}
+                                  >
+                                    {task.name}
+                                  </SaBadge>
+                                );
+                              })}
+                            </>
+                          ) : (
+                            <span className="sa-muted">暂无匹配任务</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="sa-td-actions">
+                        <SaButton variant="outline" size="sm" onClick={() => setModal({ type: 'assign', client })} aria-label={`分配 ${client.name} 的监控任务`}>
+                          <ListChecks size={14} /> 分配任务
+                        </SaButton>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div className="sa-table-footer">当前 {currentResultCount} 项</div>
+      </SaCard>
+
       <TaskDialog
-        open={dialogOpen}
-        onOpenChange={setDialogOpen}
+        open={modal?.type === 'task'}
+        onOpenChange={(open) => { if (!open) setModal(null); }}
         clients={clients}
-        editingTask={editingTask}
+        editingTask={modal?.type === 'task' ? modal.task : null}
         onSaved={(task) => {
           if (!task) {
-            loadData();
+            void loadData();
             return;
           }
           setTasks((current) => {
@@ -650,18 +995,27 @@ export default function AdminPingTasks() {
         }}
       />
 
-      <Dialog.Root open={Boolean(deleteTask)} onOpenChange={(open) => !open && setDeleteTask(null)}>
-        <Dialog.Content aria-describedby={undefined} style={{ maxWidth: 420 }}>
-          <Dialog.Title>删除 Ping 任务</Dialog.Title>
-          <Text size="2">
-            确定删除 <strong>{deleteTask?.name}</strong> 吗？相关 Ping 记录也会被清理。
-          </Text>
-          <Flex gap="3" justify="end" mt="4">
-            <Button variant="soft" onClick={() => setDeleteTask(null)}>取消</Button>
-            <Button color="red" onClick={handleDelete} disabled={pendingActions.has('ping:delete')}>确认删除</Button>
-          </Flex>
-        </Dialog.Content>
-      </Dialog.Root>
-    </Flex>
+      <NodeTasksDialog
+        client={modal?.type === 'assign' ? modal.client : null}
+        tasks={tasks}
+        onClose={() => setModal(null)}
+        onSaved={(updated) => {
+          mergeUpdatedTasks(updated);
+          void loadData(true);
+        }}
+      />
+
+      <ConfirmDialog
+        open={modal?.type === 'delete'}
+        onOpenChange={(open) => { if (!open) setModal(null); }}
+        title="删除探测任务"
+        description={<>确定删除 <strong>{modal?.type === 'delete' ? modal.task.name : ''}</strong> 吗？相关 Ping 记录也会被清理。</>}
+        confirmLabel="确认删除"
+        destructive
+        keepOpenOnConfirm
+        confirmDisabled={pendingActions.has('ping:delete')}
+        onConfirm={() => { void handleDelete(); }}
+      />
+    </div>
   );
 }

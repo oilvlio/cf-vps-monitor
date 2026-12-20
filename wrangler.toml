@@ -1,3 +1,5 @@
+# 全仓库唯一的 Wrangler 配置真源：生产部署（scripts/deploy-cloudflare.mjs）
+# 与本地开发（worker/package.json 通过 -c ../wrangler.toml 引用）共用本文件。
 name = "cf-vps-monitor"
 main = "worker/src/index.ts"
 compatibility_date = "2026-06-21"
@@ -7,38 +9,60 @@ preview_urls = true
 
 [observability]
 enabled = true
+# 只对错误路径全量记录：关闭每个请求的 invocation 日志（agent 每 3 秒上报 +
+# 每 2 分钟 cron 会产生大量噪音，很容易吃满免费额度）。worker 代码只在错误 /
+# 降级路径写 console.error / console.warn，所以采样率保持 1，确保这些日志不被丢弃。
 head_sampling_rate = 1
 
 [observability.logs]
-invocation_logs = true
+invocation_logs = false
 head_sampling_rate = 1
 
-[placement]
-mode = "smart"
-
 [triggers]
-crons = ["*/2 * * * *"]
+crons = ["*/2 * * * *", "*/6 * * * *", "*/30 * * * *", "17 3 * * *"]
+
+# 高频入口（公开读、Agent 正常上报、WebSocket 建连）只用原生
+# Rate Limiting 绑定：按机房近似计数，没有 DO 往返，也不占用 DO 的请求 / 写入额度。
+# 敏感低频入口（管理员恢复 POST、Agent 鉴权失败、setup 初始化）仍走 RATE_LIMIT DO。
+[[ratelimits]]
+name = "RATE_LIMIT_120"
+namespace_id = "4039121"
+
+  [ratelimits.simple]
+  limit = 120
+  period = 60
+
+[[ratelimits]]
+name = "RATE_LIMIT_30"
+namespace_id = "4039122"
+
+  [ratelimits.simple]
+  limit = 30
+  period = 60
 
 [[durable_objects.bindings]]
 name = "LIVE_DATA"
-class_name = "LiveDataDO"
+class_name = "LiveDataDOv2"
 
 [[durable_objects.bindings]]
 name = "RATE_LIMIT"
-class_name = "RateLimitDO"
+class_name = "RateLimitDOv2"
 
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["LiveDataDO"]
+[exports.LiveDataDOv2]
+type = "durable-object"
+storage = "sqlite"
 
-[[migrations]]
-tag = "v2"
-new_sqlite_classes = ["RateLimitDO"]
+[exports.RateLimitDOv2]
+type = "durable-object"
+storage = "sqlite"
 
 [vars]
 SUPABASE_URL = "https://PROJECT_REF.supabase.co"
 
 [assets]
 directory = "frontend/dist"
+binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*", "/ping", "/agent/*"]
+# 第三方主题在构建时打包进 frontend/dist/mt/，内置资源在 /assets/*；
+# 静态资源目录直接由 Workers Static Assets 返回，其余路径（含 `/` 标题注入）交给 Worker。
+run_worker_first = ["/*", "!/assets/*", "!/mt/*", "!/images/*", "!/favicon*"]

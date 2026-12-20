@@ -1,8 +1,7 @@
 export const LIVE_POLL_INTERVAL_ACTIVE = 3000;
 export const LIVE_POLL_INTERVAL_IDLE = 2 * 60 * 1000;
-// 与 normalizeLivePollConfig 的默认值保持一致（此前是 10 分钟，与设置默认值不符）
+// 与 normalizeLivePollConfig 的默认值保持一致
 export const LIVE_POLL_ACTIVE_MAX_DURATION = 2 * 60 * 1000;
-export const LIVE_POLL_SETTINGS_UPDATED_EVENT = 'cf-monitor:live-poll-settings-updated';
 
 /**
  * WebSocket 重连退避序列。
@@ -15,6 +14,15 @@ export const LIVE_WS_RECONNECT_BACKOFF_MS = [5_000, 10_000, 30_000, 60_000] as c
 
 /** 连续失败达到此次数即判定为硬故障（如代理阻断 WebSocket），停止重连。 */
 export const LIVE_WS_FAILURE_CIRCUIT_BREAK = 10;
+
+/**
+ * 标签页隐藏后保留观看身份的时间。
+ *
+ * 隐藏超过这个时长就主动断开 WebSocket：DO 会在最后一个观看连接离开后
+ * 按保持时长把 Agent 切回 idle 上报。手机后台/被遗忘的标签页不会因为
+ * 服务端的绝对到期时间另行兜住浏览器冻结定时器的情况。
+ */
+export const LIVE_WS_HIDDEN_CLOSE_MS = 45_000;
 
 export interface LivePollConfig {
   activeIntervalMs: number;
@@ -47,9 +55,9 @@ function secondsToMsSetting(
 
 export function normalizeLivePollConfig(settings: LivePollSettings | null | undefined): LivePollConfig {
   return {
-    activeIntervalMs: secondsToMsSetting(settings?.live_poll_active_interval_sec, 3, 3, 300),
+    activeIntervalMs: secondsToMsSetting(settings?.live_poll_active_interval_sec, 3, 2, 300),
     idleIntervalMs: secondsToMsSetting(settings?.live_poll_idle_interval_sec, 120, 60, 3600),
-    activeMaxDurationMs: secondsToMsSetting(settings?.live_poll_active_max_duration_sec, 120, 60, 3600),
+    activeMaxDurationMs: secondsToMsSetting(settings?.live_poll_active_max_duration_sec, 120, 10, 120),
   };
 }
 

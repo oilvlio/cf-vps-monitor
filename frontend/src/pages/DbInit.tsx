@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 
 type InitInfo = {
   ok: boolean;
+  locked?: boolean;
   project_ref?: string | null;
   migration_count?: number;
 };
@@ -36,7 +37,10 @@ export default function DbInit() {
 
   React.useEffect(() => {
     fetch('/api/setup/database/init')
-      .then((response) => response.json())
+      .then(async (response) => {
+        if (response.status === 404) return { ok: false, locked: true };
+        return response.json() as Promise<InitInfo>;
+      })
       .then(setInfo)
       .catch(() => setInfo({ ok: false }));
   }, []);
@@ -78,49 +82,64 @@ export default function DbInit() {
           </Box>
           <Heading size="6">初始化数据库</Heading>
           <Text size="2" color="gray" align="center">
-            输入 1 小时有效的 Supabase Access Token，一键创建所需表、索引和 RPC。
+            输入 Supabase Access Token（建议最短有效期，并勾选 Database 权限），一键创建所需表、索引和 RPC。
           </Text>
         </Flex>
 
         <Separator size="4" mb="4" />
 
-        <Flex className="db-init-meta" gap="2" wrap="wrap" mb="4">
-          <Badge color={info?.ok ? 'green' : 'red'} variant="soft">
-            项目: {info?.project_ref || '未识别'}
-          </Badge>
-          <Badge color="gray" variant="soft">
-            迁移: {info?.migration_count ?? '-'}
-          </Badge>
-        </Flex>
-
-        <form onSubmit={submit}>
-          <Flex direction="column" gap="4">
-            <label htmlFor="supabase-access-token">
-              <Text size="2" weight="bold" style={{ marginBottom: 6, display: 'inline-block' }}>
-                Supabase Access Token
+        {info?.locked ? (
+          <Flex direction="column" gap="3">
+            <Box className="db-init-result is-error">
+              <Text size="2">
+                数据库已初始化。如需执行新迁移，请先登录管理员账号后再访问此页面。
               </Text>
-              <TextField.Root
-                id="supabase-access-token"
-                size="3"
-                type="password"
-                value={token}
-                onChange={(event) => setToken(event.target.value)}
-                placeholder="sbp_xxx"
-                autoComplete="off"
-                disabled={loading}
-              >
-                <TextField.Slot>
-                  <KeyRound size={16} />
-                </TextField.Slot>
-              </TextField.Root>
-            </label>
-
-            <Button type="submit" size="3" disabled={loading || !info?.ok} style={{ height: 44, fontWeight: 700 }}>
-              {loading ? <Loader2 className="db-init-spin" size={18} /> : <Database size={18} />}
-              {loading ? '正在初始化...' : '一键初始化数据库'}
+            </Box>
+            <Button asChild size="3" variant="soft" style={{ width: '100%' }}>
+              <Link to="/login">前往登录</Link>
             </Button>
           </Flex>
-        </form>
+        ) : (
+          <>
+            <Flex className="db-init-meta" gap="2" wrap="wrap" mb="4">
+              <Badge color={info?.ok ? 'green' : 'red'} variant="soft">
+                项目: {info?.project_ref || '未识别'}
+              </Badge>
+              <Badge color="gray" variant="soft">
+                迁移: {info?.migration_count ?? '-'}
+              </Badge>
+            </Flex>
+
+            <form onSubmit={submit}>
+              <Flex direction="column" gap="4">
+                <label htmlFor="supabase-access-token">
+                  <Text size="2" weight="bold" style={{ marginBottom: 6, display: 'inline-block' }}>
+                    Supabase Access Token
+                  </Text>
+                  <TextField.Root
+                    id="supabase-access-token"
+                    size="3"
+                    type="password"
+                    value={token}
+                    onChange={(event) => { setToken(event.target.value); setResult(null); }}
+                    placeholder="sbp_xxx"
+                    autoComplete="off"
+                    disabled={loading}
+                  >
+                    <TextField.Slot>
+                      <KeyRound size={16} />
+                    </TextField.Slot>
+                  </TextField.Root>
+                </label>
+
+                <Button type="submit" size="3" disabled={loading || !info?.ok} style={{ height: 44, fontWeight: 700 }}>
+                  {loading ? <Loader2 className="db-init-spin" size={18} /> : <Database size={18} />}
+                  {loading ? '正在初始化...' : '一键初始化数据库'}
+                </Button>
+              </Flex>
+            </form>
+          </>
+        )}
 
         {result && (
           <Box className={`db-init-result ${done ? 'is-success' : 'is-error'}`} mt="4">
@@ -145,7 +164,7 @@ export default function DbInit() {
 
         {done && (
           <Button asChild size="3" variant="soft" mt="4" style={{ width: '100%' }}>
-            <Link to="/admin/login">进入后台登录</Link>
+            <Link to="/login">进入后台登录</Link>
           </Button>
         )}
       </Card>

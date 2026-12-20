@@ -1,22 +1,22 @@
 {
   "name": "cf-vps-monitor",
-  "version": "2.0.3",
+  "version": "0.0.1",
   "description": "Cloudflare Worker VPS monitor system",
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "lint": "wrangler types --check && tsc --noEmit",
+    "dev": "wrangler dev -c ../wrangler.toml",
+    "lint": "wrangler types --check -c ../wrangler.toml && tsc --noEmit && eslint src",
     "test": "node --test",
-    "build": "node ../scripts/generate-migrations.mjs && wrangler types --check && tsc --noEmit",
+    "build": "node ../scripts/generate-migrations.mjs && wrangler types --check -c ../wrangler.toml && tsc --noEmit",
     "build:frontend": "npm --prefix ../frontend run build",
     "predeploy": "npm run build:frontend && npm run build",
     "deploy": "node ../scripts/deploy-cloudflare.mjs"
   },
   "dependencies": {
     "fflate": "^0.8.3",
-    "hono": "^4.13.7",
-    "jose": "^5.0.0"
+    "hono": "^4.13.16",
+    "postgres": "^4.3.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.0.0",

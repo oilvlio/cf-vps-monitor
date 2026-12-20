@@ -1,7 +1,6 @@
 import { formatBytes } from './format';
 
 export const BYTES_PER_GB = 1024 * 1024 * 1024;
-export const BYTES_PER_TB = BYTES_PER_GB * 1024;
 
 export const TRAFFIC_LIMIT_TYPES = [
   { label: '总计', value: 'sum' },
@@ -13,7 +12,6 @@ export const TRAFFIC_LIMIT_TYPES = [
 
 export const TRAFFIC_LIMIT_UNITS = [
   { label: 'GB', value: 'GB', factor: BYTES_PER_GB },
-  { label: 'TB', value: 'TB', factor: BYTES_PER_TB },
 ] as const;
 
 export const BANDWIDTH_UNITS = ['Mbps', 'Gbps'] as const;
@@ -56,7 +54,7 @@ export function createTrafficLimitFormValue(limit?: number, type?: string | null
     return {
       mode: 'bandwidth',
       value: '',
-      unit: 'TB',
+      unit: 'GB',
       type: 'sum',
       bandwidthValue: bandwidth.value,
       bandwidthUnit: bandwidth.unit,
@@ -68,16 +66,15 @@ export function createTrafficLimitFormValue(limit?: number, type?: string | null
     return {
       mode: 'unlimited',
       value: '',
-      unit: 'TB',
+      unit: 'GB',
       type: parseTrafficLimitType(type),
       bandwidthValue: '',
       bandwidthUnit: 'Mbps',
     };
   }
 
-  const unit: TrafficLimitUnit = bytes >= BYTES_PER_TB ? 'TB' : 'GB';
-  const factor = unit === 'TB' ? BYTES_PER_TB : BYTES_PER_GB;
-  const value = Number((bytes / factor).toFixed(2));
+  const unit: TrafficLimitUnit = 'GB';
+  const value = Number((bytes / BYTES_PER_GB).toFixed(2));
 
   return {
     mode: 'quota',

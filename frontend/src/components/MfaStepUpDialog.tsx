@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
-import { Button, Dialog, Flex, SegmentedControl, Text, TextField } from '@radix-ui/themes';
+import { useEffect, useId, useRef, useState } from 'react';
 import { KeyRound, ShieldCheck } from 'lucide-react';
+import { Button, Dialog, FormInput, Segmented } from './ui/minimal';
 import { buildApiRequest } from '../utils/api';
 import { normalizeMfaCode, registerMfaStepUpHandler, type MfaMethod } from '../utils/mfa';
 
 export default function MfaStepUpDialog() {
+  const formId = useId();
   const resolver = useRef<((value: boolean) => void) | null>(null);
   const pendingRequestRef = useRef<{ resolver: (value: boolean) => void; controller: AbortController } | null>(null);
   const [open, setOpen] = useState(false);
@@ -78,68 +79,71 @@ export default function MfaStepUpDialog() {
   };
 
   return (
-    <Dialog.Root open={open} onOpenChange={(nextOpen) => {
-      if (!nextOpen) finish(false);
-    }}>
-      <Dialog.Content className="mfa-step-up-dialog" style={{ maxWidth: 420 }}>
-        <Dialog.Title>
-          <Flex align="center" gap="2"><ShieldCheck size={20} />确认敏感操作</Flex>
-        </Dialog.Title>
-        <Dialog.Description size="2" color="gray" mb="4">
-          本次验证通过后，5 分钟内执行敏感操作无需重复输入。
-        </Dialog.Description>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) finish(false);
+      }}
+      size="sm"
+      title={
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <ShieldCheck size={18} />
+          确认敏感操作
+        </span>
+      }
+      description="本次验证通过后，5 分钟内执行敏感操作无需重复输入。"
+      footer={
+        <>
+          <Button variant="outline" onClick={() => finish(false)}>
+            取消
+          </Button>
+          <Button type="submit" form={formId} disabled={submitting}>
+            <KeyRound size={16} />{submitting ? '验证中...' : '确认'}
+          </Button>
+        </>
+      }
+    >
+      <form
+        id={formId}
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit();
+        }}
+        style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+      >
+        <Segmented
+          label="验证方式"
+          value={method}
+          disabled={submitting}
+          onChange={(value) => {
+            if (pendingRequestRef.current) return;
+            setMethod(value);
+            setCode('');
+            setError('');
+          }}
+          options={[
+            { value: 'totp', label: '动态验证码' },
+            { value: 'recovery_code', label: '恢复码' },
+          ]}
+        />
 
-        <Flex direction="column" gap="3">
-          <SegmentedControl.Root
-            value={method}
-            disabled={submitting}
-            onValueChange={(value) => {
-              if (pendingRequestRef.current) return;
-              setMethod(value as MfaMethod);
-              setCode('');
-              setError('');
-            }}
-          >
-            <SegmentedControl.Item value="totp">动态验证码</SegmentedControl.Item>
-            <SegmentedControl.Item value="recovery_code">恢复码</SegmentedControl.Item>
-          </SegmentedControl.Root>
+        <FormInput
+          label={method === 'totp' ? '6 位验证码' : '一次性恢复码'}
+          value={code}
+          onChange={setCode}
+          disabled={submitting}
+          placeholder={method === 'totp' ? '000000' : 'XXXX-XXXX-XXXX-XXXX-XXXX-XXXX'}
+          autoComplete="one-time-code"
+          inputMode={method === 'totp' ? 'numeric' : 'text'}
+          autoFocus
+        />
 
-          <label htmlFor="mfa-step-up-code">
-            <Text size="2" weight="bold">
-              {method === 'totp' ? '6 位验证码' : '一次性恢复码'}
-            </Text>
-            <TextField.Root
-              id="mfa-step-up-code"
-              mt="1"
-              size="3"
-              value={code}
-              readOnly={submitting}
-              onChange={(event) => setCode(event.target.value)}
-              placeholder={method === 'totp' ? '000000' : 'XXXX-XXXX-XXXX-XXXX-XXXX-XXXX'}
-              autoComplete="one-time-code"
-              inputMode={method === 'totp' ? 'numeric' : 'text'}
-              autoFocus
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  event.preventDefault();
-                  void submit();
-                }
-              }}
-            />
-          </label>
-
-          {error && <Text size="2" color="red" role="alert">{error}</Text>}
-
-          <Flex justify="end" gap="2" mt="2">
-            <Button variant="soft" color="gray" onClick={() => finish(false)}>
-              取消
-            </Button>
-            <Button disabled={submitting} onClick={() => void submit()}>
-              <KeyRound size={16} />{submitting ? '验证中...' : '确认'}
-            </Button>
-          </Flex>
-        </Flex>
-      </Dialog.Content>
-    </Dialog.Root>
+        {error && (
+          <div className="sa-alert" role="alert" style={{ color: 'var(--sa-destructive)' }}>
+            {error}
+          </div>
+        )}
+      </form>
+    </Dialog>
   );
 }

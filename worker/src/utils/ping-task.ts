@@ -1,11 +1,18 @@
 import type { PingTask } from '../db/queries';
 
-export const PING_TASK_TYPES = ['icmp', 'tcp', 'http'] as const;
+export const PING_TASK_TYPES = ['icmp', 'tcp'] as const;
 export const MIN_PING_INTERVAL_SEC = 60;
 export const MAX_PING_INTERVAL_SEC = 86_400;
 export const MAX_PING_TASK_NAME_LENGTH = 128;
 export const MAX_PING_TARGET_LENGTH = 512;
 export const MAX_PING_TASK_CLIENTS = 500;
+// 任务本身的注册上限。每个任务都会在每个绑定节点上按最小 60 秒周期探测，
+// 不限制任务数量等于允许一条管理操作放大成无上限的探测负载。
+export const MAX_PING_TASKS = 100;
+/** 探测高延迟阈值（毫秒）；超过阈值后 Agent 最多补测 3 次。与 Agent 侧 clamps 保持一致。 */
+export const DEFAULT_PING_TIMEOUT_MS = 1000;
+export const MIN_PING_TIMEOUT_MS = 100;
+export const MAX_PING_TIMEOUT_MS = 5000;
 
 type PingTaskType = typeof PING_TASK_TYPES[number];
 
@@ -21,6 +28,12 @@ function asObject(value: unknown): Record<string, unknown> {
 
 function isPingTaskType(value: string): value is PingTaskType {
   return (PING_TASK_TYPES as readonly string[]).includes(value);
+}
+
+export function pingTaskLimitError(existingCount: number): string | null {
+  return existingCount >= MAX_PING_TASKS
+    ? `Ping 任务数量已达到上限 ${MAX_PING_TASKS}`
+    : null;
 }
 
 function readBoolean(value: unknown, fallback: boolean): boolean {
@@ -96,7 +109,7 @@ function isBlockedIpv6(host: string): boolean {
   let normalized = host.toLowerCase().replace(/^\[|\]$/g, '');
   if (!normalized.includes(':')) return false;
   try {
-    // ICMP accepts bare IPs, unlike the URL-based TCP/HTTP paths. Normalize
+    // ICMP accepts bare IPs, unlike the URL-based TCP path. Normalize
     // equivalent IPv6 spellings before checking the address boundary.
     normalized = new URL(`http://[${normalized}]/`).hostname.slice(1, -1);
   } catch {
@@ -149,22 +162,6 @@ function validateTcpTarget(target: string): string | null {
   }
 }
 
-function validateHttpTarget(target: string): string | null {
-  try {
-    const url = new URL(target);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      return 'HTTP 目标必须使用 http:// 或 https://';
-    }
-    if (!url.hostname) return 'HTTP 目标必须包含 host';
-    if (url.username || url.password) return 'HTTP 目标不能包含用户名或密码';
-    const boundaryError = validateNetworkBoundary(url.hostname);
-    if (boundaryError) return boundaryError;
-    return null;
-  } catch {
-    return 'HTTP 目标必须是有效 URL';
-  }
-}
-
 function validateIcmpTarget(target: string): string | null {
   if (/\s/.test(target)) return 'ICMP 目标不能包含空白字符';
   if (target.includes('://')) return 'ICMP 目标必须是主机名或 IP';
@@ -183,8 +180,6 @@ function validateTarget(type: PingTaskType, target: string): string | null {
   switch (type) {
     case 'tcp':
       return validateTcpTarget(target);
-    case 'http':
-      return validateHttpTarget(target);
     case 'icmp':
       return validateIcmpTarget(target);
   }
@@ -206,7 +201,7 @@ export function validatePingTaskInput(
 
   const typeValue = String(body.type ?? 'icmp').trim().toLowerCase();
   if (!isPingTaskType(typeValue)) {
-    errors.push('Ping 类型必须是 icmp、tcp 或 http');
+    errors.push('Ping 类型必须是 icmp 或 tcp');
   }
   const type: PingTaskType = isPingTaskType(typeValue) ? typeValue : 'icmp';
 
@@ -224,11 +219,20 @@ export function validatePingTaskInput(
   }
   const intervalSec = Number.isInteger(intervalValue) ? intervalValue : 60;
 
+  const timeoutValue = Number(body.timeout_ms ?? DEFAULT_PING_TIMEOUT_MS);
+  if (
+    !Number.isInteger(timeoutValue) ||
+    timeoutValue < MIN_PING_TIMEOUT_MS ||
+    timeoutValue > MAX_PING_TIMEOUT_MS
+  ) {
+    errors.push(`探测超时必须是 ${MIN_PING_TIMEOUT_MS} 到 ${MAX_PING_TIMEOUT_MS} 毫秒之间的整数`);
+  }
+  const timeoutMs = Number.isInteger(timeoutValue) ? timeoutValue : DEFAULT_PING_TIMEOUT_MS;
+
+  // 定向任务允许暂不绑定任何客户端：任务先创建，之后再按服务器勾选分配。
+  // 未绑定的任务不会下发给任何 Agent，也不会产生探测记录。
   const allClients = readBoolean(body.all_clients, false);
   const clients = allClients ? [] : readStringArray(body.clients);
-  if (!allClients && clients.length === 0) {
-    errors.push('定向任务至少需要绑定一个客户端');
-  }
 
   if (allowedClientIds && clients.some(client => !allowedClientIds.has(client))) {
     errors.push('任务包含不存在的客户端');
@@ -247,6 +251,9 @@ export function validatePingTaskInput(
       type,
       target,
       interval_sec: intervalSec,
+      timeout_ms: timeoutMs,
     },
   };
 }
+
+

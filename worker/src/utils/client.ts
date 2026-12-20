@@ -10,7 +10,6 @@ const TEXT_LIMITS: Record<string, number> = {
   ipv4: 128,
   ipv6: 128,
   region: 128,
-  remark: 1000,
   public_remark: 1000,
   version: 128,
   currency: 16,
@@ -18,8 +17,8 @@ const TEXT_LIMITS: Record<string, number> = {
   group: 128,
 };
 const TEXT_FIELDS = new Set(Object.keys(TEXT_LIMITS));
-const BOOLEAN_FIELDS = new Set(['auto_renewal', 'hidden']);
-const INTEGER_FIELDS = new Set(['cpu_cores', 'billing_cycle', 'mem_total', 'swap_total', 'disk_total', 'traffic_limit', 'traffic_reset_day']);
+const BOOLEAN_FIELDS = new Set(['auto_renewal']);
+const INTEGER_FIELDS = new Set(['cpu_cores', 'billing_cycle', 'mem_total', 'swap_total', 'disk_total', 'traffic_limit', 'traffic_reset_day', 'sort_order']);
 const NUMBER_FIELDS = new Set(['price']);
 const TRAFFIC_LIMIT_TYPES = new Set(['sum', 'max', 'min', 'up', 'down', 'unlimited']);
 const MAX_TAGS = 50;
@@ -36,7 +35,7 @@ type ClientUpdateValidationResult =
   | { ok: false; errors: string[] };
 
 type ClientCreateValidationResult =
-  | { ok: true; client: { uuid: string; token: string; name: string } }
+  | { ok: true; client: { uuid: string; token: string; name: string; group?: string } }
   | { ok: false; errors: string[] };
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -84,6 +83,8 @@ function numericBounds(field: string): { min: number; max: number } {
       return { min: -1, max: 36_500 };
     case 'traffic_reset_day':
       return { min: 1, max: 31 };
+    case 'sort_order':
+      return { min: -2147483648, max: 2147483647 };
     case 'traffic_limit':
     case 'mem_total':
     case 'swap_total':
@@ -181,12 +182,12 @@ export async function hashAgentToken(token: string): Promise<string> {
   return `sha256:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`;
 }
 
-export function isAgentTokenHash(token: string): boolean {
+function isAgentTokenHash(token: string): boolean {
   return AGENT_TOKEN_HASH_PATTERN.test(token.trim());
 }
 
-export function isAgentTokenShape(token: string): boolean {
-  return !isAgentTokenHash(token)
+export function isAgentTokenShape(token: unknown): token is string {
+  return typeof token === 'string' && !isAgentTokenHash(token)
     && token.length >= MIN_AGENT_TOKEN_LENGTH
     && token.length <= MAX_AGENT_TOKEN_LENGTH
     && AGENT_TOKEN_PATTERN.test(token);
@@ -213,7 +214,7 @@ export function validateClientCreateInput(input: unknown): ClientCreateValidatio
   }
 
   const errors: string[] = [];
-  const allowedFields = new Set(['uuid', 'token', 'name']);
+  const allowedFields = new Set(['uuid', 'token', 'name', 'group']);
   for (const field of Object.keys(input)) {
     if (!allowedFields.has(field)) {
       errors.push(`不允许创建字段: ${field}`);
@@ -223,12 +224,13 @@ export function validateClientCreateInput(input: unknown): ClientCreateValidatio
   const uuid = readIdentifier(input.uuid, 'uuid', crypto.randomUUID(), errors);
   const token = readToken(input.token, generateAgentToken(), errors);
   const name = readString(input.name, 'name', TEXT_LIMITS.name, errors) || '未命名服务器';
+  const group = readString(input.group, 'group', TEXT_LIMITS.group, errors);
 
   if (errors.length > 0) {
     return { ok: false, errors };
   }
 
-  return { ok: true, client: { uuid, token, name } };
+  return { ok: true, client: { uuid, token, name, ...(group ? { group } : {}) } };
 }
 
 export function validateClientUpdateInput(input: unknown): ClientUpdateValidationResult {

@@ -1,6 +1,9 @@
 {
   "name": "cf-vps-monitor-monorepo",
   "private": true,
+  "engines": {
+    "node": ">=24 <25"
+  },
   "license": "MIT",
   "type": "module",
   "workspaces": [
@@ -10,13 +13,14 @@
   "scripts": {
     "postinstall": "node scripts/install-wrangler-wrapper.mjs",
     "lint": "npm --prefix frontend run lint && npm --prefix worker run lint",
+    "lint:eslint": "eslint frontend/src worker/src",
+    "format": "prettier --write .",
     "build:migrations": "node scripts/generate-migrations.mjs",
     "build": "npm --prefix frontend run build && npm --prefix worker run build",
     "test:js": "node --test",
     "test:go": "cd agent && go test ./...",
     "test": "npm run test:js && npm run test:go",
-    "security:check": "node scripts/security-check.mjs",
-    "verify": "npm run lint && npm run build && npm test && npm run security:check",
+    "verify": "npm run lint && npm run build && npm test",
     "verify:cloudflare": "node scripts/deploy-cloudflare.mjs --dry-run --outdir worker/.tmp/wrangler-dry-run --metafile worker/.tmp/wrangler-dry-run/metafile.json",
     "deploy": "node scripts/deploy-cloudflare.mjs",
     "dev:worker": "npm --prefix worker run dev",
@@ -32,18 +36,28 @@
       },
       "JWT_SECRET": {
         "description": "后台登录会话签名密钥。建议使用至少 32 个字符的随机字符串。"
+      },
+      "SETTINGS_ENCRYPTION_KEY": {
+        "description": "设置凭据加密密钥。独立生成至少 32 个字符的随机字符串，长期保留，不要随 JWT_SECRET 轮换。"
       }
     }
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.5.8",
+    "@eslint/js": "^10.0.1",
     "esbuild": "0.28.1",
-    "miniflare": "4.20260730.0"
+    "eslint": "^10.15.0",
+    "eslint-config-prettier": "^10.1.8",
+    "globals": "^17.0.0",
+    "miniflare": "4.20260730.0",
+    "prettier": "^3.10.1",
+    "typescript-eslint": "^8.74.0"
   },
   "overrides": {
     "miniflare": {
-      "sharp": "0.35.4",
-      "undici": "7.29.0"
-    }
+      "sharp": "0.35.5",
+      "undici": "7.30.1"
+    },
+    "ws": "8.23.1"
   }
 }

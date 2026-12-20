@@ -66,6 +66,12 @@ const RECORD_PERSISTENCE_SETTING_KEYS = new Set([
   'ping_record_preserve_time',
 ]);
 const HISTORY_RETENTION_SETTING_KEYS = new Set(['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time']);
+function settingsSaveErrorMessage(error: unknown): string {
+  // 凭据加密需要 SETTINGS_ENCRYPTION_KEY；缺失/过短时给出可操作的提示，而不是笼统的 500。
+  return error instanceof Error && error.message.includes('SETTINGS_ENCRYPTION_KEY')
+    ? '服务端未配置 SETTINGS_ENCRYPTION_KEY（至少 32 字节），无法保存凭据类设置'
+    : '保存失败';
+}
 const SETTINGS_SCOPE_KEYS = {
   site: [
     'site_title',
@@ -1310,8 +1316,9 @@ adminRoutes.post('/settings', async (c) => {
       }));
     }
     return c.json({ success: true, ignored: normalized.ignoredKeys, changed: changedKeys.length, noop: false });
-  } catch {
-    return c.json({ error: '保存失败' }, 500);
+  } catch (error) {
+    console.error('[settings] save failed:', errorDetail(error));
+    return c.json({ error: settingsSaveErrorMessage(error) }, 500);
   }
 });
 
@@ -1597,20 +1604,54 @@ adminRoutes.get('/alert-channels', async (c) => {
 });
 
 adminRoutes.put('/alert-channels', async (c) => {
-  const parsed = await readAdminJsonObject(c);
-  if (!parsed.ok) return parsed.response;
-  const filtered: Record<string, unknown> = {};
-  for (const key of SETTINGS_SCOPE_KEYS.notification) {
-    if (key in parsed.body) filtered[key] = parsed.body[key];
+  try {
+    const parsed = await readAdminJsonObject(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+    const filtered: Record<string, unknown> = {};
+    for (const key of SETTINGS_SCOPE_KEYS.notification) {
+      if (!(key in body)) continue;
+      const definition = SETTING_SCHEMA[key];
+      if ('sensitive' in definition && definition.sensitive) {
+        // 与 POST /settings 对齐：空串和掩码预览表示「未改动」，显式 _clear 才清空。
+        if (body[`${key}_clear`] === true || body[`${key}_clear`] === 'true') {
+          filtered[key] = '';
+          continue;
+        }
+        if (body[key] === '' || isMaskedSecretPreview(body[key])) continue;
+      }
+      filtered[key] = body[key];
+    }
+    const normalized = sanitizeSettingsForStorage(filtered, { selfHost: new URL(c.req.url).hostname });
+    if (!normalized.ok) {
+      return c.json({ error: '渠道设置校验失败', details: normalized.errors }, 400);
+    }
+
+    const database = getDatabase(c.env);
+    // 只写真正变化的键：避免每次保存都重新加密并改写未变化的行（D1 按行计写入）。
+    const currentSettings = buildAdminSettings(
+      await db.getSettingsByKeys(database, Object.keys(normalized.settings), true),
+    );
+    const changedSettings = Object.fromEntries(
+      Object.entries(normalized.settings).filter(([key, value]) => currentSettings[key] !== value),
+    );
+    const changedKeys = Object.keys(changedSettings);
+    if (changedKeys.length === 0) {
+      return c.json({ success: true, changed: 0, noop: true });
+    }
+
+    await db.setSettings(database, changedSettings);
+    invalidateAdminSettingsCache();
+    // 审计只记键名，不记值。
+    c.executionCtx?.waitUntil(
+      db.insertAuditLog(database, c.get('username')!, 'settings_edit', `修改通知渠道: ${changedKeys.join(',')}`)
+        .catch((error) => console.error('[alert-channels] audit log failed:', errorDetail(error))),
+    );
+    return c.json({ success: true, changed: changedKeys.length, noop: false });
+  } catch (error) {
+    console.error('[alert-channels] save failed:', errorDetail(error));
+    return c.json({ error: settingsSaveErrorMessage(error) }, 500);
   }
-  const normalized = sanitizeSettingsForStorage(filtered, { selfHost: new URL(c.req.url).host });
-  if (!normalized.ok) {
-    return c.json({ error: '渠道设置校验失败', details: normalized.errors }, 400);
-  }
-  const database = getDatabase(c.env);
-  await db.setSettings(database, normalized.settings);
-  invalidateAdminSettingsCache();
-  return c.json({ success: true, changed: Object.keys(normalized.settings).length });
 });
 
 // ============ 账户管理 ============

@@ -331,7 +331,25 @@ const D1_SCHEMA_STATEMENTS: readonly string[] = [
     updated_at INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER NOT NULL DEFAULT 0
   )`,
+  `CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
 ];
+
+// 建表语句集合的内容指纹：改动任何一条语句都会得到新版本号，无需手工维护。
+function fingerprintStatements(statements: readonly string[]): string {
+  const text = statements.join('\n');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `v1:${hash.toString(16).padStart(8, '0')}`;
+}
+
+const D1_SCHEMA_VERSION = fingerprintStatements(D1_SCHEMA_STATEMENTS);
+const D1_SCHEMA_META_KEY = 'd1_schema';
 
 // 只读查询使用 D1 Sessions API（first-unconstrained）以命中就近只读副本；
 // schema 初始化、鉴权/令牌/会话校验、告警去重状态及写入/修改后回读继续直接走主库 binding。
@@ -364,14 +382,44 @@ export function isD1NoSuchTableError(error: unknown): boolean {
 
 const d1SchemaInitPromises = new WeakMap<object, Promise<void>>();
 
-export async function ensureD1Schema(d1: D1DatabaseLike): Promise<void> {
+async function readStoredD1SchemaVersion(d1: D1DatabaseLike): Promise<string | null> {
+  try {
+    const row = await d1
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .bind(D1_SCHEMA_META_KEY)
+      .first<{ value: string }>();
+    return row?.value ?? null;
+  } catch (error) {
+    // 旧库还没有 schema_meta：视为未初始化，走一次完整建表后补上版本记录。
+    if (isD1NoSuchTableError(error)) return null;
+    throw error;
+  }
+}
+
+async function initD1Schema(d1: D1DatabaseLike, force: boolean): Promise<void> {
+  // 版本一致就只花一次主键查询；原先每次冷启动都要执行全部建表语句。
+  if (!force && await readStoredD1SchemaVersion(d1) === D1_SCHEMA_VERSION) return;
+  await runD1Batch(d1, [
+    ...D1_SCHEMA_STATEMENTS.map(sql => d1.prepare(sql)),
+    d1
+      .prepare(
+        `INSERT INTO schema_meta (key, value) VALUES (?, ?)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      )
+      .bind(D1_SCHEMA_META_KEY, D1_SCHEMA_VERSION),
+  ]);
+}
+
+/**
+ * 保证主库表结构就绪。同一 isolate 内只检查一次；`force` 用于「no such table」兜底，
+ * 跳过版本检查并强制重跑建表（例如表被手工删除后）。
+ */
+export async function ensureD1Schema(d1: D1DatabaseLike, force = false): Promise<void> {
   const key = d1 as unknown as object;
+  if (force) d1SchemaInitPromises.delete(key);
   let pending = d1SchemaInitPromises.get(key);
   if (!pending) {
-    pending = runD1Batch(
-      d1,
-      D1_SCHEMA_STATEMENTS.map(sql => d1.prepare(sql)),
-    ).catch(error => {
+    pending = initD1Schema(d1, force).catch(error => {
       d1SchemaInitPromises.delete(key);
       throw error;
     });
@@ -388,7 +436,7 @@ async function withD1SchemaFallback<T>(
     return await read();
   } catch (error) {
     if (!isD1NoSuchTableError(error)) throw error;
-    await ensureD1Schema(d1);
+    await ensureD1Schema(d1, true);
     return await read();
   }
 }

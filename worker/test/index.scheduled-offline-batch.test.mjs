@@ -6,6 +6,7 @@ import * as offline from '../src/utils/offline-notification.ts';
 import * as templates from '../src/utils/notification-templates.ts';
 import { doesAlertScopeMatchClient } from '../src/policy/resolve.ts';
 import { buildAdminSettings } from '../src/settings/schema.ts';
+import { encryptSettingsForStorage, readSecretSettings } from '../src/settings/secrets.ts';
 import { liveDataStub } from '../src/utils/live-data-object.ts';
 import { createD1Database } from '../../scripts/test-support/d1.mjs';
 import { createWorkerLoader } from '../test-support/worker-module.mjs';
@@ -51,6 +52,8 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
     d1,
     rollupD1,
     redactDatabaseSecrets: value => value,
+    encryptSettingsForStorage,
+    readSecretSettings,
   });
   const connection = { env, d1: database, rollupD1: rollupDatabase };
   const health = async (db, component, status) => {

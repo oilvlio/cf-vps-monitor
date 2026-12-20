@@ -7,6 +7,7 @@ import * as rollupD1 from './d1/rollup-client';
 import type * as t from './types';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 import { PING_ROLLUP_BUCKET_SEC } from '../utils/history-bucket';
+import { encryptSettingsForStorage, readSecretSettings, type SettingsSecretEnv } from '../settings/secrets';
 
 export type QueryDatabase = AppDatabase;
 
@@ -253,7 +254,15 @@ export async function getSetting(database: QueryDatabase, key: string): Promise<
   return (await getSettingsByKeys(database, [key]))[key] ?? null;
 }
 
+/** 通知/Turnstile 凭据以密文落库；对外一律返回明文，缓存里只放库里的原值（密文）。 */
 export async function getSettingsByKeys(database: QueryDatabase, keys: string[], fresh = false): Promise<Record<string, string>> {
+  return readSecretSettings(
+    await readStoredSettingsByKeys(database, keys, fresh),
+    database.env as SettingsSecretEnv,
+  );
+}
+
+async function readStoredSettingsByKeys(database: QueryDatabase, keys: string[], fresh: boolean): Promise<Record<string, string>> {
   const uniqueKeys = [...new Set(keys)].filter(Boolean);
   if (uniqueKeys.length === 0) return {};
 
@@ -304,7 +313,10 @@ export async function setSetting(database: QueryDatabase, key: string, value: st
 }
 
 export async function setSettings(database: QueryDatabase, settings: Record<string, string>): Promise<void> {
-  await d1.setD1Settings(database.d1, settings);
+  await d1.setD1Settings(
+    database.d1,
+    await encryptSettingsForStorage(settings, database.env as SettingsSecretEnv),
+  );
   const retentionUpdates = d1.pickRetentionSettings(settings);
   if (Object.keys(retentionUpdates).length > 0) {
     await sba.setSupabaseSettings(database.env, retentionUpdates);
@@ -313,7 +325,10 @@ export async function setSettings(database: QueryDatabase, settings: Record<stri
 }
 
 export async function getAllSettings(database: QueryDatabase): Promise<Record<string, string>> {
-  return d1.getD1AllSettings(database.d1);
+  return readSecretSettings(
+    await d1.getD1AllSettings(database.d1),
+    database.env as SettingsSecretEnv,
+  );
 }
 
 export async function listPingTasks(database: QueryDatabase): Promise<t.PingTask[]> {

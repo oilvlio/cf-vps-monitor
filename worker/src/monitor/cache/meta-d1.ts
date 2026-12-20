@@ -28,7 +28,7 @@ async function withMetaCacheTable<T>(
     return await operation();
   } catch (error) {
     if (!isD1NoSuchTableError(error)) throw error;
-    await ensureD1Schema(d1);
+    await ensureD1Schema(d1, true);
     return await operation();
   }
 }

@@ -1,375 +1,111 @@
 /**
- * WebSocket routes for agent reports and live viewer snapshots.
+ * monitor 协议的实时 WebSocket 通道（`/api/ws`）。
+ *
+ * Agent 的上报 WebSocket（`/api/clients/report`）归 `routes/client.ts`，这里只保留
+ * monitor 帧通道。Upgrade/Origin 这类纯判定放在 `utils/websocket-request.ts`，
+ * 不靠路由模块互相 import 复用。
  */
 
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
-import * as db from '../db/queries';
-import { getDatabase } from '../db/provider';
-import { createViewerToken, verifyViewerToken } from '../auth/viewer-token';
-import { getAgentClientIdentityByToken } from './client';
-import { getCloudflareClientIp, isPublicIpAddress } from '../utils/request-ip';
-import { readLiveSnapshot, readRateLimitResult } from '../utils/do-response';
-import { hasAdminSession, invalidatePublicMetadataCache } from './public';
+import { getCloudflareClientIp, getRateLimitClientIp } from '../utils/request-ip';
+import { hasAdminSession } from './public';
+import { liveDataStub } from '../utils/live-data-object';
+import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-request';
+import { readFailureResponse } from '../services/read/failure';
+import { checkNativeRateLimit } from '../utils/native-rate-limit';
+import { LocalRateLimiter } from '../utils/local-rate-limit';
+import { getAdminSessionToken } from '../auth/session';
 
 const wsRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
+wsRoutes.onError(readFailureResponse);
 type WsContext = Context<{ Bindings: Bindings; Variables: Variables }>;
-type CloudflareRequestMetadata = {
-  city?: unknown;
-  region?: unknown;
-  country?: unknown;
-};
-const VIEWER_TOKEN_RATE_LIMIT_WINDOW_MS = 60_000;
-const VIEWER_TOKEN_RATE_LIMIT_MAX = 20;
-const LIVE_CLIENTS_RATE_LIMIT_WINDOW_MS = 60_000;
-const LIVE_CLIENTS_RATE_LIMIT_MAX = 180;
-const LIVE_CLIENTS_CACHE_SECONDS = 2;
-/**
- * 通行证有效期。刻意与 viewer 窗口解耦并保持很短——它只是"取证 → 建连"
- * 这一瞬间的一次性凭据，有效期越短，被截获后的可用窗口越小。
- * viewer 窗口另由 DO 依据 `live_poll_active_max_duration_sec` 决定。
- */
-const VIEWER_TOKEN_TTL_MS = 60_000;
-const LIVE_VIEWER_WS_PROTOCOL = 'cf-monitor-viewer';
-const LOCAL_WS_RATE_LIMIT_SWEEP_EVERY = 256;
-
-let localWsRateLimitSweepCounter = 0;
-const localWsRateLimitBuckets = new Map<string, { count: number; resetAt: number; lastSeenAt: number }>();
-
-export function invalidateLiveViewerSettingsCache(): void {
-  // Kept for the settings save path; viewer tokens stay on the fast default.
-}
-
-function bearerToken(c: WsContext): string {
-  const authHeader = c.req.header('Authorization') || '';
-  return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-}
-
-function requestHasValidOrigin(c: WsContext): boolean {
-  const origin = c.req.header('Origin');
-  if (!origin) return true;
-
-  try {
-    const requestUrl = new URL(c.req.url);
-    const originUrl = new URL(origin);
-    return originUrl.protocol === requestUrl.protocol && originUrl.host === requestUrl.host;
-  } catch {
-    return false;
-  }
-}
-
-function isWebSocketUpgrade(c: WsContext): boolean {
-  return (c.req.header('Upgrade') || '').toLowerCase() === 'websocket';
-}
-
-function viewerTokenFromProtocol(c: WsContext): string {
-  const protocols = (c.req.header('Sec-WebSocket-Protocol') || '')
-    .split(',')
-    .map(protocol => protocol.trim())
-    .filter(Boolean);
-  const markerIndex = protocols.indexOf(LIVE_VIEWER_WS_PROTOCOL);
-  return markerIndex >= 0 ? protocols[markerIndex + 1] || '' : '';
-}
+const MONITOR_WS_RATE_LIMIT_WINDOW_MS = 60_000;
+const localWsRateLimiter = new LocalRateLimiter({ staleAfterMs: MONITOR_WS_RATE_LIMIT_WINDOW_MS * 5 });
 
 function requestIp(c: WsContext): string {
   return getCloudflareClientIp(c);
 }
 
-function requestRegion(c: WsContext): string {
-  const cf = (c.req.raw as Request & { cf?: CloudflareRequestMetadata }).cf ?? {};
-  return [cf.city, cf.region, cf.country || c.req.header('CF-IPCountry')]
-    .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
-    .join(', ');
+/** 限流桶的 key：IPv6 隐私地址轮换时仍落在同一个 /64。 */
+function rateLimitIp(c: WsContext): string {
+  return getRateLimitClientIp(c);
 }
 
-function isUnknownRegion(region: string): boolean {
-  return /^(unknown|未知)$/i.test(region.trim());
-}
-
-function isCountryCodeRegion(region: string): boolean {
-  return /^[A-Z]{2}$/i.test(region.trim());
-}
-
-function isDetailedRegion(region: string): boolean {
-  const text = region.trim();
-  return text !== '' && !isUnknownRegion(text) && !isCountryCodeRegion(text);
-}
-
-async function syncAgentNetworkMetadata(c: WsContext, client: db.ClientIdentity, patch: Partial<db.Client>): Promise<void> {
-  const safePatch: Record<string, unknown> = { uuid: client.uuid, ...patch };
-  if (typeof patch.ipv4 === 'string') {
-    safePatch.has_ipv4 = patch.ipv4.trim() !== '';
-  }
-  if (typeof patch.ipv6 === 'string') {
-    safePatch.has_ipv6 = patch.ipv6.trim() !== '';
-  }
-  const stub = c.env.LIVE_DATA.get(c.env.LIVE_DATA.idFromName('global'));
-  await stub.fetch(new Request('https://do/client-meta', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      source: 'agent',
-      uuid: client.uuid,
-      name: client.name || client.uuid,
-      hidden: client.hidden,
-      client: safePatch,
-    }),
-  })).catch(() => undefined);
-}
-
-function cleanupLocalWsRateLimitBuckets(nowMs: number): void {
-  for (const [key, bucket] of localWsRateLimitBuckets) {
-    if (bucket.resetAt <= nowMs || nowMs - bucket.lastSeenAt > VIEWER_TOKEN_RATE_LIMIT_WINDOW_MS * 5) {
-      localWsRateLimitBuckets.delete(key);
-    }
-  }
-}
-
-function wsRateLimitResponse(error: string, retryAfter: number, limit: number, remaining: number, noStore = false): Response {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'Retry-After': String(retryAfter),
-    'X-RateLimit-Limit': String(limit),
-    'X-RateLimit-Remaining': String(Math.max(0, remaining)),
-  };
-  if (noStore) headers['Cache-Control'] = 'no-store';
-  return new Response(JSON.stringify({ error }), { status: 429, headers });
+function wsRateLimitResponse(error: string, retryAfter: number, limit: number, remaining: number): Response {
+  return new Response(JSON.stringify({ error }), {
+    status: 429,
+    headers: {
+      'Content-Type': 'application/json',
+      'Retry-After': String(retryAfter),
+      'X-RateLimit-Limit': String(limit),
+      'X-RateLimit-Remaining': String(Math.max(0, remaining)),
+    },
+  });
 }
 
 function localWsRateLimit(
   c: WsContext,
   bucket: string,
   ip: string,
-  max: number,
   windowMs: number,
   error: string,
-  noStore = false,
 ): Response | null {
-  const nowMs = Date.now();
-  localWsRateLimitSweepCounter += 1;
-  if (localWsRateLimitSweepCounter % LOCAL_WS_RATE_LIMIT_SWEEP_EVERY === 0) {
-    cleanupLocalWsRateLimitBuckets(nowMs);
-  }
-
-  const key = `ws:${bucket}:${ip || 'unknown'}`;
-  let state = localWsRateLimitBuckets.get(key);
-  if (!state || state.resetAt <= nowMs) {
-    state = { count: 0, resetAt: nowMs + windowMs, lastSeenAt: nowMs };
-  }
-  state.count += 1;
-  state.lastSeenAt = nowMs;
-  localWsRateLimitBuckets.set(key, state);
-
-  const retryAfter = Math.max(1, Math.ceil((state.resetAt - nowMs) / 1000));
-  const remaining = Math.max(0, max - state.count);
-  c.header('X-RateLimit-Limit', String(max));
-  c.header('X-RateLimit-Remaining', String(remaining));
-  if (state.count <= max) return null;
-  return wsRateLimitResponse(error, retryAfter, max, remaining, noStore);
+  const result = localWsRateLimiter.consume(`ws:${bucket}:${ip || 'unknown'}`, 120, windowMs);
+  c.header('X-RateLimit-Limit', String(result.limit));
+  c.header('X-RateLimit-Remaining', String(result.remaining));
+  if (result.allowed) return null;
+  return wsRateLimitResponse(error, result.retryAfter, result.limit, result.remaining);
 }
 
-async function enforceWsRateLimit(
-  c: WsContext,
-  doName: string,
-  bucket: string,
-  ip: string,
-  max: number,
-  windowMs: number,
-  error: string,
-  noStore = false,
-): Promise<Response | null> {
-  try {
-    const namespace = c.env.RATE_LIMIT;
-    if (!namespace) return localWsRateLimit(c, bucket, ip, max, windowMs, error, noStore);
-    const doId = namespace.idFromName(doName);
-    const stub = namespace.get(doId);
-    const response = await stub.fetch(new Request('https://do/rate-limit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bucket, ip, max, windowMs }),
-    }));
-    if (!response.ok) throw new Error(`DO rate limit HTTP ${response.status}`);
-    const result = await readRateLimitResult(response, { limit: max, remaining: max });
-    if (!result) throw new Error('DO rate limit returned an invalid response');
-    c.header('X-RateLimit-Limit', String(result.limit));
-    c.header('X-RateLimit-Remaining', String(result.remaining));
-    if (result.allowed) return null;
-    return wsRateLimitResponse(
-      error,
-      result.retryAfter,
-      result.limit,
-      result.remaining,
-      noStore,
-    );
-  } catch {
-    return localWsRateLimit(c, bucket, ip, max, windowMs, error, noStore);
+async function enforceMonitorWsRateLimit(c: WsContext, ip: string): Promise<Response | null> {
+  // 原生限流绑定按机房计数、没有 Durable Object 往返，不比单 isolate 本地计数贵，
+  // 却不会因为请求被分散到多个 isolate 而把额度放大；绑定缺失或异常时才退回本地计数。
+  const check = await checkNativeRateLimit(c.env, 'monitor-ws', ip);
+  if (check.outcome === 'allowed') return null;
+  if (check.outcome === 'limited') {
+    return wsRateLimitResponse('Too many monitor websocket connections', Math.ceil(MONITOR_WS_RATE_LIMIT_WINDOW_MS / 1000), 120, 0);
   }
+  return localWsRateLimit(c, 'monitor-ws', ip, MONITOR_WS_RATE_LIMIT_WINDOW_MS, 'Too many monitor websocket connections');
 }
 
-async function enforceViewerTokenRateLimit(c: WsContext, ip: string): Promise<Response | null> {
-  return enforceWsRateLimit(
-    c,
-    'viewer-token',
-    'viewer-token',
-    ip,
-    VIEWER_TOKEN_RATE_LIMIT_MAX,
-    VIEWER_TOKEN_RATE_LIMIT_WINDOW_MS,
-    'Too many live viewer token requests',
-    true,
-  );
-}
-
-async function enforceLiveClientsRateLimit(c: WsContext, ip: string): Promise<Response | null> {
-  return enforceWsRateLimit(
-    c,
-    'live-clients',
-    'live-clients',
-    ip,
-    LIVE_CLIENTS_RATE_LIMIT_MAX,
-    LIVE_CLIENTS_RATE_LIMIT_WINDOW_MS,
-    'Too many live clients requests',
-    true,
-  );
-}
-
-function jwtSecret(c: WsContext): string {
-  return String(c.env.JWT_SECRET || '').trim();
-}
-
-wsRoutes.get('/clients/report', async (c) => {
-  const token = bearerToken(c) || String(c.req.query('token') || '').trim();
-
-  if (!token) {
-    return c.json({ error: 'Missing token' }, 401);
-  }
-
-  const database = getDatabase(c.env);
-  const client = await getAgentClientIdentityByToken(database, token, c.env, getCloudflareClientIp(c, ''));
-  if (!client) {
-    return c.json({ error: 'Invalid token' }, 401);
-  }
-  const region = requestRegion(c);
-  const sourceIp = getCloudflareClientIp(c, '');
-  const sourceIpIsPublic = isPublicIpAddress(sourceIp);
-  if (region) {
-    const storedClient = await db.getClient(database, client.uuid);
-    const patch: Partial<db.Client> = {};
-    if (storedClient) {
-      if (
-        region &&
-        (
-          !storedClient.region ||
-          isUnknownRegion(storedClient.region) ||
-          (isCountryCodeRegion(storedClient.region) && isDetailedRegion(region))
-        )
-      ) {
-        patch.region = region;
-      }
-      if (Object.keys(patch).length > 0) {
-        await db.updateClient(database, client.uuid, patch);
-        await syncAgentNetworkMetadata(c, client, patch);
-        invalidatePublicMetadataCache();
-      }
-    }
-  }
-
+/**
+ * monitor 协议的实时通道：`{admin, nodes}` 全量帧，`?gzip` 发 gzip 二进制。
+ *
+ * 帧由 Durable Object 从内存里的静态投影 + 实时报告拼装（每帧不查库），按配置的
+ * 全局策略 report.activeIntervalSec 合并错峰到达的上报。普通 GET 按契约回 426。
+ */
+wsRoutes.get('/ws', async (c) => {
   if (!isWebSocketUpgrade(c)) {
-    return c.json({ error: 'WebSocket upgrade required' }, 400);
+    return c.text('需要 WebSocket', 426);
   }
   if (!requestHasValidOrigin(c)) {
     return c.json({ error: 'Invalid WebSocket Origin' }, 403);
   }
+  const limited = await enforceMonitorWsRateLimit(c, rateLimitIp(c));
+  if (limited) return limited;
 
-  const doId = c.env.LIVE_DATA.idFromName('global');
-  const stub = c.env.LIVE_DATA.get(doId);
+  const gzip = c.req.query('gzip') !== undefined && c.req.query('gzip') !== '0';
+
+  // DO 自己从 admin 元数据/数据库派生 monitor 静态投影，路由只负责身份转发。
+  const admin = await hasAdminSession(c);
 
   const url = new URL(c.req.url);
   url.pathname = '/';
   url.search = '';
-  url.searchParams.set('id', client.uuid);
-  url.searchParams.set('name', client.name);
-  url.searchParams.set('hidden', client.hidden ? '1' : '0');
-  url.searchParams.set('role', 'agent');
-  if (sourceIpIsPublic) url.searchParams.set('source_ip', sourceIp);
-  if (region) url.searchParams.set('region', region);
+  url.searchParams.set('id', 'monitor-' + crypto.randomUUID());
+  url.searchParams.set('role', 'monitor');
+  url.searchParams.set('viewer_ip', requestIp(c));
+  // admin 是每个连接自己的身份，不进共享 meta，避免访客被管理员的连接带成 admin。
+  if (admin) url.searchParams.set('admin', '1');
+  if (gzip) url.searchParams.set('gzip', '1');
 
-  return stub.fetch(new Request(url.toString(), c.req.raw));
-});
-
-wsRoutes.get('/ws/live-token', async (c) => {
-  const secret = jwtSecret(c);
-  if (new TextEncoder().encode(secret).byteLength < 32) {
-    return c.json({ error: 'Server authentication is not configured' }, 500);
-  }
-
-  const ip = requestIp(c);
-  const limited = await enforceViewerTokenRateLimit(c, ip);
-  if (limited) return limited;
-
-  c.header('Cache-Control', 'no-store');
-  return c.json(await createViewerToken({
-    ip,
-    secret,
-    ttlMs: VIEWER_TOKEN_TTL_MS,
-  }));
-});
-
-wsRoutes.get('/ws/live', async (c) => {
-  if (!isWebSocketUpgrade(c)) {
-    const doId = c.env.LIVE_DATA.idFromName('global');
-    const stub = c.env.LIVE_DATA.get(doId);
-    const url = new URL(c.req.url);
-    const includeHidden = url.searchParams.get('include_hidden') === '1' && await hasAdminSession(c);
-    if (includeHidden) url.searchParams.set('include_hidden', '1');
-    else url.searchParams.delete('include_hidden');
-    return stub.fetch(new Request(url.toString(), { method: 'GET' }));
-  }
-  if (!requestHasValidOrigin(c)) {
-    return c.json({ error: 'Invalid WebSocket Origin' }, 403);
-  }
-
-  const viewerIp = requestIp(c);
-  const viewerToken = viewerTokenFromProtocol(c);
-  const secret = jwtSecret(c);
-  if (!viewerToken) {
-    return c.json({ error: 'Missing viewer token' }, 401);
-  }
-  if (new TextEncoder().encode(secret).byteLength < 32) {
-    return c.json({ error: 'Server authentication is not configured' }, 500);
-  }
-  if (!await verifyViewerToken({ token: viewerToken, ip: viewerIp, secret })) {
-    return c.json({ error: 'Invalid viewer token' }, 403);
-  }
-
-  const doId = c.env.LIVE_DATA.idFromName('global');
-  const stub = c.env.LIVE_DATA.get(doId);
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-
-  const url = new URL(c.req.url);
-  url.pathname = '/';
-  url.search = '';
-  url.searchParams.set('id', 'frontend-' + crypto.randomUUID());
-  url.searchParams.set('role', 'viewer');
-  // 不再传 viewer_ttl_ms：窗口交由 DO 依据自己已缓存的设置决定。
-  url.searchParams.set('viewer_ip', viewerIp);
-  if (includeHidden) url.searchParams.set('include_hidden', '1');
-
-  return stub.fetch(new Request(url.toString(), c.req.raw));
-});
-
-wsRoutes.get('/live/clients', async (c) => {
-  const limited = await enforceLiveClientsRateLimit(c, requestIp(c));
-  if (limited) return limited;
-  const includeHidden = c.req.query('include_hidden') === '1' && await hasAdminSession(c);
-
-  const doId = c.env.LIVE_DATA.idFromName('global');
-  const stub = c.env.LIVE_DATA.get(doId);
-
-  const response = await stub.fetch(new Request(`https://do/live${includeHidden ? '?include_hidden=1' : ''}`, { method: 'GET' }));
-  const snapshot = await readLiveSnapshot(response) ?? { online: [], count: 0 };
-  c.header('Cache-Control', includeHidden ? 'no-store' : `public, max-age=${LIVE_CLIENTS_CACHE_SECONDS}, s-maxage=${LIVE_CLIENTS_CACHE_SECONDS}, stale-while-revalidate=${LIVE_CLIENTS_CACHE_SECONDS * 2}`);
-  return c.json(snapshot);
+  const stub = await liveDataStub(c.env);
+  const forwarded = new Request(url.toString(), c.req.raw);
+  forwarded.headers.delete('X-CF-Monitor-Admin-Token');
+  if (admin) forwarded.headers.set('X-CF-Monitor-Admin-Token', getAdminSessionToken(c) || '');
+  return stub.fetch(forwarded);
 });
 
 export { wsRoutes };

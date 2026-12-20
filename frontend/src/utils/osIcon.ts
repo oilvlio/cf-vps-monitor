@@ -69,11 +69,6 @@ export function getOSImage(osString: string): string {
   return findOS(osString).image;
 }
 
-/** Get emoji icon for inline display */
-export function getOSIcon(osString: string): string {
-  return findOS(osString).icon;
-}
-
 /** Get friendly OS name */
 export function getOSName(osString: string): string {
   if (!osString?.trim()) return '-';

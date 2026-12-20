@@ -1,14 +1,8 @@
-import { clearCachedPublicBootstrap } from './publicBootstrap';
-import { normalizePublicClientPatch, patchCachedPublicBootstrapClients } from './publicBootstrap';
 import { broadcastCrossTab, subscribeCrossTab } from './crossTabEvents';
-import { removeLocalStorageItem } from './browserStorage';
 import { clearCachedPublicSettings } from './publicSettings';
 
 export const PUBLIC_DATA_UPDATED_EVENT = 'cf-monitor:public-data-updated';
 export const PUBLIC_DATA_READY_EVENT = 'cf-monitor:public-data-ready';
-
-// Older versions persisted entire admin updates here; the key is only a transport envelope.
-removeLocalStorageItem(PUBLIC_DATA_UPDATED_EVENT);
 
 const subscribers = new Set<(detail?: PublicDataUpdateDetail) => void>();
 let stopTransport: (() => void) | null = null;
@@ -28,9 +22,7 @@ export function notifyPublicDataUpdated(detail?: PublicDataUpdateDetail) {
 }
 
 function applyPublicDataUpdate(detail?: PublicDataUpdateDetail): void {
-  if (detail?.clients) patchCachedPublicBootstrapClients(detail);
-  else {
-    clearCachedPublicBootstrap();
+  if (!detail?.clients) {
     clearCachedPublicSettings();
   }
 }
@@ -40,15 +32,7 @@ function sanitizePublicDataUpdate(detail?: PublicDataUpdateDetail): PublicDataUp
   if (!detail.clients) return detail.force ? { force: true } : undefined;
   const remove = new Set((Array.isArray(detail.clients.remove) ? detail.clients.remove : [])
     .filter((uuid): uuid is string => typeof uuid === 'string' && uuid.trim() !== ''));
-  const upsert = [];
-  for (const raw of Array.isArray(detail.clients.upsert) ? detail.clients.upsert : []) {
-    const client = normalizePublicClientPatch(raw);
-    if (!client) continue;
-    // Consumers have different visibility: refresh their own authorized view
-    // instead of sending hidden metadata or removing it from an admin's list.
-    if (client.hidden) return { force: true };
-    upsert.push(client);
-  }
+  const upsert = Array.isArray(detail.clients.upsert) ? detail.clients.upsert : [];
   return { ...(detail.force ? { force: true } : {}), clients: { upsert, remove: [...remove] } };
 }
 

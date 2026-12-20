@@ -7,7 +7,6 @@ interface UsageBarProps {
   max?: number;         // defaults to 100
   compact?: boolean;    // compact mode for tables (6px bar)
   showValue?: boolean;
-  showLabel?: boolean;  // show/hide the label text (alias compatibility)
   height?: number;
   formatValue?: (value: number, max: number) => string;
 }
@@ -36,7 +35,6 @@ export default function UsageBar({
   max = 100,
   compact = false,
   showValue = true,
-  showLabel = true,
   height,
   formatValue,
 }: UsageBarProps) {
@@ -81,8 +79,8 @@ export default function UsageBar({
   return (
     <Flex direction="column" gap="1" style={{ width: '100%' }}>
       <Flex justify="between" align="center">
-        {label && showLabel && <Text size="2" color="gray">{label}</Text>}
-        {showValue && showLabel && <Text size="2" weight="medium">{displayValue}</Text>}
+        {label && showValue && <Text size="2" color="gray">{label}</Text>}
+        {showValue && <Text size="2" weight="medium">{displayValue}</Text>}
       </Flex>
       <Box style={{
         width: '100%', height: `${barH}px`,

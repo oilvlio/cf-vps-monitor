@@ -3,18 +3,18 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { prepareCloudflareVerificationEnv } from './cloudflare-build-tools.mjs';
+import { resolveAgentRepository } from './repository.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const wrangler = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 const sourceConfig = join(root, 'wrangler.toml');
 const deployConfig = join(root, 'worker', '.tmp', 'wrangler-deploy.toml');
 const deploySecretsFile = join(root, 'worker', '.tmp', 'wrangler-secrets.json');
-const requiredSecrets = ['JWT_SECRET'];
-const supabaseSecretNames = ['SUPABASE_SECRET_KEY', 'SUPABASE_SERVICE_ROLE_KEY'];
+const requiredSecrets = ['JWT_SECRET', 'SETTINGS_ENCRYPTION_KEY'];
+const supabaseSecretNames = ['SUPABASE_SECRET_KEY'];
 const deployArgs = process.argv.slice(2);
 const isDryRun = deployArgs.includes('--dry-run');
 const isWorkersBuild = process.env.WORKERS_CI === '1';
-const keepsExistingVars = deployArgs.includes('--keep-vars');
 const wranglerDeployArgs = deployArgs.filter(arg => arg !== '--skip-migrations');
 const deployCommand = process.env.CF_MONITOR_DEPLOY_COMMAND === 'versions-upload'
   ? ['versions', 'upload']
@@ -134,6 +134,94 @@ function resolveSupabaseUrl({ allowDryRunFallback = false } = {}) {
   return url.replace(/\/$/, '');
 }
 
+function resolveWorkersDevFlag() {
+  const raw = process.env.CF_WORKERS_DEV?.trim().toLowerCase();
+  if (!raw) return null;
+  if (raw === 'true' || raw === '1' || raw === 'on') return true;
+  if (raw === 'false' || raw === '0' || raw === 'off') return false;
+  fail('CF_WORKERS_DEV must be "true" or "false".');
+}
+
+
+function extractProvisionedId(output) {
+  const text = String(output || '').trim();
+  if (!text) return '';
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed.id === 'string' && parsed.id) return parsed.id;
+  } catch {}
+  const tomlMatch = text.match(/\bid\s*=\s*"([0-9a-f-]{16,64})"/i);
+  if (tomlMatch) return tomlMatch[1];
+  const uuidMatch = text.match(/\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i);
+  return uuidMatch ? uuidMatch[0] : '';
+}
+
+function resolvePlacementConfig() {
+  const mode = process.env.PLACEMENT_MODE?.trim().toLowerCase() || '';
+  const zone = process.env.PLACEMENT_ZONE?.trim() || '';
+  if (!mode) return null;
+  if (mode === 'smart') return { mode: 'smart' };
+  if (mode === 'zone') {
+    if (!zone) fail('PLACEMENT_ZONE must be set when PLACEMENT_MODE is "zone" (e.g., aws:ap-northeast-1).');
+    if (!/^[a-z0-9:_-]+$/i.test(zone)) {
+      fail(`Invalid PLACEMENT_ZONE "${zone}". Expected a cloud region hint such as aws:ap-northeast-1.`);
+    }
+    return { region: zone };
+  }
+  fail(`Invalid PLACEMENT_MODE "${mode}". Expected "smart" or "zone".`);
+}
+
+function ensureHyperdriveId(sourceToml) {
+  if (/binding\s*=\s*"HYPERDRIVE"/.test(sourceToml)) return '';
+  return process.env.HYPERDRIVE_ID?.trim() || '';
+}
+
+const VALID_D1_LOCATION_HINTS = new Set(['wnam', 'enam', 'weur', 'eeur', 'apac', 'oc']);
+
+function resolveD1LocationHint() {
+  const hint = process.env.D1_LOCATION_HINT?.trim().toLowerCase() || '';
+  if (!hint) return '';
+  if (!VALID_D1_LOCATION_HINTS.has(hint)) {
+    throw new Error(
+      `Invalid D1_LOCATION_HINT "${hint}". Expected one of: ${[...VALID_D1_LOCATION_HINTS].join(', ')}.`,
+    );
+  }
+  return hint;
+}
+
+function ensureNamedD1Database(sourceToml, binding, defaultSuffix, envIdKey, envNameKey) {
+  if (new RegExp(`binding\\s*=\\s*"${binding}"`).test(sourceToml)) return null;
+  const title = `${workerName}-${defaultSuffix}`;
+  const fromEnv = process.env[envIdKey]?.trim();
+  if (fromEnv) return { binding, id: fromEnv, name: process.env[envNameKey]?.trim() || title };
+  if (isDryRun || !workerName) return null;
+
+  const listResult = runWrangler(['d1', 'list', '--json']);
+  if (listResult.status === 0 && listResult.stdout) {
+    try {
+      const items = JSON.parse(listResult.stdout);
+      const found = Array.isArray(items)
+        ? items.find(item => item?.name === title && (typeof item?.uuid === 'string' || typeof item?.database_id === 'string' || typeof item?.id === 'string'))
+        : null;
+      const foundId = found?.uuid || found?.database_id || found?.id || '';
+      if (foundId) return { binding, id: foundId, name: title };
+    } catch {}
+  }
+
+  const locationHint = resolveD1LocationHint();
+  console.log(
+    `Creating D1 database "${title}" for ${binding}${locationHint ? ` (location hint: ${locationHint})` : ''}...`,
+  );
+  const createArgs = ['d1', 'create', title];
+  if (locationHint) createArgs.push('--location', locationHint);
+  const createResult = runWrangler(createArgs);
+  const createdId = extractProvisionedId(createResult.stdout) || extractProvisionedId(createResult.stderr);
+  if (createResult.status !== 0 || !createdId) {
+    throw new Error(`Could not auto-create D1 database "${title}" for required ${binding} binding.`);
+  }
+  return { binding, id: createdId, name: title };
+}
+
 function writeDeployConfig() {
   const source = readFileSync(sourceConfig, 'utf8');
   const supabaseUrl = resolveSupabaseUrl({ allowDryRunFallback: isDryRun });
@@ -145,9 +233,44 @@ function writeDeployConfig() {
   generated = /\nCURRENT_GIT_COMMIT\s*=/.test(generated)
     ? generated.replace(/CURRENT_GIT_COMMIT\s*=\s*"[^"]*"/, `CURRENT_GIT_COMMIT = "${commit}"`)
     : generated.replace(/(\[vars\]\s*)/, `$1\nCURRENT_GIT_COMMIT = "${commit}"\n`);
+  const agentRepository = resolveAgentRepository(root);
+  generated = /\nCF_MONITOR_AGENT_REPOSITORY\s*=/.test(generated)
+    ? generated.replace(/CF_MONITOR_AGENT_REPOSITORY\s*=\s*"[^"]*"/, `CF_MONITOR_AGENT_REPOSITORY = "${agentRepository}"`)
+    : generated.replace(/(\[vars\]\s*)/, `$1\nCF_MONITOR_AGENT_REPOSITORY = "${agentRepository}"\n`);
   generated = generated
+    // Same-account deployments must not share counters just because their
+    // checked-in templates use the same namespace IDs. Stable per Worker/tier.
+    .replace(/name = "RATE_LIMIT_(\d+)"\nnamespace_id = "\d+"/g, (_, tier) => {
+      let hash = 2166136261;
+      for (const char of workerName) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619) >>> 0;
+      return `name = "RATE_LIMIT_${tier}"\nnamespace_id = "${hash * 10000 + Number(tier)}"`;
+    })
     .replace('main = "worker/src/index.ts"', 'main = "../src/index.ts"')
     .replace('directory = "frontend/dist"', 'directory = "../../frontend/dist"');
+  const workersDevFlag = resolveWorkersDevFlag();
+  if (workersDevFlag !== null) {
+    generated = /^\s*workers_dev\s*=/m.test(generated)
+      ? generated.replace(/^\s*workers_dev\s*=.*$/m, `workers_dev = ${workersDevFlag}`)
+      : `workers_dev = ${workersDevFlag}\n${generated}`;
+  }
+  const placement = resolvePlacementConfig();
+  if (placement && !/^\[placement\]/m.test(generated)) {
+    generated += placement.mode === 'smart'
+      ? '\n[placement]\nmode = "smart"\n'
+      : `\n[placement]\nregion = "${placement.region}"\n`;
+  }
+  const hyperdriveId = ensureHyperdriveId(source);
+  if (hyperdriveId) {
+    generated += `\n[[hyperdrive]]\nbinding = "HYPERDRIVE"\nid = "${hyperdriveId}"\n`;
+  }
+  for (const d1Target of [
+    ensureNamedD1Database(source, 'DB', 'db', 'D1_DATABASE_ID', 'D1_DATABASE_NAME'),
+    ensureNamedD1Database(source, 'ROLLUP_DB', 'rollup-db', 'ROLLUP_DB_DATABASE_ID', 'ROLLUP_DB_DATABASE_NAME'),
+  ]) {
+    if (d1Target) {
+      generated += `\n[[d1_databases]]\nbinding = "${d1Target.binding}"\ndatabase_name = "${d1Target.name}"\ndatabase_id = "${d1Target.id}"\n`;
+    }
+  }
   mkdirSync(dirname(deployConfig), { recursive: true });
   writeFileSync(deployConfig, generated);
 }
@@ -159,15 +282,9 @@ function writeDeploySecretsFile() {
       .filter(([, value]) => value),
   );
   if (Object.keys(secrets).length === 0) return false;
-
   const missing = requiredSecrets.filter(name => !secrets[name]);
-  if (missing.length) {
-    fail(`Missing required Worker secrets in build environment: ${missing.join(', ')}`);
-  }
-  if (!supabaseSecretNames.some(name => secrets[name])) {
-    fail('Missing required Worker secret in build environment: SUPABASE_SECRET_KEY');
-  }
-
+  if (missing.length) fail(`Missing required Worker secrets in build environment: ${missing.join(', ')}`);
+  if (!supabaseSecretNames.some(name => secrets[name])) fail('Missing required Worker secret in build environment: SUPABASE_SECRET_KEY');
   mkdirSync(dirname(deploySecretsFile), { recursive: true });
   writeFileSync(deploySecretsFile, JSON.stringify(secrets), { mode: 0o600 });
   return true;
@@ -177,7 +294,7 @@ function checkSecrets() {
   // 按实际目标 Worker 查询，而不是按配置里的 name——CI 可能用 --name 覆盖了目标。
   const result = runWrangler(['secret', 'list', '--name', workerName]);
   if (result.status !== 0) {
-    fail(`Could not list Worker secrets. Set them first with: npx wrangler secret put JWT_SECRET\n${result.stderr || result.stdout}`);
+    fail(`Could not list Worker secrets. Set them first with: npx wrangler secret put JWT_SECRET and npx wrangler secret put SETTINGS_ENCRYPTION_KEY\n${result.stderr || result.stdout}`);
   }
 
   let secrets;
@@ -217,9 +334,7 @@ if (isDryRun) {
   process.exit(deploy.status ?? 1);
 }
 
-if (!keepsExistingVars && !hasDeploySecretsFile) {
-  checkSecrets();
-}
+if (!hasDeploySecretsFile) checkSecrets();
 
 console.log('Deploying Worker. Initialize the database after deploy at /db-init.');
 

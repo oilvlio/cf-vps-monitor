@@ -1,56 +1,51 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
+import type { HyperdriveSession } from './hyperdrive';
+import type { D1DatabaseLike } from './d1/client';
 import { isSupabaseApiConfigured, type SupabaseApiEnv } from './supabase-api/client';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 
-export type DatabaseProvider = 'supabase-api';
-
-export interface SupabaseApiAppDatabase {
-  provider: 'supabase-api';
+export interface AppDatabase {
   env: SupabaseApiEnv;
+  d1: D1DatabaseLike;
+  rollupD1: D1DatabaseLike;
+  hyperdriveSession?: HyperdriveSession;
 }
 
-export type AppDatabase = SupabaseApiAppDatabase;
-
-export type DatabaseProviderEnv = SupabaseApiEnv;
-
-export type DatabaseConfigurationErrorCode = 'missing_supabase_config';
+export type DatabaseProviderEnv = SupabaseApiEnv & {
+  DB?: D1DatabaseLike;
+  ROLLUP_DB?: D1DatabaseLike;
+};
 
 export class DatabaseConfigurationError extends Error {
-  readonly code: DatabaseConfigurationErrorCode;
+  readonly code = 'missing_database_config' as const;
 
-  constructor(code: DatabaseConfigurationErrorCode, message: string) {
+  constructor(message: string) {
     super(redactDatabaseSecrets(message));
-    this.code = code;
     this.name = 'DatabaseConfigurationError';
   }
 }
 
-const requestDb = new AsyncLocalStorage<AppDatabase>();
-
-export function resolveDatabaseProvider(_env: DatabaseProviderEnv): DatabaseProvider {
-  return 'supabase-api';
-}
-
 export function getDatabase(env: DatabaseProviderEnv): AppDatabase {
-  const existing = requestDb.getStore();
-  if (existing) return existing;
   if (!isSupabaseApiConfigured(env)) {
     throw new DatabaseConfigurationError(
-      'missing_supabase_config',
-      'SUPABASE_URL and SUPABASE_SECRET_KEY are required for Supabase HTTP API/RPC mode.',
+      'SUPABASE_URL and SUPABASE_SECRET_KEY are required for Supabase time-series/traffic storage.',
     );
   }
-  return { provider: 'supabase-api', env };
+  if (!env.DB) {
+    throw new DatabaseConfigurationError('DB (Cloudflare D1) binding is required.');
+  }
+  if (!env.ROLLUP_DB) {
+    throw new DatabaseConfigurationError('ROLLUP_DB (Cloudflare D1) binding is required.');
+  }
+  return {
+    env,
+    d1: env.DB,
+    rollupD1: env.ROLLUP_DB,
+  };
 }
 
 export async function withDatabase<T>(
   env: DatabaseProviderEnv,
   fn: (db: AppDatabase) => Promise<T>,
 ): Promise<T> {
-  const database = getDatabase(env);
-  return requestDb.run(database, () => fn(database));
-}
-
-export async function ensureDatabase(env: DatabaseProviderEnv): Promise<AppDatabase> {
-  return getDatabase(env);
+  return fn(getDatabase(env));
 }

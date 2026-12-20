@@ -10,7 +10,7 @@
  * 解法：给判定加一个提前量（tolerance），让略早于整间隔到达的上报也能落库。
  * 提前量取间隔的 5%、上限 5 秒：
  * - 默认 120 秒间隔 → 5 秒，足以吸收网络抖动与 DO 调度延迟；
- * - 按比例缩放，保证 3 秒最小间隔（活跃态）下不会退化成每次上报都写库，
+ * - 按比例缩放，保证活跃态高频上报时仍按配置的落库间隔节流，
  *   写入量最多上浮约 5%，不冲击 DO 行写入配额。
  */
 
@@ -18,7 +18,7 @@ export const RECORD_PERSIST_TOLERANCE_MAX_MS = 5_000;
 export const RECORD_PERSIST_TOLERANCE_RATIO = 0.05;
 
 /** 计算某个落库间隔对应的提前量（毫秒）。 */
-export function recordPersistToleranceMs(intervalMs: number): number {
+function recordPersistToleranceMs(intervalMs: number): number {
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) return 0;
   return Math.min(
     RECORD_PERSIST_TOLERANCE_MAX_MS,
@@ -30,7 +30,7 @@ export function recordPersistToleranceMs(intervalMs: number): number {
  * 计算实际判定阈值：距上次落库达到该毫秒数即可落库。
  * 即 `interval - tolerance`，且不小于 0。
  */
-export function recordPersistThresholdMs(intervalMs: number): number {
+function recordPersistThresholdMs(intervalMs: number): number {
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) return 0;
   return Math.max(0, intervalMs - recordPersistToleranceMs(intervalMs));
 }

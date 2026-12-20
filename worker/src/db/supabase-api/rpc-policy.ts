@@ -1,0 +1,38 @@
+export type SupabaseRpcMode = 'read' | 'write';
+
+/** 单次 RPC 尝试的默认超时；调用方可用 options.timeoutMs 覆盖。 */
+export const DEFAULT_SUPABASE_RPC_TIMEOUT_MS = 10_000;
+
+/** 历史维护、汇总构建等批处理允许更长的单次尝试。 */
+export const LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS = 25_000;
+
+/** 读 RPC 最多尝试两次（一次原试 + 一次重试）。 */
+export const SUPABASE_RPC_READ_ATTEMPTS = 2;
+
+/** 两次读尝试之间的基础退避（当前仅重试一次，实际等待 1 × base；若增加尝试次数则按序号线性放大）。 */
+export const SUPABASE_RPC_RETRY_BASE_DELAY_MS = 150;
+
+const READ_RPC_NAMES = new Set([
+  'cfm_history_maintenance_status',
+  'cfm_latest_record_times_for_clients',
+  'cfm_load_metric_window_stats',
+  'cfm_records_range_aggregated_raw',
+  'cfm_traffic_month',
+  'cfm_traffic_totals',
+]);
+
+const READ_RPC_PREFIXES = [
+  'cfm_ping_records_for_tasks_range',
+  'cfm_ping_stats_',
+] as const;
+
+export function supabaseRpcMode(functionName: string): SupabaseRpcMode {
+  if (READ_RPC_NAMES.has(functionName)) return 'read';
+  return READ_RPC_PREFIXES.some(prefix => functionName.startsWith(prefix)) ? 'read' : 'write';
+}
+
+const RETRYABLE_READ_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
+
+export function isRetryableReadStatus(status: number): boolean {
+  return RETRYABLE_READ_STATUSES.has(status);
+}

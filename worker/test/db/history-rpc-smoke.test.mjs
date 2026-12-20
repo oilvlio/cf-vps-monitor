@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import { createTestDatabase, rpc } from '../../../scripts/test-support/postgres.mjs';
+
+const CLIENT = 'smoke-node';
+const TASK = 11;
+const BASE_MS = Math.floor((Date.now() - 60 * 60 * 1000) / (30 * 60 * 1000)) * 30 * 60 * 1000;
+const BASE = new Date(BASE_MS).toISOString();
+const END = new Date(BASE_MS + 2 * 60 * 60 * 1000).toISOString();
+
+const RPC_ARGS = {
+  cfm_records_range_aggregated_raw: {
+    input_client: CLIENT, input_start: BASE, input_end: END,
+    input_bucket_sec: 900, input_limit: 10, input_sample_sec: 120,
+  },
+  cfm_latest_record_times_for_clients: { input_clients: [CLIENT] },
+  cfm_load_metric_window_stats: {
+    input_clients: [CLIENT], input_start: BASE, input_end: END,
+    input_metric: 'cpu', input_threshold: 10,
+  },
+
+  cfm_ping_records_for_tasks_range: {
+    input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END, input_limit: 10,
+  },
+  cfm_ping_records_for_tasks_range_bucketed: {
+    input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
+    input_bucket_sec: 1800, input_limit: 10,
+  },
+  cfm_ping_stats_for_tasks_range: {
+    input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END,
+  },
+
+  cfm_history_maintenance_status: {},
+  cfm_history_prune: { input_now: new Date().toISOString() },
+
+  cfm_delete_clients: { input_uuids: ['smoke-missing-client'] },
+};
+
+const HISTORY_RPC_NAME = /^cfm_(?:records_range_[a-z_]+|latest_record_times_for_clients|load_metric_window_stats|ping_records_for_tasks_range[a-z_]*|ping_stats_[a-z_]+|history_maintenance_status|delete_clients)$/;
+
+async function workerHistoryRpcs() {
+  const source = await readFile(
+    new URL('../../src/db/supabase-api/client.ts', import.meta.url),
+    'utf8',
+  );
+  const names = new Set();
+  for (const match of source.matchAll(/'((?:cfm_[a-z0-9_]+))'/g)) {
+    if (HISTORY_RPC_NAME.test(match[1])) names.add(match[1]);
+  }
+  return [...names].sort();
+}
+
+test('every Worker history RPC executes against a fresh PGlite database', async () => {
+  const database = await createTestDatabase();
+  try {
+    // clients / ping_tasks 已迁到 D1；这里的 RPC 只读写 Supabase 的时序表，无需预置节点。
+    const used = await workerHistoryRpcs();
+    const missing = used.filter(name => !Object.hasOwn(RPC_ARGS, name));
+    assert.deepEqual(missing, [], `add minimal arguments for new Worker history RPC(s): ${missing.join(', ')}`);
+
+    const failures = [];
+    for (const [name, args] of Object.entries(RPC_ARGS)) {
+      try {
+        await rpc(database, name, args);
+      } catch (error) {
+        failures.push(`${name}: sqlstate=${error.code ?? 'unknown'} message=${error.message}`);
+      }
+    }
+
+    assert.deepEqual(failures, [], `history RPC smoke failures:\n${failures.join('\n')}`);
+  } finally {
+    await database.close();
+  }
+});

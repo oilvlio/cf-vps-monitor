@@ -1,5 +1,5 @@
 import { fetchWithBootstrapRetry } from './api.ts';
-import { collectCursorHistory } from './publicHistory.ts';
+import { monitorNumericId } from './publicHistory.ts';
 
 export interface PingTask {
   id: number | string;
@@ -16,6 +16,21 @@ export interface PingRecord {
   time: string;
   value: number;
   task_id?: number | string;
+  min_latency?: number | null;
+  max_latency?: number | null;
+}
+
+/** 图表点的延迟摘要；丢包率来自 Monitor 整窗统计。 */
+export interface PingTaskStats {
+  /** 丢包率（0-100）。 */
+  lossRate: number | null;
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+  p50: number | null;
+  p75: number | null;
+  /** 成功样本延迟的样本标准差（ms），不足 2 个样本时为 null。 */
+  jitter: number | null;
 }
 
 export interface NormalizedPingTask {
@@ -97,34 +112,11 @@ function getTaskColor(task: PingTask, index: number) {
   return pingSeriesColors[colorIndex % pingSeriesColors.length];
 }
 
-function toClients(value: PingTask['clients']): string[] {
-  if (Array.isArray(value)) return value;
-  if (typeof value !== 'string' || !value.trim()) return [];
 
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return value.split(',').map((item) => item.trim()).filter(Boolean);
-  }
-}
-
-function isAllClients(value: PingTask['all_clients']) {
-  return value === true || value === 1 || value === '1' || value === 'true';
-}
 
 function hasValidPingTaskId(task: PingTask) {
   const id = Number(task.id);
   return Number.isFinite(id) && id > 0;
-}
-
-export function pingTaskAppliesToClient(task: unknown, uuid: string) {
-  const record = asRecord(task);
-  if (!record) return false;
-  const pingTask = pingTaskFromRecord(record);
-  if (!hasValidPingTaskId(pingTask)) return false;
-  const clients = toClients(pingTask.clients);
-  return isAllClients(pingTask.all_clients) || clients.length === 0 || clients.includes(uuid);
 }
 
 export function normalizePingTask(task: unknown, index: number): NormalizedPingTask | null {
@@ -156,11 +148,16 @@ export function normalizePingRecord(payload: unknown): PingRecord | null {
   }
   if (typeof record.value !== 'number' || !Number.isFinite(record.value)) return null;
   const taskId = record.task_id;
-  return {
+  const normalized: PingRecord = {
     time: record.time,
     value: record.value,
     ...(typeof taskId === 'number' || typeof taskId === 'string' ? { task_id: taskId } : {}),
   };
+  for (const key of ['min_latency', 'max_latency'] as const) {
+    const value = record[key];
+    if (value === null || (typeof value === 'number' && Number.isFinite(value))) normalized[key] = value;
+  }
+  return normalized;
 }
 
 export function normalizePingRecords(payload: unknown): PingRecord[] {
@@ -183,7 +180,19 @@ function findAnchor(anchors: number[], timestamp: number, toleranceMs: number) {
   return null;
 }
 
-export function buildPingChartRows(series: PingTaskSeries[]) {
+/** Monitor 的 latency 是曲线值；负值表示没有成功样本。 */
+export function pingPlotValue(record: PingRecord): number {
+  return record.value;
+}
+
+// pick 缺省时取曲线值（丢包记为 null）；丢包率视图传入自己的取值函数，复用同一套时间锚点对齐。
+export function buildPingChartRows(
+  series: PingTaskSeries[],
+  pick: (record: PingRecord) => number | null = (record) => {
+    const value = pingPlotValue(record);
+    return value < 0 ? null : value;
+  },
+) {
   const validIntervals = series
     .map((item) => item.task.intervalSec)
     .filter((value) => Number.isFinite(value) && value > 0);
@@ -203,7 +212,7 @@ export function buildPingChartRows(series: PingTaskSeries[]) {
         grouped[useTimestamp] = { time: useTimestamp };
         if (anchor === null) anchors.push(useTimestamp);
       }
-      grouped[useTimestamp][item.task.key] = record.value < 0 ? null : Number(record.value);
+      grouped[useTimestamp][item.task.key] = pick(record);
     }
   }
 
@@ -219,32 +228,16 @@ function getLatestPingTimestamp(series: PingTaskSeries[]) {
   return timestamps.length ? Math.max(...timestamps) : null;
 }
 
-export function limitPingSeriesToRecentRange(series: PingTaskSeries[], rangeHours?: number) {
-  if (!rangeHours || rangeHours <= 0) return series;
-
-  const latest = getLatestPingTimestamp(series);
-  if (!latest) return series;
-
-  const cutoff = latest - rangeHours * 3600000;
-  return series.map((item) => ({
-    ...item,
-    records: item.records.filter((record) => {
-      const timestamp = new Date(record.time).getTime();
-      return Number.isFinite(timestamp) && timestamp >= cutoff && timestamp <= latest;
-    }),
-  }));
-}
-
 export function getPingTimeDomain(series: PingTaskSeries[], rangeHours?: number): [number | string, number | string] {
   const latest = getLatestPingTimestamp(series);
   if (!latest || !rangeHours || rangeHours <= 0) return ['dataMin', 'dataMax'];
   return [latest - rangeHours * 3600000, latest];
 }
 
-export function getPingValues(series: PingTaskSeries[]) {
+function getPingValues(series: PingTaskSeries[]) {
   return series.flatMap((item) =>
     item.records
-      .map((record) => Number(record.value))
+      .map((record) => pingPlotValue(record))
       .filter((value) => Number.isFinite(value) && value >= 0),
   );
 }
@@ -272,14 +265,34 @@ export function getPingYAxisDomain(series: PingTaskSeries[]): [number, number] {
   return [lower, upper];
 }
 
-export function getPingSeriesAverage(records: PingRecord[]): number | null {
-  const chronological = records
+export function getPingSeriesPercentile(records: PingRecord[], percentile: number): number | null {
+  const values = records
     .map((record) => Number(record.value))
     .filter((value) => Number.isFinite(value) && value >= 0);
-  if (chronological.length === 0) return null;
+  if (values.length === 0) return null;
 
-  const sum = chronological.reduce((total, value) => total + value, 0);
-  return sum / chronological.length;
+  values.sort((a, b) => a - b);
+  const rank = (values.length - 1) * percentile;
+  const lower = Math.floor(rank);
+  const upper = Math.ceil(rank);
+  if (lower === upper) return values[lower];
+
+  return values[lower] + (values[upper] - values[lower]) * (rank - lower);
+}
+
+export function getPingSeriesP50(records: PingRecord[]): number | null {
+  return getPingSeriesPercentile(records, 0.5);
+}
+
+export function getPingSeriesP75(records: PingRecord[]): number | null {
+  return getPingSeriesPercentile(records, 0.75);
+}
+
+export function formatPingLossRate(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '-';
+  if (value <= 0) return '0%';
+  // 小于 1% 的丢包也值得展示，避免被四舍五入抹平成 0%。
+  return value < 1 ? `${value.toFixed(1)}%` : `${Math.round(value)}%`;
 }
 
 export function formatPingMs(value: number | null | undefined): string {
@@ -289,101 +302,181 @@ export function formatPingMs(value: number | null | undefined): string {
   return `${Math.round(numberValue)} ms`;
 }
 
-export async function fetchPingTaskSeries(
-  uuid: string,
-  {
-    limit = 180,
-    maxTasks = 8,
-    rangeHours,
-    cursor = new Date().toISOString(),
-    includeHidden = false,
-    signal,
-  }: {
-    limit?: number;
-    maxTasks?: number;
-    rangeHours?: number;
-    cursor?: string;
-    includeHidden?: boolean;
-    signal?: AbortSignal;
-  } = {},
-): Promise<PingTaskSeries[]> {
-  const hiddenQuery = includeHidden ? '&include_hidden=1' : '';
-  const taskResponse = await fetchWithBootstrapRetry(`/api/task/ping?${hiddenQuery.slice(1)}`, { signal });
-  if (!taskResponse.ok) throw new Error(`HTTP ${taskResponse.status}`);
+// 带一位小数的延迟文案（整数不带小数点）：分桶后的中位数、p75、抖动都是不取整的，
+// 用 formatPingMs 的四舍五入会把它们又压回阶梯。
+export function formatPingMsDetail(value: number | null | undefined): string {
+  if (value === null || value === undefined) return '-';
+  const numberValue = Number(value);
+  if (!Number.isFinite(numberValue) || numberValue < 0) return '-';
+  return Number.isInteger(numberValue) ? `${numberValue} ms` : `${numberValue.toFixed(1)} ms`;
+}
 
-  const taskData = await taskResponse.json();
-  const applicableTasks = (Array.isArray(taskData) ? taskData : [])
-    .filter((task) => pingTaskAppliesToClient(task, uuid))
-    .map((task, index) => normalizePingTask(task, index))
-    .filter((task): task is NormalizedPingTask => Boolean(task));
-  const tasks = applicableTasks.slice(0, maxTasks);
+export interface PingTaskSummary {
+  /** 最后一条有效延迟（>=0），对任务卡片「最新」值。 */
+  latest: number | null;
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+  p50: number | null;
+  p75: number | null;
+  loss: number | null;
+  /** 延迟标准差（ms）：越大越不稳定，由浏览器基于返回序列计算。 */
+  jitter: number | null;
+}
 
-  const requestLimitForTask = (task: NormalizedPingTask) => {
-    if (rangeHours && rangeHours > 0) {
-      const rangeLimit = Math.ceil((rangeHours * 3600) / task.intervalSec) + 4;
-      return Math.min(360, Math.max(8, rangeLimit));
+function sampleStdDev(values: number[]): number | null {
+  if (values.length < 2) return null;
+  const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+  const variance = values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (values.length - 1);
+  return Math.sqrt(variance);
+}
+
+// 延迟摘要基于返回的绘图点；极值使用 Monitor band，丢包使用整窗 loss。
+export function getPingTaskSummary(records: PingRecord[], stats?: PingTaskStats | null): PingTaskSummary {
+  const isPositive = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+  let latest: number | null = null;
+  for (let i = records.length - 1; i >= 0; i -= 1) {
+    const value = pingPlotValue(records[i]);
+    if (isPositive(value)) {
+      latest = value;
+      break;
     }
-    return Math.min(360, Math.max(1, limit));
-  };
-
-  const rangeStart = rangeHours && rangeHours > 0
-    ? new Date(Date.parse(cursor) - rangeHours * 3600000).toISOString()
-    : null;
-  const fetchTaskPage = async (task: NormalizedPingTask, nextCursor: string) => {
-    const response = await fetch(
-      `/api/records/ping?uuid=${encodeURIComponent(uuid)}&task_id=${task.id}&limit=${requestLimitForTask(task)}&cursor=${encodeURIComponent(nextCursor)}${hiddenQuery}`,
-      { signal },
-    );
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return response.json();
-  };
-
-  const completeBatchRange = async (series: PingTaskSeries[]): Promise<PingTaskSeries[]> => Promise.all(series.map(async (item) => {
-    if (!rangeStart || item.records.length < requestLimitForTask(item.task)) return item;
-    const oldest = Math.min(...item.records.map(record => Date.parse(record.time)));
-    if (!Number.isFinite(oldest) || oldest <= Date.parse(rangeStart)) return item;
-    const older = await collectCursorHistory(
-      (nextCursor) => fetchTaskPage(item.task, nextCursor),
-      { cursor: new Date(oldest).toISOString(), start: rangeStart, end: cursor, normalize: normalizePingRecords, signal },
-    );
-    const records = new Map([...older, ...item.records].map(record => [Date.parse(record.time), record]));
-    return { ...item, records: [...records.values()].sort((a, b) => Date.parse(a.time) - Date.parse(b.time)) };
-  }));
-
-  if (tasks.length > 0) {
-    const batchLimit = Math.max(...tasks.map(requestLimitForTask));
-    const baseIntervalSec = Math.min(...tasks.map((task) => task.intervalSec));
-    const taskSpecs = tasks
-      .map((task) => `${task.id}:${requestLimitForTask(task)}:${task.intervalSec}`)
-      .join(',');
-    let batchSeries: PingTaskSeries[] | null = null;
-    try {
-      const recordsResponse = await fetch(
-        `/api/records/ping/batch?uuid=${encodeURIComponent(uuid)}&task_specs=${encodeURIComponent(taskSpecs)}&base_interval=${baseIntervalSec}&limit=${batchLimit}&cursor=${encodeURIComponent(cursor)}${hiddenQuery}`,
-        { signal },
-      );
-      if (recordsResponse.ok) {
-        const recordsByTask = await recordsResponse.json();
-        batchSeries = tasks.map((task) => ({
-          task,
-          records: normalizePingRecords(asRecord(recordsByTask)?.[String(task.id)]),
-        }));
-      }
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      // Fall back to the legacy per-task endpoint below.
-    }
-    if (batchSeries) return limitPingSeriesToRecentRange(await completeBatchRange(batchSeries), rangeHours);
   }
 
-  const series = await Promise.all(
-    tasks.map(async (task) => {
-      const records = rangeStart
-        ? await collectCursorHistory((nextCursor) => fetchTaskPage(task, nextCursor), { cursor, start: rangeStart, end: cursor, normalize: normalizePingRecords, signal })
-        : normalizePingRecords(await fetchTaskPage(task, cursor));
-      return { task, records };
-    }),
-  );
+  if (stats) {
+    return {
+      latest,
+      avg: stats.avg,
+      min: stats.min,
+      max: stats.max,
+      p50: stats.p50,
+      p75: stats.p75,
+      loss: stats.lossRate,
+      jitter: stats.jitter,
+    };
+  }
 
-  return limitPingSeriesToRecentRange(series, rangeHours);
+  const values = records.map((record) => record.value).filter(isPositive);
+  const mins = records.map((record) => record.min_latency ?? record.value).filter(isPositive);
+  const maxs = records.map((record) => record.max_latency ?? record.value).filter(isPositive);
+
+  return {
+    latest,
+    avg: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null,
+    min: mins.length ? Math.min(...mins) : null,
+    max: maxs.length ? Math.max(...maxs) : null,
+    p50: getPingSeriesP50(records),
+    p75: getPingSeriesP75(records),
+    loss: null,
+    jitter: sampleStdDev(values),
+  };
+}
+
+// StrictMode 的两个调用共享窗口请求；取消一个等待者不会取消另一个等待者。
+const pingWindowInFlight = new Map<string, Promise<unknown>>();
+
+function fetchPingWindow(url: string, signal?: AbortSignal): Promise<unknown> {
+  if (signal?.aborted) return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+  let shared = pingWindowInFlight.get(url);
+  if (!shared) {
+    shared = (async () => {
+      const response = await fetchWithBootstrapRetry(url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    })().finally(() => {
+      pingWindowInFlight.delete(url);
+    });
+    pingWindowInFlight.set(url, shared);
+  }
+  if (!signal) return shared;
+  const pending = shared;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+    if (signal.aborted) {
+      abort();
+      return;
+    }
+    signal.addEventListener('abort', abort, { once: true });
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+export async function fetchPingTaskWindow(
+  nodeIdOrUuid: number | string,
+  {
+    points = 1440,
+    maxTasks = 8,
+    hours = 6,
+    signal,
+  }: {
+    points?: number;
+    maxTasks?: number;
+    hours?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<{ series: PingTaskSeries[]; stats: Record<string, PingTaskStats> }> {
+  const query = new URLSearchParams({ hours: String(hours), points: String(points), series: 'ping' });
+  const nodeId = typeof nodeIdOrUuid === 'number' || /^\d+$/.test(String(nodeIdOrUuid))
+    ? String(nodeIdOrUuid)
+    : String(monitorNumericId(String(nodeIdOrUuid)));
+  const data = asRecord(await fetchPingWindow(`/api/nodes/${nodeId}/metrics?${query}`, signal));
+  const probes = data ? asRecord(data.probes) : null;
+  if (!data || !Array.isArray(data.ping) || !probes) {
+    throw new Error('无效的 Ping 窗口响应');
+  }
+  const stepSec = typeof data.step === 'number' && Number.isFinite(data.step) && data.step > 0 ? data.step : 60;
+  const tasks = Object.entries(probes)
+    .slice(0, maxTasks)
+    .map(([id, name], index) => normalizePingTask({
+      id,
+      name: typeof name === 'string' && name.trim() ? name : `Task ${id}`,
+      interval_sec: stepSec,
+    }, index))
+    .filter((task): task is NormalizedPingTask => Boolean(task));
+
+  const byTask = new Map<number, PingRecord[]>();
+  for (const item of data.ping as unknown[]) {
+    const row = asRecord(item);
+    if (!row) continue;
+    const taskId = numberValue(row.task_id);
+    const ts = numberValue(row.ts);
+    if (!taskId || !ts || ts <= 0) continue;
+    const latency = typeof row.latency === 'number' && Number.isFinite(row.latency) ? row.latency : null;
+    const band = Array.isArray(row.band) && row.band.length >= 2
+      ? [numberValue(row.band[0]) ?? null, numberValue(row.band[1]) ?? null] as const
+      : null;
+    const rec: PingRecord = {
+      time: new Date(ts * 1000).toISOString(),
+      value: latency === null ? -1 : latency,
+      task_id: taskId,
+      min_latency: band ? band[0] : latency,
+      max_latency: band ? band[1] : latency,
+    };
+    const list = byTask.get(taskId);
+    if (list) list.push(rec);
+    else byTask.set(taskId, [rec]);
+  }
+
+  const lossMap = asRecord(data.loss) ?? {};
+  const series: PingTaskSeries[] = [];
+  const stats: Record<string, PingTaskStats> = {};
+  for (const task of tasks) {
+    const taskRecords = normalizePingRecords(byTask.get(task.id) ?? []);
+    series.push({ task, records: taskRecords });
+    const summary = getPingTaskSummary(taskRecords);
+    const serverLoss = numberValue(lossMap[String(task.id)]);
+    stats[String(task.id)] = {
+      // Monitor omits the loss entry when the window has zero lost samples.
+      lossRate: serverLoss !== undefined ? serverLoss : taskRecords.length ? 0 : null,
+      avg: summary.avg,
+      min: summary.min,
+      max: summary.max,
+      p50: summary.p50,
+      p75: summary.p75,
+      jitter: summary.jitter,
+    };
+  }
+  return { series, stats };
 }

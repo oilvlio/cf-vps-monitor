@@ -51,15 +51,6 @@ export function buildApiRequest(path: string, options: RequestInit = {}): { url:
   };
 }
 
-export function normalizeListResponse<T = unknown>(payload: unknown): T[] {
-  if (Array.isArray(payload)) return payload as T[];
-  if (payload && typeof payload === 'object') {
-    const data = (payload as { data?: unknown }).data;
-    if (Array.isArray(data)) return data as T[];
-  }
-  return [];
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => globalThis.setTimeout(resolve, ms));
 }
@@ -74,31 +65,16 @@ async function shouldRetryBootstrapResponse(response: Response): Promise<boolean
 }
 
 export async function fetchWithBootstrapRetry(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  for (let attempt = 0; attempt < BOOTSTRAP_RETRY_ATTEMPTS; attempt += 1) {
+  for (let attempt = 0; ; attempt += 1) {
     const response = await fetch(input, init);
-    if (!await shouldRetryBootstrapResponse(response) || attempt === BOOTSTRAP_RETRY_ATTEMPTS - 1) {
+    if (!await shouldRetryBootstrapResponse(response) || attempt >= BOOTSTRAP_RETRY_ATTEMPTS - 1) {
       return response;
     }
     await sleep(BOOTSTRAP_RETRY_DELAY_MS);
   }
-  return fetch(input, init);
 }
 
-export async function apiFetch<T = any>(
-  path: string,
-  options: RequestInit = {},
-): Promise<T> {
-  const { url, init } = buildApiRequest(path, options);
-  const res = await fetch(url, init);
-
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(errBody.error || `HTTP ${res.status}`);
-  }
-
-  return res.json();
-}
-
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- callers opt into a response type; the default stays permissive for untyped endpoints
 export async function publicFetch<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const res = await fetchWithBootstrapRetry(withApiBase(path), options);
   if (!res.ok) {

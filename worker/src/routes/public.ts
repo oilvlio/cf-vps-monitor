@@ -89,7 +89,12 @@ let publicClientsSnapshotEpoch = 0;
 const loginFailureAuditThrottle = new Map<string, { expiresAt: number }>();
 const loginLockoutCache = new TtlCache<number>(60_000, 1024);
 const loginUnknownUserDummyHashAttempts = new TtlCache<number>(60_000, 1024);
-const recoveryStatusCache = new TtlCache<{ admin_present: boolean; recoverable: boolean }>(60_000, 4);
+type RecoverySecretKind = 'supabase' | 'settings_encryption_key';
+const recoveryStatusCache = new TtlCache<{
+  admin_present: boolean;
+  recoverable: boolean;
+  secret_kind: RecoverySecretKind | null;
+}>(60_000, 4);
 const anonMeEdgeCache = createAnonEdgeCache({
   seconds: 15,
   header: 'X-CF-VPS-Monitor-Me-Cache',
@@ -489,8 +494,31 @@ async function timingSafeEqualString(actual: string | undefined, expected: strin
   return diff === 0;
 }
 
+function resolveRecoverySecret(env: Bindings): { kind: RecoverySecretKind; secret: string; label: string } | null {
+  if (isSupabaseApiConfigured(env)) {
+    return {
+      kind: 'supabase',
+      secret: resolveSupabaseApiKey(env),
+      label: 'Supabase Secret key',
+    };
+  }
+  const encryptionKey = env.SETTINGS_ENCRYPTION_KEY?.trim() || '';
+  if (encryptionKey) {
+    return {
+      kind: 'settings_encryption_key',
+      secret: encryptionKey,
+      label: 'SETTINGS_ENCRYPTION_KEY',
+    };
+  }
+  return null;
+}
+
 function readRecoverySecretKey(body: Record<string, unknown>): string {
-  const value = body.supabase_secret_key ?? body.supabase_service_role_key ?? body.service_role_key;
+  const value =
+    body.recovery_secret_key ??
+    body.supabase_secret_key ??
+    body.supabase_service_role_key ??
+    body.service_role_key;
   return typeof value === 'string' ? value.trim() : '';
 }
 
@@ -667,9 +695,11 @@ publicRoutes.get('/admin/recovery/status', async (c) => {
   const cached = recoveryStatusCache.get('status');
   if (cached) return c.json(cached, 200, { 'Cache-Control': 'public, max-age=60' });
   const userCount = await db.countUsers(getDatabase(c.env));
+  const recoverySecret = resolveRecoverySecret(c.env);
   const payload = {
     admin_present: userCount > 0,
-    recoverable: userCount <= 1,
+    recoverable: userCount <= 1 && recoverySecret !== null,
+    secret_kind: recoverySecret?.kind ?? null,
   };
   recoveryStatusCache.set('status', payload);
   return c.json(payload, 200, { 'Cache-Control': 'public, max-age=60' });
@@ -693,15 +723,16 @@ publicRoutes.post('/admin/recovery', async (c) => {
 
   // Both initial ownership and recovery require the deployment secret. A stale
   // empty-account observation must never grant authorization to reset an owner.
-  if (!isSupabaseApiConfigured(c.env)) {
-    return c.json({ error: '当前部署未配置 SUPABASE_SECRET_KEY，无法使用该方式重置管理员' }, 400);
+  const recoverySecret = resolveRecoverySecret(c.env);
+  if (!recoverySecret) {
+    return c.json({ error: '当前部署未配置 SUPABASE_SECRET_KEY 或 SETTINGS_ENCRYPTION_KEY，无法创建或重置管理员' }, 400);
   }
   if (
     !serviceRoleKey ||
     serviceRoleKey.length > MAX_ADMIN_RECOVERY_KEY_LENGTH ||
-    !await timingSafeEqualString(serviceRoleKey, resolveSupabaseApiKey(c.env))
+    !await timingSafeEqualString(serviceRoleKey, recoverySecret.secret)
   ) {
-    return c.json({ error: 'Supabase Secret key 无效' }, 403);
+    return c.json({ error: `${recoverySecret.label} 无效` }, 403);
   }
   const database = getDatabase(c.env);
   const userCount = await db.countUsers(database);
@@ -732,7 +763,7 @@ publicRoutes.post('/admin/recovery', async (c) => {
       database,
       username,
       'admin_recovery',
-      userCount === 0 ? '首次创建管理员账号' : '通过 Supabase Secret key 重置管理员账号',
+      userCount === 0 ? '首次创建管理员账号' : `通过 ${recoverySecret.label} 重置管理员账号`,
       'warning',
     ),
   );

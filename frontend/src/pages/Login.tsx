@@ -14,6 +14,7 @@ import { MIN_ADMIN_PASSWORD_LENGTH, validateAdminPasswordLength } from '../utils
 type RecoveryStatus = {
   admin_present: boolean;
   recoverable: boolean;
+  secret_kind?: 'supabase' | 'settings_encryption_key' | null;
 };
 
 
@@ -131,10 +132,15 @@ export default function Login() {
     void navigate(redirectTo, { replace: true });
   };
 
+  const recoveryKeyLabel =
+    recoveryStatus?.secret_kind === 'settings_encryption_key'
+      ? 'SETTINGS_ENCRYPTION_KEY'
+      : 'Supabase Secret key';
+
   const handleRecoverySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!recoveryKey || !recoveryUsername || !recoveryPassword) {
-      toast.error('请填写 Supabase Secret key、用户名和新密码');
+      toast.error(`请填写 ${recoveryKeyLabel}、用户名和新密码`);
       return;
     }
     const recoveryPasswordError = validateAdminPasswordLength(recoveryPassword);
@@ -148,7 +154,7 @@ export default function Login() {
       const payload: Record<string, string> = {
         username: recoveryUsername,
         password: recoveryPassword,
-        supabase_secret_key: recoveryKey,
+        recovery_secret_key: recoveryKey,
       };
       const response = await fetch('/api/admin/recovery', {
         method: 'POST',
@@ -165,7 +171,7 @@ export default function Login() {
       setPassword('');
       setRecoveryPassword('');
       setRecoveryKey('');
-      setRecoveryStatus({ admin_present: true, recoverable: true });
+      setRecoveryStatus({ admin_present: true, recoverable: true, secret_kind: recoveryStatus?.secret_kind });
       setRecoveryMode(false);
     } catch {
       toast.error('请求失败，请稍后重试');
@@ -317,13 +323,13 @@ export default function Login() {
             <Flex direction="column" gap="4">
               <label htmlFor="recovery-secret-key">
                 <Text size="2" weight="bold" style={{ marginBottom: 6, display: 'inline-block' }}>
-                  Supabase Secret key
+                  {recoveryKeyLabel}
                 </Text>
                 <TextField.Root
                   id="recovery-secret-key"
                   size="3"
                   type="password"
-                  placeholder="请输入 Supabase Secret key"
+                  placeholder={`请输入 ${recoveryKeyLabel}`}
                   value={recoveryKey}
                   onChange={(e) => setRecoveryKey(e.target.value)}
                   autoComplete="off"

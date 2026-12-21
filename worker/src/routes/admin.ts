@@ -6,6 +6,7 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
+import { isSupabaseApiConfigured } from '../db/supabase-api/client';
 import { AuthConfigurationError, generateToken } from '../auth/jwt';
 import { decryptTotpSecret, encryptTotpSecret, generateRecoveryCodes, hashRecoveryCode } from '../auth/mfa';
 import { generateMfaSetupToken, generateMfaToken, verifyMfaSetupToken } from '../auth/mfa-token';
@@ -114,7 +115,7 @@ type LiveClientMeta = Partial<Omit<db.Client, 'token_hash'>> & Pick<db.Client, '
 
 type HealthCheckBody = {
   ok: boolean;
-  database_provider: 'supabase-api';
+  database_provider: 'supabase-api' | 'd1-raw';
   checked_at: string;
   cache: 'hit' | 'miss' | 'refresh';
   deep: boolean;
@@ -647,10 +648,11 @@ async function buildHealthCheck(c: AdminContext, deep: boolean, cacheState: Heal
   const ok = databaseProbe.status !== 'error'
     && Object.values(components).every(event => !event || event.status !== 'error');
 
+  const activeRawBackend = await db.getActiveRawBackend(database);
   return {
     body: {
       ok,
-      database_provider: 'supabase-api',
+      database_provider: activeRawBackend === 'd1' ? 'd1-raw' : 'supabase-api',
       checked_at: checkedAt,
       cache: cacheState,
       deep,
@@ -1264,6 +1266,16 @@ adminRoutes.post('/settings', async (c) => {
       const target = { ...stored, ...normalized.settings };
       if (target.turnstile_enabled === 'true' && (!target.turnstile_site_key?.trim() || !target.turnstile_secret_key?.trim())) {
         return c.json({ error: '启用 Turnstile 前必须配置 Site Key 和 Secret Key' }, 400);
+      }
+    }
+
+    if ('raw_storage_backend' in normalized.settings) {
+      const targetBackend = normalized.settings.raw_storage_backend;
+      if (targetBackend === 'd1' && !c.env.RAW_DB) {
+        return c.json({ error: '未绑定 RAW_DB（Cloudflare D1），无法切换到 D1 存储模式' }, 400);
+      }
+      if (targetBackend === 'supabase' && !isSupabaseApiConfigured(c.env)) {
+        return c.json({ error: '未配置 SUPABASE_URL 与 SUPABASE_SECRET_KEY，无法切换到 Supabase 存储模式' }, 400);
       }
     }
 

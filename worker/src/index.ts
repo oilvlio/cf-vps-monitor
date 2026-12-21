@@ -54,6 +54,7 @@ type RuntimeBindings = {
   HYPERDRIVE?: Hyperdrive;
   DB: D1DatabaseLike;
   ROLLUP_DB: D1DatabaseLike;
+  RAW_DB?: D1DatabaseLike;
 };
 
 // Wrangler owns configured bindings; this adds runtime-only optional values.

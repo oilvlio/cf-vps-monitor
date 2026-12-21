@@ -8,7 +8,7 @@ import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
 import { getDatabase } from '../db/provider';
-import { resolveSupabaseApiKey } from '../db/supabase-api/client';
+import { isSupabaseApiConfigured, resolveSupabaseApiKey } from '../db/supabase-api/client';
 import { invalidateAdminSessionCache, validateAdminSession } from '../auth/admin-session';
 import { AuthConfigurationError, generateToken, verifyAdminToken } from '../auth/jwt';
 import { decryptTotpSecret, hashRecoveryCode } from '../auth/mfa';
@@ -693,6 +693,9 @@ publicRoutes.post('/admin/recovery', async (c) => {
 
   // Both initial ownership and recovery require the deployment secret. A stale
   // empty-account observation must never grant authorization to reset an owner.
+  if (!isSupabaseApiConfigured(c.env)) {
+    return c.json({ error: '当前部署未配置 SUPABASE_SECRET_KEY，无法使用该方式重置管理员' }, 400);
+  }
   if (
     !serviceRoleKey ||
     serviceRoleKey.length > MAX_ADMIN_RECOVERY_KEY_LENGTH ||

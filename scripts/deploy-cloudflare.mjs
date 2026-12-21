@@ -266,6 +266,7 @@ function writeDeployConfig() {
   for (const d1Target of [
     ensureNamedD1Database(source, 'DB', 'db', 'D1_DATABASE_ID', 'D1_DATABASE_NAME'),
     ensureNamedD1Database(source, 'ROLLUP_DB', 'rollup-db', 'ROLLUP_DB_DATABASE_ID', 'ROLLUP_DB_DATABASE_NAME'),
+    ensureNamedD1Database(source, 'RAW_DB', 'raw-db', 'RAW_DB_DATABASE_ID', 'RAW_DB_DATABASE_NAME'),
   ]) {
     if (d1Target) {
       generated += `\n[[d1_databases]]\nbinding = "${d1Target.binding}"\ndatabase_name = "${d1Target.name}"\ndatabase_id = "${d1Target.id}"\n`;
@@ -284,7 +285,9 @@ function writeDeploySecretsFile() {
   if (Object.keys(secrets).length === 0) return false;
   const missing = requiredSecrets.filter(name => !secrets[name]);
   if (missing.length) fail(`Missing required Worker secrets in build environment: ${missing.join(', ')}`);
-  if (!supabaseSecretNames.some(name => secrets[name])) fail('Missing required Worker secret in build environment: SUPABASE_SECRET_KEY');
+  if (!supabaseSecretNames.some(name => secrets[name])) {
+    console.warn('[deploy] SUPABASE_SECRET_KEY not set; deploying in D1-only (RAW_DB) mode.');
+  }
   mkdirSync(dirname(deploySecretsFile), { recursive: true });
   writeFileSync(deploySecretsFile, JSON.stringify(secrets), { mode: 0o600 });
   return true;

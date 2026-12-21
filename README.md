@@ -45,6 +45,7 @@
 | `HYPERDRIVE_ID` | Variable | 否 | Hyperdrive ID，用于直连 Postgres 跳过 Supabase REST 网关 |
 | `D1_DATABASE_ID` | Variable | 否 | 已有 D1 数据库 ID（留空时自动创建 `${workerName}-db`） |
 | `ROLLUP_DB_DATABASE_ID` | Variable | 否 | 已有汇总 D1 数据库 ID（留空时自动创建 `${workerName}-rollup-db`） |
+| `RAW_DB_DATABASE_ID` | Variable | 否 | 已有原始时序 D1 数据库 ID（留空时自动创建 `${workerName}-raw-db`），可在后台切换 `raw_storage_backend` 至 D1 |
 | `D1_LOCATION_HINT` | Variable | 否 | 自动新建 D1 数据库时的地域提示（可选 `wnam`、`enam`、`weur`、`eeur`、`apac`、`oc`；仅新建时生效，不会迁移已有库） |
 | `PLACEMENT_MODE` | Variable | 否 | Worker 放置模式：留空为默认就近边缘，`smart` 为 Smart Placement，`zone` 为指定云区域（需配合 `PLACEMENT_ZONE`） |
 | `PLACEMENT_ZONE` | Variable | `PLACEMENT_MODE=zone` 时必填 | 显式 Placement 区域提示（如 `aws:ap-northeast-1`、`gcp:asia-east1`、`azure:eastasia`），写入 `[placement] region` |

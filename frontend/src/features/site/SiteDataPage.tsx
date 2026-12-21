@@ -67,6 +67,7 @@ export default function SiteDataPage() {
         method: 'POST',
         body: JSON.stringify({
           record_enabled: form.record_enabled ?? 'true',
+          raw_storage_backend: form.raw_storage_backend ?? 'supabase',
           record_preserve_time: form.record_preserve_time ?? '720',
           ping_record_preserve_time: form.ping_record_preserve_time ?? '168',
           rollup_preserve_time: form.rollup_preserve_time ?? '750',
@@ -113,6 +114,21 @@ export default function SiteDataPage() {
               checked={form.record_enabled !== 'false'}
               onCheckedChange={(checked) => update('record_enabled', checked ? 'true' : 'false')}
             />
+          </div>
+
+          <div style={CELL_STYLE}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
+              <span>原始数据存储引擎 (raw_storage_backend)</span>
+              <HintIcon text="切换后不迁移历史原始记录，新写入与原始查询立即切至目标库；ROLLUP_DB 中的 6 分钟汇总历史保持连续。" />
+            </div>
+            <select
+              className="sa-input"
+              value={form.raw_storage_backend || 'supabase'}
+              onChange={(e) => update('raw_storage_backend', e.target.value)}
+            >
+              <option value="supabase">Supabase Postgres</option>
+              <option value="d1">Cloudflare D1（RAW_DB，双表轮换）</option>
+            </select>
           </div>
         </div>
       </Card>

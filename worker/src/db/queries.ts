@@ -4,6 +4,7 @@ import type { AppDatabase } from './provider';
 import * as sba from './supabase-api/client';
 import * as d1 from './d1/client';
 import * as rollupD1 from './d1/rollup-client';
+import * as rawD1 from './d1/raw-client';
 import type * as t from './types';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 import { PING_ROLLUP_BUCKET_SEC } from '../utils/history-bucket';
@@ -11,6 +12,38 @@ import { parseRollupBucketSec } from '../settings/schema';
 import { encryptSettingsForStorage, readSecretSettings, type SettingsSecretEnv } from '../settings/secrets';
 
 export type QueryDatabase = AppDatabase;
+export type RawStorageBackend = 'supabase' | 'd1';
+
+export async function getActiveRawBackend(database: QueryDatabase): Promise<RawStorageBackend> {
+  if (!database.rawD1) return 'supabase';
+  const configured = (await getSetting(database, 'raw_storage_backend'))?.trim().toLowerCase();
+  const hasSupabase = typeof sba.isSupabaseApiConfigured === 'function'
+    ? sba.isSupabaseApiConfigured(database.env)
+    : false;
+
+  if (configured === 'd1') return 'd1';
+  if (configured === 'supabase' && hasSupabase) return 'supabase';
+  return 'd1';
+}
+
+async function getRawRetentionHours(database: QueryDatabase): Promise<{
+  recordHours: number;
+  pingHours: number;
+  rollupHours: number;
+}> {
+  const values = await getSettingsByKeys(database, [
+    'record_preserve_time',
+    'ping_record_preserve_time',
+    'rollup_preserve_time',
+  ]);
+  const parse = (raw: string | undefined, fallback: number) =>
+    raw && /^\d+$/.test(raw) ? Number(raw) : fallback;
+  return {
+    recordHours: parse(values.record_preserve_time, 168),
+    pingHours: parse(values.ping_record_preserve_time, 168),
+    rollupHours: parse(values.rollup_preserve_time, 750),
+  };
+}
 
 export function createEnrollment(database: QueryDatabase, uuid: string, code: string): Promise<boolean> {
   return d1.createD1Enrollment(database.d1, uuid, code);
@@ -93,10 +126,19 @@ export async function deleteClients(database: QueryDatabase, uuids: string[]): P
   const [removed, rollupDeleted] = await Promise.all([
     d1.deleteD1Clients(database.d1, uuids),
     rollupD1.deleteRollupForClients(database.rollupD1, uuids),
-    sba.deleteSupabaseClients(database.env, uuids).catch((error) => {
-      console.warn('[db] failed to delete Supabase rows for clients:', error instanceof Error ? error.message : String(error));
-      return null;
-    }),
+    typeof sba.deleteSupabaseClients === 'function'
+      && (typeof sba.isSupabaseApiConfigured !== 'function' || sba.isSupabaseApiConfigured(database.env))
+      ? sba.deleteSupabaseClients(database.env, uuids).catch((error) => {
+          console.warn('[db] failed to delete Supabase rows for clients:', error instanceof Error ? error.message : String(error));
+          return null;
+        })
+      : Promise.resolve(null),
+    database.rawD1
+      ? rawD1.deleteD1RawForClients(database.rawD1, uuids).catch((error) => {
+          console.warn('[db] failed to delete D1 RAW_DB rows for clients:', error instanceof Error ? error.message : String(error));
+          return null;
+        })
+      : Promise.resolve(null),
   ]);
   return {
     removed,
@@ -371,6 +413,10 @@ export async function persistClientReportsBatch(
   database: QueryDatabase,
   inputs: PersistClientReportInput[],
 ): Promise<PersistClientReportsBatchItemResult[]> {
+  if ((await getActiveRawBackend(database)) === 'd1' && database.rawD1) {
+    const retention = await getRawRetentionHours(database);
+    return rawD1.persistD1ClientReportsBatch(database.rawD1, inputs, retention);
+  }
   return sba.persistSupabaseClientReportsBatch(database.env, inputs, database.hyperdriveSession);
 }
 
@@ -386,6 +432,11 @@ export async function getRecordsByTimeRangeAggregated(
 ): Promise<t.MonitorMetricsBucket[]> {
   if (bucketSec >= rollupBucketSec) {
     return rollupD1.queryHostRollupAggregated(database.rollupD1, client, start, end, bucketSec, limit, rollupBucketSec);
+  }
+  if ((await getActiveRawBackend(database)) === 'd1' && database.rawD1) {
+    return rawD1.getD1RecordsByTimeRangeAggregatedRaw(
+      database.rawD1, client, start, end, bucketSec, limit, sampleSec,
+    );
   }
   return sba.getSupabaseRecordsByTimeRangeAggregatedRaw(
     database.env, client, start, end, bucketSec, limit, sampleSec, database.hyperdriveSession,
@@ -441,7 +492,9 @@ export async function getTrafficTotals(
   }
 
   // 不跨请求共享在途 fetch Promise（Workers 运行时禁止跨请求 await I/O）；仅缓存纯 JSON 结果。
-  const value = await sba.getSupabaseTrafficTotals(database.env, clients, database.hyperdriveSession);
+  const value = (await getActiveRawBackend(database)) === 'd1' && database.rawD1
+    ? await rawD1.getD1TrafficTotals(database.rawD1, clients)
+    : await sba.getSupabaseTrafficTotals(database.env, clients, database.hyperdriveSession);
   cache.delete(key);
   cache.set(key, { at: Date.now(), value });
   if (cache.size > TRAFFIC_TOTALS_CACHE_MAX_ENTRIES) {
@@ -472,7 +525,9 @@ export async function getTrafficMonth(
   }
 
   // 不跨请求共享在途 fetch Promise（Workers 运行时禁止跨请求 await I/O）；仅缓存纯 JSON 结果。
-  const value = await sba.getSupabaseTrafficMonth(database.env, clients, from, to, database.hyperdriveSession);
+  const value = (await getActiveRawBackend(database)) === 'd1' && database.rawD1
+    ? await rawD1.getD1TrafficMonth(database.rawD1, clients, from, to)
+    : await sba.getSupabaseTrafficMonth(database.env, clients, from, to, database.hyperdriveSession);
   cache.delete(key);
   cache.set(key, { at: Date.now(), value });
   if (cache.size > TRAFFIC_TOTALS_CACHE_MAX_ENTRIES) {
@@ -486,17 +541,21 @@ export async function getLatestRecordTimesForClients(
   database: QueryDatabase,
   clients: string[],
 ): Promise<Array<{ client: string; last_time: string }>> {
+  if ((await getActiveRawBackend(database)) === 'd1' && database.rawD1) {
+    return rawD1.getD1LatestRecordTimesForClients(database.rawD1, clients);
+  }
   return sba.getSupabaseLatestRecordTimesForClients(database.env, clients);
 }
 
 export async function maintainHistory(database: QueryDatabase, now: string): Promise<t.HistoryMaintenanceResult> {
-  const sbResult = await sba.maintainSupabaseHistory(database.env, now);
-  const preserveRaw = await getSetting(database, 'rollup_preserve_time');
-  const preserveHours = preserveRaw && /^\d+$/.test(preserveRaw) ? Number(preserveRaw) : 750;
-  const d1Result = await rollupD1.pruneRollupD1(database.rollupD1, now, preserveHours);
+  const retention = await getRawRetentionHours(database);
+  const rawResult = (await getActiveRawBackend(database)) === 'd1' && database.rawD1
+    ? await rawD1.maintainD1RawHistory(database.rawD1, now, retention)
+    : await sba.maintainSupabaseHistory(database.env, now);
+  const d1Result = await rollupD1.pruneRollupD1(database.rollupD1, now, retention.rollupHours);
   return {
-    deleted_rows: sbResult.deleted_rows + d1Result.deleted_rows,
-    deleted: { ...sbResult.deleted, ...d1Result.deleted },
+    deleted_rows: rawResult.deleted_rows + d1Result.deleted_rows,
+    deleted: { ...rawResult.deleted, ...d1Result.deleted },
   };
 }
 
@@ -532,10 +591,15 @@ export async function buildRollup(
     const clientIds = await listClientIds(database);
 
     if (family === 'host') {
+      const useD1Raw = (await getActiveRawBackend(database)) === 'd1' && Boolean(database.rawD1);
       for (const clientId of clientIds) {
-        const rows = await sba.getSupabaseRecordsByTimeRangeAggregatedRaw(
-          database.env, clientId, workFromIso, workToIso, stepSec, 2000, 60, database.hyperdriveSession,
-        );
+        const rows = useD1Raw && database.rawD1
+          ? await rawD1.getD1RecordsByTimeRangeAggregatedRaw(
+              database.rawD1, clientId, workFromIso, workToIso, stepSec, 2000, 60,
+            )
+          : await sba.getSupabaseRecordsByTimeRangeAggregatedRaw(
+              database.env, clientId, workFromIso, workToIso, stepSec, 2000, 60, database.hyperdriveSession,
+            );
         if (rows.length > 0) {
           await rollupD1.upsertHostRollupBuckets(database.rollupD1, clientId, rows);
         }
@@ -544,10 +608,15 @@ export async function buildRollup(
       const tasks = await listPingTasks(database);
       const taskIds = tasks.map(task => task.id).filter((id): id is number => typeof id === 'number' && id > 0);
       if (taskIds.length > 0) {
+        const useD1Raw = (await getActiveRawBackend(database)) === 'd1' && Boolean(database.rawD1);
         for (const clientId of clientIds) {
-          const series = await sba.getSupabasePingRecordsForTasksRangeBucketed(
-            database.env, clientId, taskIds, workFromIso, workToIso, stepSec, 2000, database.hyperdriveSession,
-          );
+          const series = useD1Raw && database.rawD1
+            ? await rawD1.getD1PingRecordsForTasksRangeBucketed(
+                database.rawD1, clientId, taskIds, workFromIso, workToIso, stepSec, 2000,
+              )
+            : await sba.getSupabasePingRecordsForTasksRangeBucketed(
+                database.env, clientId, taskIds, workFromIso, workToIso, stepSec, 2000, database.hyperdriveSession,
+              );
           if (Object.values(series).some(rows => rows.length > 0)) {
             await rollupD1.upsertPingRollupBuckets(database.rollupD1, clientId, series);
           }
@@ -577,6 +646,9 @@ export async function getPingRecordsForTasksRange(
   end: string | undefined,
   limit: number = 1000,
 ): Promise<Record<string, t.PingHistoryRecord[]>> {
+  if ((await getActiveRawBackend(database)) === 'd1' && database.rawD1) {
+    return rawD1.getD1PingRecordsForTasksRange(database.rawD1, client, taskIds, start, end, limit);
+  }
   return sba.getSupabasePingRecordsForTasksRange(database.env, client, taskIds, start, end, limit, database.hyperdriveSession);
 }
 
@@ -589,6 +661,9 @@ export async function getPingRecordsForTasksRangeBucketed(
   bucketSec: number,
   limit = 1000,
 ): Promise<Record<string, t.PingHistoryRecord[]>> {
+  if ((await getActiveRawBackend(database)) === 'd1' && database.rawD1) {
+    return rawD1.getD1PingRecordsForTasksRangeBucketed(database.rawD1, client, taskIds, start, end, bucketSec, limit);
+  }
   return sba.getSupabasePingRecordsForTasksRangeBucketed(
     database.env,
     client,
@@ -608,6 +683,9 @@ export async function getPingStatsForTasksRange(
   start: string | undefined,
   end: string | undefined,
 ): Promise<Record<string, t.PingTaskStats>> {
+  if ((await getActiveRawBackend(database)) === 'd1' && database.rawD1) {
+    return rawD1.getD1PingStatsForTasksRange(database.rawD1, client, taskIds, start, end);
+  }
   return sba.getSupabasePingStatsForTasksRange(database.env, client, taskIds, start, end, database.hyperdriveSession);
 }
 
@@ -634,6 +712,9 @@ export async function applyTrafficSamples(
   from: string,
   to: string,
 ): Promise<{ up: number; down: number; applied: number }> {
+  if ((await getActiveRawBackend(database)) === 'd1' && database.rawD1) {
+    return rawD1.applyD1TrafficSamples(database.rawD1, client, samples, from, to);
+  }
   return sba.applySupabaseTrafficSamples(database.env, client, samples, from, to, database.hyperdriveSession);
 }
 
@@ -646,6 +727,9 @@ export async function getLoadMetricWindowStatsForClients(
   metric: t.LoadNotificationMetric,
   threshold: number,
 ): Promise<Map<string, t.LoadMetricWindowStats>> {
+  if ((await getActiveRawBackend(database)) === 'd1' && database.rawD1) {
+    return rawD1.getD1LoadMetricWindowStatsForClients(database.rawD1, clients, start, end, metric, threshold);
+  }
   return sba.getSupabaseLoadMetricWindowStatsForClients(
     database.env, clients, start, end, metric, threshold, database.hyperdriveSession,
   );
@@ -660,11 +744,13 @@ export async function deleteOldAuditLogs(
 }
 
 export async function getHistoryMaintenanceStatus(database: QueryDatabase): Promise<t.HistoryMaintenanceStatus> {
-  const sbStatus = await sba.getSupabaseHistoryMaintenanceStatus(database.env, database.hyperdriveSession);
-  const nowMs = Date.parse(sbStatus.checked_at) || Date.now();
+  const rawStatus = (await getActiveRawBackend(database)) === 'd1' && database.rawD1
+    ? await rawD1.getD1RawHistoryMaintenanceStatus(database.rawD1, await getRawRetentionHours(database))
+    : await sba.getSupabaseHistoryMaintenanceStatus(database.env, database.hyperdriveSession);
+  const nowMs = Date.parse(rawStatus.checked_at) || Date.now();
   const d1Rollups = await rollupD1.getRollupD1Watermarks(database.rollupD1, nowMs);
   return {
-    ...sbStatus,
+    ...rawStatus,
     rollups: d1Rollups,
   };
 }

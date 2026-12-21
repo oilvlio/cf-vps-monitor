@@ -81,6 +81,12 @@ export const SETTING_SCHEMA = {
     defaultValue: 'true',
     public: false,
   },
+  raw_storage_backend: {
+    type: 'enum',
+    defaultValue: 'supabase',
+    public: false,
+    values: ['supabase', 'd1'],
+  },
   record_preserve_time: {
     type: 'integer',
     defaultValue: String(RECORD_RETENTION_DEFAULT_HOURS),

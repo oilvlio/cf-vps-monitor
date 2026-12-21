@@ -37,6 +37,13 @@ export type D1SessionConstraintLike = 'first-primary' | 'first-unconstrained';
 
 export interface D1DatabaseSessionLike {
   prepare(query: string): D1PreparedStatementLike;
+  batch?<T = Record<string, unknown>>(statements: D1PreparedStatementLike[]): Promise<
+    Array<{
+      results?: T[];
+      success: boolean;
+      meta?: { changes?: number; last_row_id?: number };
+    }>
+  >;
   getBookmark?(): string | null;
 }
 

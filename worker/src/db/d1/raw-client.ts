@@ -1,4 +1,4 @@
-import type { D1DatabaseLike } from './client';
+import { getD1ReadSession, type D1DatabaseLike, type D1DatabaseSessionLike } from './client';
 
 type D1PreparedStatementLike = ReturnType<D1DatabaseLike['prepare']>;
 
@@ -45,6 +45,7 @@ const MIN_RAW_PRESERVE_HOURS = 48;
 const MAX_RAW_PRESERVE_HOURS = 720;
 const META_TTL_MS = 5 * 60 * 1000;
 const TRAFFIC_DAILY_RETENTION_DAYS = 400;
+const D1_IN_CLAUSE_CHUNK_SIZE = 90;
 const MAX_TRAFFIC_SAMPLES_PER_CALL = 500;
 const MAX_TRAFFIC_INTERFACES = 128;
 const MAX_TRAFFIC_COUNTER = 1_000_000_000_000_000;
@@ -188,7 +189,8 @@ async function loadRawTableMeta(d1: D1DatabaseLike, force = false): Promise<RawT
     return cached;
   }
   await ensureRawD1Schema(d1);
-  const res = await d1
+  const reader = getD1ReadSession(d1);
+  const res = await reader
     .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('records_old', 'ping_snapshots_old')`)
     .all<{ name: string }>();
   const names = new Set((res.results || []).map(row => row.name));
@@ -207,7 +209,8 @@ function invalidateRawTableMeta(d1: D1DatabaseLike): void {
 
 async function getRawMetaValue(d1: D1DatabaseLike, key: string): Promise<string | null> {
   await ensureRawD1Schema(d1);
-  const row = await d1
+  const reader = getD1ReadSession(d1);
+  const row = await reader
     .prepare(`SELECT value FROM raw_meta WHERE key = ?`)
     .bind(key)
     .first<{ value: string }>();
@@ -283,16 +286,17 @@ async function queryRecordsForClient(
   endMs: number,
 ): Promise<RawRecordRow[]> {
   const meta = await loadRawTableMeta(d1);
+  const reader = getD1ReadSession(d1);
   const currentSql = `SELECT ${RECORD_COLUMNS} FROM records WHERE client = ? AND time_ms >= ? AND time_ms <= ? ORDER BY time_ms ASC`;
   if (!meta.hasRecordsOld) {
-    const res = await d1.prepare(currentSql).bind(client, startMs, endMs).all<RawRecordRow>();
+    const res = await reader.prepare(currentSql).bind(client, startMs, endMs).all<RawRecordRow>();
     return res.results || [];
   }
   const [oldRes, curRes] = await Promise.all([
-    d1.prepare(`SELECT ${RECORD_COLUMNS} FROM records_old WHERE client = ? AND time_ms >= ? AND time_ms <= ? ORDER BY time_ms ASC`)
+    reader.prepare(`SELECT ${RECORD_COLUMNS} FROM records_old WHERE client = ? AND time_ms >= ? AND time_ms <= ? ORDER BY time_ms ASC`)
       .bind(client, startMs, endMs)
       .all<RawRecordRow>(),
-    d1.prepare(currentSql).bind(client, startMs, endMs).all<RawRecordRow>(),
+    reader.prepare(currentSql).bind(client, startMs, endMs).all<RawRecordRow>(),
   ]);
   const merged = new Map<number, RawRecordRow>();
   for (const row of oldRes.results || []) merged.set(Number(row.time_ms), row);
@@ -318,7 +322,8 @@ async function queryPingSnapshotsForClient(
     params.push(endMs);
   }
   const clause = where.join(' AND ');
-  const curRes = await d1
+  const reader = getD1ReadSession(d1);
+  const curRes = await reader
     .prepare(`SELECT time_ms, values_json FROM ping_snapshots WHERE ${clause} ORDER BY time_ms ASC`)
     .bind(...params)
     .all<{ time_ms: number; values_json: string }>();
@@ -326,7 +331,7 @@ async function queryPingSnapshotsForClient(
   if (!meta.hasPingOld) {
     return curRes.results || [];
   }
-  const oldRes = await d1
+  const oldRes = await reader
     .prepare(`SELECT time_ms, values_json FROM ping_snapshots_old WHERE ${clause} ORDER BY time_ms ASC`)
     .bind(...params)
     .all<{ time_ms: number; values_json: string }>();
@@ -673,8 +678,16 @@ function rawRowToMonitorRecord(row: RawRecordRow): MonitorRecord {
   };
 }
 
+function chunkStrings(items: string[], size: number): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
 async function queryLatestRowsFromTable(
-  d1: D1DatabaseLike,
+  d1: D1DatabaseLike | D1DatabaseSessionLike,
   tableName: 'records' | 'records_old',
   clients: string[],
 ): Promise<Map<string, RawRecordRow>> {
@@ -713,10 +726,11 @@ export async function getD1LatestRecordsForClients(
   const unique = [...new Set(clients.map(c => c.trim()).filter(Boolean))];
   if (unique.length === 0) return {};
   const meta = await loadRawTableMeta(d1);
-  const currentRows = await queryLatestRowsFromTable(d1, 'records', unique);
+  const reader = getD1ReadSession(d1);
+  const currentRows = await queryLatestRowsFromTable(reader, 'records', unique);
   const missing = meta.hasRecordsOld ? unique.filter(client => !currentRows.has(client)) : [];
   if (missing.length > 0) {
-    const oldRows = await queryLatestRowsFromTable(d1, 'records_old', missing);
+    const oldRows = await queryLatestRowsFromTable(reader, 'records_old', missing);
     for (const [client, row] of oldRows) {
       currentRows.set(client, row);
     }
@@ -728,6 +742,35 @@ export async function getD1LatestRecordsForClients(
   return out;
 }
 
+async function queryLatestTimesFromTable(
+  d1: D1DatabaseLike | D1DatabaseSessionLike,
+  tableName: 'records' | 'records_old',
+  clients: string[],
+): Promise<Map<string, number>> {
+  const result = new Map<string, number>();
+  if (clients.length === 0) return result;
+  const sql = `SELECT time_ms FROM ${tableName} WHERE client = ? ORDER BY time_ms DESC LIMIT 1`;
+  if (typeof d1.batch === 'function') {
+    const batchResults = await d1.batch<{ time_ms: number }>(
+      clients.map(client => d1.prepare(sql).bind(client)),
+    );
+    for (let i = 0; i < clients.length; i += 1) {
+      const row = batchResults[i]?.results?.[0];
+      if (row && Number.isFinite(Number(row.time_ms))) {
+        result.set(clients[i], Number(row.time_ms));
+      }
+    }
+    return result;
+  }
+  for (const client of clients) {
+    const row = await d1.prepare(sql).bind(client).first<{ time_ms: number }>();
+    if (row && Number.isFinite(Number(row.time_ms))) {
+      result.set(client, Number(row.time_ms));
+    }
+  }
+  return result;
+}
+
 export async function getD1LatestRecordTimesForClients(
   d1: D1DatabaseLike,
   clients: string[],
@@ -735,27 +778,19 @@ export async function getD1LatestRecordTimesForClients(
   const unique = [...new Set(clients.map(c => c.trim()).filter(Boolean))];
   if (unique.length === 0) return [];
   const meta = await loadRawTableMeta(d1);
-
+  const reader = getD1ReadSession(d1);
+  const latestMap = await queryLatestTimesFromTable(reader, 'records', unique);
+  const missing = meta.hasRecordsOld ? unique.filter(client => !latestMap.has(client)) : [];
+  if (missing.length > 0) {
+    const oldMap = await queryLatestTimesFromTable(reader, 'records_old', missing);
+    for (const [client, maxMs] of oldMap) {
+      latestMap.set(client, maxMs);
+    }
+  }
   const out: Array<{ client: string; last_time: string }> = [];
   for (const client of unique) {
-    let maxMs: number | null = null;
-    const cur = await d1
-      .prepare(`SELECT time_ms FROM records WHERE client = ? ORDER BY time_ms DESC LIMIT 1`)
-      .bind(client)
-      .first<{ time_ms: number }>();
-    if (cur && Number.isFinite(Number(cur.time_ms))) {
-      maxMs = Number(cur.time_ms);
-    }
-    if (maxMs === null && meta.hasRecordsOld) {
-      const old = await d1
-        .prepare(`SELECT time_ms FROM records_old WHERE client = ? ORDER BY time_ms DESC LIMIT 1`)
-        .bind(client)
-        .first<{ time_ms: number }>();
-      if (old && Number.isFinite(Number(old.time_ms))) {
-        maxMs = Number(old.time_ms);
-      }
-    }
-    if (maxMs !== null) {
+    const maxMs = latestMap.get(client);
+    if (maxMs !== undefined) {
       out.push({ client, last_time: new Date(maxMs).toISOString() });
     }
   }
@@ -862,19 +897,30 @@ export async function getD1TrafficTotals(
   if (unique.length === 0) return {};
   await ensureRawD1Schema(d1);
 
+  const reader = getD1ReadSession(d1);
   const nowMs = Date.now();
   const minDay = dateDaysAgo(nowMs, 1);
   const maxDay = dateDaysAgo(nowMs, -1);
+  const grouped = new Map<string, Array<{ day: string; up: number; down: number }>>();
+
+  for (const chunk of chunkStrings(unique, D1_IN_CLAUSE_CHUNK_SIZE)) {
+    const placeholders = chunk.map(() => '?').join(', ');
+    const res = await reader
+      .prepare(`SELECT client, day, up, down FROM traffic_daily WHERE client IN (${placeholders})`)
+      .bind(...chunk)
+      .all<{ client: string; day: string; up: number; down: number }>();
+    for (const row of res.results || []) {
+      const list = grouped.get(row.client);
+      if (list) {
+        list.push(row);
+      } else {
+        grouped.set(row.client, [row]);
+      }
+    }
+  }
+
   const out: Record<string, MonitorTrafficTotals> = {};
-
-  for (const client of unique) {
-    const res = await d1
-      .prepare(`SELECT day, up, down FROM traffic_daily WHERE client = ?`)
-      .bind(client)
-      .all<{ day: string; up: number; down: number }>();
-    const rows = res.results || [];
-    if (rows.length === 0) continue;
-
+  for (const [client, rows] of grouped) {
     let totalUp = 0;
     let totalDown = 0;
     let latestDay = '';
@@ -915,18 +961,21 @@ export async function getD1TrafficMonth(
   if (unique.length === 0 || !from || !to || from > to) return {};
   await ensureRawD1Schema(d1);
 
+  const reader = getD1ReadSession(d1);
   const out: Record<string, MonitorTrafficMonth> = {};
-  for (const client of unique) {
-    const row = await d1
+  for (const chunk of chunkStrings(unique, D1_IN_CLAUSE_CHUNK_SIZE)) {
+    const placeholders = chunk.map(() => '?').join(', ');
+    const res = await reader
       .prepare(
-        `SELECT COALESCE(SUM(up), 0) AS tx, COALESCE(SUM(down), 0) AS rx
+        `SELECT client, COALESCE(SUM(up), 0) AS tx, COALESCE(SUM(down), 0) AS rx
          FROM traffic_daily
-         WHERE client = ? AND day >= ? AND day <= ?`,
+         WHERE client IN (${placeholders}) AND day >= ? AND day <= ?
+         GROUP BY client`,
       )
-      .bind(client, from, to)
-      .first<{ tx: number; rx: number }>();
-    if (row) {
-      out[client] = {
+      .bind(...chunk, from, to)
+      .all<{ client: string; tx: number; rx: number }>();
+    for (const row of res.results || []) {
+      out[row.client] = {
         rx: toSafeInt(row.rx, 0),
         tx: toSafeInt(row.tx, 0),
       };

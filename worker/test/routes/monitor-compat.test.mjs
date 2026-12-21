@@ -247,8 +247,8 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 {
   const res = await get('/nodes');
   assert.equal(res.status, 200);
-  assert.match(res.headers.get('Cache-Control'), /max-age=60/);
-  assert.match(res.headers.get('Cache-Control'), /s-maxage=60/);
+  assert.match(res.headers.get('Cache-Control'), /max-age=30/);
+  assert.match(res.headers.get('Cache-Control'), /s-maxage=30/);
   const body = await res.json();
   assert.equal(body.admin, false);
   assert.equal(body.nodes.length, 2);

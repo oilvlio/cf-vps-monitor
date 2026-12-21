@@ -122,7 +122,7 @@ function jsonWithCache(c: MonitorContext, value: unknown, seconds: number): Resp
 
 // 匿名访客的 /api/nodes 边缘缓存：命中时整条链路（限流 + LIVE_DATA DO + D1）
 // 都可以跳过。实时数字由 WebSocket 推送，几秒的静态元数据滞后对首页没有影响。
-const NODES_ANON_CACHE_SECONDS = 60;
+const NODES_ANON_CACHE_SECONDS = 30;
 // RAW_DB 默认每 120s 落库一次；冷启动直读快照时给足判活窗口，避免首帧误标离线。
 const RAW_NODES_ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const NODES_CACHE_HEADER = 'X-CF-VPS-Monitor-Nodes-Cache';

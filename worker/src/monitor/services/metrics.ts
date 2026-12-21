@@ -15,7 +15,8 @@ import {
   type MonitorPingRow,
   type MonitorPingWindowStats,
 } from '../contract';
-import { resolveHistoryPlan, resolveHistoryWindow } from '../../utils/history-bucket';
+import { PING_ROLLUP_BUCKET_SEC, resolveHistoryPlan, resolveHistoryWindow } from '../../utils/history-bucket';
+import { parseRollupBucketSec } from '../../settings/schema';
 import { loadAggregatedHostHistory, loadPingHistory, loadPingRollupWithStats, loadPingWindowStats } from '../../services/read/history';
 import { RAW_RETENTION_MIN_HOURS, RECORD_RETENTION_DEFAULT_HOURS, RECORD_RETENTION_MAX_HOURS } from '../../settings/schema';
 import { TtlCache } from '../cache/ttl-cache';
@@ -60,12 +61,12 @@ const DEFAULT_RECORD_SAMPLE_SEC = 120;
 const MIN_RECORD_SAMPLE_SEC = 60;
 const MAX_RECORD_SAMPLE_SEC = 3600;
 
-type HistorySettings = { sampleSec: number; hostHours: number; pingHours: number };
+type HistorySettings = { sampleSec: number; hostHours: number; pingHours: number; rollupBucketSec?: number };
 
 async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistorySettings> {
   try {
     const [settings, policies] = await Promise.all([
-      db.getSettingsByKeys(database, ['record_preserve_time', 'ping_record_preserve_time']),
+      db.getSettingsByKeys(database, ['record_preserve_time', 'ping_record_preserve_time', 'rollup_bucket_minutes']),
       db.listAgentPolicies(database),
     ]);
     const globalPatch = policies.find((row) => row.scope === 'global' && row.scope_id === '')?.patch ?? {};
@@ -78,7 +79,9 @@ async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistoryS
     };
     return {
       sampleSec: Number.isFinite(idleValue) ? Math.min(MAX_RECORD_SAMPLE_SEC, Math.max(MIN_RECORD_SAMPLE_SEC, Math.floor(idleValue))) : DEFAULT_RECORD_SAMPLE_SEC,
-      hostHours: hours('record_preserve_time'), pingHours: hours('ping_record_preserve_time'),
+      hostHours: hours('record_preserve_time'),
+      pingHours: hours('ping_record_preserve_time'),
+      rollupBucketSec: parseRollupBucketSec(settings.rollup_bucket_minutes),
     };
   } catch {
     throw new ReadUnavailableError();
@@ -284,10 +287,11 @@ export async function loadMonitorMetrics(
   const taskIds = monitorTaskIds(tasks);
   const taskOrder = new Map(taskIds.map((taskId, index) => [taskId, index]));
   const sampleSec = sampleResult.value.sampleSec;
+  const rollupBucketSec = sampleResult.value.rollupBucketSec ?? PING_ROLLUP_BUCKET_SEC;
   const rangeMs = args.rangeMs ?? Date.parse(end) - Date.parse(start);
   const endMs = Date.parse(end);
-  const pingPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.pingHours, endMs, Date.now(), 360).plan;
-  const hostPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.hostHours, endMs, Date.now(), 360).plan;
+  const pingPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.pingHours, endMs, Date.now(), rollupBucketSec).plan;
+  const hostPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.hostHours, endMs, Date.now(), rollupBucketSec).plan;
   let step = Math.max(args.step,
     series === 'metrics' ? hostPlan.stepSec : series === 'ping' ? pingPlan.stepSec
       : Math.max(hostPlan.stepSec, pingPlan.stepSec));
@@ -301,7 +305,7 @@ export async function loadMonitorMetrics(
     requestedStepSec: step,
     rangeStartMs: Date.parse(queryStart),
     rawRetentionHours: sampleResult.value.pingHours,
-    rollupBucketSec: 360,
+    rollupBucketSec,
     nowMs: Date.now(),
   });
   step = Math.max(step, pingQueryPlan.stepSec);
@@ -313,14 +317,14 @@ export async function loadMonitorMetrics(
   const useMergedRollup = series !== 'metrics' && taskIds.length > 0 && pingQueryPlan.source === 'rollup';
   const rollupWithStatsPromise = useMergedRollup
     ? loadPingRollupWithStats(database, {
-      uuid, taskIds, start: queryStart, end, stepSec: pingQueryPlan.stepSec, limit: PING_BUCKET_LIMIT,
+      uuid, taskIds, start: queryStart, end, stepSec: pingQueryPlan.stepSec, limit: PING_BUCKET_LIMIT, rollupBucketSec,
     }).catch(() => { throw new ReadUnavailableError(); })
     : null;
   const [records, byTask, windowStats] = await Promise.all([
     series === 'ping'
       ? Promise.resolve([])
       : loadAggregatedHostHistory(database, {
-        uuid, start: queryStart, end, stepSec: step, limit: HISTORY_BUCKET_LIMIT, sampleSec,
+        uuid, start: queryStart, end, stepSec: step, limit: HISTORY_BUCKET_LIMIT, sampleSec, rollupBucketSec,
       }).catch(() => { throw new ReadUnavailableError(); }),
     series === 'metrics' || taskIds.length === 0
       ? Promise.resolve({})

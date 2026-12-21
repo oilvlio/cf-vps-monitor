@@ -48,9 +48,9 @@ export function resolveHistoryPlan(
   const unit = options.rollupBucketSec ?? PING_ROLLUP_BUCKET_SEC;
   const rawCutoff = Math.floor((nowMs - retentionHours * 60 * 60 * 1000) / (unit * 1000)) * unit * 1000;
   const requested = options.requestedStepSec;
-  const defaultStep = rangeMs > 7 * 24 * 60 * 60 * 1000 ? Math.ceil(rangeMs / 1000 / 1440 / 360) * 360
-    : rangeMs > 3.5 * 24 * 60 * 60 * 1000 ? 840
-    : rangeMs > RAW_HISTORY_MAX_RANGE_MS ? 360 : 0;
+  const defaultStep = rangeMs > 7 * 24 * 60 * 60 * 1000 ? Math.ceil(rangeMs / 1000 / 1440 / unit) * unit
+    : rangeMs > 3.5 * 24 * 60 * 60 * 1000 ? Math.ceil(840 / unit) * unit
+    : rangeMs > RAW_HISTORY_MAX_RANGE_MS ? unit : 0;
   const step = requested !== undefined && Number.isFinite(requested)
     ? Math.max(0, requested) : defaultStep;
   // Choose by requested resolution; retention only forces a coarser fallback

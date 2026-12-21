@@ -321,14 +321,16 @@ export async function queryHostRollupAggregated(
   end: string,
   bucketSec: number,
   limit = 2000,
+  rollupBucketSec = BUCKET_SEC,
 ): Promise<MonitorMetricsBucket[]> {
   const startSec = Math.floor(Date.parse(start) / 1000);
   const endSec = Math.floor(Date.parse(end) / 1000);
   if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) return [];
 
-  const safeBucket = Math.min(Math.max(Math.floor(bucketSec || BUCKET_SEC), BUCKET_SEC), 86400);
+  const baseBucketSec = Math.min(Math.max(Math.floor(rollupBucketSec || BUCKET_SEC), BUCKET_SEC), 86400);
+  const safeBucket = Math.min(Math.max(Math.floor(bucketSec || baseBucketSec), baseBucketSec), 86400);
   const safeLimit = Math.min(Math.max(Math.floor(limit || 2000), 1), 4000);
-  const maxEndSec = endSec - BUCKET_SEC;
+  const maxEndSec = endSec - baseBucketSec;
   return withRollupSchemaFallback(d1, async () => {
     const readDb = getRollupReadDb(d1);
     const meta = await loadRollupRotationMeta(d1, false, readDb);
@@ -402,6 +404,7 @@ export async function queryPingRollupRangeWithStats(
   end: string | undefined,
   stepSec: number,
   limit = 1500,
+  rollupBucketSec = BUCKET_SEC,
 ): Promise<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }> {
   const uniqueIds = [...new Set(taskIds.filter(id => Number.isInteger(id) && id > 0))];
   if (uniqueIds.length === 0) return { series: {}, stats: {} };
@@ -413,13 +416,14 @@ export async function queryPingRollupRangeWithStats(
     return { series: {}, stats: {} };
   }
 
+  const baseBucketSec = Math.min(Math.max(Math.floor(rollupBucketSec || BUCKET_SEC), BUCKET_SEC), 86400);
   const safeStep = Math.min(
     86400,
-    Math.ceil(Math.max(Math.floor(stepSec || BUCKET_SEC), BUCKET_SEC) / BUCKET_SEC) * BUCKET_SEC,
+    Math.ceil(Math.max(Math.floor(stepSec || baseBucketSec), baseBucketSec) / baseBucketSec) * baseBucketSec,
   );
   const safeLimit = Math.min(Math.max(Math.floor(limit || 1500), 1), 2000);
   const placeholders = uniqueIds.map(() => '?').join(', ');
-  const maxEndSec = endSec - BUCKET_SEC;
+  const maxEndSec = endSec - baseBucketSec;
   return withRollupSchemaFallback(d1, async () => {
     const readDb = getRollupReadDb(d1);
     const meta = await loadRollupRotationMeta(d1, false, readDb);

@@ -65,7 +65,7 @@ const RECORD_PERSISTENCE_SETTING_KEYS = new Set([
   'record_enabled',
   'ping_record_preserve_time',
 ]);
-const HISTORY_RETENTION_SETTING_KEYS = new Set(['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time']);
+const HISTORY_RETENTION_SETTING_KEYS = new Set(['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time', 'rollup_bucket_minutes']);
 function settingsSaveErrorMessage(error: unknown): string {
   // 凭据加密需要 SETTINGS_ENCRYPTION_KEY；缺失/过短时给出可操作的提示，而不是笼统的 500。
   return error instanceof Error && error.message.includes('SETTINGS_ENCRYPTION_KEY')
@@ -86,6 +86,7 @@ const SETTINGS_SCOPE_KEYS = {
     'record_preserve_time',
     'ping_record_preserve_time',
     'rollup_preserve_time',
+    'rollup_bucket_minutes',
     'audit_log_preserve_time',
   ],
   notification: [

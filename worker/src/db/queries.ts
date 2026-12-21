@@ -7,6 +7,7 @@ import * as rollupD1 from './d1/rollup-client';
 import type * as t from './types';
 import { redactDatabaseSecrets } from '../utils/setup-diagnostics';
 import { PING_ROLLUP_BUCKET_SEC } from '../utils/history-bucket';
+import { parseRollupBucketSec } from '../settings/schema';
 import { encryptSettingsForStorage, readSecretSettings, type SettingsSecretEnv } from '../settings/secrets';
 
 export type QueryDatabase = AppDatabase;
@@ -381,9 +382,10 @@ export async function getRecordsByTimeRangeAggregated(
   bucketSec: number,
   limit = 2000,
   sampleSec = 120,
+  rollupBucketSec = PING_ROLLUP_BUCKET_SEC,
 ): Promise<t.MonitorMetricsBucket[]> {
-  if (bucketSec >= PING_ROLLUP_BUCKET_SEC) {
-    return rollupD1.queryHostRollupAggregated(database.rollupD1, client, start, end, bucketSec, limit);
+  if (bucketSec >= rollupBucketSec) {
+    return rollupD1.queryHostRollupAggregated(database.rollupD1, client, start, end, bucketSec, limit, rollupBucketSec);
   }
   return sba.getSupabaseRecordsByTimeRangeAggregatedRaw(
     database.env, client, start, end, bucketSec, limit, sampleSec, database.hyperdriveSession,
@@ -507,7 +509,8 @@ export async function buildRollup(
   maxBuckets = 48,
 ): Promise<Record<string, unknown>> {
 
-  const stepSec = PING_ROLLUP_BUCKET_SEC;
+  const bucketRaw = await getSetting(database, 'rollup_bucket_minutes');
+  const stepSec = parseRollupBucketSec(bucketRaw);
   const stepMs = stepSec * 1000;
   const safeMaxBuckets = Math.min(Math.max(Math.floor(maxBuckets || 48), 1), 96);
   const nowMs = Date.parse(now) || Date.now();
@@ -616,8 +619,9 @@ export async function getPingRollupRangeWithStats(
   end: string | undefined,
   stepSec: number,
   limit = 1500,
+  rollupBucketSec = PING_ROLLUP_BUCKET_SEC,
 ): Promise<{ series: Record<string, t.PingHistoryRecord[]>; stats: Record<string, t.PingTaskStats> }> {
-  return rollupD1.queryPingRollupRangeWithStats(database.rollupD1, client, taskIds, start, end, stepSec, limit);
+  return rollupD1.queryPingRollupRangeWithStats(database.rollupD1, client, taskIds, start, end, stepSec, limit, rollupBucketSec);
 }
 
 

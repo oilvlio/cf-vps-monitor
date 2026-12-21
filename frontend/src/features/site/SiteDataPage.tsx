@@ -70,6 +70,7 @@ export default function SiteDataPage() {
           record_preserve_time: form.record_preserve_time ?? '720',
           ping_record_preserve_time: form.ping_record_preserve_time ?? '168',
           rollup_preserve_time: form.rollup_preserve_time ?? '750',
+          rollup_bucket_minutes: form.rollup_bucket_minutes ?? '6',
           audit_log_preserve_time: form.audit_log_preserve_time ?? '750',
         }),
       });
@@ -156,6 +157,23 @@ export default function SiteDataPage() {
               value={form.rollup_preserve_time || '750'}
               onChange={(e) => update('rollup_preserve_time', e.target.value)}
             />
+          </div>
+
+          <div style={CELL_STYLE}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
+              <span>汇总分桶粒度 (rollup_bucket_minutes)</span>
+              <HintIcon text="仅对后续新写入的 D1 汇总桶生效（需为 6 分钟整数倍以对齐 Cron）；调大可按比例降低 D1 写入行数与存储占用。" />
+            </div>
+            <select
+              className="sa-input"
+              value={form.rollup_bucket_minutes || '6'}
+              onChange={(e) => update('rollup_bucket_minutes', e.target.value)}
+            >
+              <option value="6">6 分钟（默认）</option>
+              <option value="12">12 分钟（约省 50% 写入）</option>
+              <option value="18">18 分钟（约省 67% 写入）</option>
+              <option value="30">30 分钟（约省 80% 写入）</option>
+            </select>
           </div>
 
           <div style={CELL_STYLE}>

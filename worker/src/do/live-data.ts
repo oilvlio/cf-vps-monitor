@@ -2605,22 +2605,49 @@ export class LiveDataDOv2 {
     }
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
-    await this.stateReady;
-    const attachment = this.getSessionAttachment(ws);
-    if (attachment) {
-      if (!await this.cleanupSession(ws, attachment)) return;
-      if (attachment.role === 'monitor' && this.activeViewerCount() === 0) {
-        await this.scheduleExpiryAlarm(Date.now());
-        await this.broadcastAgentPolicy(Date.now(), false);
-      } else if (attachment.role === 'monitor') {
-        await this.scheduleExpiryAlarm(Date.now());
-      }
+  private async finalizeClosedSession(ws: WebSocket, attachment: SessionAttachment): Promise<void> {
+    if (!await this.cleanupSession(ws, attachment)) return;
+    if (attachment.role === 'monitor' && this.activeViewerCount() === 0) {
+      await this.scheduleExpiryAlarm(Date.now());
+      await this.broadcastAgentPolicy(Date.now(), false);
+    } else if (attachment.role === 'monitor') {
+      await this.scheduleExpiryAlarm(Date.now());
     }
   }
 
+  private acknowledgeWebSocketClose(ws: WebSocket, code: number, reason: string): void {
+    // Only 1000 and 3000-4999 are valid for WebSocket.close() in Workers; reserved
+    // codes such as 1005/1006/1015 throw InvalidAccessError. Echoing a valid close
+    // frame completes the Hibernation API close handshake cleanly.
+    const closeCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
+    const closeReason = typeof reason === 'string' && new TextEncoder().encode(reason).byteLength <= 123
+      ? reason
+      : '';
+    if (ws.readyState !== WebSocket.READY_STATE_OPEN && ws.readyState !== WebSocket.READY_STATE_CLOSING) {
+      return;
+    }
+    try {
+      ws.close(closeCode, closeReason);
+    } catch {
+      // Best effort: the peer may have already terminated the socket.
+    }
+  }
+
+  async webSocketClose(ws: WebSocket, code = 1000, reason = ''): Promise<void> {
+    await this.stateReady;
+    const attachment = this.getSessionAttachment(ws);
+    if (attachment) {
+      await this.finalizeClosedSession(ws, attachment);
+    }
+    this.acknowledgeWebSocketClose(ws, code, reason);
+  }
+
   async webSocketError(ws: WebSocket): Promise<void> {
-    await this.webSocketClose(ws);
+    await this.stateReady;
+    const attachment = this.getSessionAttachment(ws);
+    if (attachment) {
+      await this.finalizeClosedSession(ws, attachment);
+    }
   }
 
   async alarm(): Promise<void> {

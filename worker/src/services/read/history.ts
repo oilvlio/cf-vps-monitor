@@ -61,10 +61,10 @@ export function loadPingWindowStats(
 /** 长档位合并查询：一次 RPC 同时返回 Ping 绘图桶与整窗统计。 */
 export function loadPingRollupWithStats(
   database: db.QueryDatabase,
-  query: Omit<PingHistoryQuery, 'plan'> & { stepSec: number },
+  query: Omit<PingHistoryQuery, 'plan'> & { stepSec: number; rollupBucketSec?: number },
 ): Promise<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }> {
-  const { uuid, taskIds, start, end, stepSec, limit } = query;
-  return db.getPingRollupRangeWithStats(database, uuid, taskIds, start, end, stepSec, limit)
+  const { uuid, taskIds, start, end, stepSec, limit, rollupBucketSec } = query;
+  return db.getPingRollupRangeWithStats(database, uuid, taskIds, start, end, stepSec, limit, rollupBucketSec)
     .catch(() => { throw new ReadUnavailableError(); });
 }
 
@@ -75,6 +75,7 @@ export type AggregatedHostHistoryQuery = {
   stepSec: number;
   limit: number;
   sampleSec: number;
+  rollupBucketSec?: number;
 };
 
 /** monitor 的 host 历史：短窗读 Supabase raw，长窗/超期读 D1 host_rollup（不回填；跨轮换点时会 UNION ALL host_rollup_old）。 */
@@ -82,6 +83,6 @@ export function loadAggregatedHostHistory(
   database: db.QueryDatabase,
   query: AggregatedHostHistoryQuery,
 ): Promise<MonitorMetricsBucket[]> {
-  const { uuid, start, end, stepSec, limit, sampleSec } = query;
-  return db.getRecordsByTimeRangeAggregated(database, uuid, start, end, stepSec, limit, sampleSec);
+  const { uuid, start, end, stepSec, limit, sampleSec, rollupBucketSec } = query;
+  return db.getRecordsByTimeRangeAggregated(database, uuid, start, end, stepSec, limit, sampleSec, rollupBucketSec);
 }

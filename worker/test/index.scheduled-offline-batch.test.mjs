@@ -12,7 +12,7 @@ import { createD1Database } from '../../scripts/test-support/d1.mjs';
 import { createWorkerLoader } from '../test-support/worker-module.mjs';
 import { loadTypeScriptFunctions } from '../../scripts/test-support/typescript.mjs';
 
-test('single runScheduled invocation processes 10 simultaneous offline nodes', async () => {
+test('runScheduled no longer triggers cron-based offline notifications', async () => {
   // 业务元数据（clients/alert_*/settings）在 D1；这里用 SQLite 替身运行生产的 D1 访问层。
   const database = createD1Database();
   const rollupDatabase = createD1Database();
@@ -123,11 +123,11 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
 
     await functions.runScheduled(env);
 
-    assert.equal(attempted.size, 10, 'all 10 offline nodes must be notified in one runScheduled call');
+    assert.equal(attempted.size, 0, 'offline notifications are event-driven and must not be sent by runScheduled');
     const notifiedCount = database.query(
       'select count(*) as count from alert_state where last_notified is not null',
     )[0].count;
-    assert.equal(notifiedCount, 10, 'all 10 alert_state rows must advance last_notified');
+    assert.equal(notifiedCount, 0, 'runScheduled must not advance offline alert_state rows');
   } finally {
     globalThis.fetch = originalFetch;
     database.close();

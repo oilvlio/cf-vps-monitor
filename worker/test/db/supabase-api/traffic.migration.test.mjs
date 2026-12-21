@@ -291,13 +291,16 @@ test('nodes are isolated, deleting a node removes its traffic', async () => {
   }
 });
 
-test('days beyond the retention window are pruned on the next apply', async () => {
+test('days beyond the retention window are pruned by history prune', async () => {
   const database = await setup();
   try {
     await database.exec(`insert into traffic_daily (client, day, up, down) values ('c1', current_date - 450, 9, 9), ('c1', current_date - 100, 5, 5)`);
     await apply(database, [sample(BASE + HOUR, { eth0: [1, 1] })]);
-    const rows = await database.query(`select (current_date - day)::int as age from traffic_daily where client = 'c1' order by day`);
-    assert.deepEqual(rows.rows.map((row) => row.age), [100]);
+    const beforePrune = await database.query(`select (current_date - day)::int as age from traffic_daily where client = 'c1' order by day`);
+    assert.deepEqual(beforePrune.rows.map((row) => row.age), [450, 100]);
+    await rpc(database, 'cfm_history_prune', { input_now: new Date().toISOString() });
+    const afterPrune = await database.query(`select (current_date - day)::int as age from traffic_daily where client = 'c1' order by day`);
+    assert.deepEqual(afterPrune.rows.map((row) => row.age), [100]);
   } finally {
     await database.close();
   }

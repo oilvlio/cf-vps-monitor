@@ -7,7 +7,7 @@
  * 主题站里的主题就能直接装，不需要 fork。
  *
  * 这里实现读侧：`/me`（在 public.ts 上与后台会话形状合并）、`/nodes`、
- * `/nodes/:id/metrics`、`/themes/:short/config`。`/api/ws` 见阶段 4。
+ * `/nodes/:id/metrics`、`/themes/:short/config`（`/api/ws` 位于 `routes/websocket.ts`）。
  *
  * metrics 由 `cfm_records_range_aggregated_raw` 与 D1 `host_rollup` 提供网格聚合桶（含当前未满桶，桶内均值 +
  * 峰值 + 按落库间隔折算的 minutes），`day_*`/`total_*` 由 `cfm_traffic_totals`

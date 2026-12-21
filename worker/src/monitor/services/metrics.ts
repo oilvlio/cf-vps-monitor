@@ -21,7 +21,7 @@ import { loadAggregatedHostHistory, loadPingHistory, loadPingRollupWithStats, lo
 import { RAW_RETENTION_MIN_HOURS, RECORD_RETENTION_DEFAULT_HOURS, RECORD_RETENTION_MAX_HOURS } from '../../settings/schema';
 import { TtlCache } from '../cache/ttl-cache';
 import type { D1DatabaseLike } from '../../db/d1/client';
-import { META_CACHE_KEYS, deleteMetaD1, readMetaD1, writeMetaD1 } from '../cache/meta-d1';
+import { META_CACHE_KEYS, deleteMetaD1 } from '../cache/meta-d1';
 import { ReadUnavailableError } from '../../services/read/failure';
 
 const monitorClientIndexes = new WeakMap<readonly PublicClient[], ReadonlyMap<number, PublicClient>>();
@@ -92,10 +92,6 @@ async function recordSampleSeconds(database: db.QueryDatabase): Promise<HistoryS
 // isolate 内缓存分别设为 120 秒和 300 秒，热路径上就能和区间查询并行、只留一次真正的数据库往返。
 const MONITOR_METRICS_META_CACHE_MS = 120_000;
 const MONITOR_HISTORY_SETTINGS_CACHE_MS = 300_000;
-const PING_TASKS_CACHE_MAX_AGE_MS = 60 * 60_000;
-const PING_TASKS_CACHE_TTL_SEC = 2 * 60 * 60;
-const HISTORY_SETTINGS_CACHE_MAX_AGE_MS = 60 * 60_000;
-const HISTORY_SETTINGS_CACHE_TTL_SEC = 2 * 60 * 60;
 const METRICS_META_CACHE_KEY = 'value';
 const monitorPingTasksCache = new TtlCache<Awaited<ReturnType<typeof db.listPingTasks>>>(
   MONITOR_METRICS_META_CACHE_MS,
@@ -125,45 +121,31 @@ export function clearMetricsMetaCache(
 }
 
 export async function refreshMetricsMetaD1(
-  env: { DB: D1DatabaseLike },
+  _env: { DB: D1DatabaseLike },
   database: db.QueryDatabase,
-  waitUntil?: (task: Promise<unknown>) => void,
+  _waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<void> {
   const [tasks, settings] = await Promise.all([
     db.listPingTasks(database),
     recordSampleSeconds(database),
   ]);
-  await Promise.all([
-    writeMetaD1(env.DB, META_CACHE_KEYS.pingTasks, tasks, PING_TASKS_CACHE_TTL_SEC, waitUntil),
-    writeMetaD1(env.DB, META_CACHE_KEYS.historySettings, settings, HISTORY_SETTINGS_CACHE_TTL_SEC, waitUntil),
-  ]);
+  monitorPingTasksCache.set(METRICS_META_CACHE_KEY, tasks);
+  monitorRecordSampleCache.set(METRICS_META_CACHE_KEY, settings);
 }
 
 async function cachedPingTasks(
   database: db.QueryDatabase,
-  d1: D1DatabaseLike,
-  waitUntil?: (task: Promise<unknown>) => void,
+  _d1: D1DatabaseLike,
+  _waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<{ tasks: Awaited<ReturnType<typeof db.listPingTasks>>; hit: boolean }> {
   const cached = monitorPingTasksCache.get(METRICS_META_CACHE_KEY);
   if (cached !== undefined) return { tasks: cached, hit: true };
   if (!pingTasksPending) {
     const epoch = metricsMetaEpoch;
     const pending = (async () => {
-      const cachedTasks = await readMetaD1<Awaited<ReturnType<typeof db.listPingTasks>>>(
-        d1,
-        META_CACHE_KEYS.pingTasks,
-        PING_TASKS_CACHE_MAX_AGE_MS,
-      );
-      if (cachedTasks !== null) {
-        if (epoch === metricsMetaEpoch) {
-          monitorPingTasksCache.set(METRICS_META_CACHE_KEY, cachedTasks);
-        }
-        return { tasks: cachedTasks, fromCache: true };
-      }
       const tasks = await db.listPingTasks(database);
       if (epoch === metricsMetaEpoch) {
         monitorPingTasksCache.set(METRICS_META_CACHE_KEY, tasks);
-        void writeMetaD1(d1, META_CACHE_KEYS.pingTasks, tasks, PING_TASKS_CACHE_TTL_SEC, waitUntil);
       }
       return { tasks, fromCache: false };
     })()
@@ -181,29 +163,17 @@ async function cachedPingTasks(
 
 async function cachedRecordSampleSeconds(
   database: db.QueryDatabase,
-  d1: D1DatabaseLike,
-  waitUntil?: (task: Promise<unknown>) => void,
+  _d1: D1DatabaseLike,
+  _waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<{ value: HistorySettings; hit: boolean }> {
   const cached = monitorRecordSampleCache.get(METRICS_META_CACHE_KEY);
   if (cached !== undefined) return { value: cached, hit: true };
   if (!recordSamplePending) {
     const epoch = metricsMetaEpoch;
     const pending = (async () => {
-      const cachedSettings = await readMetaD1<HistorySettings>(
-        d1,
-        META_CACHE_KEYS.historySettings,
-        HISTORY_SETTINGS_CACHE_MAX_AGE_MS,
-      );
-      if (cachedSettings !== null) {
-        if (epoch === metricsMetaEpoch) {
-          monitorRecordSampleCache.set(METRICS_META_CACHE_KEY, cachedSettings);
-        }
-        return { value: cachedSettings, fromCache: true };
-      }
       const value = await recordSampleSeconds(database);
       if (epoch === metricsMetaEpoch) {
         monitorRecordSampleCache.set(METRICS_META_CACHE_KEY, value);
-        void writeMetaD1(d1, META_CACHE_KEYS.historySettings, value, HISTORY_SETTINGS_CACHE_TTL_SEC, waitUntil);
       }
       return { value, fromCache: false };
     })()

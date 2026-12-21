@@ -118,14 +118,39 @@ async function loadRollupRotationMeta(
   return meta;
 }
 
+const ROLLUP_SCHEMA_VERSION_FAMILY = '__schema_version__';
+const ROLLUP_SCHEMA_VERSION = 'v1:host_ping_state';
+
 async function ensureRollupD1Schema(d1: D1DatabaseLike): Promise<void> {
   const key = d1 as unknown as object;
   let pending = rollupSchemaInitPromises.get(key);
   if (!pending) {
     pending = (async () => {
+      try {
+        const row = await d1
+          .prepare('SELECT watermark FROM rollup_state WHERE family = ? LIMIT 1')
+          .bind(ROLLUP_SCHEMA_VERSION_FAMILY)
+          .first<{ watermark: string }>();
+        if (row?.watermark === ROLLUP_SCHEMA_VERSION) {
+          await loadRollupRotationMeta(d1, true);
+          return;
+        }
+      } catch {
+        // 首次建表时 rollup_state 尚不存在，继续执行 DDL。
+      }
       for (const sql of ROLLUP_SCHEMA_STATEMENTS) {
         await d1.prepare(sql).run();
       }
+      await d1
+        .prepare(
+          `INSERT INTO rollup_state (family, watermark, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT (family) DO UPDATE SET
+             watermark = excluded.watermark,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(ROLLUP_SCHEMA_VERSION_FAMILY, ROLLUP_SCHEMA_VERSION, new Date().toISOString())
+        .run();
       await loadRollupRotationMeta(d1, true);
     })().catch(error => {
       rollupSchemaInitPromises.delete(key);

@@ -46,7 +46,7 @@ import { readFailureResponse } from '../services/read/failure';
 import { TtlCache } from '../monitor/cache/ttl-cache';
 import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
 import type { D1DatabaseLike } from '../db/d1/client';
-import { META_CACHE_KEYS, deleteMetaD1, readMetaD1, writeMetaD1 } from '../monitor/cache/meta-d1';
+import { META_CACHE_KEYS, deleteMetaD1 } from '../monitor/cache/meta-d1';
 
 const publicRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 publicRoutes.onError(readFailureResponse);
@@ -66,8 +66,6 @@ const LOGIN_IP_REQUEST_RATE_LIMIT_MAX = 20;
 const LOGIN_UNKNOWN_USER_DUMMY_HASH_MAX = 3;
 const PUBLIC_METADATA_CACHE_SECONDS = 30;
 const PUBLIC_METADATA_CACHE_MS = PUBLIC_METADATA_CACHE_SECONDS * 1000;
-const PUBLIC_CLIENTS_CACHE_MAX_AGE_MS = 60 * 60 * 1000;
-const PUBLIC_CLIENTS_CACHE_TTL_SEC = 2 * 60 * 60;
 const ADMIN_SESSION_EDGE_CACHE_SECONDS = 30;
 const LOGOUT_CLEAR_SITE_DATA_HEADER = '"cache"';
 // 迭代次数必须与 auth/password.ts 的 PBKDF2_ITERATIONS 保持一致，
@@ -302,43 +300,29 @@ export async function hasAdminSession(c: PublicContext): Promise<boolean> {
 }
 
 export async function refreshPublicClientsD1(
-  env: { DB: D1DatabaseLike },
+  _env: { DB: D1DatabaseLike },
   database: db.QueryDatabase,
-  waitUntil?: (task: Promise<unknown>) => void,
+  _waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<PublicClient[]> {
   const clients = await db.listPublicClientRows(database);
   const publicClients = clients.map(toPublicClient);
-  await writeMetaD1(
-    env.DB,
-    META_CACHE_KEYS.publicClients,
-    publicClients,
-    PUBLIC_CLIENTS_CACHE_TTL_SEC,
-    waitUntil,
-  );
+  publicClientsSnapshotCache = {
+    clients: publicClients,
+    publicClientIds: new Set(publicClients.map(client => client.uuid)),
+    expiresAt: Date.now() + PUBLIC_METADATA_CACHE_MS,
+  };
   return publicClients;
 }
 
-export async function getPublicClientsSnapshot(c: PublicContext, database: db.QueryDatabase, force = false): Promise<PublicClientsSnapshot> {
+export async function getPublicClientsSnapshot(_c: PublicContext, database: db.QueryDatabase, force = false): Promise<PublicClientsSnapshot> {
   const now = Date.now();
   if (!force && cacheIsFresh(publicClientsSnapshotCache, now)) return publicClientsSnapshotCache!;
   if (!force && publicClientsSnapshotPending) return publicClientsSnapshotPending;
 
   const epoch = publicClientsSnapshotEpoch;
-  const d1 = c.env.DB;
-  const waitUntil = c ? waitUntilFrom(c) : undefined;
   const pending = (async (): Promise<PublicClientsSnapshot> => {
-    let publicClients = !force
-      ? await readMetaD1<PublicClient[]>(
-        d1,
-        META_CACHE_KEYS.publicClients,
-        PUBLIC_CLIENTS_CACHE_MAX_AGE_MS,
-      )
-      : null;
-    if (!publicClients) {
-      const clients = await db.listPublicClientRows(database);
-      publicClients = clients.map(toPublicClient);
-      void writeMetaD1(d1, META_CACHE_KEYS.publicClients, publicClients, PUBLIC_CLIENTS_CACHE_TTL_SEC, waitUntil);
-    }
+    const clients = await db.listPublicClientRows(database);
+    const publicClients = clients.map(toPublicClient);
     // 价格字段保持原值下发；各主题自行决定是否展示。
     const publicClientIds = new Set(publicClients.map(client => client.uuid));
     const snapshotExpiresAt = Date.now() + PUBLIC_METADATA_CACHE_MS;

@@ -107,6 +107,11 @@ begin
     get diagnostics ping_deleted = row_count;
   end if;
 
+  -- traffic_daily 保留 400 天：放到每日清理任务中执行，避免在高频流量上报路径上反复发 DELETE。
+  if exists (select 1 from public.traffic_daily where day < current_date - 400) then
+    delete from public.traffic_daily where day < current_date - 400;
+  end if;
+
   result := jsonb_build_object(
     'deleted_rows', rec_deleted + ping_deleted,
     'deleted', jsonb_build_object('records', rec_deleted, 'ping_snapshots', ping_deleted)
@@ -545,8 +550,6 @@ begin
       update traffic_counter_state
         set scope = st_scope, boot = st_boot, interfaces = st_ifaces, last_ts = st_last_ts, updated_at = now()
         where client = input_client;
-      -- 顺手清理该节点超出保留窗口（约 400 天）的旧日桶，走主键前缀索引，不需要单独的定时任务。
-      delete from traffic_daily where client = input_client and day < current_date - 400;
     end if;
   end if;
 

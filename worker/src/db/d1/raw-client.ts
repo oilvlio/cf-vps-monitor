@@ -47,7 +47,6 @@ const DEFAULT_RAW_PRESERVE_HOURS = 168;
 const MIN_RAW_PRESERVE_HOURS = 48;
 const MAX_RAW_PRESERVE_HOURS = 720;
 const META_TTL_MS = 5 * 60 * 1000;
-const TRAFFIC_DAILY_RETENTION_DAYS = 400;
 const D1_IN_CLAUSE_CHUNK_SIZE = 90;
 const MAX_TRAFFIC_SAMPLES_PER_CALL = 500;
 const MAX_TRAFFIC_INTERFACES = 128;
@@ -641,16 +640,6 @@ export async function persistD1ClientReportsBatch(
     await runBatch(d1, statements);
   }
 
-  for (let i = 0; i < inputs.length; i += 1) {
-    const input = inputs[i];
-    const from = input.trafficFrom?.trim();
-    const to = input.trafficTo?.trim();
-    if (!from || !to) continue;
-    const match = results.find(item => item.client === input.client.trim());
-    if (!match) continue;
-    match.traffic = await applyD1TrafficSamples(d1, match.client, input.trafficSamples ?? [], from, to);
-  }
-
   return results;
 }
 
@@ -1210,8 +1199,6 @@ export async function deleteD1RawForClients(
   const statements: D1PreparedStatementLike[] = [];
   for (const id of unique) {
     statements.push(
-      d1.prepare(`DELETE FROM traffic_daily WHERE client = ?`).bind(id),
-      d1.prepare(`DELETE FROM traffic_counter_state WHERE client = ?`).bind(id),
       d1.prepare(`DELETE FROM records WHERE client = ?`).bind(id),
       d1.prepare(`DELETE FROM ping_snapshots WHERE client = ?`).bind(id),
     );
@@ -1261,24 +1248,16 @@ export async function maintainD1RawHistory(
     rotated = 2;
   }
 
-  const trafficCutoff = dateDaysAgo(nowMs, TRAFFIC_DAILY_RETENTION_DAYS);
-  const pruneTraffic = await d1
-    .prepare(`DELETE FROM traffic_daily WHERE day < ?`)
-    .bind(trafficCutoff)
-    .run();
-  const trafficDeleted = Number(pruneTraffic.meta?.changes || 0);
-
   const result: HistoryMaintenanceResult = {
-    deleted_rows: trafficDeleted,
+    deleted_rows: 0,
     deleted: {
       records: 0,
       ping_snapshots: 0,
       ...(rotated > 0 ? { rotated_tables: rotated } : {}),
-      ...(trafficDeleted > 0 ? { traffic_daily: trafficDeleted } : {}),
     },
   };
 
-  if (rotated > 0 || trafficDeleted > 0) {
+  if (rotated > 0) {
     await setRawMetaValue(d1, 'last_prune', JSON.stringify({ ...result, checked_at: new Date(nowMs).toISOString() }));
   }
 

@@ -44,7 +44,6 @@ import {
   monitorStep,
   monitorTrafficWithTotals,
 } from '../monitor/contract';
-import { getD1LatestRecordsForClients } from '../db/d1/raw-client';
 import {
   getPublicClientsSnapshot,
   guardMonitorMetrics,
@@ -232,13 +231,15 @@ monitorCompatRoutes.get('/nodes', async (c) => {
     const d1Started = performance.now();
     try {
       const database = getDatabase(c.env);
+      const activeRawBackend = await db.getActiveRawBackend(database);
+      if (activeRawBackend !== 'd1') throw new Error('raw_backend_not_d1');
       const snapshot = await getPublicClientsSnapshot(c, database);
       const uuids = snapshot.clients.map(client => client.uuid);
       const nowMs = Date.now();
       const monthWindow = monitorNaturalMonthWindow(nowMs);
       const [latestRecords, totals, monthTotals] = uuids.length > 0
         ? await Promise.all([
-          getD1LatestRecordsForClients(c.env.RAW_DB, uuids),
+          db.getLatestRecordsForClients(database, uuids).then(res => res ?? {}),
           db.getTrafficTotals(database, uuids),
           db.getTrafficMonth(database, uuids, monthWindow.start, monthWindow.end),
         ])

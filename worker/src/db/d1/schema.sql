@@ -149,3 +149,21 @@ CREATE TABLE IF NOT EXISTS schema_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS traffic_daily (
+  client TEXT NOT NULL,
+  day TEXT NOT NULL,
+  up INTEGER NOT NULL DEFAULT 0,
+  down INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (client, day)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS traffic_counter_state (
+  client TEXT PRIMARY KEY,
+  scope TEXT NOT NULL DEFAULT '',
+  boot INTEGER NOT NULL DEFAULT 0,
+  interfaces_json TEXT NOT NULL DEFAULT '{}',
+  last_ts INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+) WITHOUT ROWID;

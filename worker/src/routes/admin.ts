@@ -1309,22 +1309,12 @@ adminRoutes.post('/settings', async (c) => {
       });
     }
 
-    let trafficSync: db.TrafficSnapshotSyncResult | null = null;
-    if ('raw_storage_backend' in changedSettings) {
-      const targetBackend = changedSettings.raw_storage_backend as db.RawStorageBackend;
-      const sourceBackend = rawStorageSwitchFrom ?? await db.getActiveRawBackend(database);
-      if (sourceBackend !== targetBackend) {
-        try {
-          trafficSync = await db.syncTrafficSnapshot(database, sourceBackend, targetBackend);
-        } catch (error) {
-          console.error('[settings] traffic snapshot sync failed:', errorDetail(error));
-          return c.json({ error: '同步流量统计快照失败，已取消切换存储后端' }, 500);
-        }
-      }
-    }
+    const rawBackendSwitched = 'raw_storage_backend' in changedSettings
+      && rawStorageSwitchFrom !== null
+      && rawStorageSwitchFrom !== changedSettings.raw_storage_backend;
 
     await db.setSettings(database, changedSettings);
-    if (trafficSync) {
+    if (rawBackendSwitched) {
       db.invalidateTrafficCaches(database);
     }
     invalidateAdminSettingsCache();
@@ -1341,8 +1331,8 @@ adminRoutes.post('/settings', async (c) => {
       const stub = await liveDataObjectStub(c.env);
       background.push(postLiveDataRefreshWithRetry(stub, '/policy-refresh'));
     }
-    const auditDetail = trafficSync
-      ? `修改系统设置: ${changedKeys.join(',')}（已同步流量快照 ${trafficSync.from}->${trafficSync.to}: daily=${trafficSync.daily_rows}, state=${trafficSync.state_rows}）`
+    const auditDetail = rawBackendSwitched
+      ? `修改系统设置: ${changedKeys.join(',')}（raw 存储后端 ${rawStorageSwitchFrom}->${changedSettings.raw_storage_backend}；流量统计位于主库 DB 无需迁移）`
       : `修改系统设置: ${changedKeys.join(',')}`;
     background.push(db.insertAuditLog(database, c.get('username')!, 'settings_edit', auditDetail));
     if (background.length > 0) {
@@ -1355,7 +1345,6 @@ adminRoutes.post('/settings', async (c) => {
       ignored: normalized.ignoredKeys,
       changed: changedKeys.length,
       noop: false,
-      ...(trafficSync ? { traffic_sync: trafficSync } : {}),
     });
   } catch (error) {
     console.error('[settings] save failed:', errorDetail(error));

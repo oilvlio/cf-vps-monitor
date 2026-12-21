@@ -1,5 +1,7 @@
 import type {
   AgentPolicyRow,
+  MonitorTrafficMonth,
+  MonitorTrafficTotals,
   AlertKind,
   AlertRule,
   AlertRuleInput,
@@ -341,6 +343,22 @@ const D1_SCHEMA_STATEMENTS: readonly string[] = [
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS traffic_daily (
+    client TEXT NOT NULL,
+    day TEXT NOT NULL,
+    up INTEGER NOT NULL DEFAULT 0,
+    down INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (client, day)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS traffic_counter_state (
+    client TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT '',
+    boot INTEGER NOT NULL DEFAULT 0,
+    interfaces_json TEXT NOT NULL DEFAULT '{}',
+    last_ts INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
 ];
 
 // 建表语句集合的内容指纹：改动任何一条语句都会得到新版本号，无需手工维护。
@@ -1658,6 +1676,7 @@ export async function deleteD1Clients(d1: D1DatabaseLike, uuids: string[]): Prom
   if (ids.length === 0) return 0;
   const placeholders = buildInPlaceholders(ids.length);
   await deleteD1AlertStatesForClients(d1, ids);
+  await deleteD1TrafficForClients(d1, ids);
   const res = await d1.prepare(`DELETE FROM clients WHERE uuid IN (${placeholders})`).bind(...ids).run();
   return res.meta.changes ?? 0;
 }
@@ -1884,4 +1903,342 @@ export async function deleteD1PingTask(d1: D1DatabaseLike, id: number): Promise<
   if (!row) return null;
   await d1.prepare('DELETE FROM ping_tasks WHERE id = ?').bind(id).run();
   return normalizePingTaskRow(row);
+}
+
+// ============ 流量统计（已从 raw 迁移至主业务库 DB） ============
+
+const TRAFFIC_DAILY_RETENTION_DAYS = 400;
+const TRAFFIC_IN_CLAUSE_CHUNK_SIZE = 90;
+const MAX_TRAFFIC_SAMPLES_PER_CALL = 500;
+const MAX_TRAFFIC_INTERFACES = 128;
+const MAX_TRAFFIC_COUNTER = 1_000_000_000_000_000;
+
+export interface D1TrafficSamplePayload {
+  ts: number;
+  boot: number;
+  scope: string;
+  utc_offset: number;
+  interfaces: Record<string, { up: number; down: number }>;
+}
+
+function trafficSafeInt(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+function trafficNullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function trafficDateWithOffset(tsMs: number, offsetSec: number): string {
+  const clampedOffset = Math.min(Math.max(Math.trunc(offsetSec || 0), -43_200), 50_400);
+  return new Date(tsMs + clampedOffset * 1000).toISOString().slice(0, 10);
+}
+
+function trafficDateDaysAgo(nowMs: number, days: number): string {
+  return new Date(nowMs - days * 86_400_000).toISOString().slice(0, 10);
+}
+
+function chunkClientIds(items: string[], size: number): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function parseTrafficInterfacesJson(raw: string | null | undefined): Record<string, { up: number; down: number }> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, { up: number; down: number }> = {};
+    for (const [name, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const rec = entry as { up?: unknown; down?: unknown };
+      const up = trafficNullableNumber(rec.up);
+      const down = trafficNullableNumber(rec.down);
+      if (up === null || down === null) continue;
+      out[name] = {
+        up: Math.min(Math.max(Math.trunc(up), 0), MAX_TRAFFIC_COUNTER),
+        down: Math.min(Math.max(Math.trunc(down), 0), MAX_TRAFFIC_COUNTER),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function deleteD1TrafficForClients(d1: D1DatabaseLike, uuids: string[]): Promise<void> {
+  const ids = normalizeIds(uuids);
+  if (ids.length === 0) return;
+  const statements: D1PreparedStatementLike[] = [];
+  for (const chunk of chunkClientIds(ids, TRAFFIC_IN_CLAUSE_CHUNK_SIZE)) {
+    const placeholders = buildInPlaceholders(chunk.length);
+    statements.push(
+      d1.prepare(`DELETE FROM traffic_daily WHERE client IN (${placeholders})`).bind(...chunk),
+      d1.prepare(`DELETE FROM traffic_counter_state WHERE client IN (${placeholders})`).bind(...chunk),
+    );
+  }
+  await runD1Batch(d1, statements);
+}
+
+export async function pruneD1TrafficDaily(
+  d1: D1DatabaseLike,
+  now: string,
+  retentionDays = TRAFFIC_DAILY_RETENTION_DAYS,
+): Promise<number> {
+  await ensureD1Schema(d1);
+  const nowMs = Date.parse(now) || Date.now();
+  const cutoff = trafficDateDaysAgo(nowMs, Math.max(1, Math.trunc(retentionDays)));
+  const res = await d1
+    .prepare(`DELETE FROM traffic_daily WHERE day < ?`)
+    .bind(cutoff)
+    .run();
+  return Number(res.meta?.changes || 0);
+}
+
+export async function applyD1TrafficSamples(
+  d1: D1DatabaseLike,
+  client: string,
+  samples: D1TrafficSamplePayload[],
+  from: string,
+  to: string,
+): Promise<{ up: number; down: number; applied: number }> {
+  await ensureD1Schema(d1);
+  let applied = 0;
+
+  if (Array.isArray(samples) && samples.length > 0) {
+    if (samples.length > MAX_TRAFFIC_SAMPLES_PER_CALL) {
+      throw new Error('too_many_samples');
+    }
+
+    const stateRow = await d1
+      .prepare(`SELECT scope, boot, interfaces_json, last_ts FROM traffic_counter_state WHERE client = ?`)
+      .bind(client)
+      .first<{ scope: string; boot: number; interfaces_json: string; last_ts: number }>();
+
+    let stScope = stateRow?.scope ?? '';
+    let stBoot = trafficSafeInt(stateRow?.boot, 0);
+    let stIfaces = parseTrafficInterfacesJson(stateRow?.interfaces_json);
+    let stLastTs = trafficSafeInt(stateRow?.last_ts, 0);
+    const nowMs = Date.now();
+    const dayDeltas = new Map<string, { up: number; down: number }>();
+
+    for (const sample of samples) {
+      if (!sample || typeof sample !== 'object' || Array.isArray(sample)) continue;
+      if (typeof sample.ts !== 'number' || !Number.isFinite(sample.ts)) continue;
+      if (typeof sample.scope !== 'string') continue;
+      if (!sample.interfaces || typeof sample.interfaces !== 'object' || Array.isArray(sample.interfaces)) continue;
+
+      const vTs = Math.floor(sample.ts);
+      if (vTs <= 0 || vTs > nowMs + 3_600_000) continue;
+      const ifaceEntries = Object.entries(sample.interfaces);
+      if (ifaceEntries.length > MAX_TRAFFIC_INTERFACES) continue;
+      if (vTs <= stLastTs) continue;
+
+      const vScope = sample.scope;
+      const vBoot = typeof sample.boot === 'number' && Number.isFinite(sample.boot)
+        ? Math.max(Math.floor(sample.boot), 0)
+        : 0;
+      const vOffset = typeof sample.utc_offset === 'number' && Number.isFinite(sample.utc_offset)
+        ? Math.min(Math.max(Math.floor(sample.utc_offset), -43_200), 50_400)
+        : 0;
+      const vDay = trafficDateWithOffset(vTs, vOffset);
+
+      const cleanIfaces: Record<string, { up: number; down: number }> = {};
+      for (const [name, cur] of ifaceEntries) {
+        if (!cur || typeof cur !== 'object') continue;
+        const curUp = trafficNullableNumber(cur.up);
+        const curDown = trafficNullableNumber(cur.down);
+        if (curUp === null || curDown === null) continue;
+        cleanIfaces[name] = {
+          up: Math.min(Math.max(Math.floor(curUp), 0), MAX_TRAFFIC_COUNTER),
+          down: Math.min(Math.max(Math.floor(curDown), 0), MAX_TRAFFIC_COUNTER),
+        };
+      }
+
+      let dUp = 0;
+      let dDown = 0;
+      if (stLastTs > 0 && stScope === vScope) {
+        let counterRegressed = false;
+        for (const [name, cur] of Object.entries(cleanIfaces)) {
+          const prev = stIfaces[name];
+          if (!prev) continue;
+          if (cur.up < prev.up || cur.down < prev.down) {
+            counterRegressed = true;
+            break;
+          }
+        }
+        const isReboot = vBoot > 0 && stBoot > 0 && Math.abs(vBoot - stBoot) > 60
+          && (counterRegressed || (Math.floor(vTs / 1000) - vBoot >= 0 && Math.floor(vTs / 1000) - vBoot <= 600));
+
+        for (const [name, cur] of Object.entries(cleanIfaces)) {
+          if (isReboot) {
+            dUp += cur.up;
+            dDown += cur.down;
+          } else {
+            const prev = stIfaces[name];
+            if (prev) {
+              dUp += cur.up >= prev.up ? cur.up - prev.up : cur.up;
+              dDown += cur.down >= prev.down ? cur.down - prev.down : cur.down;
+            }
+          }
+        }
+      }
+
+      if (dUp > 0 || dDown > 0) {
+        const existing = dayDeltas.get(vDay) ?? { up: 0, down: 0 };
+        existing.up += dUp;
+        existing.down += dDown;
+        dayDeltas.set(vDay, existing);
+      }
+
+      stScope = vScope;
+      if (vBoot > 0) stBoot = vBoot;
+      stIfaces = cleanIfaces;
+      stLastTs = vTs;
+      applied += 1;
+    }
+
+    if (applied > 0) {
+      const updatedAt = new Date(nowMs).toISOString();
+      const statements: D1PreparedStatementLike[] = [];
+      for (const [day, delta] of dayDeltas) {
+        statements.push(
+          d1.prepare(
+            `INSERT INTO traffic_daily (client, day, up, down, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(client, day) DO UPDATE SET
+               up = traffic_daily.up + excluded.up,
+               down = traffic_daily.down + excluded.down,
+               updated_at = excluded.updated_at`,
+          ).bind(client, day, delta.up, delta.down, updatedAt),
+        );
+      }
+      statements.push(
+        d1.prepare(
+          `INSERT INTO traffic_counter_state (client, scope, boot, interfaces_json, last_ts, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(client) DO UPDATE SET
+             scope = excluded.scope,
+             boot = excluded.boot,
+             interfaces_json = excluded.interfaces_json,
+             last_ts = excluded.last_ts,
+             updated_at = excluded.updated_at`,
+        ).bind(client, stScope, stBoot, JSON.stringify(stIfaces), stLastTs, updatedAt),
+      );
+      await runD1Batch(d1, statements);
+    }
+  }
+
+  const totalRow = await d1
+    .prepare(
+      `SELECT COALESCE(SUM(up), 0) AS total_up, COALESCE(SUM(down), 0) AS total_down
+       FROM traffic_daily
+       WHERE client = ? AND day >= ? AND day <= ?`,
+    )
+    .bind(client, from, to)
+    .first<{ total_up: number; total_down: number }>();
+
+  return {
+    up: Math.max(0, trafficSafeInt(totalRow?.total_up, 0)),
+    down: Math.max(0, trafficSafeInt(totalRow?.total_down, 0)),
+    applied,
+  };
+}
+
+export async function getD1TrafficTotals(
+  d1: D1DatabaseLike,
+  clients: readonly string[],
+): Promise<Record<string, MonitorTrafficTotals>> {
+  const unique = [...new Set(clients.map(c => c.trim()).filter(Boolean))];
+  if (unique.length === 0) return {};
+  await ensureD1Schema(d1);
+
+  const reader = getD1ReadSession(d1);
+  const nowMs = Date.now();
+  const minDay = trafficDateDaysAgo(nowMs, 1);
+  const maxDay = trafficDateDaysAgo(nowMs, -1);
+  const grouped = new Map<string, Array<{ day: string; up: number; down: number }>>();
+
+  for (const chunk of chunkClientIds(unique, TRAFFIC_IN_CLAUSE_CHUNK_SIZE)) {
+    const placeholders = buildInPlaceholders(chunk.length);
+    const res = await reader
+      .prepare(`SELECT client, day, up, down FROM traffic_daily WHERE client IN (${placeholders})`)
+      .bind(...chunk)
+      .all<{ client: string; day: string; up: number; down: number }>();
+    for (const row of res.results || []) {
+      const list = grouped.get(row.client);
+      if (list) list.push(row);
+      else grouped.set(row.client, [row]);
+    }
+  }
+
+  const out: Record<string, MonitorTrafficTotals> = {};
+  for (const [client, rows] of grouped) {
+    let totalUp = 0;
+    let totalDown = 0;
+    let latestDay = '';
+    for (const row of rows) {
+      totalUp += trafficSafeInt(row.up, 0);
+      totalDown += trafficSafeInt(row.down, 0);
+      if (row.day > latestDay) latestDay = row.day;
+    }
+
+    let dayUp = 0;
+    let dayDown = 0;
+    if (latestDay && latestDay >= minDay && latestDay <= maxDay) {
+      for (const row of rows) {
+        if (row.day === latestDay) {
+          dayUp += trafficSafeInt(row.up, 0);
+          dayDown += trafficSafeInt(row.down, 0);
+        }
+      }
+    }
+
+    out[client] = {
+      day_rx: dayDown,
+      day_tx: dayUp,
+      total_rx: totalDown,
+      total_tx: totalUp,
+    };
+  }
+  return out;
+}
+
+export async function getD1TrafficMonth(
+  d1: D1DatabaseLike,
+  clients: readonly string[],
+  from: string,
+  to: string,
+): Promise<Record<string, MonitorTrafficMonth>> {
+  const unique = [...new Set(clients.map(c => c.trim()).filter(Boolean))];
+  if (unique.length === 0 || !from || !to || from > to) return {};
+  await ensureD1Schema(d1);
+
+  const reader = getD1ReadSession(d1);
+  const out: Record<string, MonitorTrafficMonth> = {};
+  for (const chunk of chunkClientIds(unique, TRAFFIC_IN_CLAUSE_CHUNK_SIZE)) {
+    const placeholders = buildInPlaceholders(chunk.length);
+    const res = await reader
+      .prepare(
+        `SELECT client, COALESCE(SUM(up), 0) AS tx, COALESCE(SUM(down), 0) AS rx
+         FROM traffic_daily
+         WHERE client IN (${placeholders}) AND day >= ? AND day <= ?
+         GROUP BY client`,
+      )
+      .bind(...chunk, from, to)
+      .all<{ client: string; tx: number; rx: number }>();
+    for (const row of res.results || []) {
+      out[row.client] = {
+        rx: trafficSafeInt(row.rx, 0),
+        tx: trafficSafeInt(row.tx, 0),
+      };
+    }
+  }
+  return out;
 }

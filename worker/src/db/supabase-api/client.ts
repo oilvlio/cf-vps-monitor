@@ -630,3 +630,250 @@ export function getSupabaseHistoryMaintenanceStatus(
     hyperdriveSession,
   );
 }
+
+export interface TrafficDailySnapshotRow {
+  client: string;
+  day: string;
+  up: number;
+  down: number;
+  updated_at: string;
+}
+
+export interface TrafficCounterStateSnapshotRow {
+  client: string;
+  scope: string;
+  boot: number;
+  interfaces: Record<string, { up: number; down: number }>;
+  last_ts: number;
+  updated_at: string;
+}
+
+export interface TrafficSnapshot {
+  daily: TrafficDailySnapshotRow[];
+  counter_state: TrafficCounterStateSnapshotRow[];
+}
+
+const SUPABASE_REST_PAGE_SIZE = 1000;
+const SUPABASE_REST_UPSERT_CHUNK_SIZE = 500;
+
+function normalizeSnapshotInt(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+function normalizeSnapshotInterfaces(value: unknown): Record<string, { up: number; down: number }> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out: Record<string, { up: number; down: number }> = {};
+  for (const [name, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as { up?: unknown; down?: unknown };
+    out[name] = {
+      up: normalizeSnapshotInt(rec.up),
+      down: normalizeSnapshotInt(rec.down),
+    };
+  }
+  return out;
+}
+
+async function fetchSupabaseRestPage<T>(
+  env: SupabaseApiEnv,
+  pathWithQuery: string,
+  fetcher: typeof fetch = fetch,
+  timeoutMs = LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS,
+): Promise<T[]> {
+  const { url, key } = readSupabaseConfig(env);
+  const headers = supabaseRpcHeaders(key);
+  const targetUrl = `${url}/rest/v1/${pathWithQuery}`;
+
+  for (let attempt = 1; ; attempt += 1) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : undefined;
+    try {
+      const response = await fetcher(targetUrl, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const detail = sanitizeSupabaseDetail(await response.text().catch(() => ''), key);
+        throw new SupabaseApiError(`GET ${pathWithQuery.split('?')[0]}`, response.status, detail);
+      }
+      const data = await response.json();
+      return Array.isArray(data) ? data as T[] : [];
+    } catch (error) {
+      const mapped = timedOut
+        ? new SupabaseRpcTimeoutError(`GET ${pathWithQuery.split('?')[0]}`, timeoutMs)
+        : error;
+      if (attempt >= SUPABASE_RPC_READ_ATTEMPTS || !isRetryableReadFailure(mapped)) throw mapped;
+      await sleep(SUPABASE_RPC_RETRY_BASE_DELAY_MS * attempt);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+}
+
+async function upsertSupabaseRestChunk(
+  env: SupabaseApiEnv,
+  table: string,
+  onConflict: string,
+  rows: Record<string, unknown>[],
+  fetcher: typeof fetch = fetch,
+  timeoutMs = LONG_RUNNING_SUPABASE_RPC_TIMEOUT_MS,
+): Promise<void> {
+  if (rows.length === 0) return;
+  const { url, key } = readSupabaseConfig(env);
+  const headers = {
+    ...supabaseRpcHeaders(key),
+    Prefer: 'resolution=merge-duplicates,return=minimal',
+  };
+  const targetUrl = `${url}/rest/v1/${encodeURIComponent(table)}?on_conflict=${encodeURIComponent(onConflict)}`;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = timeoutMs > 0
+    ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
+    : undefined;
+  try {
+    const response = await fetcher(targetUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(rows),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const detail = sanitizeSupabaseDetail(await response.text().catch(() => ''), key);
+      throw new SupabaseApiError(`UPSERT ${table}`, response.status, detail);
+    }
+  } catch (error) {
+    if (timedOut) {
+      throw new SupabaseRpcTimeoutError(`UPSERT ${table}`, timeoutMs);
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function exportSupabaseTrafficSnapshot(
+  env: SupabaseApiEnv,
+  fetcher: typeof fetch = fetch,
+): Promise<TrafficSnapshot> {
+  const daily: TrafficDailySnapshotRow[] = [];
+  for (let offset = 0; ; offset += SUPABASE_REST_PAGE_SIZE) {
+    const page = await fetchSupabaseRestPage<{
+      client?: unknown;
+      day?: unknown;
+      up?: unknown;
+      down?: unknown;
+      updated_at?: unknown;
+    }>(
+      env,
+      `traffic_daily?select=client,day,up,down,updated_at&order=client.asc,day.asc&limit=${SUPABASE_REST_PAGE_SIZE}&offset=${offset}`,
+      fetcher,
+    );
+    for (const row of page) {
+      const client = typeof row.client === 'string' ? row.client.trim() : '';
+      const day = typeof row.day === 'string' ? row.day.slice(0, 10) : '';
+      if (!client || !day) continue;
+      daily.push({
+        client,
+        day,
+        up: normalizeSnapshotInt(row.up),
+        down: normalizeSnapshotInt(row.down),
+        updated_at: typeof row.updated_at === 'string' && row.updated_at ? row.updated_at : new Date().toISOString(),
+      });
+    }
+    if (page.length < SUPABASE_REST_PAGE_SIZE) break;
+  }
+
+  const counterState: TrafficCounterStateSnapshotRow[] = [];
+  for (let offset = 0; ; offset += SUPABASE_REST_PAGE_SIZE) {
+    const page = await fetchSupabaseRestPage<{
+      client?: unknown;
+      scope?: unknown;
+      boot?: unknown;
+      interfaces?: unknown;
+      last_ts?: unknown;
+      updated_at?: unknown;
+    }>(
+      env,
+      `traffic_counter_state?select=client,scope,boot,interfaces,last_ts,updated_at&order=client.asc&limit=${SUPABASE_REST_PAGE_SIZE}&offset=${offset}`,
+      fetcher,
+    );
+    for (const row of page) {
+      const client = typeof row.client === 'string' ? row.client.trim() : '';
+      if (!client) continue;
+      counterState.push({
+        client,
+        scope: typeof row.scope === 'string' ? row.scope : '',
+        boot: normalizeSnapshotInt(row.boot),
+        interfaces: normalizeSnapshotInterfaces(row.interfaces),
+        last_ts: normalizeSnapshotInt(row.last_ts),
+        updated_at: typeof row.updated_at === 'string' && row.updated_at ? row.updated_at : new Date().toISOString(),
+      });
+    }
+    if (page.length < SUPABASE_REST_PAGE_SIZE) break;
+  }
+
+  return { daily, counter_state: counterState };
+}
+
+export async function importSupabaseTrafficSnapshot(
+  env: SupabaseApiEnv,
+  snapshot: TrafficSnapshot,
+  fetcher: typeof fetch = fetch,
+): Promise<{ daily_rows: number; state_rows: number }> {
+  const dailyRows = snapshot.daily
+    .filter(row => row.client && row.day)
+    .map(row => ({
+      client: row.client,
+      day: row.day.slice(0, 10),
+      up: normalizeSnapshotInt(row.up),
+      down: normalizeSnapshotInt(row.down),
+      updated_at: row.updated_at || new Date().toISOString(),
+    }));
+
+  for (let i = 0; i < dailyRows.length; i += SUPABASE_REST_UPSERT_CHUNK_SIZE) {
+    await upsertSupabaseRestChunk(
+      env,
+      'traffic_daily',
+      'client,day',
+      dailyRows.slice(i, i + SUPABASE_REST_UPSERT_CHUNK_SIZE),
+      fetcher,
+    );
+  }
+
+  const stateRows = snapshot.counter_state
+    .filter(row => row.client)
+    .map(row => ({
+      client: row.client,
+      scope: row.scope ?? '',
+      boot: normalizeSnapshotInt(row.boot),
+      interfaces: normalizeSnapshotInterfaces(row.interfaces),
+      last_ts: normalizeSnapshotInt(row.last_ts),
+      updated_at: row.updated_at || new Date().toISOString(),
+    }));
+
+  for (let i = 0; i < stateRows.length; i += SUPABASE_REST_UPSERT_CHUNK_SIZE) {
+    await upsertSupabaseRestChunk(
+      env,
+      'traffic_counter_state',
+      'client',
+      stateRows.slice(i, i + SUPABASE_REST_UPSERT_CHUNK_SIZE),
+      fetcher,
+    );
+  }
+
+  return {
+    daily_rows: dailyRows.length,
+    state_rows: stateRows.length,
+  };
+}

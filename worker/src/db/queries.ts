@@ -708,6 +708,55 @@ export async function getPingRollupRangeWithStats(
 
 
 export type TrafficSamplePayload = sba.TrafficSamplePayload;
+export type TrafficDailySnapshotRow = sba.TrafficDailySnapshotRow;
+export type TrafficCounterStateSnapshotRow = sba.TrafficCounterStateSnapshotRow;
+export type TrafficSnapshot = sba.TrafficSnapshot;
+
+export interface TrafficSnapshotSyncResult {
+  from: RawStorageBackend;
+  to: RawStorageBackend;
+  daily_rows: number;
+  state_rows: number;
+}
+
+export function invalidateTrafficCaches(database: QueryDatabase): void {
+  const env = database.env as unknown as object;
+  trafficTotalsCache.delete(env);
+  trafficMonthCache.delete(env);
+}
+
+export async function syncTrafficSnapshot(
+  database: QueryDatabase,
+  from: RawStorageBackend,
+  to: RawStorageBackend,
+): Promise<TrafficSnapshotSyncResult> {
+  if (from === to) {
+    return { from, to, daily_rows: 0, state_rows: 0 };
+  }
+  if ((from === 'd1' || to === 'd1') && !database.rawD1) {
+    throw new Error('RAW_DB binding is required for D1 traffic snapshot sync');
+  }
+  if ((from === 'supabase' || to === 'supabase') && !sba.isSupabaseApiConfigured(database.env)) {
+    throw new Error('SUPABASE_URL and SUPABASE_SECRET_KEY are required for Supabase traffic snapshot sync');
+  }
+
+  const snapshot = from === 'd1'
+    ? await rawD1.exportD1TrafficSnapshot(database.rawD1!)
+    : await sba.exportSupabaseTrafficSnapshot(database.env);
+
+  const imported = to === 'd1'
+    ? await rawD1.importD1TrafficSnapshot(database.rawD1!, snapshot)
+    : await sba.importSupabaseTrafficSnapshot(database.env, snapshot);
+
+  invalidateTrafficCaches(database);
+
+  return {
+    from,
+    to,
+    daily_rows: imported.daily_rows,
+    state_rows: imported.state_rows,
+  };
+}
 
 export async function applyTrafficSamples(
   database: QueryDatabase,

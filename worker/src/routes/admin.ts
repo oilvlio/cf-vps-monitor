@@ -1269,6 +1269,7 @@ adminRoutes.post('/settings', async (c) => {
       }
     }
 
+    let rawStorageSwitchFrom: db.RawStorageBackend | null = null;
     if ('raw_storage_backend' in normalized.settings) {
       const targetBackend = normalized.settings.raw_storage_backend;
       if (targetBackend === 'd1' && !c.env.RAW_DB) {
@@ -1277,6 +1278,7 @@ adminRoutes.post('/settings', async (c) => {
       if (targetBackend === 'supabase' && !isSupabaseApiConfigured(c.env)) {
         return c.json({ error: '未配置 SUPABASE_URL 与 SUPABASE_SECRET_KEY，无法切换到 Supabase 存储模式' }, 400);
       }
+      rawStorageSwitchFrom = await db.getActiveRawBackend(database);
     }
 
     if (['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time']
@@ -1307,7 +1309,24 @@ adminRoutes.post('/settings', async (c) => {
       });
     }
 
+    let trafficSync: db.TrafficSnapshotSyncResult | null = null;
+    if ('raw_storage_backend' in changedSettings) {
+      const targetBackend = changedSettings.raw_storage_backend as db.RawStorageBackend;
+      const sourceBackend = rawStorageSwitchFrom ?? await db.getActiveRawBackend(database);
+      if (sourceBackend !== targetBackend) {
+        try {
+          trafficSync = await db.syncTrafficSnapshot(database, sourceBackend, targetBackend);
+        } catch (error) {
+          console.error('[settings] traffic snapshot sync failed:', errorDetail(error));
+          return c.json({ error: '同步流量统计快照失败，已取消切换存储后端' }, 500);
+        }
+      }
+    }
+
     await db.setSettings(database, changedSettings);
+    if (trafficSync) {
+      db.invalidateTrafficCaches(database);
+    }
     invalidateAdminSettingsCache();
     const background: Promise<unknown>[] = [];
     if (changedKeys.some((key) => SETTING_SCHEMA[key as keyof typeof SETTING_SCHEMA]?.public)) {
@@ -1322,13 +1341,22 @@ adminRoutes.post('/settings', async (c) => {
       const stub = await liveDataObjectStub(c.env);
       background.push(postLiveDataRefreshWithRetry(stub, '/policy-refresh'));
     }
-    background.push(db.insertAuditLog(database, c.get('username')!, 'settings_edit', `修改系统设置: ${changedKeys.join(',')}`));
+    const auditDetail = trafficSync
+      ? `修改系统设置: ${changedKeys.join(',')}（已同步流量快照 ${trafficSync.from}->${trafficSync.to}: daily=${trafficSync.daily_rows}, state=${trafficSync.state_rows}）`
+      : `修改系统设置: ${changedKeys.join(',')}`;
+    background.push(db.insertAuditLog(database, c.get('username')!, 'settings_edit', auditDetail));
     if (background.length > 0) {
       c.executionCtx?.waitUntil(Promise.all(background).catch((error) => {
         console.error('[settings] post-save refresh failed:', errorDetail(error));
       }));
     }
-    return c.json({ success: true, ignored: normalized.ignoredKeys, changed: changedKeys.length, noop: false });
+    return c.json({
+      success: true,
+      ignored: normalized.ignoredKeys,
+      changed: changedKeys.length,
+      noop: false,
+      ...(trafficSync ? { traffic_sync: trafficSync } : {}),
+    });
   } catch (error) {
     console.error('[settings] save failed:', errorDetail(error));
     return c.json({ error: settingsSaveErrorMessage(error) }, 500);

@@ -27,7 +27,10 @@ import type {
 import type {
   PersistClientReportInput,
   PersistClientReportsBatchItemResult,
+  TrafficCounterStateSnapshotRow,
+  TrafficDailySnapshotRow,
   TrafficSamplePayload,
+  TrafficSnapshot,
 } from '../supabase-api/client';
 
 /**
@@ -1304,5 +1307,112 @@ export async function getD1RawHistoryMaintenanceStatus(
       rollups: new Date(nowMs - Math.max(168, Math.min(750, Math.floor(retention.rollupHours || 750))) * 3_600_000).toISOString(),
     },
     last_prune: lastPrune,
+  };
+}
+
+const D1_SNAPSHOT_BATCH_CHUNK_SIZE = 100;
+
+export async function exportD1TrafficSnapshot(d1: D1DatabaseLike): Promise<TrafficSnapshot> {
+  await ensureRawD1Schema(d1);
+  const reader = getD1ReadSession(d1);
+  const [dailyRes, stateRes] = await Promise.all([
+    reader
+      .prepare(`SELECT client, day, up, down, updated_at FROM traffic_daily ORDER BY client ASC, day ASC`)
+      .all<{ client: string; day: string; up: number; down: number; updated_at: string }>(),
+    reader
+      .prepare(`SELECT client, scope, boot, interfaces_json, last_ts, updated_at FROM traffic_counter_state ORDER BY client ASC`)
+      .all<{ client: string; scope: string; boot: number; interfaces_json: string; last_ts: number; updated_at: string }>(),
+  ]);
+
+  const daily: TrafficDailySnapshotRow[] = (dailyRes.results || [])
+    .filter(row => row.client && row.day)
+    .map(row => ({
+      client: row.client,
+      day: String(row.day).slice(0, 10),
+      up: Math.max(0, toSafeInt(row.up, 0)),
+      down: Math.max(0, toSafeInt(row.down, 0)),
+      updated_at: row.updated_at || new Date().toISOString(),
+    }));
+
+  const counterState: TrafficCounterStateSnapshotRow[] = (stateRes.results || [])
+    .filter(row => row.client)
+    .map(row => ({
+      client: row.client,
+      scope: row.scope ?? '',
+      boot: Math.max(0, toSafeInt(row.boot, 0)),
+      interfaces: parseInterfacesJson(row.interfaces_json),
+      last_ts: Math.max(0, toSafeInt(row.last_ts, 0)),
+      updated_at: row.updated_at || new Date().toISOString(),
+    }));
+
+  return { daily, counter_state: counterState };
+}
+
+export async function importD1TrafficSnapshot(
+  d1: D1DatabaseLike,
+  snapshot: TrafficSnapshot,
+): Promise<{ daily_rows: number; state_rows: number }> {
+  await ensureRawD1Schema(d1);
+  const statements: D1PreparedStatementLike[] = [];
+  let dailyCount = 0;
+  let stateCount = 0;
+
+  for (const row of snapshot.daily) {
+    if (!row.client || !row.day) continue;
+    statements.push(
+      d1.prepare(
+        `INSERT INTO traffic_daily (client, day, up, down, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(client, day) DO UPDATE SET
+           up = MAX(traffic_daily.up, excluded.up),
+           down = MAX(traffic_daily.down, excluded.down),
+           updated_at = CASE
+             WHEN excluded.up >= traffic_daily.up AND excluded.down >= traffic_daily.down
+               THEN excluded.updated_at
+             ELSE traffic_daily.updated_at
+           END`,
+      ).bind(
+        row.client,
+        row.day.slice(0, 10),
+        Math.max(0, toSafeInt(row.up, 0)),
+        Math.max(0, toSafeInt(row.down, 0)),
+        row.updated_at || new Date().toISOString(),
+      ),
+    );
+    dailyCount += 1;
+  }
+
+  for (const row of snapshot.counter_state) {
+    if (!row.client) continue;
+    statements.push(
+      d1.prepare(
+        `INSERT INTO traffic_counter_state (client, scope, boot, interfaces_json, last_ts, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(client) DO UPDATE SET
+           scope = excluded.scope,
+           boot = excluded.boot,
+           interfaces_json = excluded.interfaces_json,
+           last_ts = excluded.last_ts,
+           updated_at = excluded.updated_at
+         WHERE excluded.last_ts >= traffic_counter_state.last_ts`,
+      ).bind(
+        row.client,
+        row.scope ?? '',
+        Math.max(0, toSafeInt(row.boot, 0)),
+        JSON.stringify(row.interfaces ?? {}),
+        Math.max(0, toSafeInt(row.last_ts, 0)),
+        row.updated_at || new Date().toISOString(),
+      ),
+    );
+    stateCount += 1;
+  }
+
+  for (let i = 0; i < statements.length; i += D1_SNAPSHOT_BATCH_CHUNK_SIZE) {
+    await runBatch(d1, statements.slice(i, i + D1_SNAPSHOT_BATCH_CHUNK_SIZE));
+  }
+
+  return {
+    daily_rows: dailyCount,
+    state_rows: stateCount,
   };
 }

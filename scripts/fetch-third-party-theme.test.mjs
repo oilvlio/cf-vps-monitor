@@ -91,9 +91,12 @@ test('extractThemeArchive extracts dist/ files and rejects traversal or missing 
 });
 
 test('rewriteThemeAssetPaths and transformThemeIndexHtml rewrite paths to /mt/', () => {
-  const js = 'const x="/assets/a.js";const u=`modulepreload`,d=function(e){return`/`+e};fetch("/api/nodes")';
+  const js = 'const x="/assets/a.js",y=`/images/logo/os-alpine.webp`,z=`/assets/flags/HK.svg`;const m=`/manifest.json`;const u=`modulepreload`,d=function(e){return`/`+e};fetch("/api/nodes")';
   const rewritten = rewriteThemeAssetPaths(js);
   assert.match(rewritten, /"\/mt\/assets\/a\.js"/);
+  assert.match(rewritten, /`\/mt\/images\/logo\/os-alpine\.webp`/);
+  assert.match(rewritten, /`\/mt\/assets\/flags\/HK\.svg`/);
+  assert.match(rewritten, /`\/mt\/manifest\.json`/);
   assert.match(rewritten, /return`\/mt\/`\+e/);
   assert.match(rewritten, /fetch\("\/api\/nodes"\)/);
 

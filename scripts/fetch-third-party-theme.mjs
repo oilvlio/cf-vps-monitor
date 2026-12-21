@@ -137,10 +137,10 @@ export function extractThemeArchive(compressedBytes) {
  */
 export function rewriteThemeAssetPaths(text) {
   const rewritten = text
-    .replace(/(["'(])\/assets\//g, `$1${THIRD_PARTY_THEME_PREFIX}assets/`)
-    .replace(/(["'(])\/(fonts|images|icons)\//g, `$1${THIRD_PARTY_THEME_PREFIX}$2/`)
+    .replace(/(["'`(])\/assets\//g, `$1${THIRD_PARTY_THEME_PREFIX}assets/`)
+    .replace(/(["'`(])\/(fonts|images|icons)\//g, `$1${THIRD_PARTY_THEME_PREFIX}$2/`)
     .replace(
-      /(["'(])\/(title-probe\.js|manifest\.json|site\.webmanifest|background\.svg)\b/g,
+      /(["'`(])\/(title-probe\.js|manifest\.json|site\.webmanifest|background\.svg)\b/g,
       `$1${THIRD_PARTY_THEME_PREFIX}$2`,
     );
 

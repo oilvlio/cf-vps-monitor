@@ -4,15 +4,11 @@
 
 ## 与上游的区别
 
-相比上游 [kadidalax/cf-vps-monitor](https://github.com/kadidalax/cf-vps-monitor)，本分支做了以下精简与改造：
+相比上游 [kadidalax/cf-vps-monitor](https://github.com/kadidalax/cf-vps-monitor)，本魔改版主要增删改如下：
 
-| 维度 | 上游 | 本分支 |
-| --- | --- | --- |
-| **存储架构** | 全量依赖 Supabase Postgres（284 KB SQL / RPC） | **D1 优先**：元数据（`DB`）与 6 分钟聚合（`ROLLUP_DB`）默认在 D1；原始时序层支持在后台切换 `RAW_DB`（D1 双表轮换、无二级索引）或 Supabase |
-| **外部依赖** | 必选 Supabase | **可选 Supabase**：纯 D1 模式无需 Supabase 账号、`SUPABASE_URL` / `SUPABASE_SECRET_KEY` 或 `/db-init` |
-| **功能范围** | 含网站监控、SMTP 邮件、内置 aurora 主题、容量估算等 | 移除网站监控、SMTP、多余内置主题与虚假语言开关，聚焦 VPS 指标、延迟探测、Telegram / Webhook 告警与第三方主题（`/mt/`） |
-| **额度与限流** | `*/2 * * * *` Cron、开启全量 invocation 日志 | `*/6 * * * *` + 每日 `17 3 * * *` Cron、关闭 invocation 日志；高频入口改用原生 Rate Limiting 绑定 |
-| **部署配置** | 需手动配置较多变量与迁移 | 自动创建并绑定 `DB`、`ROLLUP_DB`、`RAW_DB`；支持 `D1_LOCATION_HINT` 与 `PLACEMENT_MODE` |
+- **新增**：元数据（`DB`）与 6 分钟聚合（`ROLLUP_DB`）落入 D1；新增 `RAW_DB`（D1 双表轮换、无二级索引），支持后台 `raw_storage_backend` 切换 `d1` / `supabase`（不迁移旧数据）；部署脚本自动创建 `DB` / `ROLLUP_DB` / `RAW_DB`；支持第三方主题（`/mt/`）与原生 Rate Limiting 绑定。
+- **删除**：移除网站监控、SMTP 邮件、内置 aurora 主题、容量估算页面及未被 i18n 消费的 `language` 开关；纯 D1 模式无需 Supabase 依赖与 `/db-init`。
+- **修改**：Cron 由 `*/2 * * * *` 改为 `*/6 * * * *` + 每日 `17 3 * * *`；关闭 `invocation_logs`；Supabase SQL 精简为仅保留原始时序与流量 4 张表。
 
 ## 部署流程
 
@@ -36,9 +32,10 @@
 | `NODE_VERSION` | 是 | 填 `24` |
 | `CF_WORKER_NAME` | 否 | 覆盖 `wrangler.toml` 中的 Worker 名称 |
 | `CF_MONITOR_AGENT_REPOSITORY` | 无 `.git` 时必填 | Agent Release 仓库（`owner/repo`） |
-| `D1_DATABASE_ID` / `ROLLUP_DB_DATABASE_ID` / `RAW_DB_DATABASE_ID` | 否 | 留空时部署脚本自动创建对应 D1 库 |
-| `D1_LOCATION_HINT` | 否 | 新建 D1 地域提示（`wnam`/`enam`/`weur`/`eeur`/`apac`/`oc`） |
-| `PLACEMENT_MODE` / `PLACEMENT_ZONE` | 否 | Worker 放置模式（`smart` 或 `zone`） |
+| `D1_DATABASE_ID` / `ROLLUP_DB_DATABASE_ID` / `RAW_DB_DATABASE_ID` | 否 | 留空时自动创建对应 D1 库 |
+| `D1_LOCATION_HINT` | 否 | 新建 D1 地域提示（`wnam`、`enam`、`weur`、`eeur`、`apac`、`oc`） |
+| `PLACEMENT_MODE` | 否 | Worker 放置模式：留空为就近边缘，`smart` 为 Smart Placement，`zone` 为指定区域 |
+| `PLACEMENT_ZONE` | `PLACEMENT_MODE=zone` 时必填 | 区域提示（如 `aws:ap-northeast-1`、`gcp:asia-east1`、`azure:eastasia`） |
 | `THEME_URL` / `THEME_TAG` / `THEME_SHA256` | 否 | 构建时打包第三方主题至 `/mt/` |
 | `HYPERDRIVE_ID` | 否 | 使用 Supabase 时可选 Hyperdrive 直连 |
 
@@ -50,11 +47,11 @@
 | `SETTINGS_ENCRYPTION_KEY` | Secret | 是 | 凭据加密密钥（另一份至少 32 位随机字符，**长期保留**） |
 | `SUPABASE_URL` | Variable | 仅 Supabase 模式 | `https://xxxx.supabase.co` |
 | `SUPABASE_SECRET_KEY` | Secret | 仅 Supabase 模式 | `sb_secret_...` |
-| `DO_LOCATION_HINT` | Variable | 否 | Durable Object 首次创建地域提示 |
+| `DO_LOCATION_HINT` | Variable | 否 | Durable Object 首次创建地域提示（如 `apac`、`wnam`、`enam`、`weur`、`eeur`）；首次部署时放在构建变量也会由部署脚本自动持久化至 `[vars]`，留空则保留线上已有值 |
 
 ### 4. 初始化与使用
 
-- **纯 D1 模式**：部署完成直接访问 `/login` 创建管理员即可；在后台 **数据保留与持久化** 将 `raw_storage_backend` 设为 `Cloudflare D1（RAW_DB）`。
+- **纯 D1 模式**：部署后直接访问 `/login` 创建管理员；在后台 **数据保留与持久化** 将 `raw_storage_backend` 设为 `Cloudflare D1（RAW_DB）`。
 - **Supabase 模式**：先访问 `/db-init`（使用短期 Supabase Access Token 初始化原始表），再访问 `/login` 创建管理员。
 - 切换 `raw_storage_backend` **不会迁移已有原始记录**，新写入与原始查询立即切至目标库，`ROLLUP_DB` 汇总历史保持连续。
 

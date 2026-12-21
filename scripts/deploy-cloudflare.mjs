@@ -237,6 +237,12 @@ function writeDeployConfig() {
   generated = /\nCF_MONITOR_AGENT_REPOSITORY\s*=/.test(generated)
     ? generated.replace(/CF_MONITOR_AGENT_REPOSITORY\s*=\s*"[^"]*"/, `CF_MONITOR_AGENT_REPOSITORY = "${agentRepository}"`)
     : generated.replace(/(\[vars\]\s*)/, `$1\nCF_MONITOR_AGENT_REPOSITORY = "${agentRepository}"\n`);
+  const doLocationHint = process.env.DO_LOCATION_HINT?.trim().toLowerCase() || '';
+  if (doLocationHint) {
+    generated = /\nDO_LOCATION_HINT\s*=/.test(generated)
+      ? generated.replace(/DO_LOCATION_HINT\s*=\s*"[^"]*"/, `DO_LOCATION_HINT = "${doLocationHint}"`)
+      : generated.replace(/(\[vars\]\s*)/, `$1\nDO_LOCATION_HINT = "${doLocationHint}"\n`);
+  }
   generated = generated
     // Same-account deployments must not share counters just because their
     // checked-in templates use the same namespace IDs. Stable per Worker/tier.

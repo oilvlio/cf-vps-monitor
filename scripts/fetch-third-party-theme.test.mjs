@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -101,8 +101,9 @@ test('rewriteThemeAssetPaths and transformThemeIndexHtml rewrite paths to /mt/',
   assert.match(rewritten, /fetch\("\/api\/nodes"\)/);
 
   const html = '<html><head><meta http-equiv="Content-Security-Policy" content="default-src *"><title>T</title><script src="/assets/index.js"></script></head><body></body></html>';
-  const transformed = transformThemeIndexHtml(html, { themeShort: 'LuminaPlus' });
+  const transformed = transformThemeIndexHtml(html, { themeShort: 'LuminaPlus', siteTitle: 'My <Monitor>' });
   assert.doesNotMatch(transformed, /Content-Security-Policy/);
+  assert.match(transformed, /<title>My &lt;Monitor&gt;<\/title>/);
   assert.match(transformed, /src="\/mt\/assets\/index\.js"/);
   assert.match(transformed, /<meta name="apiBase" content="">/);
   assert.match(transformed, /<link rel="preload" as="fetch" href="\/api\/me" crossorigin="use-credentials">/);
@@ -113,6 +114,8 @@ test('rewriteThemeAssetPaths and transformThemeIndexHtml rewrite paths to /mt/',
 test('fetchAndInstallThirdPartyTheme installs into frontend/dist/mt/ and verifies sha256', async () => {
   const root = mkdtempSync(join(tmpdir(), 'cfm-theme-test-'));
   try {
+    mkdirSync(join(root, 'frontend', 'dist'), { recursive: true });
+    writeFileSync(join(root, 'frontend', 'dist', 'index.html'), '<html><head><title>Builtin Admin</title></head></html>', 'utf8');
     const archive = makeArchive([
       ['dist/index.html', '<html><head><title>Old</title><script src="/assets/main.js"></script></head><body></body></html>'],
       ['dist/assets/main.js', 'console.log("/assets/chunk.js")'],
@@ -138,6 +141,10 @@ test('fetchAndInstallThirdPartyTheme installs into frontend/dist/mt/ and verifie
     assert.equal(result.installed, true);
     assert.equal(result.files, 3);
     assert.match(readFileSync(join(root, 'frontend/dist/mt/index.html'), 'utf8'), /src="\/mt\/assets\/main\.js"/);
+    const rootIndex = readFileSync(join(root, 'frontend/dist/index.html'), 'utf8');
+    assert.match(rootIndex, /<title>CF VPS Monitor<\/title>/);
+    assert.match(rootIndex, /src="\/mt\/assets\/main\.js"/);
+    assert.match(readFileSync(join(root, 'frontend/dist/admin/index.html'), 'utf8'), /<title>Builtin Admin<\/title>/);
     assert.match(readFileSync(join(root, 'frontend/dist/mt/assets/main.js'), 'utf8'), /"\/mt\/assets\/chunk\.js"/);
     assert.equal(readFileSync(join(root, 'frontend/dist/mt/theme.json'), 'utf8'), '{"short":"DemoTheme"}');
 
@@ -154,6 +161,8 @@ test('fetchAndInstallThirdPartyTheme installs into frontend/dist/mt/ and verifie
     const cleaned = await fetchAndInstallThirdPartyTheme({ root, env: {}, log: () => {} });
     assert.equal(cleaned.installed, false);
     assert.equal(existsSync(join(root, 'frontend/dist/mt')), false);
+    assert.match(readFileSync(join(root, 'frontend/dist/index.html'), 'utf8'), /<title>Builtin Admin<\/title>/);
+    assert.equal(existsSync(join(root, 'frontend/dist/admin/index.html')), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

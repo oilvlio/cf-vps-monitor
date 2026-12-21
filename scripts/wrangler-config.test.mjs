@@ -75,15 +75,9 @@ test('wrangler config declares static asset hosting and run_worker_first rules',
 
   const routes = stringList(assets, 'run_worker_first');
   assert.ok(routes, '根 wrangler.toml 必须声明 run_worker_first');
-  assert.ok(routes.includes('/*'), 'run_worker_first 需要 /*');
-  assert.ok(routes.includes('!/assets/*'), 'run_worker_first 需要排除内置资源目录');
-  assert.ok(routes.includes('!/mt/*'), 'run_worker_first 需要排除构建时打包的第三方主题静态目录');
-  assert.ok(routes.includes('!/images/*'), 'run_worker_first 需要排除静态图片目录');
-  assert.ok(routes.includes('!/favicon*'), 'run_worker_first 需要排除 favicon 静态资源');
-  const allowedExclusions = new Set(['!/assets/*', '!/mt/*', '!/images/*', '!/favicon*']);
-  for (const required of ['/fonts/*', '/nodes', '/node/*', '/me', '/traffic', '/instance/*', '/404']) {
-    assert.ok(!routes.some(rule => rule.startsWith('!') && !allowedExclusions.has(rule) && rule.includes(required.replace('/*', ''))),
-      `run_worker_first 不应排除 ${required}`);
+  assert.ok(!routes.includes('/*'), 'run_worker_first 不应拦截首页 / 及静态资源，应由 CDN 直出');
+  for (const required of ['/api/*', '/admin', '/admin/*', '/login', '/login/*', '/db-init', '/db-init/*', '/agent/*', '/ping', '/mt']) {
+    assert.ok(routes.includes(required), `run_worker_first 必须包含 ${required}`);
   }
 });
 

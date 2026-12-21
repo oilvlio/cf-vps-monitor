@@ -4,7 +4,7 @@ import { createWorkerLoader } from '../../test-support/worker-module.mjs';
 const THEME_HTML = [
   '<!doctype html><html lang="zh-CN"><head>',
   '<meta name="theme-version" content="2.0.0">',
-  '<title>Theme</title>',
+  '<title>我的探针 &lt;Monitor&gt;</title>',
   '<script type="module" src="/mt/assets/index.js"></script>',
   '</head><body><div id="app"></div></body></html>',
 ].join('');
@@ -78,7 +78,7 @@ const env = {
           headers: { 'Content-Type': 'text/css;charset=UTF-8' },
         });
       }
-      if (url.pathname === '/index.html') {
+      if (url.pathname === '/admin/index.html' || url.pathname === '/index.html') {
         return new Response(BUILTIN_HTML, {
           status: 200,
           headers: { 'Content-Type': 'text/html', 'Cache-Control': 'public, max-age=0' },
@@ -148,7 +148,7 @@ const get = (path, headers) => thirdPartyThemeRoutes.request(path, { method: 'GE
   assert.equal(second.headers.get('X-Third-Party-Theme-Cache'), 'edge-hit');
   assert.equal(second.headers.get('X-Third-Party-Theme'), 'bundled');
   assert.equal(second.headers.get('X-Third-Party-Theme-Version'), '2.0.0');
-  assert.match(await second.text(), /<title>缓存站名<\/title>/);
+  assert.match(await second.text(), /<title>我的探针 &lt;Monitor&gt;<\/title>/);
   assert.equal(edgeCacheStats.puts, 1);
 
   resetEdgeCache();

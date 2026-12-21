@@ -63,6 +63,17 @@ SUPABASE_URL = "https://PROJECT_REF.supabase.co"
 directory = "frontend/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-# 第三方主题在构建时打包进 frontend/dist/mt/，内置资源在 /assets/*；
-# 静态资源目录直接由 Workers Static Assets 返回，其余路径（含 `/` 标题注入）交给 Worker。
-run_worker_first = ["/*", "!/assets/*", "!/mt/*", "!/images/*", "!/favicon*"]
+# 第三方主题标题在构建期注入并写入 frontend/dist/index.html，内置管理页备份至 frontend/dist/admin/index.html；
+# 仅 API 与内置管理/跳转路径经过 Worker，首页 `/`、主题 SPA 路由与所有静态资源直接由 CDN 返回。
+run_worker_first = [
+  "/api/*",
+  "/admin",
+  "/admin/*",
+  "/login",
+  "/login/*",
+  "/db-init",
+  "/db-init/*",
+  "/agent/*",
+  "/ping",
+  "/mt",
+]

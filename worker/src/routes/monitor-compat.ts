@@ -36,10 +36,15 @@ import { getDatabase } from '../db/provider';
 import { verifyAdminWriteRequest } from '../auth/session';
 import { readJsonWithLimit } from '../utils/request-body';
 import {
+  buildMonitorNodeFromStatic,
+  buildMonitorStaticNodesFromClients,
   monitorHours,
+  monitorNaturalMonthWindow,
   monitorNumericId,
   monitorStep,
+  monitorTrafficWithTotals,
 } from '../monitor/contract';
+import { getD1LatestRecordsForClients } from '../db/d1/raw-client';
 import {
   getPublicClientsSnapshot,
   guardMonitorMetrics,
@@ -117,7 +122,9 @@ function jsonWithCache(c: MonitorContext, value: unknown, seconds: number): Resp
 
 // 匿名访客的 /api/nodes 边缘缓存：命中时整条链路（限流 + LIVE_DATA DO + D1）
 // 都可以跳过。实时数字由 WebSocket 推送，几秒的静态元数据滞后对首页没有影响。
-const NODES_ANON_CACHE_SECONDS = 4;
+const NODES_ANON_CACHE_SECONDS = 60;
+// RAW_DB 默认每 120s 落库一次；冷启动直读快照时给足判活窗口，避免首帧误标离线。
+const RAW_NODES_ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const NODES_CACHE_HEADER = 'X-CF-VPS-Monitor-Nodes-Cache';
 const NODES_CACHED_AT_HEADER = 'X-CF-VPS-Monitor-Nodes-Cached-At';
 const anonNodesEdgeCache = createAnonEdgeCache({
@@ -218,6 +225,59 @@ monitorCompatRoutes.get('/nodes', async (c) => {
   const limited = await guardPublicMetadata(c, 'monitor-nodes');
   if (limited) return limited;
   const rateLimitMs = performance.now() - rateLimitStarted;
+
+  // 匿名访客在 RAW D1 模式下直读 D1 元数据 + 最新一条原始记录，跳过 LiveDataDOv2 冷启动；
+  // 实时指标由前端并行建立的 /api/ws 在 DO 唤醒后原地覆盖刷新。
+  if (anonymous && c.env.RAW_DB) {
+    const d1Started = performance.now();
+    try {
+      const database = getDatabase(c.env);
+      const snapshot = await getPublicClientsSnapshot(c, database);
+      const uuids = snapshot.clients.map(client => client.uuid);
+      const nowMs = Date.now();
+      const monthWindow = monitorNaturalMonthWindow(nowMs);
+      const [latestRecords, totals, monthTotals] = uuids.length > 0
+        ? await Promise.all([
+          getD1LatestRecordsForClients(c.env.RAW_DB, uuids),
+          db.getTrafficTotals(database, uuids),
+          db.getTrafficMonth(database, uuids, monthWindow.start, monthWindow.end),
+        ])
+        : [{}, {}, {}];
+      const staticNodes = buildMonitorStaticNodesFromClients(
+        snapshot.clients,
+        totals,
+        monthTotals,
+        monthWindow.start,
+      );
+      const nodes = staticNodes.map((staticNode) => {
+        const record = latestRecords[staticNode.uuid];
+        const parsedTimeMs = record ? Date.parse(record.time) : 0;
+        const lastReportMs = Number.isFinite(parsedTimeMs) && parsedTimeMs > 0 ? parsedTimeMs : 0;
+        const online = lastReportMs > 0 && nowMs - lastReportMs <= RAW_NODES_ONLINE_WINDOW_MS;
+        const live = record ? (record as unknown as Record<string, unknown>) : null;
+        const traffic = monitorTrafficWithTotals(live, totals[staticNode.uuid]);
+        return buildMonitorNodeFromStatic({
+          node: staticNode,
+          live,
+          online,
+          lastReportMs,
+          traffic,
+          nowMs,
+        });
+      });
+      c.header('Server-Timing', [
+        `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
+        `d1;dur=${(performance.now() - d1Started).toFixed(1)}`,
+        `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
+      ].join(', '));
+      c.header(NODES_CACHE_HEADER, 'd1-snapshot');
+      const response = jsonWithCache(c, { admin: false, nodes }, NODES_ANON_CACHE_SECONDS);
+      anonNodesEdgeCache.put(waitUntilFrom(c), anonNodesCacheRequest(c), response);
+      return response;
+    } catch {
+      // RAW_DB 快照读取失败时回落到 LIVE_DATA DO，避免影响可用性。
+    }
+  }
 
   if (!c.env.LIVE_DATA) {
     throw new ReadUnavailableError();

@@ -8,9 +8,8 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
-import { getDatabase } from '../db/provider';
-import { injectTitle, readThemeVersion } from '../utils/third-party-theme';
-import { getPublicSettings, thirdPartyThemeRootCacheRequest } from './public';
+import { readThemeVersion } from '../utils/third-party-theme';
+import { thirdPartyThemeRootCacheRequest } from './public';
 
 type ThemeContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 
@@ -37,7 +36,23 @@ async function fallbackToBuiltIn(c: ThemeContext, reason: string): Promise<Respo
   const assets = assetsBinding(c);
   if (!assets) return c.text('ASSETS binding is not configured', 503);
   const url = new URL(c.req.url);
-  let response = await assets.fetch(c.req.raw);
+  let response: Response;
+  if (reason === 'builtin' && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
+    // 主题提升到 dist/index.html 后，内置后台入口位于 dist/admin/index.html；
+    // 未安装主题时回退到 dist/index.html。
+    response = await assets.fetch(new Request(new URL('/admin/index.html', url).toString(), {
+      method: c.req.method,
+      headers: c.req.raw.headers,
+    }));
+    if (response.status === 404) {
+      response = await assets.fetch(new Request(new URL('/index.html', url).toString(), {
+        method: c.req.method,
+        headers: c.req.raw.headers,
+      }));
+    }
+  } else {
+    response = await assets.fetch(c.req.raw);
+  }
   if ((response.status === 404 || isUnexpectedSpaFallback(url.pathname, response)) && url.pathname === '/favicon.ico' && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
     response = await assets.fetch(new Request(new URL('/favicon-32x32.png', url).toString(), {
       method: c.req.method,
@@ -104,11 +119,6 @@ async function serveRoot(c: ThemeContext): Promise<Response> {
 
   const html = await bundledIndex.text();
   const waitUntil = themeWaitUntil(c);
-  const publicSettings = await getPublicSettings(getDatabase(c.env), false, waitUntil).catch(() => null);
-  const title = typeof publicSettings?.site_title === 'string' && publicSettings.site_title
-    ? publicSettings.site_title
-    : 'CF VPS Monitor';
-  const body = injectTitle(html, title);
   const headers = new Headers({
     'Content-Type': 'text/html;charset=UTF-8',
     'Cache-Control': `public, max-age=${THIRD_PARTY_THEME_ROOT_CACHE_SECONDS}, s-maxage=${THIRD_PARTY_THEME_ROOT_CACHE_SECONDS}, stale-while-revalidate=${THIRD_PARTY_THEME_ROOT_CACHE_SECONDS * 2}`,
@@ -118,7 +128,7 @@ async function serveRoot(c: ThemeContext): Promise<Response> {
   });
   const version = readThemeVersion(html);
   if (version) headers.set('X-Third-Party-Theme-Version', version);
-  const response = new Response(body, { status: 200, headers });
+  const response = new Response(html, { status: 200, headers });
   if (c.req.method === 'GET' && typeof caches !== 'undefined') {
     const task = caches.default.put(cacheReq, response.clone()).catch(() => undefined);
     if (waitUntil) waitUntil(task);

@@ -646,6 +646,88 @@ export async function persistD1ClientReportsBatch(
   return results;
 }
 
+function rawRowToMonitorRecord(row: RawRecordRow): MonitorRecord {
+  return {
+    client: row.client,
+    cpu: Number(row.cpu) || 0,
+    gpu: row.gpu == null ? null : Number(row.gpu),
+    ram: Number(row.ram) || 0,
+    ram_total: Number(row.ram_total) || 0,
+    swap: Number(row.swap) || 0,
+    swap_total: Number(row.swap_total) || 0,
+    load: row.load == null ? null : Number(row.load),
+    load5: row.load5 == null ? null : Number(row.load5),
+    load15: row.load15 == null ? null : Number(row.load15),
+    temp: row.temp == null ? null : Number(row.temp),
+    disk: row.disk == null ? null : Number(row.disk),
+    disk_total: row.disk_total == null ? null : Number(row.disk_total),
+    net_in: Number(row.net_in) || 0,
+    net_out: Number(row.net_out) || 0,
+    net_total_up: Number(row.net_total_up) || 0,
+    net_total_down: Number(row.net_total_down) || 0,
+    process_count: Number(row.process_count) || 0,
+    connections: Number(row.connections) || 0,
+    connections_udp: Number(row.connections_udp) || 0,
+    uptime: row.uptime == null ? null : Number(row.uptime),
+    time: new Date(Number(row.time_ms)).toISOString(),
+  };
+}
+
+async function queryLatestRowsFromTable(
+  d1: D1DatabaseLike,
+  tableName: 'records' | 'records_old',
+  clients: string[],
+): Promise<Map<string, RawRecordRow>> {
+  const result = new Map<string, RawRecordRow>();
+  if (clients.length === 0) return result;
+  const sql = `SELECT ${RECORD_COLUMNS} FROM ${tableName} WHERE client = ? ORDER BY time_ms DESC LIMIT 1`;
+  if (typeof d1.batch === 'function') {
+    const batchResults = await d1.batch<RawRecordRow>(
+      clients.map(client => d1.prepare(sql).bind(client)),
+    );
+    for (let i = 0; i < clients.length; i += 1) {
+      const row = batchResults[i]?.results?.[0];
+      if (row && Number.isFinite(Number(row.time_ms))) {
+        result.set(clients[i], row);
+      }
+    }
+    return result;
+  }
+  for (const client of clients) {
+    const row = await d1.prepare(sql).bind(client).first<RawRecordRow>();
+    if (row && Number.isFinite(Number(row.time_ms))) {
+      result.set(client, row);
+    }
+  }
+  return result;
+}
+
+/**
+ * 批量读取 RAW_DB 中各节点最新一条原始记录（基于 (client, time_ms) 主键逆序 LIMIT 1），
+ * 供冷启动 /api/nodes 在不唤醒 LiveDataDOv2 的前提下组装首屏快照。
+ */
+export async function getD1LatestRecordsForClients(
+  d1: D1DatabaseLike,
+  clients: string[],
+): Promise<Record<string, MonitorRecord>> {
+  const unique = [...new Set(clients.map(c => c.trim()).filter(Boolean))];
+  if (unique.length === 0) return {};
+  const meta = await loadRawTableMeta(d1);
+  const currentRows = await queryLatestRowsFromTable(d1, 'records', unique);
+  const missing = meta.hasRecordsOld ? unique.filter(client => !currentRows.has(client)) : [];
+  if (missing.length > 0) {
+    const oldRows = await queryLatestRowsFromTable(d1, 'records_old', missing);
+    for (const [client, row] of oldRows) {
+      currentRows.set(client, row);
+    }
+  }
+  const out: Record<string, MonitorRecord> = {};
+  for (const [client, row] of currentRows) {
+    out[client] = rawRowToMonitorRecord(row);
+  }
+  return out;
+}
+
 export async function getD1LatestRecordTimesForClients(
   d1: D1DatabaseLike,
   clients: string[],

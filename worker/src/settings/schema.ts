@@ -64,12 +64,6 @@ export const SETTING_SCHEMA = {
     public: true,
     maxLength: 512,
   },
-  language: {
-    type: 'string',
-    defaultValue: 'zh-CN',
-    public: true,
-    maxLength: 32,
-  },
   script_domain: {
     type: 'string',
     defaultValue: '',

@@ -8,7 +8,6 @@ export interface PublicSettings {
   site_title: string;
   site_subtitle: string;
   site_description: string;
-  language: string;
   script_domain: string;
   live_poll_active_interval_sec: string;
   live_poll_idle_interval_sec: string;
@@ -21,7 +20,6 @@ const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
   site_title: 'CF VPS Monitor',
   site_subtitle: '',
   site_description: '服务器监控探针',
-  language: 'zh-CN',
   script_domain: '',
   live_poll_active_interval_sec: '3',
   live_poll_idle_interval_sec: '120',
@@ -65,7 +63,6 @@ export function normalizePublicSettings(payload: unknown): PublicSettings | null
     turnstile_site_key: stringSetting(record.turnstile_site_key, '', 128),
     site_subtitle: stringSetting(record.site_subtitle, DEFAULT_PUBLIC_SETTINGS.site_subtitle, 128),
     site_description: stringSetting(record.site_description, DEFAULT_PUBLIC_SETTINGS.site_description, 512),
-    language: stringSetting(record.language, DEFAULT_PUBLIC_SETTINGS.language, 32),
     script_domain: stringSetting(record.script_domain, DEFAULT_PUBLIC_SETTINGS.script_domain, 256),
     live_poll_active_interval_sec: secondsSetting(record.live_poll_active_interval_sec, '3', 2, 300),
     live_poll_idle_interval_sec: secondsSetting(record.live_poll_idle_interval_sec, '120', 60, 3600),

@@ -78,12 +78,12 @@ const SETTINGS_SCOPE_KEYS = {
     'site_title',
     'site_subtitle',
     'site_description',
-    'language',
     'script_domain',
   ],
   general: [
     'turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key',
     'record_enabled',
+    'raw_storage_backend',
     'record_preserve_time',
     'ping_record_preserve_time',
     'rollup_preserve_time',

@@ -38,7 +38,6 @@ export default function SiteGeneralPage() {
         site_title: form.site_title ?? 'CF VPS Monitor',
         site_subtitle: form.site_subtitle ?? '',
         site_description: form.site_description ?? '',
-        language: form.language ?? 'zh-CN',
         script_domain: form.script_domain ?? '',
       };
       await apiFetch('/admin/settings', {
@@ -60,7 +59,7 @@ export default function SiteGeneralPage() {
       <div className="sa-page-head">
         <div>
           <h1 className="sa-page-title">站点信息</h1>
-          <p className="sa-page-desc">配置站点标题、语言与安装脚本域名。</p>
+          <p className="sa-page-desc">配置站点标题与安装脚本域名。</p>
         </div>
         <Button size="sm" onClick={() => void handleSave()} disabled={saving || loading}>
           <Save size={14} /> {saving ? '保存中…' : '保存'}
@@ -102,20 +101,6 @@ export default function SiteGeneralPage() {
                 value={form.site_description || ''}
                 onChange={(e) => update('site_description', e.target.value)}
               />
-            </div>
-
-            <div className="sa-form-field">
-              <label htmlFor="site-language" className="sa-form-label">默认语言</label>
-              <select
-                id="site-language"
-                className="sa-input sa-select"
-                value={form.language || 'zh-CN'}
-                onChange={(e) => update('language', e.target.value)}
-                style={{ width: '100%' }}
-              >
-                <option value="zh-CN">简体中文 (zh-CN)</option>
-                <option value="en-US">English (en-US)</option>
-              </select>
             </div>
 
             <div className="sa-form-field sa-form-span">

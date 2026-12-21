@@ -20,8 +20,7 @@ import type { MonitorMetricsBucket, MonitorTrafficTotals, PingHistoryRecord, Pin
 import { RECORD_RETENTION_MAX_HOURS } from '../settings/schema';
 import { toPublicClient, type PublicClient } from '../utils/public-client';
 
-// 公开历史窗口上限为 30 天（RECORD_RETENTION_MAX_HOURS = 720h）。原始记录默认保留
-// host 720h、Ping 168h；较短保留期的旧部署仍由 rollup 补足历史。
+// 公开历史窗口上限为 30 天（RECORD_RETENTION_MAX_HOURS = 720h）；原始层默认保留 168h，超期由 D1 ROLLUP_DB 补足。
 // 实际可查记录仍取决于保留设置与采集时间。
 // monitor 的 history_days 和 hours 上限都用这个窗口上限。
 // 后台把保留时间调低时 history_days 仍报这个值（与保留上限对齐，不随设置动态变化）。

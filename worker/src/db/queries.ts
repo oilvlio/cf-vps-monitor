@@ -361,7 +361,11 @@ export async function setSettings(database: QueryDatabase, settings: Record<stri
     await encryptSettingsForStorage(settings, database.env as SettingsSecretEnv),
   );
   const retentionUpdates = d1.pickRetentionSettings(settings);
-  if (Object.keys(retentionUpdates).length > 0) {
+  if (
+    Object.keys(retentionUpdates).length > 0
+    && typeof sba.setSupabaseSettings === 'function'
+    && (typeof sba.isSupabaseApiConfigured !== 'function' || sba.isSupabaseApiConfigured(database.env))
+  ) {
     await sba.setSupabaseSettings(database.env, retentionUpdates);
   }
   invalidateSettingsCache(database, Object.keys(settings));

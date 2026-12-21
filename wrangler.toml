@@ -10,7 +10,7 @@ preview_urls = true
 [observability]
 enabled = true
 # 只对错误路径全量记录：关闭每个请求的 invocation 日志（agent 每 3 秒上报 +
-# 每 2 分钟 cron 会产生大量噪音，很容易吃满免费额度）。worker 代码只在错误 /
+# 定时 cron 会产生大量噪音，很容易吃满免费额度）。worker 代码只在错误 /
 # 降级路径写 console.error / console.warn，所以采样率保持 1，确保这些日志不被丢弃。
 head_sampling_rate = 1
 

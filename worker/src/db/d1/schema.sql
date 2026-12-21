@@ -87,7 +87,6 @@ CREATE TABLE IF NOT EXISTS settings (
 INSERT OR IGNORE INTO settings (key, value) VALUES
   ('site_title', 'CF VPS Monitor'),
   ('site_description', '服务器监控探针'),
-  ('language', 'zh-CN'),
   ('record_enabled', 'true'),
   ('record_preserve_time', '168'),
   ('ping_record_preserve_time', '168'),

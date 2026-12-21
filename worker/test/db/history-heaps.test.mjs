@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createTestDatabase, applyMigration, rpc } from '../../../scripts/test-support/postgres.mjs';
 
-// Supabase 只保留 records / ping_snapshots / traffic_*；clients 在 D1，30 分钟聚合在 ROLLUP_DB。
+// 原始层保留 records / ping_snapshots / traffic_*；clients 在 D1，6 分钟聚合在 ROLLUP_DB。
 
 test('schema and function replay retains heap history and traffic_daily', async () => {
   const db = await createTestDatabase();

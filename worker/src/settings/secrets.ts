@@ -33,6 +33,23 @@ export async function encryptSetting(name: string, value: string, env: SettingsS
   return `${PREFIX}${encode(iv)}:${encode(new Uint8Array(ciphertext))}`;
 }
 
+/**
+ * 写库前批量加密：只处理凭据键，空值原样保留（表示清空），
+ * 已带密文前缀的值不重复加密（例如原样回写已存值）。
+ */
+export async function encryptSettingsForStorage(
+  settings: Record<string, string>,
+  env: SettingsSecretEnv,
+): Promise<Record<string, string>> {
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(settings)) {
+    result[name] = SECRET_KEYS.has(name) && value && !value.startsWith(PREFIX)
+      ? await encryptSetting(name, value, env)
+      : value;
+  }
+  return result;
+}
+
 export async function readSecretSettings(stored: Record<string, string>, env: SettingsSecretEnv): Promise<Record<string, string>> {
   const result = { ...stored };
   for (const [name, value] of Object.entries(stored)) {

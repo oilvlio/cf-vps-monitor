@@ -1,6 +1,6 @@
 /**
  * CF VPS Monitor - Cloudflare Worker 监控系统
- * 使用 Hono 框架 + Supabase HTTP API/RPC + Durable Objects
+ * 使用 Hono 框架 + D1（可选 Hyperdrive 直连 Postgres）+ Durable Objects
  */
 
 import { Hono } from 'hono';
@@ -30,24 +30,14 @@ import { NOTIFICATION_DISPATCH_SETTING_KEYS, dispatchNotification } from './util
 import { sanitizeSetupDiagnosticDetail } from './utils/setup-diagnostics';
 import { getCloudflareClientIp, getRateLimitClientIp } from './utils/request-ip';
 import { checkNativeRateLimit } from './utils/native-rate-limit';
-import { liveDataStub } from './utils/live-data-object';
 import {
-  beijingMonthKey,
-  beijingMonthStartMs,
   buildExpiryNotification,
-  buildLoadNotification,
-  buildNodeRecoveryNotification,
-  buildOfflineNotification,
-  formatNotificationTime,
-  formatOfflineDuration,
   type NotificationMessage,
 } from './utils/notification-templates';
-import { evaluateOfflineNotificationEvent, DEFAULT_OFFLINE_GRACE_PERIOD_SEC, DEFAULT_OFFLINE_CONFIRM_ROUNDS } from './utils/offline-notification';
 import type {
   AlertRule,
   AlertState,
   Client as MonitorClient,
-  LoadNotificationMetric,
   ScheduledClientRow,
 } from './db/queries';
 import { doesAlertScopeMatchClient } from './policy/resolve';
@@ -60,10 +50,13 @@ type RuntimeBindings = {
   CURRENT_GIT_COMMIT?: string;
   CF_MONITOR_AGENT_REPOSITORY?: string;
   DO_LOCATION_HINT?: string;
+  SERVER_TIMING_ENABLED?: string;
   LIVE_DATA_OBJECT_ID?: string;
   HYPERDRIVE?: Hyperdrive;
+  RAW_STORAGE_BACKEND?: string;
   DB: D1DatabaseLike;
   ROLLUP_DB: D1DatabaseLike;
+  RAW_DB?: D1DatabaseLike;
 };
 
 // Wrangler owns configured bindings; this adds runtime-only optional values.
@@ -584,164 +577,6 @@ async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promis
   })}`);
 }
 
-/**
- * 向 DO 查询判活结果。
- *
- * 返回 null 表示「这一轮拿不到可信信号」——调用方必须整轮跳过而不是当作离线，
- * 否则 DO 短暂不可用就会把全部节点误报成离线。
- */
-async function fetchOfflineLiveness(
-  env: Bindings,
-  items: Array<{ uuid: string; graceMs: number; fallbackLastSeen: number }>,
-): Promise<Record<string, { lastSeen: number | null; offline: boolean; streak: number }> | null> {
-  if (items.length === 0) return {};
-  try {
-    const stub = await liveDataStub(env);
-    const response = await stub.fetch('https://do/offline-evaluate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clients: items }),
-    });
-    if (!response.ok) return null;
-    const data = await response.json() as { ok?: boolean; clients?: Record<string, { lastSeen: number | null; offline: boolean; streak: number }> };
-    if (!data?.ok || !data.clients) return null;
-    return data.clients;
-  } catch {
-    return null;
-  }
-}
-
-function stateKey(ruleId: number, clientUuid: string): string {
-  return `${ruleId}:${clientUuid}`;
-}
-
-async function runOfflineCheck(context: ScheduledRunContext, now: Date): Promise<void> {
-  const rules = (await context.getAlertRules()).filter(rule => rule.enabled && rule.kind === 'offline');
-  if (rules.length === 0) return;
-
-  const clients = await context.getClients();
-  if (clients.length === 0) return;
-
-  const states = await context.getAlertStates();
-  const stateMap = new Map(states.map(s => [stateKey(s.rule_id, s.client), s]));
-
-  const pairs: Array<{ rule: AlertRule; client: ScheduledMonitorClient; gracePeriodSec: number; confirmRounds: number; notifyNeverReported: boolean }> = [];
-  const livenessInputMap = new Map<string, { uuid: string; graceMs: number; fallbackLastSeen: number }>();
-
-  for (const rule of rules) {
-    const gracePeriodSec = Math.max(30, Number(rule.params?.grace_period_sec ?? DEFAULT_OFFLINE_GRACE_PERIOD_SEC));
-    const confirmRounds = Math.max(1, Number(rule.params?.confirm_rounds ?? DEFAULT_OFFLINE_CONFIRM_ROUNDS));
-    const notifyNeverReported = rule.params?.notify_never_reported !== false;
-    for (const client of clients) {
-      if (!doesAlertScopeMatchClient(rule.scope, client.uuid, client.group || '')) continue;
-      pairs.push({ rule, client, gracePeriodSec, confirmRounds, notifyNeverReported });
-      const existing = livenessInputMap.get(client.uuid);
-      const graceMs = gracePeriodSec * 1000;
-      if (!existing || graceMs < existing.graceMs) {
-        livenessInputMap.set(client.uuid, { uuid: client.uuid, graceMs, fallbackLastSeen: 0 });
-      }
-    }
-  }
-  if (pairs.length === 0) return;
-
-  const targetUuids = [...livenessInputMap.keys()];
-  const latestTimes = await db.getLatestRecordTimesForClients(context.database, targetUuids);
-  const latestMap = new Map(latestTimes.map(row => [row.client, row.last_time]));
-  for (const [uuid, item] of livenessInputMap.entries()) {
-    const recordTime = Date.parse(latestMap.get(uuid) || '');
-    item.fallbackLastSeen = Number.isFinite(recordTime) ? recordTime : 0;
-  }
-
-  const liveness = await fetchOfflineLiveness(context.env, [...livenessInputMap.values()]);
-  if (!liveness) {
-    await db.insertAuditLog(
-      context.database,
-      'system',
-      'offline_check_skipped',
-      '离线检查已跳过：无法从 DO 获取判活信号，本轮不做任何告警',
-    );
-    return;
-  }
-
-  for (const { rule, client, gracePeriodSec, confirmRounds, notifyNeverReported } of pairs) {
-    const st = stateMap.get(stateKey(rule.id, client.uuid));
-    const live = liveness[client.uuid];
-    const lastTime = live?.lastSeen ? new Date(live.lastSeen).toISOString() : latestMap.get(client.uuid);
-
-    const event = evaluateOfflineNotificationEvent({
-      now,
-      clientCreatedAt: client.created_at,
-      lastTime,
-      lastNotified: st?.last_notified ?? null,
-      gracePeriodSec,
-      notifyNeverReported,
-    });
-    if (!event) continue;
-    if (event.type === 'offline' && (live?.streak ?? 0) < confirmRounds) continue;
-
-    if (event.type === 'offline') {
-      const offlineMinutes = Math.floor(event.offlineMs / 60000);
-      const offlineSinceMs = event.neverReported
-        ? Date.parse(event.createdAt || '')
-        : Date.parse(event.lastSeenLabel);
-      const offlineSince = new Date(Number.isFinite(offlineSinceMs) ? offlineSinceMs : now.getTime()).toISOString();
-      const message = buildOfflineNotification({
-        nodeName: client.name || client.uuid,
-        offlineMinutes,
-        lastSeen: event.lastSeenLabel,
-        createdAt: event.createdAt,
-        eventTime: now,
-      });
-      const prevState = (st?.state && typeof st.state === 'object') ? st.state : {};
-      const sent = await sendNotification(context, message, async () => {
-        await db.upsertAlertState(context.database, rule.id, client.uuid, now.toISOString(), {
-          ...prevState,
-          offline_since: offlineSince,
-        });
-        return true;
-      });
-      if (!sent) continue;
-      const lastSeenLabel = event.lastSeenLabel === '从未上报'
-        ? '从未上报'
-        : formatNotificationTime(event.lastSeenLabel);
-      await db.insertAuditLog(context.database, 'system', 'offline_notify', `已发送离线告警: ${client.name || client.uuid}，离线 ${offlineMinutes} 分钟，最后上报 ${lastSeenLabel}`);
-      continue;
-    }
-
-    const prevState = (st?.state && typeof st.state === 'object') ? st.state : {};
-    const recoveredMs = Date.parse(event.recoveredAt);
-    const recoveredAtMs = Number.isFinite(recoveredMs) ? recoveredMs : now.getTime();
-    const offlineSinceMs = Date.parse(String(prevState.offline_since || st?.last_notified || ''));
-    const fullOfflineMs = Number.isFinite(offlineSinceMs) ? Math.max(0, recoveredAtMs - offlineSinceMs) : 0;
-    const offlineMinutes = Math.max(1, Math.round(fullOfflineMs / 60000));
-    const monthKey = beijingMonthKey(now);
-    const monthStartMs = beijingMonthStartMs(now);
-    const offlineInMonthMs = Number.isFinite(offlineSinceMs)
-      ? Math.max(0, recoveredAtMs - Math.max(offlineSinceMs, monthStartMs))
-      : 0;
-    const previousMonthMs = prevState.month_key === monthKey ? Number(prevState.month_offline_ms || 0) : 0;
-    const monthOfflineMs = previousMonthMs + offlineInMonthMs;
-
-    const message = buildNodeRecoveryNotification({
-      nodeName: client.name || client.uuid,
-      recoveredAt: event.recoveredAt,
-      offlineMinutes,
-      monthOfflineMs,
-      eventTime: now,
-    });
-    const sent = await sendNotification(context, message, async () => {
-      await db.upsertAlertState(context.database, rule.id, client.uuid, '', {
-        offline_since: null,
-        month_key: monthKey,
-        month_offline_ms: monthOfflineMs,
-      });
-      return true;
-    });
-    if (!sent) continue;
-    await db.insertAuditLog(context.database, 'system', 'online_notify', `已发送恢复上线: ${client.name || client.uuid}，离线 ${offlineMinutes} 分钟后恢复上线，本月累计离线 ${formatOfflineDuration(monthOfflineMs)}，最新上报 ${formatNotificationTime(event.recoveredAt)}`);
-  }
-}
-
 function shouldSendExpiryNotification(args: {
   now: Date;
   expiredAt: string | null | undefined;
@@ -770,6 +605,10 @@ function shouldSendExpiryNotification(args: {
     expiredAt: new Date(expiryMs).toISOString(),
     stageDays,
   };
+}
+
+function stateKey(ruleId: number, clientUuid: string): string {
+  return `${ruleId}:${clientUuid}`;
 }
 
 async function runExpiryCheck(context: ScheduledRunContext, now: Date): Promise<void> {
@@ -810,115 +649,6 @@ async function runExpiryCheck(context: ScheduledRunContext, now: Date): Promise<
   }
 }
 
-type LoadRulePlan = {
-  rule: AlertRule;
-  ratio: number;
-  label: string;
-  intervalMin: number;
-  targetClients: string[];
-};
-
-type LoadRuleGroup = {
-  metric: LoadNotificationMetric;
-  threshold: number;
-  startTime: string;
-  endTime: string;
-  clientIds: Set<string>;
-  plans: LoadRulePlan[];
-};
-
-async function runLoadCheck(context: ScheduledRunContext, now: Date): Promise<void> {
-  const rules = (await context.getAlertRules()).filter(rule => rule.enabled && rule.kind === 'load');
-  if (rules.length === 0) return;
-
-  const clients = await context.getClients();
-  if (clients.length === 0) return;
-  const clientMap = new Map(clients.map(c => [c.uuid, c]));
-  const states = await context.getAlertStates();
-  const stateMap = new Map(states.map(s => [stateKey(s.rule_id, s.client), s]));
-
-  const metricLabel: Record<string, string> = { cpu: 'CPU', ram: '内存', load: '负载', disk: '磁盘', temp: '温度' };
-  const groups = new Map<string, LoadRuleGroup>();
-
-  for (const rule of rules) {
-    const intervalMin = Math.max(1, Number(rule.params?.interval_min ?? 15));
-    const intervalMs = intervalMin * 60 * 1000;
-    const startTime = new Date(now.getTime() - intervalMs).toISOString();
-    const endTime = now.toISOString();
-    const threshold = Number(rule.params?.threshold ?? 80);
-    const ratio = Math.max(0, Math.min(1, Number(rule.params?.ratio ?? 0.8)));
-    const metric = String(rule.params?.metric || 'cpu') as LoadNotificationMetric;
-    const label = metricLabel[metric] || metric;
-
-    const targetClients = clients
-      .filter(c => doesAlertScopeMatchClient(rule.scope, c.uuid, c.group || ''))
-      .map(c => c.uuid);
-    if (targetClients.length === 0) continue;
-
-    const groupKey = `${metric}:${threshold}:${startTime}:${endTime}`;
-    let group = groups.get(groupKey);
-    if (!group) {
-      group = {
-        metric,
-        threshold,
-        startTime,
-        endTime,
-        clientIds: new Set<string>(),
-        plans: [],
-      };
-      groups.set(groupKey, group);
-    }
-    for (const uuid of targetClients) group.clientIds.add(uuid);
-    group.plans.push({ rule, ratio, label, intervalMin, targetClients });
-  }
-
-  for (const group of groups.values()) {
-    const statsByClient = await db.getLoadMetricWindowStatsForClients(
-      context.database,
-      [...group.clientIds],
-      group.startTime,
-      group.endTime,
-      group.metric,
-      group.threshold,
-    );
-
-    for (const plan of group.plans) {
-      for (const clientUuid of plan.targetClients) {
-        const st = stateMap.get(stateKey(plan.rule.id, clientUuid));
-        const lastNotifiedMs = Date.parse(st?.last_notified ?? '');
-        if (Number.isFinite(lastNotifiedMs) && now.getTime() - lastNotifiedMs < plan.intervalMin * 60_000) {
-          continue;
-        }
-        const client = clientMap.get(clientUuid);
-        if (!client) continue;
-
-        const stats = statsByClient.get(clientUuid) || { samples: 0, exceeded: 0, avg_value: 0 };
-        if (stats.samples < 2) continue;
-
-        const exceedRatio = stats.exceeded / stats.samples;
-        if (exceedRatio < plan.ratio) continue;
-
-        const message = buildLoadNotification({
-          ruleName: plan.rule.name,
-          nodeName: client.name || clientUuid,
-          metricLabel: plan.label,
-          avgValue: stats.avg_value,
-          threshold: group.threshold,
-          exceedRatio,
-          requiredRatio: plan.ratio,
-          eventTime: now,
-        });
-        const sent = await sendNotification(context, message, async () => {
-          await db.upsertAlertState(context.database, plan.rule.id, clientUuid, now.toISOString(), {});
-          return true;
-        });
-        if (!sent) continue;
-        await db.insertAuditLog(context.database, 'system', 'load_notify', `已发送负载告警: ${client.name || clientUuid} - ${plan.label}`);
-      }
-    }
-  }
-}
-
 async function runScheduledStep(
   context: ScheduledRunContext,
   component: StoredHealthComponent,
@@ -944,10 +674,8 @@ async function runScheduledStep(
 async function runScheduled(env: Bindings, cron?: string): Promise<void> {
   const now = new Date();
   const context = createScheduledRunContext(env);
-  const runAll = !cron || (cron !== '*/2 * * * *' && cron !== '*/6 * * * *' && cron !== '*/30 * * * *' && cron !== '17 3 * * *');
-  const runHighFreq = runAll || cron === '*/2 * * * *';
+  const runAll = !cron || (cron !== '*/6 * * * *' && cron !== '17 3 * * *');
   const runRollup = runAll || cron === '*/6 * * * *';
-  const runMediumFreq = runAll || cron === '*/30 * * * *';
   const runLowFreq = runAll || cron === '17 3 * * *';
 
   const steps: Array<readonly [StoredHealthComponent, string, string, () => Promise<unknown>]> = [];
@@ -975,16 +703,10 @@ async function runScheduled(env: Bindings, cron?: string): Promise<void> {
     }]);
   }
   if (runLowFreq) {
-    steps.push(['cron_cleanup', 'cron_cleanup_error', '记录清理', () => runRecordCleanup(context, now)]);
-  }
-  if (runHighFreq) {
     steps.push(
-      ['cron_load', 'cron_load_error', '负载告警检查', () => runLoadCheck(context, now)],
-      ['cron_offline', 'cron_offline_error', '离线告警检查', () => runOfflineCheck(context, now)],
+      ['cron_cleanup', 'cron_cleanup_error', '记录清理', () => runRecordCleanup(context, now)],
+      ['cron_expiry', 'cron_expiry_error', '到期提醒检查', () => runExpiryCheck(context, now)],
     );
-  }
-  if (runMediumFreq) {
-    steps.push(['cron_expiry', 'cron_expiry_error', '到期提醒检查', () => runExpiryCheck(context, now)]);
   }
   for (const [component, action, label, step] of steps) {
     await runScheduledStep(context, component, action, label, step);
@@ -1014,5 +736,4 @@ export default {
 };
 
 // 导出 Durable Object
-export { LiveDataDOv2, normalizeViewerTtlMs } from './do/live-data';
-export { RateLimitDOv2 } from './do/rate-limit';
+export { LiveDataDO, normalizeViewerTtlMs } from './do/live-data';

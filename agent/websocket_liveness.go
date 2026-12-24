@@ -62,6 +62,15 @@ func (c *safeWebSocketConn) Close() {
 	_ = c.conn.Close()
 }
 
+func (c *safeWebSocketConn) CloseGracefully(reason string) {
+	// Best-effort RFC 6455 close frame before dropping TCP so the server sees
+	// a clean 1000 closure instead of an abnormal 1006 disconnect.
+	// WriteControl has its own deadline and is safe concurrently with writes.
+	msg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason)
+	_ = c.conn.WriteControl(websocket.CloseMessage, msg, time.Now().Add(time.Second))
+	c.Close()
+}
+
 func runWebSocketHeartbeat(ctx context.Context, conn *safeWebSocketConn, interval time.Duration) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

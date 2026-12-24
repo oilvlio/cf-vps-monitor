@@ -5,13 +5,14 @@ import * as dispatch from '../src/utils/notification-dispatch.ts';
 import * as offline from '../src/utils/offline-notification.ts';
 import * as templates from '../src/utils/notification-templates.ts';
 import { doesAlertScopeMatchClient } from '../src/policy/resolve.ts';
-import { buildAdminSettings } from '../src/settings/schema.ts';
+import { buildAdminSettings, parseRollupBucketSec } from '../src/settings/schema.ts';
+import { encryptSettingsForStorage, readSecretSettings } from '../src/settings/secrets.ts';
 import { liveDataStub } from '../src/utils/live-data-object.ts';
 import { createD1Database } from '../../scripts/test-support/d1.mjs';
 import { createWorkerLoader } from '../test-support/worker-module.mjs';
 import { loadTypeScriptFunctions } from '../../scripts/test-support/typescript.mjs';
 
-test('single runScheduled invocation processes 10 simultaneous offline nodes', async () => {
+test('runScheduled no longer triggers cron-based offline notifications', async () => {
   // 业务元数据（clients/alert_*/settings）在 D1；这里用 SQLite 替身运行生产的 D1 访问层。
   const database = createD1Database();
   const rollupDatabase = createD1Database();
@@ -51,6 +52,9 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
     d1,
     rollupD1,
     redactDatabaseSecrets: value => value,
+    encryptSettingsForStorage,
+    readSecretSettings,
+    parseRollupBucketSec,
   });
   const connection = { env, d1: database, rollupD1: rollupDatabase };
   const health = async (db, component, status) => {
@@ -64,7 +68,7 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
       const name = url.pathname.split('/').at(-1);
       supabaseRpcCalls.push(name);
       // 所有节点都从未上报过记录：最近记录时间为空数组。
-      if (name === 'cfm_latest_record_times_for_clients' || name === 'cfm_records_range_aggregated_raw') return Response.json([]);
+      if (name === 'cfm_records_range_aggregated_raw') return Response.json([]);
       return new Response(null, { status: 204 });
     }
     if (url.hostname === 'notify.example.com') {
@@ -120,11 +124,11 @@ test('single runScheduled invocation processes 10 simultaneous offline nodes', a
 
     await functions.runScheduled(env);
 
-    assert.equal(attempted.size, 10, 'all 10 offline nodes must be notified in one runScheduled call');
+    assert.equal(attempted.size, 0, 'offline notifications are event-driven and must not be sent by runScheduled');
     const notifiedCount = database.query(
       'select count(*) as count from alert_state where last_notified is not null',
     )[0].count;
-    assert.equal(notifiedCount, 10, 'all 10 alert_state rows must advance last_notified');
+    assert.equal(notifiedCount, 0, 'runScheduled must not advance offline alert_state rows');
   } finally {
     globalThis.fetch = originalFetch;
     database.close();

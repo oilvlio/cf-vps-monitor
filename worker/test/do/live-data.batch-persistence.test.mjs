@@ -44,16 +44,16 @@ function fixture({ failBatch = false } = {}) {
       },
     },
   });
-  const { LiveDataDOv2 } = loader.load('worker/src/do/live-data.ts');
+  const { LiveDataDO } = loader.load('worker/src/do/live-data.ts');
   const env = { SUPABASE_URL: 'https://example.supabase.co', SUPABASE_SECRET_KEY: 'sb_secret_test' };
-  const object = new LiveDataDOv2(storage.state, env);
+  const object = new LiveDataDO(storage.state, env);
   return {
     object,
     storage,
     batchCalls,
     trafficApplyCalls,
     setShouldFail: value => { shouldFail = value; },
-    cold: () => new LiveDataDOv2(storage.state, env),
+    cold: () => new LiveDataDO(storage.state, env),
     get now() { return now; },
     advance: ms => { now += ms; },
   };

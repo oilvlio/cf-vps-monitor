@@ -404,6 +404,7 @@ func runWebSocketSession(
 				resetTimer(uploadTimer, time.Until(nextUploadAt))
 			}
 		case <-ctx.Done():
+			conn.CloseGracefully("Agent shutting down")
 			return ctx.Err()
 		case err := <-done:
 			return err

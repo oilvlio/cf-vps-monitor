@@ -15,17 +15,18 @@ function fixture() {
       getSettingsByKeys: async () => ({ record_enabled: 'false' }),
       getSetting: async () => null,
       setSetting: async () => {},
+      listAgentPolicies: async () => [],
       listPingTasks: async () => [],
       insertAuditLog: async () => {},
       updateClient: async () => {},
     },
   });
-  const { LiveDataDOv2 } = loader.load('worker/src/do/live-data.ts');
-  const object = new LiveDataDOv2(storage.state, {});
+  const { LiveDataDO } = loader.load('worker/src/do/live-data.ts');
+  const object = new LiveDataDO(storage.state, {});
   return {
     object,
     storage,
-    cold: () => new LiveDataDOv2(storage.state, {}),
+    cold: () => new LiveDataDO(storage.state, {}),
     get now() { return now; },
     advance: ms => { now += ms; },
   };

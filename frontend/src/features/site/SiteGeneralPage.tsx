@@ -8,16 +8,22 @@ import { notifyPublicDataUpdated } from '../../utils/publicDataEvents';
 export default function SiteGeneralPage() {
   const apiFetch = useApi();
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<Record<string, string>>({});
 
   const loadSettings = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const siteRes = await apiFetch<Record<string, string>>('/admin/settings?scope=site');
       setForm(siteRes || {});
+      setLoaded(true);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '加载站点设置失败');
+      const msg = error instanceof Error ? error.message : '加载站点设置失败';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -38,7 +44,6 @@ export default function SiteGeneralPage() {
         site_title: form.site_title ?? 'CF VPS Monitor',
         site_subtitle: form.site_subtitle ?? '',
         site_description: form.site_description ?? '',
-        language: form.language ?? 'zh-CN',
         script_domain: form.script_domain ?? '',
       };
       await apiFetch('/admin/settings', {
@@ -60,12 +65,19 @@ export default function SiteGeneralPage() {
       <div className="sa-page-head">
         <div>
           <h1 className="sa-page-title">站点信息</h1>
-          <p className="sa-page-desc">配置站点标题、语言与安装脚本域名。</p>
+          <p className="sa-page-desc">配置站点标题与安装脚本域名。</p>
         </div>
-        <Button size="sm" onClick={() => void handleSave()} disabled={saving || loading}>
+        <Button size="sm" onClick={() => void handleSave()} disabled={saving || loading || !loaded}>
           <Save size={14} /> {saving ? '保存中…' : '保存'}
         </Button>
       </div>
+
+      {loadError && (
+        <div className="sa-alert" role="alert">
+          <span>加载失败：{loadError}</span>
+          <Button variant="outline" size="sm" onClick={() => void loadSettings()} disabled={loading}>重试</Button>
+        </div>
+      )}
 
       <Card>
         <CardHeader title="基础信息" description="公开首页与安装命令使用的站点属性。" />
@@ -102,20 +114,6 @@ export default function SiteGeneralPage() {
                 value={form.site_description || ''}
                 onChange={(e) => update('site_description', e.target.value)}
               />
-            </div>
-
-            <div className="sa-form-field">
-              <label htmlFor="site-language" className="sa-form-label">默认语言</label>
-              <select
-                id="site-language"
-                className="sa-input sa-select"
-                value={form.language || 'zh-CN'}
-                onChange={(e) => update('language', e.target.value)}
-                style={{ width: '100%' }}
-              >
-                <option value="zh-CN">简体中文 (zh-CN)</option>
-                <option value="en-US">English (en-US)</option>
-              </select>
             </div>
 
             <div className="sa-form-field sa-form-span">

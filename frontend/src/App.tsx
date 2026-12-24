@@ -32,7 +32,6 @@ const AgentPolicyPage = lazy(adminChunkLoaders.agentPolicy);
 const AlertRulesPage = lazy(adminChunkLoaders.alertRules);
 const AlertChannelsPage = lazy(adminChunkLoaders.alertChannels);
 const SiteGeneralPage = lazy(adminChunkLoaders.siteGeneral);
-const SiteThemePage = lazy(adminChunkLoaders.themes);
 const SiteDataPage = lazy(adminChunkLoaders.siteData);
 const AdminAccount = lazy(adminChunkLoaders.systemAccount);
 const AdminLogs = lazy(adminChunkLoaders.systemAudit);
@@ -142,7 +141,8 @@ export default function App() {
 
                   <Route path="site" element={<Navigate to="/admin/site/general" replace />} />
                   <Route path="site/general" element={<SiteGeneralPage />} />
-                  <Route path="site/themes" element={<SiteThemePage />} />
+                  <Route path="site/themes" element={<Navigate to="/admin/site/general" replace />} />
+                  <Route path="site/data" element={<Navigate to="/admin/probe/data" replace />} />
                   <Route path="site/about" element={<AdminAbout />} />
                 </Route>
 

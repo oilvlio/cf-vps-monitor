@@ -28,16 +28,22 @@ const CELL_STYLE = {
 export default function SiteDataPage() {
   const apiFetch = useApi();
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<Record<string, string>>({});
 
   const loadSettings = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await apiFetch<Record<string, string>>('/admin/settings?scope=general');
       setForm(res || {});
+      setLoaded(true);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '加载数据保留设置失败');
+      const msg = error instanceof Error ? error.message : '加载数据保留设置失败';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -70,6 +76,7 @@ export default function SiteDataPage() {
           record_preserve_time: form.record_preserve_time ?? '720',
           ping_record_preserve_time: form.ping_record_preserve_time ?? '168',
           rollup_preserve_time: form.rollup_preserve_time ?? '750',
+          rollup_bucket_minutes: form.rollup_bucket_minutes ?? '6',
           audit_log_preserve_time: form.audit_log_preserve_time ?? '750',
         }),
       });
@@ -91,10 +98,17 @@ export default function SiteDataPage() {
             控制监控历史、延迟快照、汇总表与审计日志的落库与保留周期（说明悬停 <code style={{ fontSize: 12 }}>ⓘ</code> 查看）。
           </p>
         </div>
-        <Button size="sm" onClick={() => void handleSave()} disabled={saving || loading}>
+        <Button size="sm" onClick={() => void handleSave()} disabled={saving || loading || !loaded}>
           <Save size={14} /> {saving ? '保存中…' : '保存'}
         </Button>
       </div>
+
+      {loadError && (
+        <div className="sa-alert" role="alert">
+          <span>加载失败：{loadError}</span>
+          <Button variant="outline" size="sm" onClick={() => void loadSettings()} disabled={loading}>重试</Button>
+        </div>
+      )}
 
       <Notice>
         汇总层保留时长（rollup_preserve_time）必须严格大于主机原始数据与延迟原始数据的保留时长最大值加 2 小时。
@@ -112,6 +126,16 @@ export default function SiteDataPage() {
               checked={form.record_enabled !== 'false'}
               onCheckedChange={(checked) => update('record_enabled', checked ? 'true' : 'false')}
             />
+          </div>
+
+          <div style={CELL_STYLE}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
+              <span>原始数据存储引擎</span>
+              <HintIcon text="已改为部署期环境变量 RAW_STORAGE_BACKEND（d1 / supabase）控制，账期流量统计始终位于主库 DB。" />
+            </div>
+            <div className="sa-muted" style={{ fontSize: 12 }}>
+              由部署期环境变量 <code>RAW_STORAGE_BACKEND</code> 控制（<code>d1</code> 或 <code>supabase</code>）。
+            </div>
           </div>
         </div>
       </Card>
@@ -156,6 +180,23 @@ export default function SiteDataPage() {
               value={form.rollup_preserve_time || '750'}
               onChange={(e) => update('rollup_preserve_time', e.target.value)}
             />
+          </div>
+
+          <div style={CELL_STYLE}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
+              <span>汇总分桶粒度 (rollup_bucket_minutes)</span>
+              <HintIcon text="仅对后续新写入的 D1 汇总桶生效（需为 6 分钟整数倍以对齐 Cron）；调大可按比例降低 D1 写入行数与存储占用。" />
+            </div>
+            <select
+              className="sa-input"
+              value={form.rollup_bucket_minutes || '6'}
+              onChange={(e) => update('rollup_bucket_minutes', e.target.value)}
+            >
+              <option value="6">6 分钟（默认）</option>
+              <option value="12">12 分钟（约省 50% 写入）</option>
+              <option value="18">18 分钟（约省 67% 写入）</option>
+              <option value="30">30 分钟（约省 80% 写入）</option>
+            </select>
           </div>
 
           <div style={CELL_STYLE}>

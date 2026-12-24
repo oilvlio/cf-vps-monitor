@@ -55,6 +55,17 @@ export const adminSections: AdminTopSection[] = [
     ],
   },
   {
+    key: 'site',
+    path: '/admin/site/general',
+    matchPrefix: '/admin/site',
+    label: '站点',
+    icon: <Globe size={18} />,
+    children: [
+      { path: '/admin/site/general', label: '站点信息', title: '站点信息' },
+      { path: '/admin/site/about', label: '关于', title: '关于' },
+    ],
+  },
+  {
     key: 'account',
     path: '/admin/account',
     matchPrefix: '/admin/account',
@@ -68,18 +79,6 @@ export const adminSections: AdminTopSection[] = [
     label: '审计日志',
     icon: <FileText size={18} />,
   },
-  {
-    key: 'site',
-    path: '/admin/site/general',
-    matchPrefix: '/admin/site',
-    label: '站点',
-    icon: <Globe size={18} />,
-    children: [
-      { path: '/admin/site/general', label: '站点信息', title: '站点信息' },
-      { path: '/admin/site/themes', label: '主题管理', title: '主题管理' },
-      { path: '/admin/site/about', label: '关于', title: '关于' },
-    ],
-  },
 ];
 
 export const adminChunkLoaders = {
@@ -91,7 +90,6 @@ export const adminChunkLoaders = {
   alertRules: () => import('./features/alerts/AlertRulesPage'),
   alertChannels: () => import('./features/alerts/AlertChannelsPage'),
   siteGeneral: () => import('./features/site/SiteGeneralPage'),
-  themes: () => import('./pages/admin/Themes'),
   systemAccount: () => import('./pages/admin/Account'),
   systemAudit: () => import('./pages/admin/AuditLogs'),
   systemAbout: () => import('./pages/admin/About'),
@@ -110,6 +108,7 @@ export function findActiveAdminSection(pathname: string): AdminTopSection | unde
 
 export function getAdminPageTitle(pathname: string): string {
   if (pathname === '/admin' || pathname === '/admin/' || pathname === '/admin/servers') return '服务器';
+  if (pathname === '/admin/site/about' || pathname.startsWith('/admin/site/about/')) return '关于';
   for (const section of adminSections) {
     const child = section.children?.find(c => pathname === c.path || pathname.startsWith(`${c.path}/`));
     if (child) return child.title;
@@ -118,15 +117,3 @@ export function getAdminPageTitle(pathname: string): string {
   return '管理后台';
 }
 
-export function getAdminBreadcrumbs(pathname: string): Array<{ label: string; path?: string }> {
-  const section = findActiveAdminSection(pathname);
-  if (!section) return [{ label: '管理后台' }];
-  const child = section.children?.find(c => pathname === c.path || pathname.startsWith(`${c.path}/`));
-  if (child) {
-    return [
-      { label: section.label, path: section.path },
-      { label: child.label },
-    ];
-  }
-  return [{ label: section.label }];
-}

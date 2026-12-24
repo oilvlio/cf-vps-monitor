@@ -17,7 +17,7 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { toast } from 'sonner';
-import { Copy, GripVertical, KeyRound, Plus, RefreshCw, Search, Server, Settings2, Terminal, Trash2 } from 'lucide-react';
+import { Copy, GripVertical, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Server, Terminal, Trash2 } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
 import { notifyPublicDataUpdated } from '../../utils/publicDataEvents';
 import { useLiveData } from '../../contexts/LiveDataContext';
@@ -37,6 +37,7 @@ import {
 } from '../../components/ui/minimal';
 import { ServerInstallDialog } from './ServerInstallDialog';
 import { ServerManageDialog } from './ServerManageDialog';
+import { ServerPolicyDialog } from './ServerPolicyDialog';
 
 function SortableServerRow({
   client,
@@ -46,8 +47,8 @@ function SortableServerRow({
   onToggleSelect,
   onCopyIp,
   onInstall,
-  onRotateToken,
   onManage,
+  onMore,
 }: {
   client: ClientInfo;
   online: boolean;
@@ -56,8 +57,8 @@ function SortableServerRow({
   onToggleSelect: (uuid: string) => void;
   onCopyIp: (ip: string) => void;
   onInstall: (client: ClientInfo) => void;
-  onRotateToken: (client: ClientInfo) => void;
   onManage: (client: ClientInfo) => void;
+  onMore: (client: ClientInfo) => void;
 }) {
   const {
     attributes,
@@ -169,15 +170,15 @@ function SortableServerRow({
         {client.version || '-'}
       </td>
       <td className="sa-td-actions">
-        <div style={{ display: 'inline-flex', gap: 6 }}>
+        <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
           <Button variant="outline" size="sm" onClick={() => onInstall(client)}>
             <Terminal size={13} /> 安装
           </Button>
-          <Button variant="outline" size="sm" onClick={() => onRotateToken(client)}>
-            <KeyRound size={13} /> 轮换 Token
-          </Button>
           <Button variant="outline" size="sm" onClick={() => onManage(client)}>
-            <Settings2 size={13} /> 管理
+            <Pencil size={13} /> 编辑
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => onMore(client)}>
+            <MoreHorizontal size={13} /> 更多
           </Button>
         </div>
       </td>
@@ -201,6 +202,7 @@ export default function ServersListPage() {
 
   const [manageTarget, setManageTarget] = useState<ClientInfo | null>(null);
   const [installTarget, setInstallTarget] = useState<ClientInfo | null>(null);
+  const [policyTarget, setPolicyTarget] = useState<ClientInfo | null>(null);
   const [rotateTarget, setRotateTarget] = useState<ClientInfo | null>(null);
 
   const clientListRef = useRef<HTMLTableSectionElement>(null);
@@ -225,6 +227,7 @@ export default function ServersListPage() {
       setClients(list);
       setManageTarget(prev => (prev ? list.find(c => c.uuid === prev.uuid) ?? prev : null));
       setInstallTarget(prev => (prev ? list.find(c => c.uuid === prev.uuid) ?? prev : null));
+      setPolicyTarget(prev => (prev ? list.find(c => c.uuid === prev.uuid) ?? prev : null));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '加载服务器列表失败');
     } finally {
@@ -259,6 +262,20 @@ export default function ServersListPage() {
       );
     });
   }, [clients, search, groupFilter]);
+
+  useEffect(() => {
+    setSelected(prev => {
+      if (prev.size === 0) return prev;
+      const visible = new Set(filtered.map(c => c.uuid));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (visible.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [filtered]);
 
   const handleDragStart = () => {
     const rect = clientListRef.current?.getBoundingClientRect();
@@ -390,7 +407,7 @@ export default function ServersListPage() {
       <div className="sa-page-head">
         <div>
           <h1 className="sa-page-title">服务器</h1>
-          <p className="sa-page-desc">统一管理服务器节点，支持一键生成接入安装命令、拖动调整排序或弹窗配置节点与单机策略。</p>
+          <p className="sa-page-desc">统一管理服务器，支持一键生成接入安装命令、拖动调整排序或弹窗配置服务器与单机策略。</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <Button variant="outline" size="sm" onClick={() => void loadClients()} disabled={loading}>
@@ -405,9 +422,9 @@ export default function ServersListPage() {
       <StatGrid
         label="服务器概览"
         items={[
-          { label: '节点总数', value: String(clients.length) },
-          { label: '在线节点', value: String(onlineCount) },
-          { label: '离线节点', value: String(Math.max(0, clients.length - onlineCount)) },
+          { label: '服务器总数', value: String(clients.length) },
+          { label: '在线服务器', value: String(onlineCount) },
+          { label: '离线服务器', value: String(Math.max(0, clients.length - onlineCount)) },
         ]}
       />
 
@@ -448,13 +465,13 @@ export default function ServersListPage() {
           )}
         </div>
 
-        <CardHeader title={`节点列表 (${filtered.length})`} />
+        <CardHeader title={`服务器列表 (${filtered.length})`} />
 
         {loading ? (
           <div style={{ padding: 24 }} className="sa-muted">加载中…</div>
         ) : filtered.length === 0 ? (
           <div style={{ padding: 32, textAlign: 'center' }} className="sa-muted">
-            没有匹配的服务器节点。
+            没有匹配的服务器。
           </div>
         ) : (
           <DndContext
@@ -495,8 +512,8 @@ export default function ServersListPage() {
                         onToggleSelect={toggleSelect}
                         onCopyIp={(ip) => void copyIp(ip)}
                         onInstall={setInstallTarget}
-                        onRotateToken={setRotateTarget}
                         onManage={setManageTarget}
+                        onMore={setPolicyTarget}
                       />
                     ))}
                   </tbody>
@@ -549,12 +566,25 @@ export default function ServersListPage() {
         onDeleted={() => void loadClients()}
       />
 
+      <ServerPolicyDialog
+        client={policyTarget}
+        open={Boolean(policyTarget)}
+        onOpenChange={(open) => { if (!open) setPolicyTarget(null); }}
+        onRotateToken={setRotateTarget}
+      />
+
       <ConfirmDialog
         open={confirmDelete}
         onOpenChange={setConfirmDelete}
         title="批量删除服务器"
-        description={`确定要删除选中的 ${selected.size} 台服务器吗？历史监控和策略覆盖也会一并清理，此操作不可撤销。如服务器上仍运行着探针，请先在对应服务器执行「卸载 Agent」后再删除节点。`}
-        confirmLabel="删除"
+        description={(() => {
+          const names = clients.filter(c => selected.has(c.uuid)).map(c => c.name || c.uuid);
+          const preview = names.length > 8
+            ? `${names.slice(0, 8).join('、')} 等共 ${names.length} 台`
+            : `${names.join('、')}（共 ${names.length} 台）`;
+          return `将删除：${preview}。历史监控和策略覆盖也会一并清理，此操作不可撤销。如服务器上仍运行着探针，请先执行「卸载 Agent」后再删除服务器。`;
+        })()}
+        confirmLabel="确认"
         destructive
         onConfirm={() => void handleBulkDelete()}
       />
@@ -562,9 +592,9 @@ export default function ServersListPage() {
       <ConfirmDialog
         open={Boolean(rotateTarget)}
         onOpenChange={(open) => { if (!open) setRotateTarget(null); }}
-        title="轮换节点 Token"
-        description={`确定要轮换「${rotateTarget?.name || rotateTarget?.uuid || ''}」的接入凭证吗？当前在线的 Agent 会立即被踢下线并无法继续上报，之后需要重新执行安装命令才能接入。`}
-        confirmLabel="确认轮换"
+        title="轮换服务器 Token"
+        description={`轮换「${rotateTarget?.name || rotateTarget?.uuid || ''}」的接入凭证后，当前在线的 Agent 会立即被踢下线并无法继续上报，之后需要重新执行安装命令才能接入。`}
+        confirmLabel="确认"
         destructive
         onConfirm={() => void handleRotateToken()}
       />

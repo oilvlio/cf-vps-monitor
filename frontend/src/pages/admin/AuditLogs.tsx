@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ScrollText, Search, Shield, Clock3, User, FileText } from 'lucide-react';
+import { Search, Shield, Clock3, User, FileText } from 'lucide-react';
 import Loading from '../../components/Loading';
 import { useApi } from '../../contexts/AuthContext';
 import { formatAuditLogDetailText, formatAuditLogRawDetailText, getAuditLogDetailText } from '../../utils/audit-log';
@@ -56,6 +56,7 @@ const actionLabels: Record<string, { label: string; variant: BadgeVariant }> = {
   mfa_step_up: { label: '敏感操作二次确认', variant: 'info' },
   csrf_rejected: { label: '拒绝 CSRF 请求', variant: 'warning' },
   admin_recovery: { label: '管理员账号恢复', variant: 'warning' },
+  agent_policy_edit: { label: '编辑运行策略', variant: 'info' },
   agent_policy_error: { label: 'Agent 策略错误', variant: 'danger' },
   do_agent_policy_background_error: { label: 'Agent 策略后台错误', variant: 'danger' },
   do_live_network_metadata_background_error: { label: '实时网络信息后台错误', variant: 'danger' },
@@ -82,11 +83,11 @@ function actionInfo(action?: string | null) {
     || { label: action, variant: 'secondary' as BadgeVariant };
 }
 
-function SummaryCards({ logs }: { logs: AuditLogEntry[] }) {
+const HIGH_RISK_ACTIONS = new Set(['client_remove', 'client_batch_remove', 'ping_delete', 'mfa_disabled']);
+
+function SummaryCards({ logs, total, hasMore }: { logs: AuditLogEntry[]; total: number; hasMore: boolean }) {
   const userCount = new Set(logs.map((log) => log.user).filter(Boolean)).size;
-  const highRiskCount = logs.filter((log) =>
-    ['client_remove', 'ping_delete'].includes(log.action || ''),
-  ).length;
+  const highRiskCount = logs.filter((log) => HIGH_RISK_ACTIONS.has(log.action || '')).length;
   const todayCount = logs.filter((log) => {
     const now = new Date();
     const date = new Date(log.time);
@@ -97,10 +98,10 @@ function SummaryCards({ logs }: { logs: AuditLogEntry[] }) {
     <StatGrid
       label="审计日志概览"
       items={[
-        { label: '当前页日志', value: String(logs.length), icon: <FileText /> },
-        { label: '活跃用户', value: String(userCount), icon: <User /> },
-        { label: '今日操作', value: String(todayCount), icon: <Clock3 /> },
-        { label: '高风险动作', value: String(highRiskCount), icon: <Shield /> },
+        { label: '匹配日志总数', value: hasMore ? `${total}+` : String(total), detail: `当前页 ${logs.length} 条`, icon: <FileText /> },
+        { label: '当前页活跃用户', value: String(userCount), icon: <User /> },
+        { label: '当前页今日操作', value: String(todayCount), icon: <Clock3 /> },
+        { label: '当前页高风险动作', value: String(highRiskCount), icon: <Shield /> },
       ]}
     />
   );
@@ -193,14 +194,13 @@ export default function AdminAuditLogs() {
 
   return (
     <div className="sa-scope sa-page">
-      <div className="admin-parent-title-row">
-        <div className="sa-page-title">
-          <ScrollText size={20} />
-          <span>审计日志</span>
+      <div className="sa-page-head">
+        <div>
+          <h1 className="sa-page-title">审计日志</h1>
         </div>
       </div>
 
-      <SummaryCards logs={logs} />
+      <SummaryCards logs={logs} total={total} hasMore={hasMore} />
 
       {error && (
         <div className="sa-alert" role="alert">

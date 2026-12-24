@@ -773,10 +773,9 @@ export default function AdminPingTasks() {
 
   return (
     <div className="sa-scope admin-ping-page admin-dashboard-page">
-      <div className="admin-parent-title-row">
-        <div className="sa-page-title">
-          <Activity size={20} />
-          <span>探测任务</span>
+      <div className="sa-page-head">
+        <div>
+          <h1 className="sa-page-title">探测任务</h1>
         </div>
       </div>
 

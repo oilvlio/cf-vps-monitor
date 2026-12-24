@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Outlet, Link, useNavigate, useLocation } from "react-router-dom";
-import { Activity, LogOut, Menu, X, Home, Github, Sun, Moon, Laptop, ChevronRight } from "lucide-react";
+import { Activity, LogOut, Menu, X, Home, Github, Sun, Moon, Laptop } from "lucide-react";
 import { Button } from "../../components/ui/minimal";
 import { useAuth } from "../../contexts/AuthContext";
 import { useTheme } from "../../contexts/ThemeContext";
@@ -9,7 +9,6 @@ import { formatAppVersion } from "../../utils/version";
 import {
   adminSections,
   findActiveAdminSection,
-  getAdminBreadcrumbs,
   getAdminPageTitle,
   preloadAdminRouteChunks,
 } from "../../adminRoutes";
@@ -162,17 +161,12 @@ export default function AdminLayout() {
     window.open("/", "_blank", "noopener,noreferrer");
   };
 
-  const returnToPublicSite = () => {
-    window.location.assign("/");
-  };
-
   const themeIcon =
     theme === "dark" ? <Moon size={18} /> : theme === "light" ? <Sun size={18} /> : <Laptop size={18} />;
   const nextThemeLabel =
     theme === "light" ? "切换成深色模式" : theme === "dark" ? "切换成跟随系统" : "切换成浅色模式";
 
   const activeSection = findActiveAdminSection(location.pathname);
-  const breadcrumbs = getAdminBreadcrumbs(location.pathname);
 
   return (
     <div className="sa-scope sa-shell">
@@ -233,9 +227,6 @@ export default function AdminLayout() {
         </nav>
 
         <div className="admin-sidebar-footer">
-          <Button variant="outline" size="sm" className="admin-sidebar-action" onClick={returnToPublicSite}>
-            <Home size={14} /> 返回前台
-          </Button>
           <Button variant="outline" size="sm" className="admin-sidebar-action admin-sidebar-logout" onClick={() => void handleLogout()} disabled={loggingOut}>
             <LogOut size={14} /> {loggingOut ? '退出中…' : '退出登录'}
           </Button>
@@ -271,27 +262,12 @@ export default function AdminLayout() {
               type="button"
               className="admin-icon-button admin-top-action-button"
               onClick={openPublicSite}
-              aria-label="返回前台"
-              title="返回前台"
+              aria-label="新窗口查看前台"
+              title="新窗口查看前台"
             >
               <Home size={18} />
             </button>
           </div>
-
-          {breadcrumbs.length > 1 && (
-            <nav aria-label="面包屑" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--gray-10)', marginBottom: 12 }}>
-              {breadcrumbs.map((crumb, idx) => (
-                <span key={`${crumb.label}-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  {idx > 0 && <ChevronRight size={12} />}
-                  {crumb.path ? (
-                    <Link to={crumb.path} style={{ color: 'inherit', textDecoration: 'none' }}>{crumb.label}</Link>
-                  ) : (
-                    <span style={{ color: 'var(--gray-12)', fontWeight: 500 }}>{crumb.label}</span>
-                  )}
-                </span>
-              ))}
-            </nav>
-          )}
 
           {activeSection?.children && activeSection.children.length > 0 && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 18, borderBottom: '1px solid var(--gray-4)', paddingBottom: 10 }}>

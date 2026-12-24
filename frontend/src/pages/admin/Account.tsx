@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Copy,
   Download,
@@ -8,7 +9,6 @@ import {
   Save,
   ShieldCheck,
   ShieldOff,
-  User,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { toast } from 'sonner';
@@ -53,7 +53,14 @@ type TurnstileForm = {
 export default function AdminAccount() {
   const apiFetch = useApi();
   const { user, updateUser } = useAuth();
-  const [activeTab, setActiveTab] = useState<AccountTab>('credentials');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab: AccountTab = searchParams.get('tab') === 'security' ? 'security' : 'credentials';
+  const setActiveTab = (tab: AccountTab) => {
+    const next = new URLSearchParams(searchParams);
+    if (tab === 'credentials') next.delete('tab');
+    else next.set('tab', tab);
+    setSearchParams(next, { replace: true });
+  };
   const [username, setUsername] = useState(user?.username || '');
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -70,8 +77,11 @@ export default function AdminAccount() {
   const [showRebind, setShowRebind] = useState(false);
   const [disableDialogOpen, setDisableDialogOpen] = useState(false);
   const [turnstileLoaded, setTurnstileLoaded] = useState(false);
+  const [turnstileLoadError, setTurnstileLoadError] = useState<string | null>(null);
   const [turnstileLoading, setTurnstileLoading] = useState(false);
   const [turnstileSaving, setTurnstileSaving] = useState(false);
+  const [turnstileSecretSet, setTurnstileSecretSet] = useState(false);
+  const [turnstileSecretPreview, setTurnstileSecretPreview] = useState('');
   const [turnstileForm, setTurnstileForm] = useState<TurnstileForm>({
     turnstile_enabled: 'false',
     turnstile_site_key: '',
@@ -92,6 +102,7 @@ export default function AdminAccount() {
 
   const loadTurnstileSettings = useCallback(async () => {
     setTurnstileLoading(true);
+    setTurnstileLoadError(null);
     try {
       const res = await apiFetch<Record<string, string>>('/admin/settings?scope=general');
       setTurnstileForm({
@@ -99,9 +110,13 @@ export default function AdminAccount() {
         turnstile_site_key: res?.turnstile_site_key ?? '',
         turnstile_secret_key: res?.turnstile_secret_key ?? '',
       });
+      setTurnstileSecretSet(res?.turnstile_secret_key_set === 'true');
+      setTurnstileSecretPreview(res?.turnstile_secret_key_preview ?? '');
       setTurnstileLoaded(true);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '无法读取 Turnstile 配置');
+      const msg = error instanceof Error ? error.message : '无法读取 Turnstile 配置';
+      setTurnstileLoadError(msg);
+      toast.error(msg);
     } finally {
       setTurnstileLoading(false);
     }
@@ -110,9 +125,9 @@ export default function AdminAccount() {
   useEffect(() => {
     if (activeTab === 'security') {
       if (!mfaStatus) void loadMfaStatus();
-      if (!turnstileLoaded) void loadTurnstileSettings();
+      if (!turnstileLoaded && !turnstileLoadError && !turnstileLoading) void loadTurnstileSettings();
     }
-  }, [activeTab, loadMfaStatus, loadTurnstileSettings, mfaStatus, turnstileLoaded]);
+  }, [activeTab, loadMfaStatus, loadTurnstileSettings, mfaStatus, turnstileLoaded, turnstileLoadError, turnstileLoading]);
 
   useEffect(() => {
     let cancelled = false;
@@ -275,10 +290,9 @@ export default function AdminAccount() {
 
   return (
     <div className="sa-scope sa-page sa-page-narrow">
-      <div className="admin-parent-title-row">
-        <div className="sa-page-title">
-          <User size={20} />
-          <span>账户与安全</span>
+      <div className="sa-page-head">
+        <div>
+          <h1 className="sa-page-title">账户与安全</h1>
         </div>
       </div>
 
@@ -465,13 +479,27 @@ export default function AdminAccount() {
                       className="sa-input"
                       value={turnstileForm.turnstile_secret_key}
                       onChange={(e) => setTurnstileForm(prev => ({ ...prev, turnstile_secret_key: e.target.value }))}
+                      placeholder={turnstileSecretSet ? (turnstileSecretPreview || '已保存，留空保持不变') : undefined}
                     />
+                    {turnstileSecretSet && (
+                      <div className="sa-form-hint">
+                        {turnstileSecretPreview ? `已保存（${turnstileSecretPreview}），留空则保持不变` : '已保存，留空则保持不变'}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
             )}
+            {turnstileLoadError && (
+              <div className="sa-card-body" style={{ paddingTop: 0 }}>
+                <div className="sa-alert" role="alert">
+                  <span>加载失败：{turnstileLoadError}</span>
+                  <Button variant="outline" size="sm" onClick={() => void loadTurnstileSettings()} disabled={turnstileLoading}>重试</Button>
+                </div>
+              </div>
+            )}
             <div className="sa-form-actions">
-              <Button onClick={() => void handleSaveTurnstile()} disabled={turnstileSaving || turnstileLoading}>
+              <Button onClick={() => void handleSaveTurnstile()} disabled={turnstileSaving || turnstileLoading || !turnstileLoaded}>
                 <Save size={16} /> {turnstileSaving ? '保存中…' : '保存验证配置'}
               </Button>
             </div>

@@ -15,15 +15,6 @@ export function setLocalStorageItem(key: string, value: string): boolean {
   }
 }
 
-export function removeLocalStorageItem(key: string): boolean {
-  try {
-    globalThis.localStorage?.removeItem(key);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function getSessionStorageItem(key: string): string | null {
   try {
     return globalThis.sessionStorage?.getItem(key) ?? null;

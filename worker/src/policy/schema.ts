@@ -62,16 +62,16 @@ export const POLICY_DEFAULTS: PolicyValues = {
 };
 
 export const POLICY_SCHEMA: Record<PolicyKey, PolicyFieldSpec> = {
-  'report.activeIntervalSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['report.activeIntervalSec'], min: 2, max: 300 },
+  'report.activeIntervalSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['report.activeIntervalSec'], min: 2, max: 300, globalOnly: true },
   'report.idleIntervalSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['report.idleIntervalSec'], min: 60, max: 3600 },
   'ping.intervalSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['ping.intervalSec'], min: 60, max: 3600 },
   'publicIp.probe': { type: 'enum', defaultValue: POLICY_DEFAULTS['publicIp.probe'], values: ['auto', 'on', 'off'] },
-  'publicIp.okTtlSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['publicIp.okTtlSec'], min: 60, max: 86400 },
-  'publicIp.retryTtlSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['publicIp.retryTtlSec'], min: 5, max: 3600 },
+  'publicIp.okTtlSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['publicIp.okTtlSec'], min: 60, max: 86400, globalOnly: true },
+  'publicIp.retryTtlSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['publicIp.retryTtlSec'], min: 5, max: 3600, globalOnly: true },
   'publicIp.v4Urls': { type: 'string_list', defaultValue: POLICY_DEFAULTS['publicIp.v4Urls'], maxItems: 8, maxLength: 512 },
   'publicIp.v6Urls': { type: 'string_list', defaultValue: POLICY_DEFAULTS['publicIp.v6Urls'], maxItems: 8, maxLength: 512 },
-  'runtime.reconnectSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['runtime.reconnectSec'], min: 1, max: 300 },
-  'runtime.logLevel': { type: 'enum', defaultValue: POLICY_DEFAULTS['runtime.logLevel'], values: ['debug', 'info', 'warn', 'error'] },
+  'runtime.reconnectSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['runtime.reconnectSec'], min: 1, max: 300, globalOnly: true },
+  'runtime.logLevel': { type: 'enum', defaultValue: POLICY_DEFAULTS['runtime.logLevel'], values: ['debug', 'info', 'warn', 'error'], globalOnly: true },
   'geoip.enabled': { type: 'boolean', defaultValue: POLICY_DEFAULTS['geoip.enabled'], globalOnly: true },
   'geoip.url': { type: 'url_template', defaultValue: POLICY_DEFAULTS['geoip.url'], globalOnly: true, maxLength: 512 },
   'viewer.holdSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['viewer.holdSec'], min: 10, max: 120, globalOnly: true },

@@ -350,7 +350,7 @@ export default function AlertRulesPage() {
               <FormInput
                 label="连续确认轮数"
                 type="number"
-                tip="每 2 分钟检查一轮，默认 3 轮（约 6 分钟）确认离线。"
+                tip="默认宽限 360 秒后按退避间隔（上限 2 分钟）由 Durable Object alarm 连续检查 3 轮确认离线。"
                 value={String(formParams.confirm_rounds ?? 3)}
                 onChange={(v) => setFormParams(prev => ({ ...prev, confirm_rounds: Number(v) || 3 }))}
               />

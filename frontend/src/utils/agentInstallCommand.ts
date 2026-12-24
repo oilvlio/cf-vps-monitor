@@ -249,6 +249,33 @@ export function buildAgentInstallCommand({
   }
 }
 
+export function buildAgentUninstallCommand({
+  platform,
+  instanceId,
+  releaseTag = '',
+  scriptRef = '',
+}: {
+  platform: AgentInstallPlatform;
+  instanceId: string;
+  releaseTag?: string;
+  scriptRef?: string;
+}) {
+  const scriptUrl = (file: 'install.sh' | 'install-windows.ps1') =>
+    cfMonitorAgentScriptUrl(file, releaseTag, scriptRef);
+  switch (platform) {
+    case 'windows':
+      return powershellCommand(
+        `iwr ${psQuote(scriptUrl('install-windows.ps1'))} -UseBasicParsing -OutFile 'install-windows.ps1'; & '.\\install-windows.ps1' -Uninstall -InstanceId ${psQuote(instanceId)}`,
+      );
+    case 'unix':
+    default:
+      return shPipe(
+        `wget -qO- ${shellQuote(scriptUrl('install.sh'))}`,
+        ['--uninstall', '--instance-id', shellQuote(instanceId)],
+      );
+  }
+}
+
 export function buildAgentUninstallAllCommand({
   platform,
   releaseTag = '',

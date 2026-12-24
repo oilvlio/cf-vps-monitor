@@ -1,6 +1,6 @@
 /*
  * 极简后台样式：沿用 shadcn-admin 的配色令牌（slate 色阶、0.625rem 圆角、1px 描边、无渐变）。
- * 全部作用域限定在 .sa-scope 内，不影响公开页面与尚未迁移的后台页面。
+ * 全部作用域限定在 .sa-scope 内，不影响公开页面。
  * 深色模式跟随 <html class="dark">（见 utils/themeAppearance.ts），Portal 弹层自带 .sa-scope 同样生效。
  */
 .sa-scope {
@@ -22,6 +22,7 @@
   --sa-ring: oklch(0.704 0.04 256.788);
   --sa-overlay: oklch(0 0 0 / 50%);
   color: var(--sa-foreground);
+  color-scheme: light;
 }
 
 .dark .sa-scope {
@@ -40,6 +41,7 @@
   --sa-border: oklch(1 0 0 / 10%);
   --sa-input: oklch(1 0 0 / 15%);
   --sa-ring: oklch(0.551 0.027 264.364);
+  color-scheme: dark;
 }
 
 .sa-scope,
@@ -882,6 +884,7 @@
   cursor: pointer;
 }
 
+.sa-scope select option,
 .sa-select option {
   background: var(--sa-popover);
   color: var(--sa-foreground);

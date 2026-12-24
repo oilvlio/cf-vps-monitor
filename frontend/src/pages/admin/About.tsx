@@ -47,7 +47,7 @@ function formatInstant(value: string | null): string {
 const stackItems = [
   { icon: Cloud, title: 'Cloudflare Workers', text: 'API 入口、前端托管与部署运行时' },
   { icon: Zap, title: 'Durable Objects', text: '实时数据、WebSocket 与在线状态协调' },
-  { icon: Database, title: 'Supabase HTTP API', text: '配置、历史记录与审计日志' },
+  { icon: Database, title: 'Cloudflare D1 / Supabase', text: '主库 D1 存配置与审计日志；时序历史支持 D1 或 Supabase' },
   { icon: Code2, title: 'Hono + TypeScript', text: 'Worker 后端路由、鉴权与接口校验' },
   { icon: Monitor, title: 'React + Radix UI', text: '后台管理、公开状态页与图表展示' },
   { icon: Server, title: 'Go Agent', text: 'VPS 端采集、Ping 探测与上报' },
@@ -121,10 +121,9 @@ export default function AdminAbout() {
 
   return (
     <div className="sa-scope sa-page">
-      <div className="admin-parent-title-row">
-        <div className="sa-page-title">
-          <Monitor size={20} />
-          <span>关于</span>
+      <div className="sa-page-head">
+        <div>
+          <h1 className="sa-page-title">关于</h1>
         </div>
       </div>
 

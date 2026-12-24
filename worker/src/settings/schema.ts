@@ -17,6 +17,16 @@ export const ROLLUP_RETENTION_DEFAULT_HOURS = 750;
 export const ROLLUP_RETENTION_MIN_HOURS = 168;
 export const ROLLUP_RETENTION_MAX_HOURS = 750;
 export const ROLLUP_RETENTION_SAFETY_MARGIN_HOURS = 2;
+export const ROLLUP_BUCKET_DEFAULT_MINUTES = 6;
+export const ROLLUP_BUCKET_MINUTES_VALUES = ['6', '12', '18', '30'] as const;
+
+export function parseRollupBucketSec(raw?: string | null): number {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if ((ROLLUP_BUCKET_MINUTES_VALUES as readonly string[]).includes(value)) {
+    return Number(value) * 60;
+  }
+  return ROLLUP_BUCKET_DEFAULT_MINUTES * 60;
+}
 
 type SettingType = 'string' | 'boolean' | 'integer' | 'enum';
 
@@ -54,12 +64,6 @@ export const SETTING_SCHEMA = {
     public: true,
     maxLength: 512,
   },
-  language: {
-    type: 'string',
-    defaultValue: 'zh-CN',
-    public: true,
-    maxLength: 32,
-  },
   script_domain: {
     type: 'string',
     defaultValue: '',
@@ -91,6 +95,12 @@ export const SETTING_SCHEMA = {
     public: false,
     min: ROLLUP_RETENTION_MIN_HOURS,
     max: ROLLUP_RETENTION_MAX_HOURS,
+  },
+  rollup_bucket_minutes: {
+    type: 'enum',
+    defaultValue: String(ROLLUP_BUCKET_DEFAULT_MINUTES),
+    public: false,
+    values: ROLLUP_BUCKET_MINUTES_VALUES,
   },
   audit_log_preserve_time: {
     type: 'integer',

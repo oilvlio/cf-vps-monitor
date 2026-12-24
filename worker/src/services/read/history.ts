@@ -23,7 +23,7 @@ export type PingHistoryQuery = {
 /**
  * 按计划读 Ping 绘图桶。
  *
- * - raw（本函数始终读取 Supabase 原始表；D1 rollup 请调用 loadPingRollupWithStats）；
+ * - raw（读取当前启用的原始时序库 Supabase / D1 RAW_DB；D1 rollup 请调用 loadPingRollupWithStats）；
  * - raw + stepSec>0：原始样本按 step 聚合计数、延迟分位数与极值；
  * - raw + stepSec=0：短窗口直接读原始行，不聚合。
  */
@@ -48,7 +48,7 @@ export type PingStatsQuery = {
   source: PingHistoryPlan['source'];
 };
 
-/** 整窗 Ping 统计：读取 Supabase 原始样本（`source` 参数保留兼容，当前未切换数据源；D1 rollup 统计由 loadPingRollupWithStats 合并返回）。 */
+/** 整窗 Ping 统计：读取当前启用的原始样本库；D1 rollup 统计由 loadPingRollupWithStats 合并返回。 */
 export function loadPingWindowStats(
   database: db.QueryDatabase,
   query: PingStatsQuery,
@@ -61,10 +61,10 @@ export function loadPingWindowStats(
 /** 长档位合并查询：一次 RPC 同时返回 Ping 绘图桶与整窗统计。 */
 export function loadPingRollupWithStats(
   database: db.QueryDatabase,
-  query: Omit<PingHistoryQuery, 'plan'> & { stepSec: number },
+  query: Omit<PingHistoryQuery, 'plan'> & { stepSec: number; rollupBucketSec?: number },
 ): Promise<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }> {
-  const { uuid, taskIds, start, end, stepSec, limit } = query;
-  return db.getPingRollupRangeWithStats(database, uuid, taskIds, start, end, stepSec, limit)
+  const { uuid, taskIds, start, end, stepSec, limit, rollupBucketSec } = query;
+  return db.getPingRollupRangeWithStats(database, uuid, taskIds, start, end, stepSec, limit, rollupBucketSec)
     .catch(() => { throw new ReadUnavailableError(); });
 }
 
@@ -75,13 +75,14 @@ export type AggregatedHostHistoryQuery = {
   stepSec: number;
   limit: number;
   sampleSec: number;
+  rollupBucketSec?: number;
 };
 
-/** monitor 的 host 历史：短窗读 Supabase raw，长窗/超期读 D1 host_rollup（不回填；跨轮换点时会 UNION ALL host_rollup_old）。 */
+/** monitor 的 host 历史：短窗读当前启用的原始库，长窗/超期读 D1 host_rollup（跨轮换点时会 UNION ALL host_rollup_old）。 */
 export function loadAggregatedHostHistory(
   database: db.QueryDatabase,
   query: AggregatedHostHistoryQuery,
 ): Promise<MonitorMetricsBucket[]> {
-  const { uuid, start, end, stepSec, limit, sampleSec } = query;
-  return db.getRecordsByTimeRangeAggregated(database, uuid, start, end, stepSec, limit, sampleSec);
+  const { uuid, start, end, stepSec, limit, sampleSec, rollupBucketSec } = query;
+  return db.getRecordsByTimeRangeAggregated(database, uuid, start, end, stepSec, limit, sampleSec, rollupBucketSec);
 }

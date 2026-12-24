@@ -1,4 +1,4 @@
--- CF VPS Monitor - Supabase 最终态表结构（仅保留高频时序、流量与保留期配置）
+-- CF VPS Monitor - Supabase 最终态表结构（仅保留高频时序与保留期配置）
 -- 业务元数据（clients、users、settings、ping_tasks、agent_policy、alert_*、audit_logs）在 D1 (DB)。
 -- 6 分钟历史聚合（host_rollup、ping_rollup、rollup_state）在 D1 (ROLLUP_DB)。
 -- 本文件全部语句幂等；函数（RPC）在 2_functions.sql。
@@ -55,41 +55,19 @@ create table if not exists ping_snapshots (
 
 create index if not exists idx_ping_snapshots_time on public.ping_snapshots (time);
 
-create table if not exists public.traffic_daily (
-  client text not null,
-  day date not null,
-  up bigint not null default 0 check (up >= 0),
-  down bigint not null default 0 check (down >= 0),
-  updated_at timestamptz not null default now(),
-  primary key (client, day)
-);
-
-create table if not exists public.traffic_counter_state (
-  client text primary key,
-  scope text not null default '',
-  boot bigint not null default 0,
-  interfaces jsonb not null default '{}'::jsonb,
-  last_ts bigint not null default 0,
-  updated_at timestamptz not null default now()
-);
-
 alter table public.settings enable row level security;
 alter table public.settings force row level security;
 alter table public.records enable row level security;
 alter table public.records force row level security;
 alter table public.ping_snapshots enable row level security;
 alter table public.ping_snapshots force row level security;
-alter table public.traffic_daily enable row level security;
-alter table public.traffic_daily force row level security;
-alter table public.traffic_counter_state enable row level security;
-alter table public.traffic_counter_state force row level security;
 
 do $$
 declare
   table_name text;
 begin
   foreach table_name in array array[
-    'settings', 'records', 'ping_snapshots', 'traffic_daily', 'traffic_counter_state'
+    'settings', 'records', 'ping_snapshots'
   ] loop
     execute format('revoke all on table public.%I from public, anon, authenticated', table_name);
     execute format('grant select, insert, update, delete on table public.%I to service_role', table_name);

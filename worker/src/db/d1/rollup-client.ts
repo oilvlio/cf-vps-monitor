@@ -62,8 +62,8 @@ const MAX_ROLLUP_PRESERVE_HOURS = 750;
 function resolveRotationIntervalSec(preserveHours: number): number {
   const raw = Math.floor(Number(preserveHours) || DEFAULT_ROLLUP_PRESERVE_HOURS);
   const safeHours = Math.min(Math.max(raw, MIN_ROLLUP_PRESERVE_HOURS), MAX_ROLLUP_PRESERVE_HOURS);
-  // 双表轮换：周期取保留期的一半，使物理留存窗口落在 [0.5x, 1.0x] rollup_preserve_time 内。
-  return Math.max(3600, Math.floor((safeHours * 3600) / 2));
+  // 双表轮换：周期取完整保留期，确保刚轮换后仍保留 [1.0x, 2.0x] rollup_preserve_time 的历史数据。
+  return Math.max(3600, safeHours * 3600);
 }
 const ROTATION_META_TTL_MS = 5 * 60 * 1000;
 
@@ -118,14 +118,39 @@ async function loadRollupRotationMeta(
   return meta;
 }
 
+const ROLLUP_SCHEMA_VERSION_FAMILY = '__schema_version__';
+const ROLLUP_SCHEMA_VERSION = 'v1:host_ping_state';
+
 async function ensureRollupD1Schema(d1: D1DatabaseLike): Promise<void> {
   const key = d1 as unknown as object;
   let pending = rollupSchemaInitPromises.get(key);
   if (!pending) {
     pending = (async () => {
+      try {
+        const row = await d1
+          .prepare('SELECT watermark FROM rollup_state WHERE family = ? LIMIT 1')
+          .bind(ROLLUP_SCHEMA_VERSION_FAMILY)
+          .first<{ watermark: string }>();
+        if (row?.watermark === ROLLUP_SCHEMA_VERSION) {
+          await loadRollupRotationMeta(d1, true);
+          return;
+        }
+      } catch {
+        // 首次建表时 rollup_state 尚不存在，继续执行 DDL。
+      }
       for (const sql of ROLLUP_SCHEMA_STATEMENTS) {
         await d1.prepare(sql).run();
       }
+      await d1
+        .prepare(
+          `INSERT INTO rollup_state (family, watermark, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT (family) DO UPDATE SET
+             watermark = excluded.watermark,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(ROLLUP_SCHEMA_VERSION_FAMILY, ROLLUP_SCHEMA_VERSION, new Date().toISOString())
+        .run();
       await loadRollupRotationMeta(d1, true);
     })().catch(error => {
       rollupSchemaInitPromises.delete(key);
@@ -181,11 +206,12 @@ async function withRollupSchemaFallback<T>(
 }
 
 export async function getRollupWatermark(d1: D1DatabaseLike, family: 'host' | 'ping'): Promise<string | null> {
-  await ensureRollupD1Schema(d1);
-  const row = await d1
-    .prepare('SELECT watermark FROM rollup_state WHERE family = ? LIMIT 1')
-    .bind(family)
-    .first<{ watermark: string }>();
+  const row = await withRollupSchemaFallback(d1, () =>
+    d1
+      .prepare('SELECT watermark FROM rollup_state WHERE family = ? LIMIT 1')
+      .bind(family)
+      .first<{ watermark: string }>(),
+  );
   return row?.watermark ?? null;
 }
 
@@ -206,6 +232,103 @@ export async function setRollupWatermark(
     )
     .bind(family, watermark, nowIso)
     .run();
+}
+
+export async function upsertHostRollupBucketsBatch(
+  d1: D1DatabaseLike,
+  entries: Iterable<[string, MonitorMetricsBucket[]]>,
+): Promise<number> {
+  await ensureRollupD1Schema(d1);
+  const meta = await loadRollupRotationMeta(d1);
+  const statements: ReturnType<D1DatabaseLike['prepare']>[] = [];
+  for (const [client, buckets] of entries) {
+    for (const b of buckets) {
+      if (!Number.isFinite(b.ts) || b.samples <= 0) continue;
+      const ts = Math.floor(b.ts);
+      const targetTable =
+        meta.hasHostOld && meta.rotationSec !== null && ts < meta.rotationSec ? 'host_rollup_old' : 'host_rollup';
+      statements.push(
+        d1.prepare(
+          `INSERT INTO ${targetTable} (
+             client, ts, samples, minutes, cpu, cpu_max, mem_used, disk_used,
+             net_rx, net_tx, net_rx_max, net_tx_max, swap_used, tcp, udp, procs
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (client, ts) DO UPDATE SET
+             samples = excluded.samples,
+             minutes = excluded.minutes,
+             cpu = excluded.cpu,
+             cpu_max = excluded.cpu_max,
+             mem_used = excluded.mem_used,
+             disk_used = excluded.disk_used,
+             net_rx = excluded.net_rx,
+             net_tx = excluded.net_tx,
+             net_rx_max = excluded.net_rx_max,
+             net_tx_max = excluded.net_tx_max,
+             swap_used = excluded.swap_used,
+             tcp = excluded.tcp,
+             udp = excluded.udp,
+             procs = excluded.procs`,
+        ).bind(
+          client, ts, Math.floor(b.samples), Math.floor(b.minutes),
+          Number(b.cpu ?? 0), Number(b.cpu_max ?? 0),
+          Math.round(Number(b.mem_used ?? 0)),
+          b.disk_used === null || b.disk_used === undefined ? null : Math.round(Number(b.disk_used)),
+          Math.round(Number(b.net_rx ?? 0)), Math.round(Number(b.net_tx ?? 0)),
+          Math.round(Number(b.net_rx_max ?? 0)), Math.round(Number(b.net_tx_max ?? 0)),
+          Math.round(Number(b.swap_used ?? 0)), Math.round(Number(b.tcp ?? 0)),
+          Math.round(Number(b.udp ?? 0)), Math.round(Number(b.procs ?? 0)),
+        ),
+      );
+    }
+  }
+  await runD1Batch(d1, statements);
+  return statements.length;
+}
+
+export async function upsertPingRollupBucketsBatch(
+  d1: D1DatabaseLike,
+  entries: Iterable<[string, Record<string, PingHistoryRecord[]>]>,
+): Promise<number> {
+  await ensureRollupD1Schema(d1);
+  const meta = await loadRollupRotationMeta(d1);
+  const statements: ReturnType<D1DatabaseLike['prepare']>[] = [];
+  for (const [client, seriesByTask] of entries) {
+    for (const [taskIdStr, rows] of Object.entries(seriesByTask)) {
+      const taskId = Number(taskIdStr);
+      if (!Number.isInteger(taskId) || taskId <= 0) continue;
+      for (const r of rows) {
+        const tsMs = Date.parse(r.time);
+        if (!Number.isFinite(tsMs)) continue;
+        const ts = Math.floor(tsMs / 1000);
+        const sampleCount = Math.max(0, Math.floor(Number(r.sample_count ?? 1)));
+        const successCount = Math.max(0, Math.floor(Number(r.success_count ?? (r.value >= 0 ? 1 : 0))));
+        const lossCount = Math.max(0, Math.floor(Number(r.loss_count ?? (r.value < 0 ? 1 : 0))));
+        if (sampleCount === 0) continue;
+        const sumLatency = r.value >= 0 && successCount > 0 ? Number(r.value) * successCount : 0;
+        const minLatency = r.min_latency === null || r.min_latency === undefined ? null : Number(r.min_latency);
+        const maxLatency = r.max_latency === null || r.max_latency === undefined ? null : Number(r.max_latency);
+        const targetTable =
+          meta.hasPingOld && meta.rotationSec !== null && ts < meta.rotationSec ? 'ping_rollup_old' : 'ping_rollup';
+        statements.push(
+          d1.prepare(
+            `INSERT INTO ${targetTable} (
+               client, task_id, ts, sample_count, success_count, loss_count,
+               sum_latency, min_latency, max_latency
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (client, task_id, ts) DO UPDATE SET
+               sample_count = excluded.sample_count,
+               success_count = excluded.success_count,
+               loss_count = excluded.loss_count,
+               sum_latency = excluded.sum_latency,
+               min_latency = excluded.min_latency,
+               max_latency = excluded.max_latency`,
+          ).bind(client, taskId, ts, sampleCount, successCount, lossCount, sumLatency, minLatency, maxLatency),
+        );
+      }
+    }
+  }
+  await runD1Batch(d1, statements);
+  return statements.length;
 }
 
 export async function upsertHostRollupBuckets(
@@ -321,14 +444,16 @@ export async function queryHostRollupAggregated(
   end: string,
   bucketSec: number,
   limit = 2000,
+  rollupBucketSec = BUCKET_SEC,
 ): Promise<MonitorMetricsBucket[]> {
   const startSec = Math.floor(Date.parse(start) / 1000);
   const endSec = Math.floor(Date.parse(end) / 1000);
   if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) return [];
 
-  const safeBucket = Math.min(Math.max(Math.floor(bucketSec || BUCKET_SEC), BUCKET_SEC), 86400);
+  const baseBucketSec = Math.min(Math.max(Math.floor(rollupBucketSec || BUCKET_SEC), BUCKET_SEC), 86400);
+  const safeBucket = Math.min(Math.max(Math.floor(bucketSec || baseBucketSec), baseBucketSec), 86400);
   const safeLimit = Math.min(Math.max(Math.floor(limit || 2000), 1), 4000);
-  const maxEndSec = endSec - BUCKET_SEC;
+  const maxEndSec = endSec - baseBucketSec;
   return withRollupSchemaFallback(d1, async () => {
     const readDb = getRollupReadDb(d1);
     const meta = await loadRollupRotationMeta(d1, false, readDb);
@@ -402,6 +527,7 @@ export async function queryPingRollupRangeWithStats(
   end: string | undefined,
   stepSec: number,
   limit = 1500,
+  rollupBucketSec = BUCKET_SEC,
 ): Promise<{ series: Record<string, PingHistoryRecord[]>; stats: Record<string, PingTaskStats> }> {
   const uniqueIds = [...new Set(taskIds.filter(id => Number.isInteger(id) && id > 0))];
   if (uniqueIds.length === 0) return { series: {}, stats: {} };
@@ -413,13 +539,14 @@ export async function queryPingRollupRangeWithStats(
     return { series: {}, stats: {} };
   }
 
+  const baseBucketSec = Math.min(Math.max(Math.floor(rollupBucketSec || BUCKET_SEC), BUCKET_SEC), 86400);
   const safeStep = Math.min(
     86400,
-    Math.ceil(Math.max(Math.floor(stepSec || BUCKET_SEC), BUCKET_SEC) / BUCKET_SEC) * BUCKET_SEC,
+    Math.ceil(Math.max(Math.floor(stepSec || baseBucketSec), baseBucketSec) / baseBucketSec) * baseBucketSec,
   );
   const safeLimit = Math.min(Math.max(Math.floor(limit || 1500), 1), 2000);
   const placeholders = uniqueIds.map(() => '?').join(', ');
-  const maxEndSec = endSec - BUCKET_SEC;
+  const maxEndSec = endSec - baseBucketSec;
   return withRollupSchemaFallback(d1, async () => {
     const readDb = getRollupReadDb(d1);
     const meta = await loadRollupRotationMeta(d1, false, readDb);

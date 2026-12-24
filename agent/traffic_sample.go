@@ -13,11 +13,9 @@ import (
 //
 //	Agent：只读取各网卡的内核累计计数器，原样上报（traffic_sample）。不保存「上次读数」，
 //	       不算增量，不分日，也不知道流量重置日——本地没有任何流量状态文件。
-//	服务端（Supabase）：保存各网卡的上次读数，据此换算增量（处理重启 / 计数器回绕 / 网卡增减），
+//	服务端：保存各网卡的上次读数，据此换算增量（处理重启 / 计数器回绕 / 网卡增减），
 //	       按 Agent 本地日期累计到 traffic_daily；月度流量 = [重置日, 今天] 的日增量之和，
 //	       修改重置日只是换一个求和区间。
-//
-// 好处是 Agent 重装、容器无持久卷、状态目录没有写权限都不再影响流量统计。
 // 写库约 2 分钟一次；两次落库之间 Worker 在内存里按增量估算展示值，随每次上报刷新。
 
 // TrafficCounter 是某块网卡自开机以来的累计字节数。
@@ -46,11 +44,8 @@ func trafficCounterScope() string {
 	// 统计口径的版本号。scope 一变，服务端丢弃各网卡的上次读数、按新口径重新起基线；
 	// 已记录的日增量是各天的绝对量，与口径无关，原样保留。
 	//
-	// 因此**只要参与统计的网卡集合的算法变了，这里就必须跟着变**——
-	// 不只是用户传的 --nic-include/--nic-exclude。v2 收敛到默认路由网卡、
-	// 并把 wg/tun/ipip/warp 等隧道前缀加进内置排除表，raw 计数因此骤降；
-	// 若沿用 v1 的 scope，旧基线会被当成有效值，负 delta 被当作计数器回绕处理，
-	// 把整个物理网卡计数器再加一遍到当天（一次性虚增）。
+	// 只要参与统计的网卡集合算法或过滤规则变化，这里就必须更新版本号，
+	// 否则计数器下降会被误判为回绕并把整段累计值重复计入当天。
 	const counterBasisVersion = "v2-default-route"
 	return shortHash(counterBasisVersion + "\n" + strings.TrimSpace(nicInclude) + "\n" + strings.TrimSpace(nicExclude))
 }

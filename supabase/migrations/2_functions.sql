@@ -1,4 +1,4 @@
--- CF VPS Monitor - Supabase 最终态函数（RPC），仅保留时序、流量与保留期维护函数。
+-- CF VPS Monitor - Supabase 最终态函数（RPC），仅保留时序与保留期维护函数。
 set local search_path = public;
 
 
@@ -64,8 +64,6 @@ begin
   where trim(item) <> '';
 
   if coalesce(array_length(ids, 1), 0) > 0 then
-    delete from public.traffic_daily where client = any(ids);
-    delete from public.traffic_counter_state where client = any(ids);
     delete from public.records where client = any(ids);
     delete from public.ping_snapshots where client = any(ids);
   end if;
@@ -135,74 +133,6 @@ AS $function$
     ),
     'last_prune', (select value::jsonb from public.settings where key = 'history_last_prune')
   );
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_load_metric_window_stats(input_clients jsonb, input_start text, input_end text, input_metric text, input_threshold double precision)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with ids as (
-    select distinct trim(value) as client
-    from jsonb_array_elements_text(coalesce(input_clients, '[]'::jsonb)) as item(value)
-    where trim(value) <> ''
-  ),
-  samples as (
-    select
-      records.client,
-      case
-        when input_metric = 'ram' then case when ram_total > 0 then (ram::double precision / ram_total) * 100 else 0 end
-        when input_metric = 'load' then load
-        when input_metric = 'disk' then case when disk_total > 0 then (disk::double precision / disk_total) * 100 else 0 end
-        when input_metric = 'temp' then temp
-        else coalesce(cpu, 0)
-      end as metric_value
-    from records
-    join ids on ids.client = records.client
-    where records.time >= input_start::timestamptz
-      and records.time <= input_end::timestamptz
-      -- 负载不可用的采样点直接排除：既不计入 samples，也不拉低均值。
-      -- 若当成 0 参与统计，节点看起来「一直不超阈值」，与「没有数据」是两回事。
-      and (input_metric <> 'load' or records.load is not null)
-      and (input_metric <> 'disk' or (records.disk is not null and records.disk_total > 0))
-      and (input_metric <> 'temp' or records.temp is not null)
-  )
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by client), '[]'::jsonb)
-  from (
-    select
-      client,
-      count(*)::integer as samples,
-      coalesce(sum(case when metric_value >= input_threshold then 1 else 0 end), 0)::integer as exceeded,
-      coalesce(avg(metric_value), 0)::double precision as avg_value
-    from samples
-    group by client
-  ) row_data;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_latest_record_times_for_clients(input_clients jsonb)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with requested as (
-    select distinct value as client
-    from jsonb_array_elements_text(coalesce(input_clients, '[]'::jsonb)) as value
-    where trim(value) <> ''
-  )
-  select coalesce(jsonb_agg(to_jsonb(row_data) order by client), '[]'::jsonb)
-  from (
-    select req.client, latest.time as last_time
-    from requested req
-    cross join lateral (
-      select r.time
-      from records r
-      where r.client = req.client
-      order by r.time desc
-      limit 1
-    ) latest
-  ) row_data;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_ping_records_for_tasks_range(input_client text, input_task_ids jsonb, input_start text DEFAULT NULL::text, input_end text DEFAULT NULL::text, input_limit integer DEFAULT 1000)
@@ -385,178 +315,6 @@ AS $function$
   from agg;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.cfm_traffic_apply_samples(input_client text, input_samples jsonb, input_from text, input_to text)
- RETURNS jsonb
- LANGUAGE plpgsql
- SET search_path TO 'public'
-AS $function$
-declare
-  st_scope text;
-  st_boot bigint;
-  st_ifaces jsonb;
-  st_last_ts bigint;
-  sample jsonb;
-  v_ts bigint;
-  v_boot bigint;
-  v_scope text;
-  v_offset integer;
-  v_ifaces jsonb;
-  v_day date;
-  v_name text;
-  v_cur jsonb;
-  v_prev jsonb;
-  cur_up bigint;
-  cur_down bigint;
-  prev_up bigint;
-  prev_down bigint;
-  d_up bigint;
-  d_down bigint;
-  v_reboot boolean;
-  v_counter_regressed boolean;
-  applied integer := 0;
-  now_ms bigint := (extract(epoch from now()) * 1000)::bigint;
-  total_up numeric;
-  total_down numeric;
-begin
-  if input_samples is not null and jsonb_typeof(input_samples) = 'array' and jsonb_array_length(input_samples) > 0 then
-    if jsonb_array_length(input_samples) > 500 then
-      raise exception 'too_many_samples' using errcode = '22023';
-    end if;
-
-    -- 保证状态行存在并加锁：scope = '' 且 last_ts = 0 表示「还没有基线」。
-    insert into traffic_counter_state (client, scope) values (input_client, '')
-    on conflict (client) do nothing;
-    select scope, boot, interfaces, last_ts into st_scope, st_boot, st_ifaces, st_last_ts
-      from traffic_counter_state where client = input_client for update;
-
-    for sample in select value from jsonb_array_elements(input_samples) loop
-      begin
-        if jsonb_typeof(sample) is distinct from 'object'
-          or jsonb_typeof(sample -> 'ts') is distinct from 'number'
-          or jsonb_typeof(sample -> 'scope') is distinct from 'string'
-          or jsonb_typeof(sample -> 'interfaces') is distinct from 'object' then
-          continue;
-        end if;
-        v_ts := floor((sample ->> 'ts')::numeric)::bigint;
-        -- 拒绝非正数和明显在未来的时间：否则一个坏时间戳会把 last_ts 顶上去，之后所有样本都被当成「旧样本」。
-        if v_ts <= 0 or v_ts > now_ms + 3600000 then
-          continue;
-        end if;
-        v_scope := sample ->> 'scope';
-        v_boot := case when jsonb_typeof(sample -> 'boot') = 'number'
-          then greatest(floor((sample ->> 'boot')::numeric), 0)::bigint else 0 end;
-        v_offset := case when jsonb_typeof(sample -> 'utc_offset') = 'number'
-          then least(greatest(floor((sample ->> 'utc_offset')::numeric), -43200), 50400)::integer else 0 end;
-        v_ifaces := sample -> 'interfaces';
-        if (select count(*) from jsonb_object_keys(v_ifaces)) > 128 then
-          continue;
-        end if;
-      exception when others then
-        continue;
-      end;
-      if v_ts <= st_last_ts then
-        continue;
-      end if;
-
-      -- 增量记在样本「Agent 本地日期」上：UTC 时间 + Agent 上报的偏移。
-      v_day := ((to_timestamp(v_ts / 1000.0) at time zone 'UTC') + make_interval(secs => v_offset))::date;
-
-      d_up := 0;
-      d_down := 0;
-      if st_last_ts > 0 and st_scope = v_scope then
-        -- boot 是由墙上时钟推导的开机时刻，NTP / 手动校时可能把它整体移动。
-        -- 只有「计数器确实回退」或「样本显示刚开机不久」才当作重启；否则一次
-        -- 时钟步进会把网卡自开机以来的整段累计值重复计入当天流量。
-        v_counter_regressed := false;
-        for v_name, v_cur in select key, value from jsonb_each(v_ifaces) loop
-          if jsonb_typeof(v_cur) is distinct from 'object' then
-            continue;
-          end if;
-          v_prev := st_ifaces -> v_name;
-          if jsonb_typeof(v_prev) is distinct from 'object' then
-            continue;
-          end if;
-          cur_up := case when jsonb_typeof(v_cur -> 'up') = 'number'
-            then least(greatest(floor((v_cur ->> 'up')::numeric), 0), 1000000000000000)::bigint end;
-          cur_down := case when jsonb_typeof(v_cur -> 'down') = 'number'
-            then least(greatest(floor((v_cur ->> 'down')::numeric), 0), 1000000000000000)::bigint end;
-          prev_up := case when jsonb_typeof(v_prev -> 'up') = 'number'
-            then least(greatest(floor((v_prev ->> 'up')::numeric), 0), 1000000000000000)::bigint end;
-          prev_down := case when jsonb_typeof(v_prev -> 'down') = 'number'
-            then least(greatest(floor((v_prev ->> 'down')::numeric), 0), 1000000000000000)::bigint end;
-          if cur_up is not null and cur_down is not null and prev_up is not null and prev_down is not null
-            and (cur_up < prev_up or cur_down < prev_down) then
-            v_counter_regressed := true;
-            exit;
-          end if;
-        end loop;
-
-        v_reboot := v_boot > 0 and st_boot > 0 and abs(v_boot - st_boot) > 60
-          and (v_counter_regressed or (v_ts / 1000 - v_boot) between 0 and 600);
-        for v_name, v_cur in select key, value from jsonb_each(v_ifaces) loop
-          if jsonb_typeof(v_cur) is distinct from 'object' then
-            continue;
-          end if;
-          cur_up := case when jsonb_typeof(v_cur -> 'up') = 'number'
-            then least(greatest(floor((v_cur ->> 'up')::numeric), 0), 1000000000000000)::bigint end;
-          cur_down := case when jsonb_typeof(v_cur -> 'down') = 'number'
-            then least(greatest(floor((v_cur ->> 'down')::numeric), 0), 1000000000000000)::bigint end;
-          if cur_up is null or cur_down is null then
-            continue;
-          end if;
-          if v_reboot then
-            d_up := d_up + cur_up;
-            d_down := d_down + cur_down;
-          else
-            v_prev := st_ifaces -> v_name;
-            if jsonb_typeof(v_prev) = 'object' then
-              prev_up := case when jsonb_typeof(v_prev -> 'up') = 'number'
-                then least(greatest(floor((v_prev ->> 'up')::numeric), 0), 1000000000000000)::bigint end;
-              prev_down := case when jsonb_typeof(v_prev -> 'down') = 'number'
-                then least(greatest(floor((v_prev ->> 'down')::numeric), 0), 1000000000000000)::bigint end;
-              if prev_up is not null and prev_down is not null then
-                d_up := d_up + case when cur_up >= prev_up then cur_up - prev_up else cur_up end;
-                d_down := d_down + case when cur_down >= prev_down then cur_down - prev_down else cur_down end;
-              end if;
-            end if;
-          end if;
-        end loop;
-      end if;
-
-      if d_up > 0 or d_down > 0 then
-        insert into traffic_daily (client, day, up, down, updated_at)
-        values (input_client, v_day, d_up, d_down, now())
-        on conflict (client, day) do update
-          set up = traffic_daily.up + excluded.up,
-              down = traffic_daily.down + excluded.down,
-              updated_at = now();
-      end if;
-
-      st_scope := v_scope;
-      if v_boot > 0 then
-        st_boot := v_boot;
-      end if;
-      st_ifaces := v_ifaces;
-      st_last_ts := v_ts;
-      applied := applied + 1;
-    end loop;
-
-    if applied > 0 then
-      update traffic_counter_state
-        set scope = st_scope, boot = st_boot, interfaces = st_ifaces, last_ts = st_last_ts, updated_at = now()
-        where client = input_client;
-      -- 顺手清理该节点超出保留窗口（约 400 天）的旧日桶，走主键前缀索引，不需要单独的定时任务。
-      delete from traffic_daily where client = input_client and day < current_date - 400;
-    end if;
-  end if;
-
-  select coalesce(sum(up), 0), coalesce(sum(down), 0) into total_up, total_down
-    from traffic_daily
-    where client = input_client and day >= input_from::date and day <= input_to::date;
-  return jsonb_build_object('up', total_up::bigint, 'down', total_down::bigint, 'applied', applied);
-end;
-$function$;
-
 CREATE OR REPLACE FUNCTION public.cfm_records_range_aggregated_raw(input_client text, input_start text, input_end text, input_bucket_sec integer DEFAULT 60, input_limit integer DEFAULT 2000, input_sample_sec integer DEFAULT 60)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -613,79 +371,6 @@ begin
     from limited
   ), '[]'::jsonb);
 end;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_traffic_totals(input_clients jsonb)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with wanted as (
-    select distinct value as client
-    from jsonb_array_elements_text(coalesce(input_clients, '[]'::jsonb))
-  ),
-  totals as (
-    select t.client,
-      sum(t.up)::bigint as total_up,
-      sum(t.down)::bigint as total_down,
-      max(t.day) as latest_day
-    from traffic_daily t
-    join wanted w on w.client = t.client
-    group by t.client
-  ),
-  latest as (
-    select t.client,
-      sum(t.up)::bigint as day_up,
-      sum(t.down)::bigint as day_down
-    from traffic_daily t
-    join totals a on a.client = t.client and a.latest_day = t.day
-    group by t.client
-  )
-  select coalesce(jsonb_object_agg(a.client, jsonb_build_object(
-    'day_rx', case when a.latest_day between current_date - 1 and current_date + 1
-      then coalesce(l.day_down, 0) else 0 end,
-    'day_tx', case when a.latest_day between current_date - 1 and current_date + 1
-      then coalesce(l.day_up, 0) else 0 end,
-    'total_rx', a.total_down,
-    'total_tx', a.total_up
-  )), '{}'::jsonb)
-  from totals a
-  left join latest l on l.client = a.client;
-$function$;
-
-CREATE OR REPLACE FUNCTION public.cfm_traffic_month(
-  input_clients jsonb,
-  input_from date,
-  input_to date
-)
- RETURNS jsonb
- LANGUAGE sql
- STABLE
- SET search_path TO 'public'
-AS $function$
-  with wanted as (
-    select distinct value as client
-    from jsonb_array_elements_text(coalesce(input_clients, '[]'::jsonb))
-    where trim(value) <> ''
-  ),
-  monthly as (
-    select t.client,
-      coalesce(sum(t.down), 0)::bigint as rx,
-      coalesce(sum(t.up), 0)::bigint as tx
-    from traffic_daily t
-    join wanted w on w.client = t.client
-    where input_from is not null
-      and input_to is not null
-      and input_from <= input_to
-      and t.day between input_from and input_to
-    group by t.client
-  )
-  select coalesce(jsonb_object_agg(m.client, jsonb_build_object(
-    'rx', m.rx,
-    'tx', m.tx
-  )), '{}'::jsonb)
-  from monthly m;
 $function$;
 
 CREATE OR REPLACE FUNCTION public.cfm_persist_client_reports_batch(
@@ -867,7 +552,7 @@ begin
     set values_json = ping_snapshots.values_json || excluded.values_json
     where not (ping_snapshots.values_json @> excluded.values_json);
 
-  -- 3. 逐节点处理流量增量与返回结果
+  -- 3. 逐节点汇总返回结果
   for item in select value from jsonb_array_elements(input_reports) loop
     if jsonb_typeof(item) <> 'object' then
       continue;
@@ -895,15 +580,6 @@ begin
     end if;
 
     traffic_result := null;
-    if (item ->> 'traffic_from') is not null and trim(item ->> 'traffic_from') <> ''
-      and (item ->> 'traffic_to') is not null and trim(item ->> 'traffic_to') <> '' then
-      traffic_result := public.cfm_traffic_apply_samples(
-        item_client,
-        coalesce(item -> 'traffic_samples', '[]'::jsonb),
-        item ->> 'traffic_from',
-        item ->> 'traffic_to'
-      );
-    end if;
 
     results := results || jsonb_build_array(
       jsonb_build_object(

@@ -1,7 +1,7 @@
 -- CF VPS Monitor - Cloudflare D1 主库 (DB) 表结构
 -- 存放全部强一致、低频写业务数据：
 --   users、settings、agent_policy、clients、enrollment_tokens、ping_tasks、
---   alert_rules、alert_state、audit_logs、meta_cache。
+--   alert_rules、alert_state、audit_logs、schema_meta（建表版本记录）。
 -- Worker 首次访问 D1 时会自动执行 worker/src/db/d1/client.ts 中镜像的 D1_SCHEMA_STATEMENTS 建表，改表时需同步更新两处。
 
 CREATE TABLE IF NOT EXISTS clients (
@@ -87,7 +87,6 @@ CREATE TABLE IF NOT EXISTS settings (
 INSERT OR IGNORE INTO settings (key, value) VALUES
   ('site_title', 'CF VPS Monitor'),
   ('site_description', '服务器监控探针'),
-  ('language', 'zh-CN'),
   ('record_enabled', 'true'),
   ('record_preserve_time', '168'),
   ('ping_record_preserve_time', '168'),
@@ -139,9 +138,27 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(time);
 
-CREATE TABLE IF NOT EXISTS meta_cache (
+CREATE TABLE IF NOT EXISTS schema_meta (
   key TEXT PRIMARY KEY,
-  value TEXT NOT NULL DEFAULT '{}',
-  updated_at INTEGER NOT NULL DEFAULT 0,
-  expires_at INTEGER NOT NULL DEFAULT 0
+  value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS traffic_daily (
+  client TEXT NOT NULL,
+  day TEXT NOT NULL,
+  up INTEGER NOT NULL DEFAULT 0,
+  down INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (client, day)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS traffic_counter_state (
+  client TEXT PRIMARY KEY,
+  scope TEXT NOT NULL DEFAULT '',
+  boot INTEGER NOT NULL DEFAULT 0,
+  interfaces_json TEXT NOT NULL DEFAULT '{}',
+  last_ts INTEGER NOT NULL DEFAULT 0,
+  total_up INTEGER NOT NULL DEFAULT 0,
+  total_down INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+) WITHOUT ROWID;

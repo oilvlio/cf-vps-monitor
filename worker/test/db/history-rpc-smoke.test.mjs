@@ -14,12 +14,6 @@ const RPC_ARGS = {
     input_client: CLIENT, input_start: BASE, input_end: END,
     input_bucket_sec: 900, input_limit: 10, input_sample_sec: 120,
   },
-  cfm_latest_record_times_for_clients: { input_clients: [CLIENT] },
-  cfm_load_metric_window_stats: {
-    input_clients: [CLIENT], input_start: BASE, input_end: END,
-    input_metric: 'cpu', input_threshold: 10,
-  },
-
   cfm_ping_records_for_tasks_range: {
     input_client: CLIENT, input_task_ids: [TASK], input_start: BASE, input_end: END, input_limit: 10,
   },
@@ -37,7 +31,7 @@ const RPC_ARGS = {
   cfm_delete_clients: { input_uuids: ['smoke-missing-client'] },
 };
 
-const HISTORY_RPC_NAME = /^cfm_(?:records_range_[a-z_]+|latest_record_times_for_clients|load_metric_window_stats|ping_records_for_tasks_range[a-z_]*|ping_stats_[a-z_]+|history_maintenance_status|delete_clients)$/;
+const HISTORY_RPC_NAME = /^cfm_(?:records_range_[a-z_]+|ping_records_for_tasks_range[a-z_]*|ping_stats_[a-z_]+|history_maintenance_status|delete_clients)$/;
 
 async function workerHistoryRpcs() {
   const source = await readFile(

@@ -1,5 +1,7 @@
 import type {
   AgentPolicyRow,
+  MonitorTrafficMonth,
+  MonitorTrafficTotals,
   AlertKind,
   AlertRule,
   AlertRuleInput,
@@ -37,6 +39,13 @@ export type D1SessionConstraintLike = 'first-primary' | 'first-unconstrained';
 
 export interface D1DatabaseSessionLike {
   prepare(query: string): D1PreparedStatementLike;
+  batch?<T = Record<string, unknown>>(statements: D1PreparedStatementLike[]): Promise<
+    Array<{
+      results?: T[];
+      success: boolean;
+      meta?: { changes?: number; last_row_id?: number };
+    }>
+  >;
   getBookmark?(): string | null;
 }
 
@@ -279,7 +288,6 @@ const D1_SCHEMA_STATEMENTS: readonly string[] = [
   `INSERT OR IGNORE INTO settings (key, value) VALUES
     ('site_title', 'CF VPS Monitor'),
     ('site_description', '服务器监控探针'),
-    ('language', 'zh-CN'),
     ('record_enabled', 'true'),
     ('record_preserve_time', '168'),
     ('ping_record_preserve_time', '168'),
@@ -325,13 +333,46 @@ const D1_SCHEMA_STATEMENTS: readonly string[] = [
     level TEXT NOT NULL DEFAULT 'info'
   )`,
   `CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(time)`,
-  `CREATE TABLE IF NOT EXISTS meta_cache (
+  `CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
-    value TEXT NOT NULL DEFAULT '{}',
-    updated_at INTEGER NOT NULL DEFAULT 0,
-    expires_at INTEGER NOT NULL DEFAULT 0
+    value TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS traffic_daily (
+    client TEXT NOT NULL,
+    day TEXT NOT NULL,
+    up INTEGER NOT NULL DEFAULT 0,
+    down INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (client, day)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS traffic_counter_state (
+    client TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT '',
+    boot INTEGER NOT NULL DEFAULT 0,
+    interfaces_json TEXT NOT NULL DEFAULT '{}',
+    last_ts INTEGER NOT NULL DEFAULT 0,
+    total_up INTEGER NOT NULL DEFAULT 0,
+    total_down INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
 ];
+
+// 建表语句集合的内容指纹：改动任何一条语句都会得到新版本号，无需手工维护。
+function fingerprintStatements(statements: readonly string[]): string {
+  const text = statements.join('\n');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `v1:${hash.toString(16).padStart(8, '0')}`;
+}
+
+let d1SchemaVersionCache: string | undefined;
+function getD1SchemaVersion(): string {
+  return (d1SchemaVersionCache ??= fingerprintStatements(D1_SCHEMA_STATEMENTS));
+}
+const D1_SCHEMA_META_KEY = 'd1_schema';
 
 // 只读查询使用 D1 Sessions API（first-unconstrained）以命中就近只读副本；
 // schema 初始化、鉴权/令牌/会话校验、告警去重状态及写入/修改后回读继续直接走主库 binding。
@@ -357,21 +398,105 @@ export async function runD1Batch(
   }
 }
 
+/**
+ * 按分组打包执行 d1.batch，确保同一个分组（如同一台机器的日流量和游标更新）
+ * 不会被拆到两个独立事务中。单个分组本身超过上限时单独提交。
+ */
+export async function runD1BatchGrouped(
+  d1: D1DatabaseLike,
+  groups: D1PreparedStatementLike[][],
+): Promise<void> {
+  const nonEmpty = groups.filter(group => group.length > 0);
+  if (nonEmpty.length === 0) return;
+  if (typeof d1.batch !== 'function') {
+    for (const group of nonEmpty) {
+      for (const stmt of group) {
+        await stmt.run();
+      }
+    }
+    return;
+  }
+  let current: D1PreparedStatementLike[] = [];
+  for (const group of nonEmpty) {
+    if (current.length > 0 && current.length + group.length > D1_BATCH_CHUNK_SIZE) {
+      await d1.batch(current);
+      current = [];
+    }
+    if (group.length >= D1_BATCH_CHUNK_SIZE) {
+      await d1.batch(group);
+      continue;
+    }
+    current.push(...group);
+  }
+  if (current.length > 0) {
+    await d1.batch(current);
+  }
+}
+
 export function isD1NoSuchTableError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '');
   return /no such table/i.test(message);
 }
 
+export function isD1NoSuchColumnError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /no such column/i.test(message);
+}
+
 const d1SchemaInitPromises = new WeakMap<object, Promise<void>>();
 
-export async function ensureD1Schema(d1: D1DatabaseLike): Promise<void> {
+async function readStoredD1SchemaVersion(d1: D1DatabaseLike): Promise<string | null> {
+  try {
+    const row = await d1
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .bind(D1_SCHEMA_META_KEY)
+      .first<{ value: string }>();
+    return row?.value ?? null;
+  } catch (error) {
+    // 旧库还没有 schema_meta：视为未初始化，走一次完整建表后补上版本记录。
+    if (isD1NoSuchTableError(error)) return null;
+    throw error;
+  }
+}
+
+async function ensureTrafficTotalColumns(d1: D1DatabaseLike): Promise<void> {
+  for (const sql of [
+    `ALTER TABLE traffic_counter_state ADD COLUMN total_up INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE traffic_counter_state ADD COLUMN total_down INTEGER NOT NULL DEFAULT 0`,
+  ]) {
+    try {
+      await d1.prepare(sql).run();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error ?? '');
+      if (!/duplicate column name/i.test(msg)) throw error;
+    }
+  }
+}
+
+async function initD1Schema(d1: D1DatabaseLike, force: boolean): Promise<void> {
+  // 版本一致就只花一次主键查询；原先每次冷启动都要执行全部建表语句。
+  if (!force && await readStoredD1SchemaVersion(d1) === getD1SchemaVersion()) return;
+  await runD1Batch(d1, D1_SCHEMA_STATEMENTS.map(sql => d1.prepare(sql)));
+  await ensureTrafficTotalColumns(d1);
+  await d1
+    .prepare(
+      `INSERT INTO schema_meta (key, value) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    )
+    .bind(D1_SCHEMA_META_KEY, getD1SchemaVersion())
+    .run();
+}
+
+/**
+ * 保证主库表结构就绪。同一 isolate 内只检查一次；`force` 用于「no such table」兜底，
+ * 跳过版本检查并强制重跑建表（例如表被手工删除后）。
+ */
+export async function ensureD1Schema(d1: D1DatabaseLike, force = false): Promise<void> {
   const key = d1 as unknown as object;
+  if (force) d1SchemaInitPromises.delete(key);
   let pending = d1SchemaInitPromises.get(key);
   if (!pending) {
-    pending = runD1Batch(
-      d1,
-      D1_SCHEMA_STATEMENTS.map(sql => d1.prepare(sql)),
-    ).catch(error => {
+    pending = initD1Schema(d1, force).catch(error => {
       d1SchemaInitPromises.delete(key);
       throw error;
     });
@@ -383,12 +508,15 @@ export async function ensureD1Schema(d1: D1DatabaseLike): Promise<void> {
 async function withD1SchemaFallback<T>(
   d1: D1DatabaseLike,
   read: () => Promise<T>,
+  onFallbackMs?: (ms: number) => void,
 ): Promise<T> {
   try {
     return await read();
   } catch (error) {
-    if (!isD1NoSuchTableError(error)) throw error;
-    await ensureD1Schema(d1);
+    if (!isD1NoSuchTableError(error) && !isD1NoSuchColumnError(error)) throw error;
+    const started = performance.now();
+    await ensureD1Schema(d1, true);
+    onFallbackMs?.(performance.now() - started);
     return await read();
   }
 }
@@ -458,8 +586,9 @@ export async function setD1Settings(d1: D1DatabaseLike, settings: Record<string,
 // ---------- Users ----------
 
 export async function countD1Users(d1: D1DatabaseLike): Promise<number> {
-  await ensureD1Schema(d1);
-  const row = await d1.prepare('SELECT COUNT(*) AS count FROM users').first<{ count: number }>();
+  const row = await withD1SchemaFallback(d1, () =>
+    d1.prepare('SELECT COUNT(*) AS count FROM users').first<{ count: number }>(),
+  );
   return Number(row?.count ?? 0);
 }
 
@@ -545,34 +674,36 @@ export async function recoverD1SingleAdmin(
 }
 
 export async function getD1UserByUsername(d1: D1DatabaseLike, username: string): Promise<User | null> {
-  await ensureD1Schema(d1);
-  const row = await d1
-    .prepare(
-      `SELECT uuid, username, passwd, session_version, password_changed_at,
-              totp_secret_enc, totp_enabled_at, totp_last_used_step, recovery_code_hashes,
-              created_at, updated_at
-       FROM users
-       WHERE username = ?
-       LIMIT 1`,
-    )
-    .bind(username)
-    .first<Record<string, unknown>>();
+  const row = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare(
+        `SELECT uuid, username, passwd, session_version, password_changed_at,
+                totp_secret_enc, totp_enabled_at, totp_last_used_step, recovery_code_hashes,
+                created_at, updated_at
+         FROM users
+         WHERE username = ?
+         LIMIT 1`,
+      )
+      .bind(username)
+      .first<Record<string, unknown>>(),
+  );
   return normalizeUserRow(row);
 }
 
 export async function getD1UserByUuid(d1: D1DatabaseLike, uuid: string): Promise<User | null> {
-  await ensureD1Schema(d1);
-  const row = await d1
-    .prepare(
-      `SELECT uuid, username, passwd, session_version, password_changed_at,
-              totp_secret_enc, totp_enabled_at, totp_last_used_step, recovery_code_hashes,
-              created_at, updated_at
-       FROM users
-       WHERE uuid = ?
-       LIMIT 1`,
-    )
-    .bind(uuid)
-    .first<Record<string, unknown>>();
+  const row = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare(
+        `SELECT uuid, username, passwd, session_version, password_changed_at,
+                totp_secret_enc, totp_enabled_at, totp_last_used_step, recovery_code_hashes,
+                created_at, updated_at
+         FROM users
+         WHERE uuid = ?
+         LIMIT 1`,
+      )
+      .bind(uuid)
+      .first<Record<string, unknown>>(),
+  );
   return normalizeUserRow(row);
 }
 
@@ -581,16 +712,17 @@ export async function validateD1AdminSession(
   uuid: string,
   expectedSessionVersion: number,
 ): Promise<Pick<User, 'uuid' | 'username' | 'session_version'> | null> {
-  await ensureD1Schema(d1);
-  const row = await d1
-    .prepare(
-      `SELECT uuid, username, session_version
-       FROM users
-       WHERE uuid = ? AND session_version = ?
-       LIMIT 1`,
-    )
-    .bind(uuid, expectedSessionVersion)
-    .first<{ uuid: string; username: string; session_version: number }>();
+  const row = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare(
+        `SELECT uuid, username, session_version
+         FROM users
+         WHERE uuid = ? AND session_version = ?
+         LIMIT 1`,
+      )
+      .bind(uuid, expectedSessionVersion)
+      .first<{ uuid: string; username: string; session_version: number }>(),
+  );
   if (!row) return null;
   return {
     uuid: String(row.uuid),
@@ -847,10 +979,11 @@ export async function setD1AgentPolicy(
 // ---------- Alert Rules & Alert State ----------
 
 export async function listD1AlertRules(d1: D1DatabaseLike): Promise<AlertRule[]> {
-  await ensureD1Schema(d1);
-  const { results } = await getD1ReadSession(d1)
-    .prepare('SELECT id, kind, name, enabled, scope, params, created_at, updated_at FROM alert_rules ORDER BY id ASC')
-    .all<Record<string, unknown>>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    getD1ReadSession(d1)
+      .prepare('SELECT id, kind, name, enabled, scope, params, created_at, updated_at FROM alert_rules ORDER BY id ASC')
+      .all<Record<string, unknown>>(),
+  );
   return results.map(normalizeAlertRuleRow);
 }
 
@@ -935,16 +1068,17 @@ export async function deleteD1AlertRule(d1: D1DatabaseLike, id: number): Promise
 }
 
 export async function listD1AlertStates(d1: D1DatabaseLike, ruleId?: number): Promise<AlertState[]> {
-  await ensureD1Schema(d1);
-  const stmt =
-    ruleId === undefined || ruleId === null
-      ? d1.prepare('SELECT rule_id, client, last_notified, state, updated_at FROM alert_state ORDER BY rule_id ASC, client ASC')
-      : d1
-          .prepare(
-            'SELECT rule_id, client, last_notified, state, updated_at FROM alert_state WHERE rule_id = ? ORDER BY rule_id ASC, client ASC',
-          )
-          .bind(ruleId);
-  const { results } = await stmt.all<Record<string, unknown>>();
+  const { results } = await withD1SchemaFallback(d1, () => {
+    const stmt =
+      ruleId === undefined || ruleId === null
+        ? d1.prepare('SELECT rule_id, client, last_notified, state, updated_at FROM alert_state ORDER BY rule_id ASC, client ASC')
+        : d1
+            .prepare(
+              'SELECT rule_id, client, last_notified, state, updated_at FROM alert_state WHERE rule_id = ? ORDER BY rule_id ASC, client ASC',
+            )
+            .bind(ruleId);
+    return stmt.all<Record<string, unknown>>();
+  });
   return results.map(normalizeAlertStateRow);
 }
 
@@ -1060,7 +1194,6 @@ export async function listD1AuditLogsPaged(
   limit = 50,
   filter: AuditLogsFilter = {},
 ): Promise<AuditLogsPage> {
-  await ensureD1Schema(d1);
   const safePage = Math.max(Math.floor(page || 1), 1);
   const safeLimit = Math.min(Math.max(Math.floor(limit || 50), 1), 500);
   const actionFilter = (filter.action ?? '').trim();
@@ -1085,16 +1218,18 @@ export async function listD1AuditLogsPaged(
   const offset = (safePage - 1) * safeLimit;
   const readDb = getD1ReadSession(d1);
 
-  const { results: rawRows } = await readDb
-    .prepare(
-      `SELECT id, time, user, action, detail, level
-       FROM audit_logs
-       ${whereSql}
-       ORDER BY time DESC, id DESC
-       LIMIT ? OFFSET ?`,
-    )
-    .bind(...params, safeLimit + 1, offset)
-    .all<Record<string, unknown>>();
+  const { results: rawRows } = await withD1SchemaFallback(d1, () =>
+    readDb
+      .prepare(
+        `SELECT id, time, user, action, detail, level
+         FROM audit_logs
+         ${whereSql}
+         ORDER BY time DESC, id DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .bind(...params, safeLimit + 1, offset)
+      .all<Record<string, unknown>>(),
+  );
 
   const hasMore = rawRows.length > safeLimit;
   const logs: AuditLogEntry[] = rawRows.slice(0, safeLimit).map(row => ({
@@ -1288,13 +1423,14 @@ export async function enrollD1Client(d1: D1DatabaseLike, code: string, tokenHash
 }
 
 export async function getD1EnrollmentClientUuid(d1: D1DatabaseLike, code: string): Promise<string | null> {
-  await ensureD1Schema(d1);
   const hash = await hashAgentToken(code);
   const now = nowIso();
-  const row = await d1
-    .prepare('SELECT client FROM enrollment_tokens WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? LIMIT 1')
-    .bind(hash, now)
-    .first<{ client: string }>();
+  const row = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare('SELECT client FROM enrollment_tokens WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? LIMIT 1')
+      .bind(hash, now)
+      .first<{ client: string }>(),
+  );
   return row?.client ?? null;
 }
 
@@ -1323,38 +1459,41 @@ export async function rotateD1ClientToken(
 }
 
 export async function getD1Client(d1: D1DatabaseLike, uuid: string): Promise<Client | null> {
-  await ensureD1Schema(d1);
-  const row = await d1.prepare('SELECT * FROM clients WHERE uuid = ? LIMIT 1').bind(uuid).first<Record<string, unknown>>();
+  const row = await withD1SchemaFallback(d1, () =>
+    d1.prepare('SELECT * FROM clients WHERE uuid = ? LIMIT 1').bind(uuid).first<Record<string, unknown>>(),
+  );
   return row ? normalizeClientRow(row) : null;
 }
 
 export async function getD1ClientsByIds(d1: D1DatabaseLike, uuids: string[]): Promise<Client[]> {
-  await ensureD1Schema(d1);
   const ids = normalizeIds(uuids);
   if (ids.length === 0) return [];
   const placeholders = buildInPlaceholders(ids.length);
-  const { results } = await d1
-    .prepare(`SELECT * FROM clients WHERE uuid IN (${placeholders})`)
-    .bind(...ids)
-    .all<Record<string, unknown>>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare(`SELECT * FROM clients WHERE uuid IN (${placeholders})`)
+      .bind(...ids)
+      .all<Record<string, unknown>>(),
+  );
   const map = new Map(results.map(r => [String(r.uuid), normalizeClientRow(r)]));
   return ids.map(id => map.get(id)).filter((c): c is Client => Boolean(c));
 }
 
 export async function getD1ClientIdentityByToken(d1: D1DatabaseLike, token: string): Promise<ClientIdentity | null> {
-  await ensureD1Schema(d1);
   const tokenHash = await hashAgentToken(token);
   if (!tokenHash) return null;
 
-  const row = await d1
-    .prepare(
-      `SELECT uuid, token_last_used_ip, token_rotated_at, created_at, name, "group", pending_token_hash
-       FROM clients
-       WHERE token_hash = ? OR pending_token_hash = ?
-       LIMIT 1`,
-    )
-    .bind(tokenHash, tokenHash)
-    .first<Record<string, unknown>>();
+  const row = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare(
+        `SELECT uuid, token_last_used_ip, token_rotated_at, created_at, name, "group", pending_token_hash
+         FROM clients
+         WHERE token_hash = ? OR pending_token_hash = ?
+         LIMIT 1`,
+      )
+      .bind(tokenHash, tokenHash)
+      .first<Record<string, unknown>>(),
+  );
   if (!row) return null;
 
   let tokenRotatedAt = row.token_rotated_at == null ? null : String(row.token_rotated_at);
@@ -1389,8 +1528,9 @@ export async function getD1ClientCreateConflict(
   uuid: string,
   token: string,
 ): Promise<'uuid' | 'token' | null> {
-  await ensureD1Schema(d1);
-  const uuidHit = await d1.prepare('SELECT 1 FROM clients WHERE uuid = ? LIMIT 1').bind(uuid).first();
+  const uuidHit = await withD1SchemaFallback(d1, () =>
+    d1.prepare('SELECT 1 FROM clients WHERE uuid = ? LIMIT 1').bind(uuid).first(),
+  );
   if (uuidHit) return 'uuid';
   const tokenHash = await hashAgentToken(token);
   if (tokenHash) {
@@ -1401,27 +1541,38 @@ export async function getD1ClientCreateConflict(
 }
 
 export async function listD1Clients(d1: D1DatabaseLike): Promise<Client[]> {
-  await ensureD1Schema(d1);
-  const { results } = await d1
-    .prepare('SELECT * FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC')
-    .all<Record<string, unknown>>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    d1
+      .prepare('SELECT * FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC')
+      .all<Record<string, unknown>>(),
+  );
   return results.map(r => ({ ...normalizeClientRow(r), token_hash: '' }));
 }
+
+const PUBLIC_CLIENT_COLUMNS = [
+  'uuid', 'name', 'cpu_name', 'virtualization', 'arch', 'cpu_cores',
+  'os', 'kernel_version', 'gpu_name', 'ipv4', 'ipv6', 'region',
+  'public_remark', 'mem_total', 'swap_total', 'disk_total', 'version',
+  'price', 'billing_cycle', 'auto_renewal', 'currency', 'expired_at',
+  '"group"', 'tags', 'traffic_limit', 'traffic_limit_type',
+  'traffic_reset_day', 'sort_order', 'created_at', 'updated_at',
+].join(', ');
 
 export async function listD1PublicClientRows(d1: D1DatabaseLike): Promise<PublicClientRow[]> {
   const { results } = await withD1SchemaFallback(d1, () =>
     getD1ReadSession(d1)
-      .prepare('SELECT * FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC')
+      .prepare(`SELECT ${PUBLIC_CLIENT_COLUMNS} FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC`)
       .all<Record<string, unknown>>(),
   );
   return results.map(normalizePublicClientRow);
 }
 
 export async function listD1ScheduledClientRows(d1: D1DatabaseLike): Promise<ScheduledClientRow[]> {
-  await ensureD1Schema(d1);
-  const { results } = await getD1ReadSession(d1)
-    .prepare('SELECT uuid, name, created_at, expired_at, "group" FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC')
-    .all<Record<string, unknown>>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    getD1ReadSession(d1)
+      .prepare('SELECT uuid, name, created_at, expired_at, "group" FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC')
+      .all<Record<string, unknown>>(),
+  );
   return results.map(r => ({
     uuid: String(r.uuid ?? ''),
     name: String(r.name ?? ''),
@@ -1432,14 +1583,15 @@ export async function listD1ScheduledClientRows(d1: D1DatabaseLike): Promise<Sch
 }
 
 export async function getD1ScheduledClientRowsByIds(d1: D1DatabaseLike, uuids: string[]): Promise<ScheduledClientRow[]> {
-  await ensureD1Schema(d1);
   const ids = normalizeIds(uuids);
   if (ids.length === 0) return [];
   const placeholders = buildInPlaceholders(ids.length);
-  const { results } = await getD1ReadSession(d1)
-    .prepare(`SELECT uuid, name, created_at, expired_at, "group" FROM clients WHERE uuid IN (${placeholders})`)
-    .bind(...ids)
-    .all<Record<string, unknown>>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    getD1ReadSession(d1)
+      .prepare(`SELECT uuid, name, created_at, expired_at, "group" FROM clients WHERE uuid IN (${placeholders})`)
+      .bind(...ids)
+      .all<Record<string, unknown>>(),
+  );
   const map = new Map(
     results.map(r => [
       String(r.uuid ?? ''),
@@ -1456,8 +1608,9 @@ export async function getD1ScheduledClientRowsByIds(d1: D1DatabaseLike, uuids: s
 }
 
 export async function listD1ClientIds(d1: D1DatabaseLike): Promise<string[]> {
-  await ensureD1Schema(d1);
-  const { results } = await d1.prepare('SELECT uuid FROM clients').all<{ uuid: string }>();
+  const { results } = await withD1SchemaFallback(d1, () =>
+    d1.prepare('SELECT uuid FROM clients').all<{ uuid: string }>(),
+  );
   return results.map(r => String(r.uuid));
 }
 
@@ -1478,15 +1631,16 @@ export async function createD1Client(d1: D1DatabaseLike, client: Partial<Client>
   await d1
     .prepare(
       `INSERT INTO clients (
-         uuid, token_hash, token_rotated_at, name, sort_order,
+         uuid, token_hash, token_rotated_at, name, "group", sort_order,
          traffic_limit_type, traffic_reset_day, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       uuid,
       tokenHash,
       now,
       String(client.name ?? ''),
+      String(client.group ?? ''),
       sortOrder,
       (client.traffic_limit_type || 'sum').trim() || 'sum',
       resetDay,
@@ -1604,6 +1758,7 @@ export async function deleteD1Clients(d1: D1DatabaseLike, uuids: string[]): Prom
   if (ids.length === 0) return 0;
   const placeholders = buildInPlaceholders(ids.length);
   await deleteD1AlertStatesForClients(d1, ids);
+  await deleteD1TrafficForClients(d1, ids);
   const res = await d1.prepare(`DELETE FROM clients WHERE uuid IN (${placeholders})`).bind(...ids).run();
   return res.meta.changes ?? 0;
 }
@@ -1830,4 +1985,614 @@ export async function deleteD1PingTask(d1: D1DatabaseLike, id: number): Promise<
   if (!row) return null;
   await d1.prepare('DELETE FROM ping_tasks WHERE id = ?').bind(id).run();
   return normalizePingTaskRow(row);
+}
+
+// ============ 流量统计（主业务库 DB） ============
+
+const TRAFFIC_DAILY_RETENTION_DAYS = 62;
+const TRAFFIC_IN_CLAUSE_CHUNK_SIZE = 90;
+const MAX_TRAFFIC_SAMPLES_PER_CALL = 500;
+const MAX_TRAFFIC_INTERFACES = 128;
+const MAX_TRAFFIC_COUNTER = 1_000_000_000_000_000;
+
+export interface D1TrafficSamplePayload {
+  ts: number;
+  boot: number;
+  scope: string;
+  utc_offset: number;
+  interfaces: Record<string, { up: number; down: number }>;
+}
+
+function trafficSafeInt(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+function trafficNullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function trafficDateWithOffset(tsMs: number, offsetSec: number): string {
+  const clampedOffset = Math.min(Math.max(Math.trunc(offsetSec || 0), -43_200), 50_400);
+  return new Date(tsMs + clampedOffset * 1000).toISOString().slice(0, 10);
+}
+
+function trafficDateDaysAgo(nowMs: number, days: number): string {
+  return new Date(nowMs - days * 86_400_000).toISOString().slice(0, 10);
+}
+
+function chunkClientIds(items: string[], size: number): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function parseTrafficInterfacesJson(raw: string | null | undefined): Record<string, { up: number; down: number }> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, { up: number; down: number }> = {};
+    for (const [name, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const rec = entry as { up?: unknown; down?: unknown };
+      const up = trafficNullableNumber(rec.up);
+      const down = trafficNullableNumber(rec.down);
+      if (up === null || down === null) continue;
+      out[name] = {
+        up: Math.min(Math.max(Math.trunc(up), 0), MAX_TRAFFIC_COUNTER),
+        down: Math.min(Math.max(Math.trunc(down), 0), MAX_TRAFFIC_COUNTER),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function deleteD1TrafficForClients(d1: D1DatabaseLike, uuids: string[]): Promise<void> {
+  const ids = normalizeIds(uuids);
+  if (ids.length === 0) return;
+  const statements: D1PreparedStatementLike[] = [];
+  for (const chunk of chunkClientIds(ids, TRAFFIC_IN_CLAUSE_CHUNK_SIZE)) {
+    const placeholders = buildInPlaceholders(chunk.length);
+    statements.push(
+      d1.prepare(`DELETE FROM traffic_daily WHERE client IN (${placeholders})`).bind(...chunk),
+      d1.prepare(`DELETE FROM traffic_counter_state WHERE client IN (${placeholders})`).bind(...chunk),
+    );
+  }
+  await runD1Batch(d1, statements);
+}
+
+export async function pruneD1TrafficDaily(
+  d1: D1DatabaseLike,
+  now: string,
+  retentionDays = TRAFFIC_DAILY_RETENTION_DAYS,
+): Promise<number> {
+  await ensureD1Schema(d1);
+  const nowMs = Date.parse(now) || Date.now();
+  const cutoff = trafficDateDaysAgo(nowMs, Math.max(1, Math.trunc(retentionDays)));
+  const res = await d1
+    .prepare(`DELETE FROM traffic_daily WHERE day < ?`)
+    .bind(cutoff)
+    .run();
+  return Number(res.meta?.changes || 0);
+}
+
+export interface D1TrafficSamplesBatchItem {
+  client: string;
+  samples: D1TrafficSamplePayload[];
+  from: string;
+  to: string;
+}
+
+export async function applyD1TrafficSamplesBatch(
+  d1: D1DatabaseLike,
+  items: readonly D1TrafficSamplesBatchItem[],
+): Promise<Record<string, { up: number; down: number; applied: number }>> {
+  const out: Record<string, { up: number; down: number; applied: number }> = {};
+  const validItems = items
+    .map(item => ({
+      client: item.client.trim(),
+      samples: Array.isArray(item.samples) ? item.samples : [],
+      from: item.from.trim(),
+      to: item.to.trim(),
+    }))
+    .filter(item => item.client && item.from && item.to);
+  if (validItems.length === 0) return out;
+
+  await ensureD1Schema(d1);
+  const nowMs = Date.now();
+  const updatedAt = new Date(nowMs).toISOString();
+
+  // 1) 一次 IN (...) 读取需要更新游标的节点状态
+  const clientsWithSamples = [...new Set(validItems.filter(item => item.samples.length > 0).map(item => item.client))];
+  const stateMap = new Map<string, { scope: string; boot: number; interfaces_json: string; last_ts: number; total_up: number; total_down: number }>();
+  if (clientsWithSamples.length > 0) {
+    for (const chunk of chunkClientIds(clientsWithSamples, TRAFFIC_IN_CLAUSE_CHUNK_SIZE)) {
+      const placeholders = buildInPlaceholders(chunk.length);
+      const res = await d1
+        .prepare(`SELECT client, scope, boot, interfaces_json, last_ts, total_up, total_down FROM traffic_counter_state WHERE client IN (${placeholders})`)
+        .bind(...chunk)
+        .all<{ client: string; scope: string; boot: number; interfaces_json: string; last_ts: number; total_up: number; total_down: number }>();
+      for (const row of res.results || []) {
+        stateMap.set(row.client, row);
+      }
+    }
+  }
+
+  // 2) 在内存里计算所有节点的日增量与终身累计增量，按机器分组提交保证单机原子性
+  const statementGroups: D1PreparedStatementLike[][] = [];
+  const appliedByClient = new Map<string, number>();
+
+  for (const item of validItems) {
+    const { client, samples } = item;
+    let applied = 0;
+    if (samples.length > 0) {
+      if (samples.length > MAX_TRAFFIC_SAMPLES_PER_CALL) {
+        throw new Error('too_many_samples');
+      }
+      const stateRow = stateMap.get(client);
+      let stScope = stateRow?.scope ?? '';
+      let stBoot = trafficSafeInt(stateRow?.boot, 0);
+      let stIfaces = parseTrafficInterfacesJson(stateRow?.interfaces_json);
+      let stLastTs = trafficSafeInt(stateRow?.last_ts, 0);
+      let addedUp = 0;
+      let addedDown = 0;
+      const dayDeltas = new Map<string, { up: number; down: number }>();
+
+      for (const sample of samples) {
+        if (!sample || typeof sample !== 'object' || Array.isArray(sample)) continue;
+        if (typeof sample.ts !== 'number' || !Number.isFinite(sample.ts)) continue;
+        if (typeof sample.scope !== 'string') continue;
+        if (!sample.interfaces || typeof sample.interfaces !== 'object' || Array.isArray(sample.interfaces)) continue;
+
+        const vTs = Math.floor(sample.ts);
+        if (vTs <= 0 || vTs > nowMs + 3_600_000) continue;
+        const ifaceEntries = Object.entries(sample.interfaces);
+        if (ifaceEntries.length > MAX_TRAFFIC_INTERFACES) continue;
+        if (vTs <= stLastTs) continue;
+
+        const vScope = sample.scope;
+        const vBoot = typeof sample.boot === 'number' && Number.isFinite(sample.boot)
+          ? Math.max(Math.floor(sample.boot), 0)
+          : 0;
+        const vOffset = typeof sample.utc_offset === 'number' && Number.isFinite(sample.utc_offset)
+          ? Math.min(Math.max(Math.floor(sample.utc_offset), -43_200), 50_400)
+          : 0;
+        const vDay = trafficDateWithOffset(vTs, vOffset);
+
+        const cleanIfaces: Record<string, { up: number; down: number }> = {};
+        for (const [name, cur] of ifaceEntries) {
+          if (!cur || typeof cur !== 'object') continue;
+          const curUp = trafficNullableNumber(cur.up);
+          const curDown = trafficNullableNumber(cur.down);
+          if (curUp === null || curDown === null) continue;
+          cleanIfaces[name] = {
+            up: Math.min(Math.max(Math.floor(curUp), 0), MAX_TRAFFIC_COUNTER),
+            down: Math.min(Math.max(Math.floor(curDown), 0), MAX_TRAFFIC_COUNTER),
+          };
+        }
+
+        let dUp = 0;
+        let dDown = 0;
+        if (stLastTs > 0 && stScope === vScope) {
+          let counterRegressed = false;
+          for (const [name, cur] of Object.entries(cleanIfaces)) {
+            const prev = stIfaces[name];
+            if (!prev) continue;
+            if (cur.up < prev.up || cur.down < prev.down) {
+              counterRegressed = true;
+              break;
+            }
+          }
+          const isReboot = vBoot > 0 && stBoot > 0 && Math.abs(vBoot - stBoot) > 60
+            && (counterRegressed || (Math.floor(vTs / 1000) - vBoot >= 0 && Math.floor(vTs / 1000) - vBoot <= 600));
+
+          for (const [name, cur] of Object.entries(cleanIfaces)) {
+            if (isReboot) {
+              dUp += cur.up;
+              dDown += cur.down;
+            } else {
+              const prev = stIfaces[name];
+              if (prev) {
+                dUp += cur.up >= prev.up ? cur.up - prev.up : cur.up;
+                dDown += cur.down >= prev.down ? cur.down - prev.down : cur.down;
+              }
+            }
+          }
+        }
+
+        if (dUp > 0 || dDown > 0) {
+          const existing = dayDeltas.get(vDay) ?? { up: 0, down: 0 };
+          existing.up += dUp;
+          existing.down += dDown;
+          dayDeltas.set(vDay, existing);
+          addedUp += dUp;
+          addedDown += dDown;
+        }
+
+        stScope = vScope;
+        if (vBoot > 0) stBoot = vBoot;
+        stIfaces = cleanIfaces;
+        stLastTs = vTs;
+        applied += 1;
+      }
+
+      if (applied > 0) {
+        const clientStatements: D1PreparedStatementLike[] = [];
+        for (const [day, delta] of dayDeltas) {
+          clientStatements.push(
+            d1.prepare(
+              `INSERT INTO traffic_daily (client, day, up, down, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(client, day) DO UPDATE SET
+                 up = traffic_daily.up + excluded.up,
+                 down = traffic_daily.down + excluded.down,
+                 updated_at = excluded.updated_at`,
+            ).bind(client, day, delta.up, delta.down, updatedAt),
+          );
+        }
+        clientStatements.push(
+          d1.prepare(
+            `INSERT INTO traffic_counter_state (client, scope, boot, interfaces_json, last_ts, total_up, total_down, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(client) DO UPDATE SET
+               scope = excluded.scope,
+               boot = excluded.boot,
+               interfaces_json = excluded.interfaces_json,
+               last_ts = excluded.last_ts,
+               total_up = traffic_counter_state.total_up + excluded.total_up,
+               total_down = traffic_counter_state.total_down + excluded.total_down,
+               updated_at = excluded.updated_at`,
+          ).bind(client, stScope, stBoot, JSON.stringify(stIfaces), stLastTs, addedUp, addedDown, updatedAt),
+        );
+        statementGroups.push(clientStatements);
+      }
+    }
+    appliedByClient.set(client, applied);
+  }
+
+  if (statementGroups.length > 0) {
+    await runD1BatchGrouped(d1, statementGroups);
+  }
+
+  // 3) 一次 GROUP BY 求和（当所有节点账期区间一致时）；账期不同时按 [minFrom, maxTo] 单次拉取后聚合，固定 1 次 RTT。
+  const allClients = validItems.map(item => item.client);
+  const uniqueFroms = new Set(validItems.map(item => item.from));
+  const uniqueTos = new Set(validItems.map(item => item.to));
+  const totalsByClient = new Map<string, { up: number; down: number }>();
+
+  if (uniqueFroms.size === 1 && uniqueTos.size === 1) {
+    const sharedFrom = validItems[0].from;
+    const sharedTo = validItems[0].to;
+    for (const chunk of chunkClientIds(allClients, TRAFFIC_IN_CLAUSE_CHUNK_SIZE)) {
+      const placeholders = buildInPlaceholders(chunk.length);
+      const res = await d1
+        .prepare(
+          `SELECT client, COALESCE(SUM(up), 0) AS total_up, COALESCE(SUM(down), 0) AS total_down
+           FROM traffic_daily
+           WHERE client IN (${placeholders}) AND day >= ? AND day <= ?
+           GROUP BY client`,
+        )
+        .bind(...chunk, sharedFrom, sharedTo)
+        .all<{ client: string; total_up: number; total_down: number }>();
+      for (const row of res.results || []) {
+        totalsByClient.set(row.client, {
+          up: Math.max(0, trafficSafeInt(row.total_up, 0)),
+          down: Math.max(0, trafficSafeInt(row.total_down, 0)),
+        });
+      }
+    }
+  } else {
+    const rangeByClient = new Map(validItems.map(item => [item.client, { from: item.from, to: item.to }]));
+    const minFrom = validItems.reduce((acc, item) => (item.from < acc ? item.from : acc), validItems[0].from);
+    const maxTo = validItems.reduce((acc, item) => (item.to > acc ? item.to : acc), validItems[0].to);
+    for (const chunk of chunkClientIds(allClients, TRAFFIC_IN_CLAUSE_CHUNK_SIZE)) {
+      const placeholders = buildInPlaceholders(chunk.length);
+      const res = await d1
+        .prepare(
+          `SELECT client, day, up, down
+           FROM traffic_daily
+           WHERE client IN (${placeholders}) AND day >= ? AND day <= ?`,
+        )
+        .bind(...chunk, minFrom, maxTo)
+        .all<{ client: string; day: string; up: number; down: number }>();
+      for (const row of res.results || []) {
+        const range = rangeByClient.get(row.client);
+        if (!range || row.day < range.from || row.day > range.to) continue;
+        const acc = totalsByClient.get(row.client) ?? { up: 0, down: 0 };
+        acc.up += Math.max(0, trafficSafeInt(row.up, 0));
+        acc.down += Math.max(0, trafficSafeInt(row.down, 0));
+        totalsByClient.set(row.client, acc);
+      }
+    }
+  }
+
+  for (const item of validItems) {
+    const total = totalsByClient.get(item.client) ?? { up: 0, down: 0 };
+    out[item.client] = {
+      up: total.up,
+      down: total.down,
+      applied: appliedByClient.get(item.client) ?? 0,
+    };
+  }
+  return out;
+}
+
+export async function applyD1TrafficSamples(
+  d1: D1DatabaseLike,
+  client: string,
+  samples: D1TrafficSamplePayload[],
+  from: string,
+  to: string,
+): Promise<{ up: number; down: number; applied: number }> {
+  const result = await applyD1TrafficSamplesBatch(d1, [{ client, samples, from, to }]);
+  return result[client.trim()] ?? { up: 0, down: 0, applied: 0 };
+}
+
+export interface D1QueryMetaInfo {
+  sqlMs?: number;
+  servedByPrimary?: boolean;
+  servedByRegion?: string;
+  servedByColo?: string;
+}
+
+export function extractD1QueryMeta(raw: unknown): D1QueryMetaInfo | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const meta = raw as Record<string, unknown>;
+  const info: D1QueryMetaInfo = {};
+  if (typeof meta.duration === 'number' && Number.isFinite(meta.duration)) {
+    info.sqlMs = meta.duration;
+  }
+  if (typeof meta.served_by_primary === 'boolean') {
+    info.servedByPrimary = meta.served_by_primary;
+  }
+  if (typeof meta.served_by_region === 'string' && meta.served_by_region.trim()) {
+    info.servedByRegion = meta.served_by_region.trim();
+  }
+  if (typeof meta.served_by_colo === 'string' && meta.served_by_colo.trim()) {
+    info.servedByColo = meta.served_by_colo.trim();
+  }
+  return info.sqlMs !== undefined || info.servedByPrimary !== undefined || info.servedByRegion !== undefined || info.servedByColo !== undefined
+    ? info
+    : undefined;
+}
+
+export function formatD1MetaDesc(meta?: D1QueryMetaInfo, extra?: string): string {
+  const parts: string[] = [];
+  if (extra) parts.push(extra);
+  if (meta?.sqlMs !== undefined) parts.push(`sql=${meta.sqlMs.toFixed(1)}`);
+  if (meta?.servedByPrimary !== undefined) parts.push(`pri=${meta.servedByPrimary ? 1 : 0}`);
+  if (meta?.servedByRegion) parts.push(`reg=${meta.servedByRegion}`);
+  if (meta?.servedByColo) parts.push(`colo=${meta.servedByColo}`);
+  return parts.length > 0 ? `;desc="${parts.join(',')}"` : '';
+}
+
+export interface TrafficQueryTimings {
+  schemaMs?: number;
+  queryMs?: number;
+  meta?: D1QueryMetaInfo;
+}
+
+export async function getD1TrafficTotals(
+  d1: D1DatabaseLike,
+  clients: readonly string[],
+  timings?: TrafficQueryTimings,
+): Promise<Record<string, MonitorTrafficTotals>> {
+  const unique = [...new Set(clients.map(c => c.trim()).filter(Boolean))];
+  if (unique.length === 0) return {};
+  let schemaMs = 0;
+
+  const queryStarted = performance.now();
+  const reader = getD1ReadSession(d1);
+  const nowMs = Date.now();
+  const minDay = trafficDateDaysAgo(nowMs, 1);
+  const maxDay = trafficDateDaysAgo(nowMs, -1);
+  const grouped = new Map<string, Array<{ day: string; up: number; down: number }>>();
+
+  for (const chunk of chunkClientIds(unique, TRAFFIC_IN_CLAUSE_CHUNK_SIZE)) {
+    const placeholders = buildInPlaceholders(chunk.length);
+    const res = await withD1SchemaFallback(
+      d1,
+      () =>
+        reader
+          .prepare(`SELECT client, day, up, down FROM traffic_daily WHERE client IN (${placeholders})`)
+          .bind(...chunk)
+          .all<{ client: string; day: string; up: number; down: number }>(),
+      ms => { schemaMs += ms; },
+    );
+    if (timings && !timings.meta) timings.meta = extractD1QueryMeta(res.meta);
+    for (const row of res.results || []) {
+      const list = grouped.get(row.client);
+      if (list) list.push(row);
+      else grouped.set(row.client, [row]);
+    }
+  }
+
+  const out: Record<string, MonitorTrafficTotals> = {};
+  for (const [client, rows] of grouped) {
+    let totalUp = 0;
+    let totalDown = 0;
+    let latestDay = '';
+    for (const row of rows) {
+      totalUp += trafficSafeInt(row.up, 0);
+      totalDown += trafficSafeInt(row.down, 0);
+      if (row.day > latestDay) latestDay = row.day;
+    }
+
+    let dayUp = 0;
+    let dayDown = 0;
+    if (latestDay && latestDay >= minDay && latestDay <= maxDay) {
+      for (const row of rows) {
+        if (row.day === latestDay) {
+          dayUp += trafficSafeInt(row.up, 0);
+          dayDown += trafficSafeInt(row.down, 0);
+        }
+      }
+    }
+
+    out[client] = {
+      day_rx: dayDown,
+      day_tx: dayUp,
+      total_rx: totalDown,
+      total_tx: totalUp,
+    };
+  }
+  if (timings) {
+    timings.schemaMs = schemaMs;
+    timings.queryMs = Math.max(0, performance.now() - queryStarted - schemaMs);
+  }
+  return out;
+}
+
+export async function getD1TrafficSnapshot(
+  d1: D1DatabaseLike,
+  clients: readonly string[],
+  monthFrom: string,
+  monthTo: string,
+  timings?: TrafficQueryTimings,
+): Promise<{ totals: Record<string, MonitorTrafficTotals>; monthTotals: Record<string, MonitorTrafficMonth> }> {
+  const unique = [...new Set(clients.map(c => c.trim()).filter(Boolean))];
+  if (unique.length === 0) return { totals: {}, monthTotals: {} };
+  let schemaMs = 0;
+
+  const queryStarted = performance.now();
+  const reader = getD1ReadSession(d1);
+  const nowMs = Date.now();
+  const minDay = trafficDateDaysAgo(nowMs, 1);
+  const maxDay = trafficDateDaysAgo(nowMs, -1);
+  const queryFrom = monthFrom && monthFrom < minDay ? monthFrom : minDay;
+  const queryTo = monthTo && monthTo > maxDay ? monthTo : maxDay;
+
+  const lifetimeMap = new Map<string, { up: number; down: number }>();
+  const dailyByClient = new Map<string, Array<{ day: string; up: number; down: number }>>();
+
+  for (const chunk of chunkClientIds(unique, TRAFFIC_IN_CLAUSE_CHUNK_SIZE)) {
+    const placeholders = buildInPlaceholders(chunk.length);
+    const runBatchQuery = async () => {
+      const stmts = [
+        reader
+          .prepare(`SELECT client, total_up, total_down FROM traffic_counter_state WHERE client IN (${placeholders})`)
+          .bind(...chunk),
+        reader
+          .prepare(`SELECT client, day, up, down FROM traffic_daily WHERE client IN (${placeholders}) AND day >= ? AND day <= ?`)
+          .bind(...chunk, queryFrom, queryTo),
+      ];
+      if (typeof reader.batch === 'function') {
+        return reader.batch(stmts);
+      }
+      return [await stmts[0].all(), await stmts[1].all()];
+    };
+    const [stateRes, dailyRes] = await withD1SchemaFallback(d1, runBatchQuery, ms => { schemaMs += ms; });
+    if (timings && !timings.meta) timings.meta = extractD1QueryMeta((dailyRes as { meta?: unknown })?.meta);
+
+    for (const row of ((stateRes as { results?: Array<{ client: string; total_up: number; total_down: number }> })?.results || [])) {
+      lifetimeMap.set(row.client, {
+        up: trafficSafeInt(row.total_up, 0),
+        down: trafficSafeInt(row.total_down, 0),
+      });
+    }
+    for (const row of ((dailyRes as { results?: Array<{ client: string; day: string; up: number; down: number }> })?.results || [])) {
+      const list = dailyByClient.get(row.client);
+      if (list) list.push(row);
+      else dailyByClient.set(row.client, [row]);
+    }
+  }
+
+  const totals: Record<string, MonitorTrafficTotals> = {};
+  const monthTotals: Record<string, MonitorTrafficMonth> = {};
+
+  for (const client of unique) {
+    const rows = dailyByClient.get(client) ?? [];
+    const lifetime = lifetimeMap.get(client);
+    let latestDay = '';
+    let monthUp = 0;
+    let monthDown = 0;
+    for (const row of rows) {
+      const up = trafficSafeInt(row.up, 0);
+      const down = trafficSafeInt(row.down, 0);
+      if (row.day > latestDay) latestDay = row.day;
+      if (monthFrom && monthTo && row.day >= monthFrom && row.day <= monthTo) {
+        monthUp += up;
+        monthDown += down;
+      }
+    }
+    let dayUp = 0;
+    let dayDown = 0;
+    if (latestDay && latestDay >= minDay && latestDay <= maxDay) {
+      for (const row of rows) {
+        if (row.day === latestDay) {
+          dayUp += trafficSafeInt(row.up, 0);
+          dayDown += trafficSafeInt(row.down, 0);
+        }
+      }
+    }
+    if (lifetime || rows.length > 0) {
+      totals[client] = {
+        day_rx: dayDown,
+        day_tx: dayUp,
+        total_rx: lifetime?.down ?? 0,
+        total_tx: lifetime?.up ?? 0,
+      };
+    }
+    if (monthUp > 0 || monthDown > 0 || rows.length > 0) {
+      monthTotals[client] = { rx: monthDown, tx: monthUp };
+    }
+  }
+
+  if (timings) {
+    timings.schemaMs = schemaMs;
+    timings.queryMs = Math.max(0, performance.now() - queryStarted - schemaMs);
+  }
+  return { totals, monthTotals };
+}
+
+export async function getD1TrafficMonth(
+  d1: D1DatabaseLike,
+  clients: readonly string[],
+  from: string,
+  to: string,
+  timings?: TrafficQueryTimings,
+): Promise<Record<string, MonitorTrafficMonth>> {
+  const unique = [...new Set(clients.map(c => c.trim()).filter(Boolean))];
+  if (unique.length === 0 || !from || !to || from > to) return {};
+  let schemaMs = 0;
+
+  const queryStarted = performance.now();
+  const reader = getD1ReadSession(d1);
+  const out: Record<string, MonitorTrafficMonth> = {};
+  for (const chunk of chunkClientIds(unique, TRAFFIC_IN_CLAUSE_CHUNK_SIZE)) {
+    const placeholders = buildInPlaceholders(chunk.length);
+    const res = await withD1SchemaFallback(
+      d1,
+      () =>
+        reader
+          .prepare(
+            `SELECT client, COALESCE(SUM(up), 0) AS tx, COALESCE(SUM(down), 0) AS rx
+             FROM traffic_daily
+             WHERE client IN (${placeholders}) AND day >= ? AND day <= ?
+             GROUP BY client`,
+          )
+          .bind(...chunk, from, to)
+          .all<{ client: string; tx: number; rx: number }>(),
+      ms => { schemaMs += ms; },
+    );
+    if (timings && !timings.meta) timings.meta = extractD1QueryMeta(res.meta);
+    for (const row of res.results || []) {
+      out[row.client] = {
+        rx: trafficSafeInt(row.rx, 0),
+        tx: trafficSafeInt(row.tx, 0),
+      };
+    }
+  }
+  if (timings) {
+    timings.schemaMs = schemaMs;
+    timings.queryMs = Math.max(0, performance.now() - queryStarted - schemaMs);
+  }
+  return out;
 }

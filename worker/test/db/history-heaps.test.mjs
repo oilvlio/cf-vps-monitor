@@ -2,16 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createTestDatabase, applyMigration, rpc } from '../../../scripts/test-support/postgres.mjs';
 
-// Supabase 只保留 records / ping_snapshots / traffic_*；clients 在 D1，30 分钟聚合在 ROLLUP_DB。
+// 原始层保留 records / ping_snapshots；clients 与 traffic_* 在 D1，6 分钟聚合在 ROLLUP_DB。
 
-test('schema and function replay retains heap history and traffic_daily', async () => {
+test('schema and function replay retains heap history', async () => {
   const db = await createTestDatabase();
   try {
-    await db.exec(`insert into traffic_daily(client,day,up,down) values ('heap-replay',current_date,12,34);`);
     await db.exec(`insert into records(client,time,cpu) values ('heap-replay',now(),7);`);
     await applyMigration(db, '1_schema');
     await applyMigration(db, '2_functions');
-    assert.equal((await db.query('select up from traffic_daily')).rows[0].up, 12);
     assert.equal((await db.query('select cpu from records')).rows[0].cpu, 7);
     assert.deepEqual((await db.query(`select relkind from pg_class where oid in
       ('records'::regclass,'ping_snapshots'::regclass)`)).rows.map(r=>r.relkind), ['r','r']);

@@ -55,8 +55,6 @@ storage = "sqlite"
 type = "durable-object"
 state = "deleted"
 
-[vars]
-SUPABASE_URL = "https://PROJECT_REF.supabase.co"
 
 [assets]
 directory = "frontend/dist"

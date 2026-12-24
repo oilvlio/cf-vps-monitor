@@ -1,7 +1,7 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { Badge, Box, Button, Card, Flex, Heading, Separator, Text, TextField } from '@radix-ui/themes';
-import { CheckCircle2, Database, KeyRound, Loader2, XCircle } from 'lucide-react';
+import { CheckCircle2, Database, Globe, KeyRound, Loader2, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 
 type InitInfo = {
@@ -31,6 +31,7 @@ async function readJson(response: Response): Promise<InitResult> {
 
 export default function DbInit() {
   const [info, setInfo] = React.useState<InitInfo | null>(null);
+  const [projectUrl, setProjectUrl] = React.useState('');
   const [token, setToken] = React.useState('');
   const [loading, setLoading] = React.useState(false);
   const [result, setResult] = React.useState<InitResult | null>(null);
@@ -47,6 +48,11 @@ export default function DbInit() {
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    const trimmedUrl = projectUrl.trim();
+    if (!trimmedUrl) {
+      toast.error('请输入 Supabase Project URL');
+      return;
+    }
     if (!token.trim()) {
       toast.error('请输入 Supabase Access Token');
       return;
@@ -57,7 +63,7 @@ export default function DbInit() {
       const response = await fetch('/api/setup/database/init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ accessToken: token.trim() }),
+        body: JSON.stringify({ projectUrl: trimmedUrl, accessToken: token.trim() }),
       });
       const body = await readJson(response);
       setResult(body);
@@ -82,7 +88,7 @@ export default function DbInit() {
           </Box>
           <Heading size="6">初始化数据库</Heading>
           <Text size="2" color="gray" align="center">
-            输入 Supabase Access Token（建议最短有效期，并勾选 Database 权限），一键创建所需表、索引和 RPC。
+            输入 Supabase Project URL 和 Access Token（建议最短有效期，并勾选 Database 权限），一键创建所需表、索引和 RPC。
           </Text>
         </Flex>
 
@@ -102,9 +108,11 @@ export default function DbInit() {
         ) : (
           <>
             <Flex className="db-init-meta" gap="2" wrap="wrap" mb="4">
-              <Badge color={info?.ok ? 'green' : 'red'} variant="soft">
-                项目: {info?.project_ref || '未识别'}
-              </Badge>
+              {result?.project_ref && (
+                <Badge color="green" variant="soft">
+                  项目: {result.project_ref}
+                </Badge>
+              )}
               <Badge color="gray" variant="soft">
                 迁移: {info?.migration_count ?? '-'}
               </Badge>
@@ -112,6 +120,26 @@ export default function DbInit() {
 
             <form onSubmit={submit}>
               <Flex direction="column" gap="4">
+                <label htmlFor="supabase-project-url">
+                  <Text size="2" weight="bold" style={{ marginBottom: 6, display: 'inline-block' }}>
+                    Supabase Project URL
+                  </Text>
+                  <TextField.Root
+                    id="supabase-project-url"
+                    size="3"
+                    type="url"
+                    value={projectUrl}
+                    onChange={(event) => { setProjectUrl(event.target.value); setResult(null); }}
+                    placeholder="https://xxxx.supabase.co"
+                    autoComplete="off"
+                    disabled={loading}
+                  >
+                    <TextField.Slot>
+                      <Globe size={16} />
+                    </TextField.Slot>
+                  </TextField.Root>
+                </label>
+
                 <label htmlFor="supabase-access-token">
                   <Text size="2" weight="bold" style={{ marginBottom: 6, display: 'inline-block' }}>
                     Supabase Access Token

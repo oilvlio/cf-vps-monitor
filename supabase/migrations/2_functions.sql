@@ -109,6 +109,10 @@ begin
     'deleted_rows', rec_deleted + ping_deleted,
     'deleted', jsonb_build_object('records', rec_deleted, 'ping_snapshots', ping_deleted)
   );
+  if (rec_deleted >= safe_batch and exists (select 1 from public.records where time < rec_cutoff))
+     or (ping_deleted >= safe_batch and exists (select 1 from public.ping_snapshots where time < ping_cutoff)) then
+    result := result || jsonb_build_object('has_more', true);
+  end if;
   if rec_deleted + ping_deleted > 0 then
     insert into public.settings(key, value) values ('history_last_prune',
       (result || jsonb_build_object('checked_at', input_now))::text)

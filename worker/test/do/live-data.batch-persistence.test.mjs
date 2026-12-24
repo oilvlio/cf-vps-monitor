@@ -45,7 +45,7 @@ function fixture({ failBatch = false } = {}) {
     },
   });
   const { LiveDataDO } = loader.load('worker/src/do/live-data.ts');
-  const env = { SUPABASE_URL: 'https://example.supabase.co', SUPABASE_SECRET_KEY: 'sb_secret_test' };
+  const env = {};
   const object = new LiveDataDO(storage.state, env);
   return {
     object,
@@ -127,7 +127,7 @@ test('keeps pending batch in memory without DO storage put/delete when Supabase 
   assert.deepEqual(pendingDeletes, []);
 });
 
-test('batches cold-start traffic_sample reports into persistClientReportsBatch without calling applyTrafficSamples', async () => {
+test('batches cold-start traffic_sample reports into persistClientReportsBatch with only read-only total lookups', async () => {
   const f = fixture({ failBatch: false });
   const sockA = createSocket({ role: 'agent', clientId: 'node-a', clientName: 'Node A' });
   const sockB = createSocket({ role: 'agent', clientId: 'node-b', clientName: 'Node B' });
@@ -163,13 +163,14 @@ test('batches cold-start traffic_sample reports into persistClientReportsBatch w
     },
   }));
 
-  assert.equal(f.trafficApplyCalls.length, 0);
+  // Cold start may read totals (empty samples), but must not write outside the batch.
+  assert.deepEqual(Array.from(f.trafficApplyCalls, call => call.samples.length), [0, 0]);
   assert.equal(f.batchCalls.length, 0);
 
   f.advance(10_000);
   await f.object.alarm();
 
-  assert.equal(f.trafficApplyCalls.length, 0);
+  assert.equal(f.trafficApplyCalls.length, 2);
   assert.equal(f.batchCalls.length, 1);
   assert.deepEqual(Array.from(f.batchCalls[0], item => item.client).sort(), ['node-a', 'node-b']);
   for (const item of f.batchCalls[0]) {

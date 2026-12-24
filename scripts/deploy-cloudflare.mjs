@@ -12,7 +12,6 @@ const sourceConfig = join(root, 'wrangler.toml');
 const deployConfig = join(root, 'worker', '.tmp', 'wrangler-deploy.toml');
 const deploySecretsFile = join(root, 'worker', '.tmp', 'wrangler-secrets.json');
 const requiredSecrets = ['JWT_SECRET', 'SETTINGS_ENCRYPTION_KEY'];
-const supabaseSecretNames = ['SUPABASE_SECRET_KEY'];
 const deployArgs = process.argv.slice(2);
 const isDryRun = deployArgs.includes('--dry-run');
 const isWorkersBuild = process.env.WORKERS_CI === '1';
@@ -102,39 +101,35 @@ function workerAlreadyDeployed(name) {
 }
 
 const { name: workerName, fromEnv: workerNameFromEnv } = resolveWorkerName();
-/** true 表示复用线上已有的 SUPABASE_URL：从生成的配置里省略它，并强制 --keep-vars。 */
-let reuseDeployedSupabaseUrl = false;
-
-function resolveSupabaseUrl({ allowDryRunFallback = false } = {}) {
-  const envUrl = process.env.SUPABASE_URL?.trim();
-  const source = readFileSync(sourceConfig, 'utf8');
-  const configUrl = source.match(/SUPABASE_URL\s*=\s*"([^"]+)"/i)?.[1]?.trim() || '';
-  const url = envUrl || configUrl;
-  if (!url || /PROJECT_REF/i.test(url)) {
-    if (allowDryRunFallback) return 'https://dry-run.supabase.co';
-    // 更新部署：目标 Worker 已存在，线上已有正确的 SUPABASE_URL。
-    // 从生成的配置里省略该变量并强制 --keep-vars，让 Cloudflare 保留线上原值，
-    // 这样 CI（Workers Builds）无需把 Supabase 地址配进构建环境或提交进公开仓库。
-    if (workerAlreadyDeployed(workerName)) {
-      reuseDeployedSupabaseUrl = true;
-      console.log(`SUPABASE_URL not provided; reusing the value already deployed on Worker "${workerName}".`);
-      return null;
-    }
-    fail([
-      'SUPABASE_URL must be set to a real Supabase project URL before deploying.',
-      `Worker "${workerName || '(unnamed)'}" has not been deployed yet, so there is no existing value to reuse.`,
-      '',
-      '- New deployment: set SUPABASE_URL locally, or in Workers Builds > Settings > Variables and Secrets.',
-      '- Updating an existing Worker: its real name differs from the one above. Pass',
-      '  `--name <worker>` in the deploy command, or set CF_WORKER_NAME, and the deployed',
-      '  SUPABASE_URL will be reused automatically.',
-    ].join('\n'));
+/** 缓存目标 Worker 是否已存在，避免重复查询 wrangler。 */
+let existingWorkerChecked = false;
+let existingWorker = false;
+function isExistingWorker() {
+  if (isDryRun) return false;
+  if (!existingWorkerChecked) {
+    existingWorker = workerAlreadyDeployed(workerName);
+    existingWorkerChecked = true;
   }
-  if (!/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(url)) {
-    fail('SUPABASE_URL must be set to a real Supabase project URL before deploying.');
-  }
-  return url.replace(/\/$/, '');
+  return existingWorker;
 }
+
+function resolveRawStorageBackend() {
+  const raw = process.env.RAW_STORAGE_BACKEND?.trim().toLowerCase() || '';
+  if (!raw) return '';
+  if (raw !== 'd1' && raw !== 'supabase') {
+    fail(`Invalid RAW_STORAGE_BACKEND "${raw}". Expected "d1" or "supabase".`);
+  }
+  return raw;
+}
+
+const rawStorageBackend = resolveRawStorageBackend();
+const sourceTomlSnapshot = readFileSync(sourceConfig, 'utf8');
+const hasHyperdriveConfig = Boolean(ensureHyperdriveId(sourceTomlSnapshot))
+  || /binding\s*=\s*"HYPERDRIVE"/.test(sourceTomlSnapshot);
+const isD1OnlyMode = rawStorageBackend === 'd1'
+  || (!rawStorageBackend && !hasHyperdriveConfig);
+
+
 
 function resolveWorkersDevFlag() {
   const raw = process.env.CF_WORKERS_DEV?.trim().toLowerCase();
@@ -224,26 +219,36 @@ function ensureNamedD1Database(sourceToml, binding, defaultSuffix, envIdKey, env
   return { binding, id: createdId, name: title };
 }
 
+function setTomlVar(toml, key, value) {
+  const line = `${key} = "${value}"`;
+  const existingPattern = new RegExp(`^[ \\t]*${key}[ \\t]*=[ \\t]*"[^"]*"`, 'm');
+  if (existingPattern.test(toml)) {
+    return toml.replace(existingPattern, line);
+  }
+  if (/^\[vars\]\s*$/m.test(toml)) {
+    return toml.replace(/^(\[vars\]\s*)/m, `$1\n${line}\n`);
+  }
+  return `${toml.trimEnd()}\n\n[vars]\n${line}\n`;
+}
+
 function writeDeployConfig() {
   const source = readFileSync(sourceConfig, 'utf8');
-  const supabaseUrl = resolveSupabaseUrl({ allowDryRunFallback: isDryRun });
-  const commit = currentGitCommit();
-  let generated = supabaseUrl === null
-    // 整行删掉，配置里不含该变量 + --keep-vars ⇒ Cloudflare 保留线上已有值
-    ? source.replace(/^[ \t]*SUPABASE_URL[ \t]*=[ \t]*"[^"]*"[ \t]*\r?\n/m, '')
-    : source.replace(/SUPABASE_URL\s*=\s*"[^"]*"/, `SUPABASE_URL = "${supabaseUrl}"`);
-  generated = /\nCURRENT_GIT_COMMIT\s*=/.test(generated)
-    ? generated.replace(/CURRENT_GIT_COMMIT\s*=\s*"[^"]*"/, `CURRENT_GIT_COMMIT = "${commit}"`)
-    : generated.replace(/(\[vars\]\s*)/, `$1\nCURRENT_GIT_COMMIT = "${commit}"\n`);
+  let generated = source;
   const agentRepository = resolveAgentRepository(root);
-  generated = /\nCF_MONITOR_AGENT_REPOSITORY\s*=/.test(generated)
-    ? generated.replace(/CF_MONITOR_AGENT_REPOSITORY\s*=\s*"[^"]*"/, `CF_MONITOR_AGENT_REPOSITORY = "${agentRepository}"`)
-    : generated.replace(/(\[vars\]\s*)/, `$1\nCF_MONITOR_AGENT_REPOSITORY = "${agentRepository}"\n`);
-  const doLocationHint = process.env.DO_LOCATION_HINT?.trim().toLowerCase() || '';
-  if (doLocationHint) {
-    generated = /\nDO_LOCATION_HINT\s*=/.test(generated)
-      ? generated.replace(/DO_LOCATION_HINT\s*=\s*"[^"]*"/, `DO_LOCATION_HINT = "${doLocationHint}"`)
-      : generated.replace(/(\[vars\]\s*)/, `$1\nDO_LOCATION_HINT = "${doLocationHint}"\n`);
+  if (agentRepository && agentRepository !== 'synthetic/repository') {
+    generated = setTomlVar(generated, 'CF_MONITOR_AGENT_REPOSITORY', agentRepository);
+  } else if (isWorkersBuild && !isDryRun) {
+    fail(
+      'CF_MONITOR_AGENT_REPOSITORY must be set in Workers Builds (owner/repo); ' +
+      'refusing to overwrite the deployed value or frontend bundle with synthetic/repository.',
+    );
+  }
+  // DO_LOCATION_HINT and CURRENT_GIT_COMMIT are intentionally not persisted into [vars].
+  // Always honor existing Worker runtime vars via --keep-vars before falling back to HYPERDRIVE_ID inference.
+  const effectiveRawStorageBackend =
+    rawStorageBackend || (isExistingWorker() ? '' : (hasHyperdriveConfig ? 'supabase' : 'd1'));
+  if (effectiveRawStorageBackend) {
+    generated = setTomlVar(generated, 'RAW_STORAGE_BACKEND', effectiveRawStorageBackend);
   }
   generated = generated
     // Same-account deployments must not share counters just because their
@@ -260,6 +265,9 @@ function writeDeployConfig() {
     generated = /^\s*workers_dev\s*=/m.test(generated)
       ? generated.replace(/^\s*workers_dev\s*=.*$/m, `workers_dev = ${workersDevFlag}`)
       : `workers_dev = ${workersDevFlag}\n${generated}`;
+    generated = /^\s*preview_urls\s*=/m.test(generated)
+      ? generated.replace(/^\s*preview_urls\s*=.*$/m, `preview_urls = ${workersDevFlag}`)
+      : `preview_urls = ${workersDevFlag}\n${generated}`;
   }
   const placement = resolvePlacementConfig();
   if (placement && !/^\[placement\]/m.test(generated)) {
@@ -271,11 +279,14 @@ function writeDeployConfig() {
   if (hyperdriveId) {
     generated += `\n[[hyperdrive]]\nbinding = "HYPERDRIVE"\nid = "${hyperdriveId}"\n`;
   }
-  for (const d1Target of [
+  const d1Specs = [
     ensureNamedD1Database(source, 'DB', 'db', 'D1_DATABASE_ID', 'D1_DATABASE_NAME'),
     ensureNamedD1Database(source, 'ROLLUP_DB', 'rollup-db', 'ROLLUP_DB_DATABASE_ID', 'ROLLUP_DB_DATABASE_NAME'),
-    ensureNamedD1Database(source, 'RAW_DB', 'raw-db', 'RAW_DB_DATABASE_ID', 'RAW_DB_DATABASE_NAME'),
-  ]) {
+  ];
+  if (isD1OnlyMode || isExistingWorker() || process.env.RAW_DB_DATABASE_ID?.trim()) {
+    d1Specs.push(ensureNamedD1Database(source, 'RAW_DB', 'raw-db', 'RAW_DB_DATABASE_ID', 'RAW_DB_DATABASE_NAME'));
+  }
+  for (const d1Target of d1Specs) {
     if (d1Target) {
       generated += `\n[[d1_databases]]\nbinding = "${d1Target.binding}"\ndatabase_name = "${d1Target.name}"\ndatabase_id = "${d1Target.id}"\n`;
     }
@@ -286,16 +297,13 @@ function writeDeployConfig() {
 
 function writeDeploySecretsFile() {
   const secrets = Object.fromEntries(
-    [...requiredSecrets, ...supabaseSecretNames]
+    requiredSecrets
       .map(name => [name, process.env[name]?.trim() || ''])
       .filter(([, value]) => value),
   );
   if (Object.keys(secrets).length === 0) return false;
   const missing = requiredSecrets.filter(name => !secrets[name]);
   if (missing.length) fail(`Missing required Worker secrets in build environment: ${missing.join(', ')}`);
-  if (!supabaseSecretNames.some(name => secrets[name])) {
-    console.warn('[deploy] SUPABASE_SECRET_KEY not set; deploying in D1-only (RAW_DB) mode.');
-  }
   mkdirSync(dirname(deploySecretsFile), { recursive: true });
   writeFileSync(deploySecretsFile, JSON.stringify(secrets), { mode: 0o600 });
   return true;
@@ -320,17 +328,17 @@ function checkSecrets() {
   if (missing.length) {
     fail(`Missing required Worker secrets: ${missing.join(', ')}\nSet them with: npx wrangler secret put <NAME>`);
   }
-  if (!supabaseSecretNames.some(name => names.has(name))) {
-    fail('Missing required Worker secret: SUPABASE_SECRET_KEY\nSet it with: npx wrangler secret put SUPABASE_SECRET_KEY');
-  }
 }
 
 function buildWranglerDeployArgs() {
   const args = [...deployCommand, '--config', deployConfig, ...wranglerDeployArgs];
   // 名字来自 CF_WORKER_NAME 时要显式传给 wrangler，否则它会用配置里的默认名。
   if (workerNameFromEnv) args.push('--name', workerName);
-  // 复用线上 SUPABASE_URL 时必须带 --keep-vars，否则 Cloudflare 会删掉配置里没有的变量。
-  if (reuseDeployedSupabaseUrl && !wranglerDeployArgs.includes('--keep-vars')) args.push('--keep-vars');
+  // 更新既有 Worker 且未显式覆盖 RAW_STORAGE_BACKEND 时带 --keep-vars，
+  // 避免 Wrangler 清掉线上已有的普通变量。
+  if (!rawStorageBackend && isExistingWorker() && !wranglerDeployArgs.includes('--keep-vars')) {
+    args.push('--keep-vars');
+  }
   if (hasDeploySecretsFile) args.push('--secrets-file', deploySecretsFile);
   return args;
 }

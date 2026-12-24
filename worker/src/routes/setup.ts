@@ -58,8 +58,8 @@ async function setupInitRateLimit(c: SetupContext): Promise<Response | null> {
   return localSetupRateLimit(c, ip, bucket, SETUP_INIT_RATE_LIMIT_MAX, SETUP_INIT_RATE_LIMIT_WINDOW_MS);
 }
 
-function supabaseProjectRef(env: Bindings): string | null {
-  const url = env.SUPABASE_URL?.trim().replace(/\/+$/, '') || '';
+function parseSupabaseProjectRef(rawUrl: string): string | null {
+  const url = rawUrl.trim().replace(/\/+$/, '');
   return url.match(/^https:\/\/([a-z0-9-]+)\.supabase\.co$/i)?.[1] || null;
 }
 
@@ -226,32 +226,31 @@ setupRoutes.get('/database/init', async (c) => {
     return rateLimitResponse(c, 60);
   }
 
-  const projectRef = supabaseProjectRef(c.env);
-  if (await isDatabaseInitialized(c, projectRef) && !(await hasAdminSetupSession(c))) {
+  if (await isDatabaseInitialized(c, null) && !(await hasAdminSetupSession(c))) {
     return c.json({ error: 'Not Found' }, 404, { 'Cache-Control': 'no-store' });
   }
 
   return c.json({
-    ok: Boolean(projectRef),
-    project_ref: projectRef ? maskSupabaseProjectRef(projectRef) : null,
+    ok: true,
     migration_count: BUNDLED_SUPABASE_MIGRATIONS.length,
-  }, projectRef ? 200 : 503);
+  }, 200);
 });
 
 setupRoutes.post('/database/init', async (c) => {
   const limited = await setupInitRateLimit(c);
   if (limited) return limited;
 
-  const projectRef = supabaseProjectRef(c.env);
-  if (!projectRef) {
-    return c.json({ error: 'SUPABASE_URL is not configured as a Supabase project URL.' }, 503);
-  }
-
-  let payload: { accessToken?: unknown };
+  let payload: { projectUrl?: unknown; accessToken?: unknown };
   try {
-    payload = await c.req.json() as { accessToken?: unknown };
+    payload = await c.req.json() as { projectUrl?: unknown; accessToken?: unknown };
   } catch {
     return c.json({ error: 'Invalid JSON body.' }, 400);
+  }
+
+  const rawProjectUrl = typeof payload.projectUrl === 'string' ? payload.projectUrl : '';
+  const projectRef = parseSupabaseProjectRef(rawProjectUrl);
+  if (!projectRef) {
+    return c.json({ error: '请输入有效的 Supabase Project URL（例如 https://xxxx.supabase.co）。' }, 400);
   }
 
   const accessToken = typeof payload.accessToken === 'string' ? payload.accessToken.trim() : '';

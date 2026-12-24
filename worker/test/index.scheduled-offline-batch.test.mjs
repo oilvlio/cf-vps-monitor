@@ -28,8 +28,6 @@ test('runScheduled no longer triggers cron-based offline notifications', async (
   }
   const env = {
     SETTINGS_ENCRYPTION_KEY: 'synthetic-scheduled-settings-encryption-123456789',
-    SUPABASE_URL: 'https://synthetic.supabase.test',
-    SUPABASE_SECRET_KEY: 'sb_secret_synthetic',
     LIVE_DATA: {
       idFromName: value => value,
       idFromString: value => value,

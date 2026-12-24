@@ -45,7 +45,7 @@ test('resolveThemeDownload resolves THEME_URL, tag, and sha256', () => {
 
   const sha = 'a'.repeat(64);
   assert.deepEqual(
-    resolveThemeDownload({ themeUrl: 'https://github.com/o/r', tag: 'v1.2.3', sha256: sha.toUpperCase() }),
+    resolveThemeDownload({ themeUrl: 'https://github.com/o/r@v1.2.3', sha256: sha.toUpperCase() }),
     {
       downloadUrl: 'https://github.com/o/r/releases/download/v1.2.3/theme.tar.gz',
       tag: 'v1.2.3',
@@ -127,8 +127,7 @@ test('fetchAndInstallThirdPartyTheme installs into frontend/dist/mt/ and verifie
     const result = await fetchAndInstallThirdPartyTheme({
       root,
       env: {
-        THEME_URL: 'https://github.com/o/r',
-        tag: 'v1.0.0',
+        THEME_URL: 'https://github.com/o/r@v1.0.0',
         sha256,
       },
       fetchImpl: async (url) => {
@@ -196,7 +195,7 @@ test('fetchAndInstallThirdPartyTheme auto-verifies sha256 from GitHub Release AP
 
     const result = await fetchAndInstallThirdPartyTheme({
       root,
-      env: { THEME_URL: 'https://github.com/o/r', tag: 'v2.0.0' },
+      env: { THEME_URL: 'https://github.com/o/r@v2.0.0' },
       fetchImpl: async (url) => {
         if (url === 'https://api.github.com/repos/o/r/releases/tags/v2.0.0') {
           return new Response(JSON.stringify({

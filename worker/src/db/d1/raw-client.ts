@@ -1,17 +1,4 @@
-import { extractD1QueryMeta, getD1ReadSession, isD1NoSuchTableError, type D1DatabaseLike, type D1DatabaseSessionLike, type D1QueryMetaInfo } from './client';
-
-type D1PreparedStatementLike = ReturnType<D1DatabaseLike['prepare']>;
-
-async function runBatch(d1: D1DatabaseLike, statements: D1PreparedStatementLike[]): Promise<void> {
-  if (statements.length === 0) return;
-  if (typeof d1.batch === 'function') {
-    await d1.batch(statements);
-    return;
-  }
-  for (const stmt of statements) {
-    await stmt.run();
-  }
-}
+import { extractD1QueryMeta, getD1ReadSession, isD1NoSuchTableError, runD1Batch as runBatch, type D1DatabaseLike, type D1DatabaseSessionLike, type D1QueryMetaInfo } from './client';
 import type {
   HistoryMaintenanceResult,
   HistoryMaintenanceStatus,
@@ -24,6 +11,8 @@ import type {
   PersistClientReportInput,
   PersistClientReportsBatchItemResult,
 } from '../supabase-api/client';
+
+type D1PreparedStatementLike = ReturnType<D1DatabaseLike['prepare']>;
 
 /**
  * Cloudflare D1 RAW_DB 适配器（与 Hyperdrive Postgres 原始层适配器语义对齐）。
@@ -1168,8 +1157,10 @@ export async function deleteD1RawForClients(
 }
 
 /**
- * 双表轮换清理：周期 = max(recordHours, pingHours) / 2，保证物理保留窗口落在 [0.5x, 1.0x]，
- * 每次轮换通过 DROP TABLE 清空旧表，完全不消耗行级 DELETE 的 D1 写入配额。
+ * 双表轮换清理：周期 = max(recordHours, pingHours)，与 rollup-client.ts 对齐，
+ * 保证刚轮换后物理保留窗口仍落在 [1.0x, 2.0x]（避免保留期被腰斩到 0.5x）。
+ * 每次轮换通过 DROP TABLE 清空旧表，完全不消耗行级 DELETE 的 D1 写入配额；
+ * 回写最新一条的 GROUP BY 扫描每个完整保留周期（>= 48h）仅执行一次。
  */
 export async function maintainD1RawHistory(
   d1: D1DatabaseLike,
@@ -1179,7 +1170,7 @@ export async function maintainD1RawHistory(
   await ensureRawD1Schema(d1);
   const nowMs = parseTimeMs(now, Date.now());
   const maxHours = Math.max(clampHours(retention.recordHours), clampHours(retention.pingHours));
-  const rotationMs = Math.max(3_600_000, Math.floor((maxHours * 3_600_000) / 2));
+  const rotationMs = Math.max(3_600_000, maxHours * 3_600_000);
 
   const rotatedAtRaw = await getRawMetaValue(d1, 'rotated_at');
   const rotatedAtMs = rotatedAtRaw ? Date.parse(rotatedAtRaw) : NaN;

@@ -1,4 +1,4 @@
-import type { D1DatabaseLike, D1DatabaseSessionLike } from './client';
+import { runD1Batch, type D1DatabaseLike, type D1DatabaseSessionLike } from './client';
 import type {
   HistoryMaintenanceResult,
   HistoryMaintenanceStatus,
@@ -167,24 +167,6 @@ const BUCKET_SEC = 360; // 6 分钟统一桶粒度（与 Cron */6 及 Ping rollu
 // schema 初始化、水位线读写和写入/清理路径继续直接走主库 binding，避免弱一致读影响写逻辑。
 function getRollupReadDb(d1: D1DatabaseLike): D1DatabaseSessionLike {
   return typeof d1.withSession === 'function' ? d1.withSession('first-unconstrained') : d1;
-}
-
-const D1_BATCH_CHUNK_SIZE = 100;
-
-async function runD1Batch(
-  d1: D1DatabaseLike,
-  statements: ReturnType<D1DatabaseLike['prepare']>[],
-): Promise<void> {
-  if (statements.length === 0) return;
-  if (typeof d1.batch === 'function') {
-    for (let i = 0; i < statements.length; i += D1_BATCH_CHUNK_SIZE) {
-      await d1.batch(statements.slice(i, i + D1_BATCH_CHUNK_SIZE));
-    }
-    return;
-  }
-  for (const stmt of statements) {
-    await stmt.run();
-  }
 }
 
 function isNoSuchTableError(error: unknown): boolean {
@@ -653,16 +635,21 @@ export async function pruneRollupD1(
     return { deleted_rows: 0, deleted: { host_rollup: 0, ping_rollup: 0 } };
   }
 
-  // 按 rollup_preserve_time/2 轮换：DROP 旧表（DDL，无逐行 DELETE 写入与全表扫描读），重命名当前表并重建 WITHOUT ROWID 新表
-  await d1.prepare('DROP TABLE IF EXISTS host_rollup_old').run();
-  await d1.prepare('ALTER TABLE host_rollup RENAME TO host_rollup_old').run();
-  await d1.prepare(createHostRollupSql('host_rollup')).run();
-
-  await d1.prepare('DROP TABLE IF EXISTS ping_rollup_old').run();
-  await d1.prepare('ALTER TABLE ping_rollup RENAME TO ping_rollup_old').run();
-  await d1.prepare(createPingRollupSql('ping_rollup')).run();
-
-  await setRollupWatermark(d1, ROTATION_FAMILY, nowIso, nowIso);
+  // 按完整 rollup_preserve_time 原子轮换（确保刚轮换后仍保留 [1.0x, 2.0x] 历史数据）：
+  // 通过单次 d1.batch 执行 DROP/RENAME/CREATE 与水位更新，避免中途失败导致表缺失或重复轮换丢数据。
+  await runD1Batch(d1, [
+    d1.prepare('DROP TABLE IF EXISTS host_rollup_old'),
+    d1.prepare('ALTER TABLE host_rollup RENAME TO host_rollup_old'),
+    d1.prepare(createHostRollupSql('host_rollup')),
+    d1.prepare('DROP TABLE IF EXISTS ping_rollup_old'),
+    d1.prepare('ALTER TABLE ping_rollup RENAME TO ping_rollup_old'),
+    d1.prepare(createPingRollupSql('ping_rollup')),
+    d1.prepare(
+      `INSERT INTO rollup_state (family, watermark, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(family) DO UPDATE SET watermark = excluded.watermark, updated_at = excluded.updated_at`,
+    ).bind(ROTATION_FAMILY, nowIso, nowIso),
+  ]);
   rollupRotationMetaCache.set(d1 as unknown as object, {
     rotationSec: nowSec,
     hasHostOld: true,

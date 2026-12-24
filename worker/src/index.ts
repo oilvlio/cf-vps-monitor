@@ -43,8 +43,6 @@ import type {
 import { doesAlertScopeMatchClient } from './policy/resolve';
 
 type RuntimeBindings = {
-  SUPABASE_URL?: string;
-  SUPABASE_SECRET_KEY?: string;
   JWT_SECRET?: string;
   SETTINGS_ENCRYPTION_KEY?: string;
   CURRENT_GIT_COMMIT?: string;
@@ -83,6 +81,7 @@ const CSRF_REJECTION_AUDIT_THROTTLE_MAX_ENTRIES = 512;
 const ADMIN_SESSION_EDGE_CACHE_SECONDS = 30;
 const RECORD_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const RECORD_CLEANUP_LAST_RUN_KEY = 'maintenance_last_cleanup_at';
+const MAX_HISTORY_PRUNE_BATCHES_PER_RUN = 5;
 const csrfRejectionAuditThrottle = new Map<string, { expiresAt: number }>();
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -547,32 +546,44 @@ async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promis
     return;
   }
 
-  const maintenance = await db.maintainHistory(context.database, now.toISOString());
+  let maintenanceDeletedRows = 0;
+  let maintenanceHasMore = false;
+  const maintenanceDeleted: Record<string, number> = {};
+  for (let batch = 0; batch < MAX_HISTORY_PRUNE_BATCHES_PER_RUN; batch += 1) {
+    const step = await db.maintainHistory(context.database, now.toISOString());
+    maintenanceDeletedRows += step.deleted_rows;
+    for (const [key, value] of Object.entries(step.deleted)) {
+      maintenanceDeleted[key] = (maintenanceDeleted[key] || 0) + Number(value || 0);
+    }
+    maintenanceHasMore = Boolean(step.has_more);
+    if (!maintenanceHasMore) break;
+  }
   const auditHours = Math.min(750, Math.max(24, Number(settings['audit_log_preserve_time'] || 750)));
 
   const auditBefore = new Date(now.getTime() - auditHours * 60 * 60 * 1000).toISOString();
 
   const auditDeleted = await db.deleteOldAuditLogs(context.database, auditBefore);
-  const hasMore = auditDeleted.has_more;
+  const hasMore = maintenanceHasMore || auditDeleted.has_more;
   const deleted = {
-    records: maintenance.deleted.records || 0,
-    ping_snapshots: maintenance.deleted.ping_snapshots || 0,
-    ping_rollup: maintenance.deleted.ping_rollup || 0,
-    host_rollup: maintenance.deleted.host_rollup || 0,
+    records: maintenanceDeleted.records || 0,
+    ping_snapshots: maintenanceDeleted.ping_snapshots || 0,
+    ping_rollup: maintenanceDeleted.ping_rollup || 0,
+    host_rollup: maintenanceDeleted.host_rollup || 0,
     audit_logs: auditDeleted.audit_logs,
   };
-  // Audit cleanup retains its own continuation contract.
+  // Keep maintenance_last_cleanup_at unstamped while raw history or audit logs
+  // still have backlog so the */6 cron drains the remainder instead of sleeping 24h.
   if (!hasMore) {
     await db.setSetting(context.database, RECORD_CLEANUP_LAST_RUN_KEY, now.toISOString());
   }
   const deletedRows = Object.values(deleted).reduce((sum, value) => sum + Number(value || 0), 0);
-  if (deletedRows === 0) {
+  if (deletedRows === 0 && !hasMore) {
     return;
   }
   await db.insertAuditLog(context.database, 'system', 'cron_cleanup', `分批清理${hasMore ? '待续' : '完成'}: ${JSON.stringify({
       before: { audit_logs: auditBefore },
     deleted,
-    deleted_rows: maintenance.deleted_rows,
+    deleted_rows: maintenanceDeletedRows,
     has_more: hasMore,
   })}`);
 }
@@ -702,9 +713,13 @@ async function runScheduled(env: Bindings, cron?: string): Promise<void> {
       return results;
     }]);
   }
+  // runRecordCleanup checks maintenance_last_cleanup_at internally:
+  // when caught up it is a no-op for 24h; when has_more is true it drains on */6.
+  if (runLowFreq || runRollup) {
+    steps.push(['cron_cleanup', 'cron_cleanup_error', '记录清理', () => runRecordCleanup(context, now)]);
+  }
   if (runLowFreq) {
     steps.push(
-      ['cron_cleanup', 'cron_cleanup_error', '记录清理', () => runRecordCleanup(context, now)],
       ['cron_expiry', 'cron_expiry_error', '到期提醒检查', () => runExpiryCheck(context, now)],
     );
   }

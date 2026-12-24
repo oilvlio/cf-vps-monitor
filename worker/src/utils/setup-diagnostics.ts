@@ -17,7 +17,6 @@ const SECRET_DETAIL_KEY_PATTERN = [
   'telegram_chat_id',
   'token',
   'token_hash',
-  'viewer_token',
 ].join('|');
 const SECRET_QUERY_PARAM_PATTERN = [
   'access_token',
@@ -27,7 +26,6 @@ const SECRET_QUERY_PARAM_PATTERN = [
   'secret',
   'token',
   'token_hash',
-  'viewer_token',
 ].join('|');
 const secretQuotedValuePattern = new RegExp(
   `((?:^|[\\s{,;])["']?(?:${SECRET_DETAIL_KEY_PATTERN})["']?\\s*[:=]\\s*["'])[^"']+(["'])`,

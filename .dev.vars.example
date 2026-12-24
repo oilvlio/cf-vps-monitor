@@ -1,5 +1,7 @@
 # Cloudflare 部署按钮 / Wrangler 本地开发模板。
-# 这里只放 Worker Secret；普通变量 SUPABASE_URL 由 wrangler.toml 的 [vars] 声明。
+# 这里只放 Worker Secret；普通变量由 wrangler.toml 的 [vars] 声明。
 # 本地开发：把本文件复制为 worker/.dev.vars（wrangler dev 的工作目录是 worker/）。
-SUPABASE_SECRET_KEY=replace-with-supabase-secret-key-sb_secret
 JWT_SECRET=replace-with-a-long-random-local-dev-secret-at-least-32-bytes
+SETTINGS_ENCRYPTION_KEY=replace-with-another-long-random-secret-at-least-32-bytes
+# 可选：仅 Supabase/Postgres 模式或管理员恢复需要
+# SUPABASE_SECRET_KEY=replace-with-supabase-secret-key-sb_secret

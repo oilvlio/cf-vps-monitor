@@ -407,14 +407,6 @@ async function timingSafeEqualString(actual: string | undefined, expected: strin
 }
 
 function resolveRecoverySecret(env: Bindings): { kind: RecoverySecretKind; secret: string; label: string } | null {
-  const supabaseSecret = env.SUPABASE_SECRET_KEY?.trim() || '';
-  if (supabaseSecret) {
-    return {
-      kind: 'supabase',
-      secret: supabaseSecret,
-      label: 'Supabase Secret key',
-    };
-  }
   const encryptionKey = env.SETTINGS_ENCRYPTION_KEY?.trim() || '';
   if (encryptionKey) {
     return {
@@ -569,7 +561,7 @@ publicRoutes.post('/admin/recovery', async (c) => {
   // empty-account observation must never grant authorization to reset an owner.
   const recoverySecret = resolveRecoverySecret(c.env);
   if (!recoverySecret) {
-    return c.json({ error: '当前部署未配置 SUPABASE_SECRET_KEY 或 SETTINGS_ENCRYPTION_KEY，无法创建或重置管理员' }, 400);
+    return c.json({ error: '当前部署未配置 SETTINGS_ENCRYPTION_KEY，无法创建或重置管理员' }, 400);
   }
   if (
     !serviceRoleKey ||

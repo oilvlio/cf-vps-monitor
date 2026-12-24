@@ -631,6 +631,7 @@ export async function maintainHistory(database: QueryDatabase, now: string): Pro
       ...d1Result.deleted,
       ...(trafficDeleted > 0 ? { traffic_daily: trafficDeleted } : {}),
     },
+    ...(rawResult.has_more ? { has_more: true } : {}),
   };
 }
 

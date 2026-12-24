@@ -125,6 +125,7 @@ export type DeleteOldRowsOptions = {
 export type HistoryMaintenanceResult = {
   deleted_rows: number;
   deleted: Record<string, number>;
+  has_more?: boolean;
 };
 
 export type HistoryDeleteCounts = {

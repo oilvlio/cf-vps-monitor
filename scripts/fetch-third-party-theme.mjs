@@ -227,18 +227,38 @@ export function transformThemeIndexHtml(html, { themeShort = '', siteTitle = '' 
   return output;
 }
 
+function splitThemeUrlAndTag(rawInput) {
+  const input = String(rawInput || '').trim();
+  const schemeEnd = input.indexOf('://');
+  if (schemeEnd === -1) return { urlWithoutTag: input, inlineTag: '' };
+  const pathStart = input.indexOf('/', schemeEnd + 3);
+  if (pathStart === -1) return { urlWithoutTag: input, inlineTag: '' };
+  const atIndex = input.lastIndexOf('@');
+  if (atIndex > pathStart && atIndex < input.length - 1) {
+    return {
+      urlWithoutTag: input.slice(0, atIndex).trim(),
+      inlineTag: input.slice(atIndex + 1).trim(),
+    };
+  }
+  return { urlWithoutTag: input, inlineTag: '' };
+}
+
 /**
- * Resolve the archive download URL and optional sha256 from `THEME_URL`, `tag`, and `sha256`.
+ * Resolve the archive download URL and optional sha256 from `THEME_URL` (`url@tag`, default `@latest`) and `sha256`.
  */
 export function resolveThemeDownload({
   themeUrl = '',
   tag = '',
   sha256 = '',
 } = {}) {
-  const rawUrl = String(themeUrl || '').trim();
+  const { urlWithoutTag: rawUrl, inlineTag } = splitThemeUrlAndTag(themeUrl);
   if (!rawUrl) return null;
 
-  const rawTag = String(tag || '').trim();
+  const explicitTag = String(tag || '').trim();
+  if (inlineTag && explicitTag && inlineTag !== explicitTag) {
+    throw new Error(`Conflicting theme tags: THEME_URL has "@${inlineTag}" while tag is "${explicitTag}".`);
+  }
+  const rawTag = inlineTag || explicitTag;
   const rawSha = String(sha256 || '').trim().toLowerCase();
   if (rawSha && !/^[a-f0-9]{64}$/.test(rawSha)) {
     throw new Error('THEME_SHA256 / sha256 must be a 64-character hex SHA-256 digest.');
@@ -397,7 +417,7 @@ export async function fetchAndInstallThirdPartyTheme({
 } = {}) {
   const targetDir = join(root, 'frontend', 'dist', 'mt');
   const themeUrl = env.THEME_URL?.trim() || '';
-  const tag = env.THEME_TAG?.trim() || env.tag?.trim() || '';
+  const tag = '';
   const sha256 = (env.THEME_SHA256 ?? env.sha256 ?? '').trim().toLowerCase();
 
   const distDir = join(root, 'frontend', 'dist');

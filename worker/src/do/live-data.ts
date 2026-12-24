@@ -1534,6 +1534,19 @@ export class LiveDataDO {
       const periodChanged = current.periodStart !== periodStart;
       if (!current.inFlight && (due.length > 0 || periodChanged)) {
         if (deferBackgroundWrite) {
+          // 冷启动 / 跨周期时内存里没有合计：先做一次只读查询（空样本不写库），
+          // 避免这份 report 以 0 推给页面。写库仍走下面的合并批次。
+          if (periodChanged) {
+            try {
+              const totals = await db.applyTrafficSamples(database, clientId, [], periodStart, dateKey);
+              current.up = totals.up;
+              current.down = totals.down;
+              current.periodStart = periodStart;
+              current.base = undefined;
+            } catch (error) {
+              this.noteTrafficError(database, clientId, error);
+            }
+          }
           const alreadyQueuedPeriod = this.pendingPersist.get(clientId)?.trafficFrom === periodStart;
           if (due.length > 0 || !alreadyQueuedPeriod) {
             pendingTraffic = { samples: due, periodStart, dateKey };

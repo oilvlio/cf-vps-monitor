@@ -14,7 +14,7 @@ import { invalidateAdminSessionCache } from '../auth/admin-session';
 import { hashPassword, validateAdminPasswordStrength, verifyPassword } from '../auth/password';
 import { clearMfaStepUpCookie, setAdminSessionCookie, setMfaStepUpCookie } from '../auth/session';
 import { SETTING_SCHEMA, buildAdminSettings, sanitizeSettingsForStorage, validateHistoryRetentionInvariant } from '../settings/schema';
-import { getCloudflareClientIp, normalizeRateLimitIp } from '../utils/request-ip';
+import { getCloudflareClientIp } from '../utils/request-ip';
 import { pingTaskLimitError, validatePingTaskInput } from '../utils/ping-task';
 import { generateAgentToken, hashAgentToken, validateClientCreateInput, validateClientUpdateInput } from '../utils/client';
 import { validateAlertRuleInput } from '../utils/notification';
@@ -29,21 +29,15 @@ import { sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
 import { readLiveSnapshot } from '../utils/do-response';
 import { readJsonWithLimit } from '../utils/request-body';
 import { liveDataStub as liveDataObjectStub } from '../utils/live-data-object';
-import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
+import { isServerTimingEnabled } from '../utils/server-timing';
+import { extractD1QueryMeta } from '../db/d1/client';
 import {
   auditLoginFailure,
-  clearLoginFailures,
   deleteAdminSessionEdgeCache,
-  getLoginRetryAfterSeconds,
   invalidatePublicMetadataCache,
-  loadLoginRateLimitStates,
-  mfaRateLimitBuckets,
-  recordLoginFailure,
 } from './public';
-import { META_CACHE_KEYS } from '../monitor/cache/meta-d1';
 import { invalidateAgentClientAuthCache } from './client';
 import { clearMetricsMetaCache } from '../monitor/services/metrics';
-import { clearAdminNodesCache } from './monitor-compat';
 import { getDatabase, type AppDatabase } from '../db/provider';
 import {
   bestEffortRecordHealthEvent,
@@ -55,23 +49,24 @@ const adminRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 type AdminContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 const MAX_ADMIN_USERNAME_BYTES = 64;
 const MIN_JWT_SECRET_BYTES = 32;
-const ADMIN_CLIENTS_CACHE_MS = 5_000;
-const ADMIN_PING_TASKS_CACHE_MS = 5_000;
-const ADMIN_PING_TASKS_EDGE_CACHE_SECONDS = 15;
-const ADMIN_SETTINGS_SCOPE_CACHE_MS = 10_000;
 const HEALTH_CACHE_MS = 30_000;
 const ALLOWED_CLIENT_IDS_CACHE_MS = 30_000;
 const RECORD_PERSISTENCE_SETTING_KEYS = new Set([
   'record_enabled',
   'ping_record_preserve_time',
 ]);
-const HISTORY_RETENTION_SETTING_KEYS = new Set(['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time']);
+const HISTORY_RETENTION_SETTING_KEYS = new Set(['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time', 'rollup_bucket_minutes']);
+function settingsSaveErrorMessage(error: unknown): string {
+  // 凭据加密需要 SETTINGS_ENCRYPTION_KEY；缺失/过短时给出可操作的提示，而不是笼统的 500。
+  return error instanceof Error && error.message.includes('SETTINGS_ENCRYPTION_KEY')
+    ? '服务端未配置 SETTINGS_ENCRYPTION_KEY（至少 32 字节），无法保存凭据类设置'
+    : '保存失败';
+}
 const SETTINGS_SCOPE_KEYS = {
   site: [
     'site_title',
     'site_subtitle',
     'site_description',
-    'language',
     'script_domain',
   ],
   general: [
@@ -80,6 +75,7 @@ const SETTINGS_SCOPE_KEYS = {
     'record_preserve_time',
     'ping_record_preserve_time',
     'rollup_preserve_time',
+    'rollup_bucket_minutes',
     'audit_log_preserve_time',
   ],
   notification: [
@@ -107,7 +103,7 @@ type LiveClientMeta = Partial<Omit<db.Client, 'token_hash'>> & Pick<db.Client, '
 
 type HealthCheckBody = {
   ok: boolean;
-  database_provider: 'supabase-api';
+  database_provider: 'hyperdrive-pg' | 'd1-raw';
   checked_at: string;
   cache: 'hit' | 'miss' | 'refresh';
   deep: boolean;
@@ -130,9 +126,6 @@ type AdminJsonBodyMessages = {
 type TimingMetric = { name: string; dur: number };
 
 let allowedClientIdsCache: { value: Set<string>; expiresAt: number } | null = null;
-let adminClientsCache: { value: db.Client[]; expiresAt: number } | null = null;
-let adminPingTasksCache: { value: db.PingTask[]; expiresAt: number } | null = null;
-const adminSettingsScopeCache = new Map<string, { value: Record<string, string>; expiresAt: number }>();
 let healthCheckCache: HealthCheckCacheEntry | null = null;
 
 async function timed<T>(metrics: TimingMetric[], name: string, fn: () => Promise<T>): Promise<T> {
@@ -145,7 +138,7 @@ async function timed<T>(metrics: TimingMetric[], name: string, fn: () => Promise
 }
 
 function setServerTiming(c: AdminContext, metrics: TimingMetric[]): void {
-  if (metrics.length === 0) return;
+  if (!isServerTimingEnabled(c.env) || metrics.length === 0) return;
   c.header('Server-Timing', metrics.map(metric => `${metric.name};dur=${metric.dur.toFixed(1)}`).join(', '));
 }
 
@@ -194,26 +187,12 @@ function invalidateAllowedClientIdsCache(): void {
   allowedClientIdsCache = null;
 }
 
-function adminClientsEdgeCacheRequest(): Request {
-  return new Request('https://cf-monitor.internal/cache/admin/clients/v2', { method: 'GET' });
-}
-
-function adminPingTasksEdgeCacheRequest(): Request {
-  return new Request('https://cf-monitor.internal/cache/admin/ping/v2', { method: 'GET' });
-}
-
-function invalidateAdminClientsCache(): void {
-  adminClientsCache = null;
-  clearAdminNodesCache();
-}
-
 function invalidateAdminPingTasksCache(c?: AdminContext): void {
-  adminPingTasksCache = null;
   clearMetricsMetaCache(c?.env, adminWaitUntil(c));
 }
 
 function invalidateAdminSettingsCache(): void {
-  adminSettingsScopeCache.clear();
+  // 后台设置已改为直读 DB，无需清理 isolate 内存缓存。
 }
 
 function adminWaitUntil(c?: AdminContext): ((task: Promise<unknown>) => void) | undefined {
@@ -225,54 +204,9 @@ function adminWaitUntil(c?: AdminContext): ((task: Promise<unknown>) => void) | 
   }
 }
 
-function invalidateAdminPublicMetadata(c?: AdminContext, keys?: readonly string[]): Promise<void> {
+function invalidateAdminPublicMetadata(c?: AdminContext, keys?: readonly ('publicClients' | 'pingTasks' | 'historySettings')[]): Promise<void> {
   invalidatePublicMetadataCache(c?.env, adminWaitUntil(c), keys);
   return Promise.resolve();
-}
-
-function purgeAdminClientsEdgeCache(c: AdminContext): Promise<boolean> {
-  if (typeof caches === 'undefined') return Promise.resolve(false);
-  const task = caches.default.delete(adminClientsEdgeCacheRequest()).catch(() => false);
-  if (c?.executionCtx?.waitUntil) c.executionCtx.waitUntil(task);
-  return task;
-}
-
-function purgeAdminPingTasksEdgeCache(c: AdminContext): void {
-  if (typeof caches === 'undefined') return;
-  const task = caches.default.delete(adminPingTasksEdgeCacheRequest()).catch(() => false);
-  if (c?.executionCtx?.waitUntil) c.executionCtx.waitUntil(task);
-  else void task;
-}
-
-async function getAdminPingTasksEdgeCache(): Promise<Response | null> {
-  if (typeof caches === 'undefined') return null;
-  try {
-    const cached = await caches.default.match(adminPingTasksEdgeCacheRequest());
-    if (!cached) return null;
-    const headers = new Headers(cached.headers);
-    headers.set('Cache-Control', 'no-store');
-    headers.set('X-CF-VPS-Monitor-Admin-Ping-Cache', 'edge-hit');
-    return new Response(cached.body, {
-      status: cached.status,
-      statusText: cached.statusText,
-      headers,
-    });
-  } catch {
-    return null;
-  }
-}
-
-function putAdminPingTasksEdgeCache(c: AdminContext, tasks: db.PingTask[]): void {
-  if (typeof caches === 'undefined') return;
-  const response = new Response(JSON.stringify(tasks), {
-    headers: {
-      'Content-Type': 'application/json; charset=UTF-8',
-      'Cache-Control': `public, max-age=${ADMIN_PING_TASKS_EDGE_CACHE_SECONDS}`,
-    },
-  });
-  const task = caches.default.put(adminPingTasksEdgeCacheRequest(), response).catch(() => undefined);
-  if (c.executionCtx?.waitUntil) c.executionCtx.waitUntil(task);
-  else void task;
 }
 
 function hideAdminClientToken(client: db.Client): Omit<db.Client, 'token_hash'> {
@@ -285,33 +219,6 @@ function liveDataStub(c: AdminContext) {
 }
 
 
-
-async function listAdminClientsCached(database: db.QueryDatabase, force = false): Promise<db.Client[]> {
-  const now = Date.now();
-  if (!force && adminClientsCache && adminClientsCache.expiresAt > now) {
-    return adminClientsCache.value;
-  }
-
-  const clients = await db.listClients(database);
-  adminClientsCache = {
-    value: clients,
-    expiresAt: Date.now() + ADMIN_CLIENTS_CACHE_MS,
-  };
-  return clients;
-}
-
-async function listAdminPingTasksCached(database: db.QueryDatabase, force = false): Promise<db.PingTask[]> {
-  const now = Date.now();
-  if (!force && adminPingTasksCache && adminPingTasksCache.expiresAt > now) {
-    return adminPingTasksCache.value;
-  }
-  const tasks = await db.listPingTasks(database);
-  adminPingTasksCache = {
-    value: tasks,
-    expiresAt: Date.now() + ADMIN_PING_TASKS_CACHE_MS,
-  };
-  return tasks;
-}
 
 async function syncLiveClientMeta(
   c: AdminContext,
@@ -580,41 +487,13 @@ async function runDoProbe(c: AdminContext, checkedAt: string): Promise<HealthEve
   }
 }
 
-async function runRateLimitProbe(c: AdminContext, checkedAt: string): Promise<HealthEvent> {
-  const namespace = c.env.RATE_LIMIT;
-  if (!namespace) {
-    return healthEvent('rate_limit_probe', 'error', 'RATE_LIMIT binding is missing; sensitive routes are using per-isolate limits', checkedAt);
-  }
-  try {
-    // 只读探针：不写入限流计数，避免健康检查本身消耗 DO 额度。
-    const stub = rateLimitStub(namespace, RATE_LIMIT_OBJECT_NAMES.healthProbe, c.env.DO_LOCATION_HINT);
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort('rate limit durable object fetch timed out'), 3_000);
-    const response = await (async () => {
-      try {
-        return await stub.fetch(new Request('https://do/health', {
-          method: 'GET',
-          signal: controller.signal,
-        }));
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    })();
-    return response.ok
-      ? healthEvent('rate_limit_probe', 'ok', 'RATE_LIMIT binding responded', checkedAt)
-      : healthEvent('rate_limit_probe', 'error', `RATE_LIMIT probe returned HTTP ${response.status}`, checkedAt);
-  } catch (error) {
-    return healthEvent('rate_limit_probe', 'error', `RATE_LIMIT probe failed: ${errorDetail(error)}`, checkedAt);
-  }
-}
-
 function runSecretProbe(env: Bindings, checkedAt: string): HealthEvent {
   const missing: string[] = [];
   if (new TextEncoder().encode(env.JWT_SECRET?.trim() || '').length < MIN_JWT_SECRET_BYTES) {
     missing.push('JWT_SECRET must be at least 32 bytes');
   }
-  if (!env.SUPABASE_SECRET_KEY?.trim()) {
-    missing.push('SUPABASE_SECRET_KEY is required');
+  if (!env.SETTINGS_ENCRYPTION_KEY?.trim() && !env.SUPABASE_SECRET_KEY?.trim()) {
+    missing.push('SETTINGS_ENCRYPTION_KEY (or SUPABASE_SECRET_KEY) is required');
   }
   if (missing.length > 0) {
     return healthEvent('secret_probe', 'error', missing.join('; '), checkedAt);
@@ -626,13 +505,18 @@ async function buildHealthCheck(c: AdminContext, deep: boolean, cacheState: Heal
   const checkedAt = new Date().toISOString();
   const database = getDatabase(c.env);
   const components: Record<string, HealthEvent | null> = {};
-  const databaseProbe = healthEvent('database_connection_probe', 'ok', 'Supabase HTTP API/RPC configured', checkedAt);
+  const activeRawBackend = await db.getActiveRawBackend(database);
+  const databaseProbe = healthEvent(
+    'database_connection_probe',
+    'ok',
+    activeRawBackend === 'd1' ? 'D1 RAW_DB configured' : 'Hyperdrive Postgres configured',
+    checkedAt,
+  );
   components.database_connection_probe = databaseProbe;
 
   components.agent_token_hygiene_probe = await runAgentTokenHygieneProbe(database, checkedAt);
 
   components.do_binding_probe = await runDoProbe(c, checkedAt);
-  components.rate_limit_probe = await runRateLimitProbe(c, checkedAt);
   components.secret_probe = runSecretProbe(c.env, checkedAt);
   const historyMaintenance = deep
     ? await db.getHistoryMaintenanceStatus(database).catch(() => null)
@@ -643,7 +527,7 @@ async function buildHealthCheck(c: AdminContext, deep: boolean, cacheState: Heal
   return {
     body: {
       ok,
-      database_provider: 'supabase-api',
+      database_provider: activeRawBackend === 'd1' ? 'd1-raw' : 'hyperdrive-pg',
       checked_at: checkedAt,
       cache: cacheState,
       deep,
@@ -678,12 +562,9 @@ function parseUniqueStringList(value: unknown, maxItems = 100): { ok: true; valu
 // 获取所有客户端（含隐藏的）
 adminRoutes.get('/clients', async (c) => {
   const metrics: TimingMetric[] = [];
-  const refresh = c.req.query('refresh') === '1' || c.req.query('refresh') === 'true';
-  const cacheHit = !refresh && Boolean(adminClientsCache && adminClientsCache.expiresAt > Date.now());
   const database = getDatabase(c.env);
-  const clients = await timed(metrics, cacheHit ? 'memory_cache' : 'db_list_clients', () => listAdminClientsCached(database, refresh));
+  const clients = await timed(metrics, 'db_list_clients', () => db.listClients(database));
   const safeClients = clients.map(hideAdminClientToken);
-  c.header('X-CF-VPS-Monitor-Admin-Clients-Cache', refresh ? 'refresh' : (cacheHit ? 'hit' : 'miss'));
   c.header('Cache-Control', 'no-store');
   setServerTiming(c, metrics);
   return c.json(safeClients);
@@ -710,17 +591,14 @@ adminRoutes.post('/clients/add', async (c) => {
         uuid,
         token_hash: tokenHash,
         name,
+        ...(group ? { group } : {}),
       }));
-      if (group) {
-        createdClient = (await timed(metrics, 'db_update_group', () => db.updateClientAndReturn(database, uuid, { group }))) || createdClient;
-      }
     } catch (error) {
       if (isClientUniqueConflict(error)) return c.json({ error: '客户端 UUID 或 Token 已存在' }, 409);
       throw error;
     }
     const safeClient = hideAdminClientToken(createdClient);
-    invalidateAdminClientsCache();
-    const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]);
+    const publicMetadataPurge = invalidateAdminPublicMetadata(c, ['publicClients']);
     invalidateAgentClientAuthCache({ uuid });
     invalidateAllowedClientIdsCache();
     const networkOverrides: Partial<Record<'ipv4' | 'ipv6' | 'region', string>> = {};
@@ -734,7 +612,6 @@ adminRoutes.post('/clients/add', async (c) => {
       await Promise.all([
         syncLiveClientMeta(c, safeClient, networkOverrides).catch(() => undefined),
         publicMetadataPurge.catch(() => undefined),
-        purgeAdminClientsEdgeCache(c),
       ]);
     });
 
@@ -768,14 +645,12 @@ adminRoutes.post('/clients/:uuid/edit', async (c) => {
     const updatedClient = await timed(metrics, 'db_update', () => db.updateClientAndReturn(database, uuid, validated.client));
     if (!updatedClient) return c.json({ error: '客户端不存在' }, 404);
     const safeClient = hideAdminClientToken(updatedClient);
-    invalidateAdminClientsCache();
-    const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]);
+    const publicMetadataPurge = invalidateAdminPublicMetadata(c, ['publicClients']);
     invalidateAgentClientAuthCache({ uuid });
     await timed(metrics, 'post_write_cache', async () => {
       await Promise.all([
         syncLiveClientMeta(c, safeClient).catch(() => undefined),
         publicMetadataPurge.catch(() => undefined),
-        purgeAdminClientsEdgeCache(c),
       ]);
     });
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'client_edit', `编辑客户端: ${uuid}`));
@@ -798,21 +673,18 @@ adminRoutes.post('/clients/:uuid/remove', async (c) => {
       await timed(metrics, 'post_write_cache', async () => {
         await Promise.all([
           removeLiveClient(c, uuid).catch(() => undefined),
-          purgeAdminClientsEdgeCache(c),
-        ]);
+          ]);
       });
       setServerTiming(c, metrics);
       return c.json({ error: '客户端不存在', removed: 0 }, 404);
     }
-    invalidateAdminClientsCache();
-    const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]);
+    const publicMetadataPurge = invalidateAdminPublicMetadata(c, ['publicClients']);
     invalidateAgentClientAuthCache({ uuid });
     invalidateAllowedClientIdsCache();
     await timed(metrics, 'post_write_cache', async () => {
       await Promise.all([
         removeLiveClient(c, uuid).catch(() => undefined),
         publicMetadataPurge.catch(() => undefined),
-        purgeAdminClientsEdgeCache(c),
       ]);
     });
     runAdminBackground(c, (async () => {
@@ -845,12 +717,10 @@ adminRoutes.post('/clients/:uuid/enrollment', async (c) => {
     if (!rotated) {
       return c.json({ error: '客户端不存在' }, 404);
     }
-    invalidateAdminClientsCache();
     invalidateAgentClientAuthCache({ uuid });
     await Promise.all([
       disconnectLiveClient(c, uuid).catch(() => undefined),
-      invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]).catch(() => undefined),
-      purgeAdminClientsEdgeCache(c),
+      invalidateAdminPublicMetadata(c, ['publicClients']).catch(() => undefined),
     ]);
   }
   const enrollment = generateAgentToken();
@@ -870,13 +740,11 @@ adminRoutes.post('/clients/:uuid/token/rotate', async (c) => {
   }
 
   await db.rotateClientToken(database, uuid, null);
-  invalidateAdminClientsCache();
-  const publicMetadataPurge = invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]);
+  const publicMetadataPurge = invalidateAdminPublicMetadata(c, ['publicClients']);
   invalidateAgentClientAuthCache({ uuid });
   await Promise.all([
     disconnectLiveClient(c, uuid).catch(() => undefined),
     publicMetadataPurge.catch(() => undefined),
-    purgeAdminClientsEdgeCache(c),
   ]);
   await db.insertAuditLog(database, c.get('username')!, 'client_token_rotate', `重置客户端接入凭证并踢下线: ${client.name || uuid}`);
   return c.json({ success: true });
@@ -906,15 +774,13 @@ adminRoutes.post('/clients/reorder', async (c) => {
     const missing = uuids.filter(uuid => !existingSet.has(uuid));
     const updated = existingUuids.length > 0 ? await db.reorderClients(database, existingUuids) : 0;
     if (updated > 0) {
-      invalidateAdminClientsCache();
       await Promise.all([
-        purgeAdminClientsEdgeCache(c),
         broadcastLiveMetadataChanged(c, {
           clients: { upsert: existingUuids.map((uuid, index) => ({ uuid, sort_order: index + 1 })) },
         }),
       ]);
     }
-    invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]).catch(() => undefined);
+    invalidateAdminPublicMetadata(c, ['publicClients']).catch(() => undefined);
     await db.insertAuditLog(database, c.get('username')!, 'client_reorder', `调整客户端排序: ${existingUuids.join(',')}; missing=${missing.join(',')}`);
     return c.json({ success: true, updated, missing });
   } catch (error) {
@@ -946,9 +812,7 @@ adminRoutes.post('/clients/batch-remove', async (c) => {
     const cleanup = await db.pruneClientReferencesForClients(database, existingUuids);
 
     if (removed > 0) {
-      invalidateAdminClientsCache();
-      await purgeAdminClientsEdgeCache(c);
-      invalidateAdminPublicMetadata(c, [META_CACHE_KEYS.publicClients]).catch(() => undefined);
+      invalidateAdminPublicMetadata(c, ['publicClients']).catch(() => undefined);
       invalidateAgentClientAuthCache();
       invalidateAllowedClientIdsCache();
       await refreshLivePingTasks(c);
@@ -965,20 +829,9 @@ adminRoutes.post('/clients/batch-remove', async (c) => {
 // 获取所有 Ping 任务
 adminRoutes.get('/ping', async (c) => {
   const metrics: TimingMetric[] = [];
-  const refresh = c.req.query('refresh') === '1' || c.req.query('refresh') === 'true';
-  if (!refresh) {
-    const cached = await timed(metrics, 'edge_cache', () => getAdminPingTasksEdgeCache());
-    if (cached) {
-      setServerTiming(c, metrics);
-      return cached;
-    }
-  }
   const database = getDatabase(c.env);
-  const cacheHit = !refresh && Boolean(adminPingTasksCache && adminPingTasksCache.expiresAt > Date.now());
-  const tasks = await timed(metrics, cacheHit ? 'memory_cache' : 'db_list_ping', () => listAdminPingTasksCached(database, refresh));
-  if (!refresh) putAdminPingTasksEdgeCache(c, tasks);
+  const tasks = await timed(metrics, 'db_list_ping', () => db.listPingTasks(database));
   setServerTiming(c, metrics);
-  c.header('X-CF-VPS-Monitor-Admin-Ping-Cache', refresh ? 'refresh' : (cacheHit ? 'hit' : 'miss'));
   return c.json(tasks);
 });
 
@@ -1005,8 +858,7 @@ adminRoutes.post('/ping/add', async (c) => {
     const task = await timed(metrics, 'db_create_ping', () => db.createPingTask(database, validated.task));
 
     invalidateAdminPingTasksCache(c);
-    purgeAdminPingTasksEdgeCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.pingTasks]);
+    clearMetricsMetaCache(c.env, adminWaitUntil(c), ['pingTasks']);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_add', pingTaskAuditDetail('添加 Ping 任务', task)));
     setServerTiming(c, metrics);
@@ -1040,8 +892,7 @@ adminRoutes.post('/ping/edit', async (c) => {
     if (!task) return c.json({ error: 'Ping 任务不存在' }, 404);
 
     invalidateAdminPingTasksCache(c);
-    purgeAdminPingTasksEdgeCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.pingTasks]);
+    clearMetricsMetaCache(c.env, adminWaitUntil(c), ['pingTasks']);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(
       database,
@@ -1088,8 +939,7 @@ adminRoutes.post('/ping/assign', async (c) => {
 
     if (updated.length > 0) {
       invalidateAdminPingTasksCache(c);
-      purgeAdminPingTasksEdgeCache(c);
-      clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.pingTasks]);
+        clearMetricsMetaCache(c.env, adminWaitUntil(c), ['pingTasks']);
       runAdminBackground(c, refreshLivePingTasks(c));
       runAdminBackground(c, db.insertAuditLog(
         database,
@@ -1126,8 +976,7 @@ adminRoutes.post('/ping/reorder', async (c) => {
     const database = getDatabase(c.env);
     const updated = await timed(metrics, 'db_reorder_ping', () => db.reorderPingTasks(database, ids));
     invalidateAdminPingTasksCache(c);
-    purgeAdminPingTasksEdgeCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.pingTasks]);
+    clearMetricsMetaCache(c.env, adminWaitUntil(c), ['pingTasks']);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_reorder', `调整 Ping 任务排序: ${ids.join(',')}`));
     setServerTiming(c, metrics);
@@ -1154,8 +1003,7 @@ adminRoutes.post('/ping/delete', async (c) => {
     const deleted = await timed(metrics, 'db_delete_ping', () => db.deletePingTask(database, id));
     if (!deleted) return c.json({ error: 'Ping 任务不存在' }, 404);
     invalidateAdminPingTasksCache(c);
-    purgeAdminPingTasksEdgeCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.pingTasks]);
+    clearMetricsMetaCache(c.env, adminWaitUntil(c), ['pingTasks']);
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_delete', pingTaskAuditDetail(`删除 Ping 任务 ${id}`, deleted)));
     setServerTiming(c, metrics);
@@ -1177,20 +1025,14 @@ adminRoutes.get('/settings', async (c) => {
       return c.json({ error: '未知设置范围' }, 400);
     }
     const fresh = scope === 'notification' || isQueryFlagEnabled(c.req.query('refresh'));
-    if (!fresh) {
-      const cached = adminSettingsScopeCache.get(scope);
-      if (cached && cached.expiresAt > Date.now()) return c.json(cached.value);
-    }
     const keys = [...SETTINGS_SCOPE_KEYS[scope as keyof typeof SETTINGS_SCOPE_KEYS]];
     const settings = buildAdminSettings(await db.getSettingsByKeys(database, keys, fresh));
     const scoped = Object.fromEntries(keys.map((key) => [key, settings[key]]));
-    const response = redactAdminSettings(scoped);
-    if (!fresh) adminSettingsScopeCache.set(scope, { value: response, expiresAt: Date.now() + ADMIN_SETTINGS_SCOPE_CACHE_MS });
-    return c.json(response);
+    return c.json(redactAdminSettings(scoped));
   }
 
-  const settings = await db.getAllSettings(database);
-  return c.json(redactAdminSettings(buildAdminSettings(settings)));
+  const settings = buildAdminSettings(await db.getAllSettings(database));
+  return c.json(redactAdminSettings(settings));
 });
 
 // 修改设置
@@ -1251,28 +1093,38 @@ adminRoutes.post('/settings', async (c) => {
       return c.json({ error: '设置校验失败', details: normalized.errors }, 400);
     }
 
-    if (Object.keys(normalized.settings).some(key => key.startsWith('turnstile_'))) {
-      if (normalized.settings.turnstile_secret_key === '') delete normalized.settings.turnstile_secret_key;
-      const stored = await db.getSettingsByKeys(database, ['turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key'], true);
-      const target = { ...stored, ...normalized.settings };
+    const touchTurnstile = Object.keys(normalized.settings).some(key => key.startsWith('turnstile_'));
+    if (touchTurnstile && normalized.settings.turnstile_secret_key === '') {
+      delete normalized.settings.turnstile_secret_key;
+    }
+
+    const retentionKeys = ['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time'] as const;
+    const touchRetention = retentionKeys.some(key => key in normalized.settings);
+
+    const readKeys = new Set<string>(Object.keys(normalized.settings));
+    if (touchTurnstile) {
+      readKeys.add('turnstile_enabled');
+      readKeys.add('turnstile_site_key');
+      readKeys.add('turnstile_secret_key');
+    }
+    if (touchRetention) {
+      for (const key of retentionKeys) readKeys.add(key);
+    }
+    const storedSnapshot = await db.getSettingsByKeys(database, [...readKeys], true);
+
+    if (touchTurnstile) {
+      const target = { ...storedSnapshot, ...normalized.settings };
       if (target.turnstile_enabled === 'true' && (!target.turnstile_site_key?.trim() || !target.turnstile_secret_key?.trim())) {
         return c.json({ error: '启用 Turnstile 前必须配置 Site Key 和 Secret Key' }, 400);
       }
     }
 
-    if (['record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time']
-      .some(key => key in normalized.settings)) {
-      const currentHistoryRetention = await db.getSettingsByKeys(database, [
-        'record_preserve_time', 'ping_record_preserve_time', 'rollup_preserve_time',
-      ], true);
-      const retentionInvariant = validateHistoryRetentionInvariant({ ...currentHistoryRetention, ...normalized.settings });
+    if (touchRetention) {
+      const retentionInvariant = validateHistoryRetentionInvariant({ ...storedSnapshot, ...normalized.settings });
       if (retentionInvariant) return c.json({ error: retentionInvariant }, 400);
-
     }
 
-    const currentSettings = buildAdminSettings(
-      await db.getSettingsByKeys(database, Object.keys(normalized.settings), true),
-    );
+    const currentSettings = buildAdminSettings(storedSnapshot);
     const changedSettings = Object.fromEntries(
       Object.entries(normalized.settings)
         .filter(([key, value]) => currentSettings[key] !== value),
@@ -1295,7 +1147,7 @@ adminRoutes.post('/settings', async (c) => {
       invalidateAdminPublicMetadata(c, []).catch(() => undefined);
     }
     if (changedKeys.some(key => HISTORY_RETENTION_SETTING_KEYS.has(key))) {
-      clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.historySettings]);
+      clearMetricsMetaCache(c.env, adminWaitUntil(c), ['historySettings']);
     }
     const recordPersistenceSettingsChanged =
       changedKeys.some((key) => RECORD_PERSISTENCE_SETTING_KEYS.has(key));
@@ -1303,15 +1155,22 @@ adminRoutes.post('/settings', async (c) => {
       const stub = await liveDataObjectStub(c.env);
       background.push(postLiveDataRefreshWithRetry(stub, '/policy-refresh'));
     }
-    background.push(db.insertAuditLog(database, c.get('username')!, 'settings_edit', `修改系统设置: ${changedKeys.join(',')}`));
+    const auditDetail = `修改系统设置: ${changedKeys.join(',')}`;
+    background.push(db.insertAuditLog(database, c.get('username')!, 'settings_edit', auditDetail));
     if (background.length > 0) {
       c.executionCtx?.waitUntil(Promise.all(background).catch((error) => {
         console.error('[settings] post-save refresh failed:', errorDetail(error));
       }));
     }
-    return c.json({ success: true, ignored: normalized.ignoredKeys, changed: changedKeys.length, noop: false });
-  } catch {
-    return c.json({ error: '保存失败' }, 500);
+    return c.json({
+      success: true,
+      ignored: normalized.ignoredKeys,
+      changed: changedKeys.length,
+      noop: false,
+    });
+  } catch (error) {
+    console.error('[settings] save failed:', errorDetail(error));
+    return c.json({ error: settingsSaveErrorMessage(error) }, 500);
   }
 });
 
@@ -1323,7 +1182,7 @@ async function computePolicyImpact(
   scope: db.PolicyScope,
   scopeId: string,
 ): Promise<{ total: number; offline: number }> {
-  const clients = await listAdminClientsCached(database);
+  const clients = await db.listClients(database);
   const affected = clients.filter(client => {
     if (scope === 'global') return true;
     return client.uuid === scopeId;
@@ -1394,7 +1253,7 @@ async function handlePutAgentPolicy(c: AdminContext, scope: db.PolicyScope, scop
   const nextPatch = parsedBody === null || Object.keys(validated.patch).length === 0 ? null : validated.patch;
   const saved = await db.setAgentPolicy(database, scope, scopeId, nextPatch);
   if (scope === 'global') {
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), [META_CACHE_KEYS.historySettings]);
+    clearMetricsMetaCache(c.env, adminWaitUntil(c), ['historySettings']);
   }
   const stub = await liveDataObjectStub(c.env);
   c.executionCtx?.waitUntil(
@@ -1438,7 +1297,7 @@ adminRoutes.get('/servers/:uuid/effective-policy', async (c) => {
   const [policies, alertRules, pingTasks] = await Promise.all([
     db.listAgentPolicies(database),
     db.listAlertRules(database),
-    listAdminPingTasksCached(database),
+    db.listPingTasks(database),
   ]);
   const resolved = await resolvePolicy({
     policies,
@@ -1597,20 +1456,54 @@ adminRoutes.get('/alert-channels', async (c) => {
 });
 
 adminRoutes.put('/alert-channels', async (c) => {
-  const parsed = await readAdminJsonObject(c);
-  if (!parsed.ok) return parsed.response;
-  const filtered: Record<string, unknown> = {};
-  for (const key of SETTINGS_SCOPE_KEYS.notification) {
-    if (key in parsed.body) filtered[key] = parsed.body[key];
+  try {
+    const parsed = await readAdminJsonObject(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+    const filtered: Record<string, unknown> = {};
+    for (const key of SETTINGS_SCOPE_KEYS.notification) {
+      if (!(key in body)) continue;
+      const definition = SETTING_SCHEMA[key];
+      if ('sensitive' in definition && definition.sensitive) {
+        // 与 POST /settings 对齐：空串和掩码预览表示「未改动」，显式 _clear 才清空。
+        if (body[`${key}_clear`] === true || body[`${key}_clear`] === 'true') {
+          filtered[key] = '';
+          continue;
+        }
+        if (body[key] === '' || isMaskedSecretPreview(body[key])) continue;
+      }
+      filtered[key] = body[key];
+    }
+    const normalized = sanitizeSettingsForStorage(filtered, { selfHost: new URL(c.req.url).hostname });
+    if (!normalized.ok) {
+      return c.json({ error: '渠道设置校验失败', details: normalized.errors }, 400);
+    }
+
+    const database = getDatabase(c.env);
+    // 只写真正变化的键：避免每次保存都重新加密并改写未变化的行（D1 按行计写入）。
+    const currentSettings = buildAdminSettings(
+      await db.getSettingsByKeys(database, Object.keys(normalized.settings), true),
+    );
+    const changedSettings = Object.fromEntries(
+      Object.entries(normalized.settings).filter(([key, value]) => currentSettings[key] !== value),
+    );
+    const changedKeys = Object.keys(changedSettings);
+    if (changedKeys.length === 0) {
+      return c.json({ success: true, changed: 0, noop: true });
+    }
+
+    await db.setSettings(database, changedSettings);
+    invalidateAdminSettingsCache();
+    // 审计只记键名，不记值。
+    c.executionCtx?.waitUntil(
+      db.insertAuditLog(database, c.get('username')!, 'settings_edit', `修改通知渠道: ${changedKeys.join(',')}`)
+        .catch((error) => console.error('[alert-channels] audit log failed:', errorDetail(error))),
+    );
+    return c.json({ success: true, changed: changedKeys.length, noop: false });
+  } catch (error) {
+    console.error('[alert-channels] save failed:', errorDetail(error));
+    return c.json({ error: settingsSaveErrorMessage(error) }, 500);
   }
-  const normalized = sanitizeSettingsForStorage(filtered, { selfHost: new URL(c.req.url).host });
-  if (!normalized.ok) {
-    return c.json({ error: '渠道设置校验失败', details: normalized.errors }, 400);
-  }
-  const database = getDatabase(c.env);
-  await db.setSettings(database, normalized.settings);
-  invalidateAdminSettingsCache();
-  return c.json({ success: true, changed: Object.keys(normalized.settings).length });
 });
 
 // ============ 账户管理 ============
@@ -1672,21 +1565,11 @@ adminRoutes.post('/account/mfa/setup', async (c) => {
   const user = await db.getUserByUuid(database, c.get('userId')!);
   if (!user) return c.json({ error: '用户不存在' }, 404);
   const clientIp = getCloudflareClientIp(c);
-  const buckets = mfaRateLimitBuckets(clientIp, user.uuid);
-  const nowMs = Date.now();
-  const states = await loadLoginRateLimitStates(c.env, buckets);
-  const retryAfter = getLoginRetryAfterSeconds(states, nowMs);
-  if (retryAfter > 0) {
-    c.header('Retry-After', String(retryAfter));
-    return c.json({ code: 'MFA_RATE_LIMITED', error: `验证尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
-  }
   if (!await verifyPassword(password, user.passwd)) {
     const failedAt = Date.now();
-    await recordLoginFailure(c.env, buckets, failedAt, states);
     await auditLoginFailure(database, user.username, clientIp, 'invalid_mfa_setup_password', failedAt);
     return c.json({ error: '当前密码错误' }, 401);
   }
-  await clearLoginFailures(c.env, buckets, states);
 
   const secret = generateTotpSecret();
   const encryptedSecret = await encryptTotpSecret(secret, user.uuid, c.env);
@@ -1722,24 +1605,13 @@ adminRoutes.post('/account/mfa/enable', async (c) => {
   }
 
   const clientIp = getCloudflareClientIp(c);
-  const buckets = mfaRateLimitBuckets(clientIp, user.uuid);
-  const nowMs = Date.now();
-  const states = await loadLoginRateLimitStates(c.env, buckets);
-  const retryAfter = getLoginRetryAfterSeconds(states, nowMs);
-  if (retryAfter > 0) {
-    c.header('Retry-After', String(retryAfter));
-    return c.json({ code: 'MFA_RATE_LIMITED', error: `验证尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
-  }
-
   const secret = await decryptTotpSecret(setup.encryptedSecret, user.uuid, c.env);
   const result = await verifyTotpCode(secret, code);
   if (!result.valid || result.step === undefined) {
     const failedAt = Date.now();
-    await recordLoginFailure(c.env, buckets, failedAt, states);
     await auditLoginFailure(database, user.username, clientIp, 'invalid_mfa_enrollment_code', failedAt);
     return c.json({ error: '验证码无效，请确认服务器时间准确' }, 401);
   }
-  await clearLoginFailures(c.env, buckets, states);
 
   const recovery = await generateRecoveryCodes(c.env);
   const updated = await db.enableUserTotp(
@@ -1799,15 +1671,6 @@ adminRoutes.post('/account/mfa/step-up', async (c) => {
   }
 
   const clientIp = getCloudflareClientIp(c);
-  const buckets = mfaRateLimitBuckets(clientIp, user.uuid);
-  const nowMs = Date.now();
-  const states = await loadLoginRateLimitStates(c.env, buckets);
-  const retryAfter = getLoginRetryAfterSeconds(states, nowMs);
-  if (retryAfter > 0) {
-    c.header('Retry-After', String(retryAfter));
-    return c.json({ code: 'MFA_RATE_LIMITED', error: `验证尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
-  }
-
   let verified = false;
   try {
     verified = await verifyUserMfaFactor(database, user, method, code, c.env);
@@ -1820,12 +1683,10 @@ adminRoutes.post('/account/mfa/step-up', async (c) => {
   }
   if (!verified) {
     const failedAt = Date.now();
-    await recordLoginFailure(c.env, buckets, failedAt, states);
     await auditLoginFailure(database, user.username, clientIp, 'invalid_mfa_step_up', failedAt);
     return c.json({ code: 'MFA_INVALID', error: '验证码或恢复码无效' }, 401);
   }
 
-  await clearLoginFailures(c.env, buckets, states);
   const token = await generateMfaToken({
     userId: user.uuid,
     username: user.username,
@@ -1935,22 +1796,6 @@ adminRoutes.post('/account/chpasswd', async (c) => {
       return c.json({ error: '用户不存在' }, 404);
     }
 
-    const buckets = [`chpasswd:user:${userId}`, `chpasswd:ip:${normalizeRateLimitIp(getCloudflareClientIp(c))}`];
-    const states = await loadLoginRateLimitStates(c.env, buckets);
-    const retryAfter = getLoginRetryAfterSeconds(states, Date.now());
-    if (retryAfter > 0) {
-      c.header('Retry-After', String(retryAfter));
-      return c.json({ error: '密码验证尝试过于频繁，请稍后重试' }, 429);
-    }
-    // Count attempts atomically before expensive password verification, including
-    // concurrent requests that observed the same unlocked state.
-    await recordLoginFailure(c.env, buckets, Date.now(), states);
-    const acceptedStates = await loadLoginRateLimitStates(c.env, buckets);
-    const attemptRetryAfter = getLoginRetryAfterSeconds(acceptedStates, Date.now());
-    if (attemptRetryAfter > 0) {
-      c.header('Retry-After', String(attemptRetryAfter));
-      return c.json({ error: '密码验证尝试过于频繁，请稍后重试' }, 429);
-    }
     // Verify the current password before replacing it.
     const valid = await verifyPassword(body.old_password, user.passwd);
     if (!valid) {
@@ -1962,7 +1807,6 @@ adminRoutes.post('/account/chpasswd', async (c) => {
     if (!updatedUser) {
       return c.json({ error: '用户不存在' }, 404);
     }
-    await clearLoginFailures(c.env, buckets, acceptedStates);
     invalidateAdminSessionCache(userId);
     await deleteAdminSessionEdgeCache(c, userId, user.session_version);
 
@@ -2088,6 +1932,116 @@ adminRoutes.post('/test/sendMessage', async (c) => {
     );
     return c.json({ error: '发送测试消息失败' }, 500);
   }
+});
+
+type D1DiagnosticProbe = {
+  ok: boolean;
+  configured: boolean;
+  duration_ms: number | null;
+  served_by_region: string | null;
+  served_by_colo: string | null;
+  error?: string;
+};
+
+async function probeD1Binding(binding: Bindings['RAW_DB']): Promise<D1DiagnosticProbe> {
+  if (!binding) {
+    return {
+      ok: false,
+      configured: false,
+      duration_ms: null,
+      served_by_region: null,
+      served_by_colo: null,
+    };
+  }
+  const started = performance.now();
+  try {
+    const res = await binding.prepare('SELECT 1 AS ok').all();
+    const meta = extractD1QueryMeta(res.meta);
+    return {
+      ok: true,
+      configured: true,
+      duration_ms: Number((performance.now() - started).toFixed(1)),
+      served_by_region: meta?.servedByRegion ?? null,
+      served_by_colo: meta?.servedByColo ?? null,
+    };
+  } catch (e: unknown) {
+    return {
+      ok: false,
+      configured: true,
+      duration_ms: Number((performance.now() - started).toFixed(1)),
+      served_by_region: null,
+      served_by_colo: null,
+      error: errorDetail(e),
+    };
+  }
+}
+
+async function probeLiveDataColo(c: AdminContext): Promise<{
+  ok: boolean;
+  colo: string | null;
+  duration_ms: number;
+  checked_at: string;
+  error?: string;
+}> {
+  const started = performance.now();
+  try {
+    const stub = await liveDataStub(c);
+    const response = await stub.fetch(new Request('https://do/colo', { method: 'POST' }));
+    const data = await response.json() as { ok?: boolean; colo?: string | null; checked_at?: string; error?: string };
+    const durationMs = Number((performance.now() - started).toFixed(1));
+    if (!response.ok || !data?.ok) {
+      return {
+        ok: false,
+        colo: null,
+        duration_ms: durationMs,
+        checked_at: data?.checked_at ?? new Date().toISOString(),
+        error: data?.error || '查询 LIVE_DATA 机房失败',
+      };
+    }
+    return {
+      ok: true,
+      colo: data.colo ?? null,
+      duration_ms: durationMs,
+      checked_at: data.checked_at ?? new Date().toISOString(),
+    };
+  } catch (e: unknown) {
+    return {
+      ok: false,
+      colo: null,
+      duration_ms: Number((performance.now() - started).toFixed(1)),
+      checked_at: new Date().toISOString(),
+      error: errorDetail(e),
+    };
+  }
+}
+
+adminRoutes.get('/diagnostics', async (c) => {
+  const rawDoFlag = c.req.query('do');
+  const includeDo = rawDoFlag === undefined || (rawDoFlag !== '0' && rawDoFlag !== 'false');
+
+  const [liveData, mainDb, rollupDb, rawDb] = await Promise.all([
+    includeDo
+      ? probeLiveDataColo(c)
+      : Promise.resolve({ ok: true, skipped: true as const, colo: null, duration_ms: null }),
+    probeD1Binding(c.env.DB),
+    probeD1Binding(c.env.ROLLUP_DB),
+    probeD1Binding(c.env.RAW_DB),
+  ]);
+
+  return c.json(
+    {
+      checked_at: new Date().toISOString(),
+      server_timing_enabled: isServerTimingEnabled(c.env),
+      live_data: liveData,
+      d1: {
+        db: mainDb,
+        rollup_db: rollupDb,
+        raw_db: rawDb,
+      },
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
 });
 
 adminRoutes.post('/live-data/colo', async (c) => {

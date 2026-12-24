@@ -43,4 +43,4 @@ npm run verify           # 汇总上述检查（不含生成清单）
 
 JavaScript 测试可单独运行 `npm run test:js`。Worker 测试位于 `worker/test/`，目录与 `worker/src/` 对应；数据库用例使用内嵌 PGlite，无需配置 `DATABASE_URL`。Go 测试可单独运行 `npm run test:go`。只检查某个模块时，可用 `node --test <测试文件路径>` 运行对应的 JavaScript 用例；具体命令以根目录 `package.json` 为准。
 
-代码或 SQL 改变用户可见的行为时，同步更新文档。文档只写用户可见的行为和对外契约，不写函数名、常量和内部实现。README 只保留部署者需要的内容，进阶说明放在 `docs/`。
+代码或 SQL 改变用户可见的行为时，同步更新文档。文档只写用户可见的行为和对外契约，不写函数名、常量和内部实现。README 只保留部署者需要的内容。

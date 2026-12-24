@@ -23,6 +23,8 @@ export type AnonEdgeCacheOptions = {
 export type AnonEdgeCacheGetOptions = {
   waitUntil?: (task: Promise<unknown>) => void;
   revalidate?: () => Promise<Response | null | undefined>;
+  /** 仅在显式开启 Server-Timing 时下发 edge-cache 指标头。 */
+  serverTiming?: boolean;
 };
 
 export type AnonEdgeCache = {
@@ -58,7 +60,9 @@ export function createAnonEdgeCache(options: AnonEdgeCacheOptions): AnonEdgeCach
         // 与边缘缓存 TTL 对齐：慢设备上主题 JS 执行较久时，预加载的响应也还在新鲜期内。
         headers.set('Cache-Control', cacheControlHeader(seconds));
         headers.set(header, 'hit');
-        headers.set('Server-Timing', 'edge-cache;desc="hit";dur=0');
+        if (getOptions?.serverTiming) {
+          headers.set('Server-Timing', 'edge-cache;desc="hit";dur=0');
+        }
         return new Response(cached.body, { status: cached.status, headers });
       }
       if (swrSeconds > 0 && ageMs <= (seconds + swrSeconds) * 1000) {
@@ -82,7 +86,9 @@ export function createAnonEdgeCache(options: AnonEdgeCacheOptions): AnonEdgeCach
         headers.delete(cachedAtHeader);
         headers.set('Cache-Control', cacheControlHeader(1));
         headers.set(header, 'stale');
-        headers.set('Server-Timing', 'edge-cache;desc="stale";dur=0');
+        if (getOptions?.serverTiming) {
+          headers.set('Server-Timing', 'edge-cache;desc="stale";dur=0');
+        }
         return new Response(cached.body, { status: cached.status, headers });
       }
       return null;
@@ -100,7 +106,9 @@ export function createAnonEdgeCache(options: AnonEdgeCacheOptions): AnonEdgeCach
     if (response.headers.has('Set-Cookie') || /\b(private|no-store)\b/i.test(cacheControl)) {
       return;
     }
-    response.headers.set(header, 'miss');
+    if (!response.headers.has(header)) {
+      response.headers.set(header, 'miss');
+    }
     if (typeof caches === 'undefined') return;
     try {
       const copy = response.clone();

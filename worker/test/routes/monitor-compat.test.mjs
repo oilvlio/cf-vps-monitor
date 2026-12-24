@@ -221,7 +221,7 @@ const loader = createWorkerLoader({
   },
 });
 
-const { monitorCompatRoutes, clearMonitorHistoryCache, clearMonitorMetricsMetaCache, clearThemeConfigCache } = loader.load('worker/src/routes/monitor-compat.ts');
+const { monitorCompatRoutes, clearMonitorMetricsMetaCache } = loader.load('worker/src/routes/monitor-compat.ts');
 const { monitorNumericId } = loader.load('worker/src/monitor/contract.ts');
 // 契约里的 id 是整数（UUID 经 monitorNumericId 映射），路径与查找都用这个。
 const ID1 = monitorNumericId('node-1');
@@ -247,8 +247,8 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 {
   const res = await get('/nodes');
   assert.equal(res.status, 200);
-  assert.match(res.headers.get('Cache-Control'), /max-age=4/);
-  assert.match(res.headers.get('Cache-Control'), /s-maxage=4/);
+  assert.match(res.headers.get('Cache-Control'), /max-age=30/);
+  assert.match(res.headers.get('Cache-Control'), /s-maxage=30/);
   const body = await res.json();
   assert.equal(body.admin, false);
   assert.equal(body.nodes.length, 2);
@@ -261,7 +261,7 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
   assert.equal(node.month_rx, 9 * GIB);      // net_total_down = 本计费周期下行
   assert.equal(node.month_tx, 5 * GIB);
   assert.equal(node.month_used, 14 * GIB);
-  // day_* / total_* 来自 cfm_traffic_totals（批量）。
+  // day_* / total_* 来自主业务库 D1 流量统计（批量）。
   assert.equal(node.day_rx, 100);
   assert.equal(node.day_tx, 50);
   assert.equal(node.total_rx, 1e12);
@@ -352,9 +352,8 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
   assert.deepEqual(body.probes, {});
 }
 
-// --- 相同查询 10s 内只触达一次数据库（主题按节点扇出轮询） ---
+// --- 重复查询返回一致结果并带边缘缓存头；series=ping 不查 records ---
 {
-  clearMonitorHistoryCache();
   recordCalls.length = 0;
   const path = `/nodes/${ID1}/metrics?hours=24&points=1&series=metrics`;
   const first = await get(path);
@@ -364,13 +363,13 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
   assert.equal(first.status, 200);
   assert.equal(second.status, 200);
   assert.deepEqual(secondBody, firstBody);
-  assert.equal(recordCalls.length, 1, '重复查询应命中进程内缓存');
   assert.match(second.headers.get('Cache-Control'), /max-age=60/);
+  const recordsAfterMetrics = recordCalls.length;
   // 不同 series 不能被同一份缓存冒充。
   const pingBody = await (await get(`/nodes/${ID1}/metrics?hours=24&points=1&series=ping`)).json();
   assert.deepEqual(pingBody.metrics, [], 'series=ping 返回的 metrics 应为空');
   assert.ok(pingBody.ping.length > 0, 'series=ping 应返回 ping 数据');
-  assert.equal(recordCalls.length, 1, 'series=ping 不查 records');
+  assert.equal(recordCalls.length, recordsAfterMetrics, 'series=ping 不查 records');
 }
 
 // --- 未知节点：空但形状完整 ---
@@ -471,13 +470,11 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
       assert.equal(loaded.headers.get('Cache-Control'), 'private, no-store');
       assert.deepEqual(await loaded.json(), config);
 
-      // 5 秒 isolate 缓存：直接改库后立即 GET 仍返回旧值，保存路径清缓存后才更新。
+      // 已移除主题配置 isolate 内存缓存，管理员 GET 直接读取最新 DB 值。
       monitorThemeConfigs.set(
         'monitor_theme_config:HostedTheme',
         JSON.stringify({ accent: '#000' }),
       );
-      assert.deepEqual(await (await get(path)).json(), config, '5 秒内应复用 isolate 缓存');
-      clearThemeConfigCache('HostedTheme');
       assert.deepEqual(await (await get(path)).json(), { accent: '#000' });
     } finally {
       hostedThemeEnabled = false;
@@ -506,7 +503,6 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 {
   hostedThemeEnabled = true;
   try {
-    clearThemeConfigCache('HostedTheme');
     settingFailure = true;
     try {
       const failed = await get('/themes/HostedTheme/config');
@@ -600,29 +596,32 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 
 // --- metrics 元数据缓存：任务列表/落库间隔 30 秒内只查一次 ---
 {
-  clearMonitorHistoryCache();
   clearMonitorMetricsMetaCache();
   pingTaskCalls = 0;
   settingsCalls = 0;
   recordCalls.length = 0;
 
-  const first = await get(`/nodes/${ID1}/metrics?hours=24&points=1440`);
-  assert.equal(first.status, 200);
-  assert.equal(pingTaskCalls, 1, '首次 metrics 应查一次 ping 任务');
-  assert.equal(settingsCalls, 1, '首次 metrics 应查一次落库间隔');
-  assert.match(first.headers.get('server-timing') || '', /meta;dur=[\d.]+;desc="database"/);
-  const recordsAfterFirst = recordCalls.length;
+  const prevServerTiming = env.SERVER_TIMING_ENABLED;
+  env.SERVER_TIMING_ENABLED = '1';
+  try {
+    const first = await get(`/nodes/${ID1}/metrics?hours=24&points=1440`);
+    assert.equal(first.status, 200);
+    assert.equal(pingTaskCalls, 1, '首次 metrics 应查一次 ping 任务');
+    assert.equal(settingsCalls, 1, '首次 metrics 应查一次落库间隔');
+    assert.match(first.headers.get('server-timing') || '', /meta;dur=[\d.]+;desc="database"/);
+    const second = await get(`/nodes/${ID1}/metrics?hours=24&points=1440`);
+    assert.equal(second.status, 200);
+    assert.match(second.headers.get('server-timing') || '', /meta;dur=[\d.]+;desc="cache"/);
+    assert.equal(pingTaskCalls, 1, '元数据缓存命中时不应再查任务列表');
+    assert.equal(settingsCalls, 1, '元数据缓存命中时不应再查落库间隔');
 
-  const second = await get(`/nodes/${ID1}/metrics?hours=24&points=1440`);
-  assert.equal(second.status, 200);
-  assert.match(second.headers.get('server-timing') || '', /history;desc="memory"/);
-  assert.equal(pingTaskCalls, 1, '历史缓存命中时不应再查任务列表');
-  assert.equal(settingsCalls, 1, '历史缓存命中时不应再查落库间隔');
-  assert.equal(recordCalls.length, recordsAfterFirst, '历史缓存命中时不应再查区间');
-
-  const third = await get(`/nodes/${ID1}/metrics?hours=6&points=1440`);
-  assert.equal(third.status, 200);
-  assert.match(third.headers.get('server-timing') || '', /meta;dur=[\d.]+;desc="cache"/);
+    const third = await get(`/nodes/${ID1}/metrics?hours=6&points=1440`);
+    assert.equal(third.status, 200);
+    assert.match(third.headers.get('server-timing') || '', /meta;dur=[\d.]+;desc="cache"/);
+  } finally {
+    if (prevServerTiming === undefined) delete env.SERVER_TIMING_ENABLED;
+    else env.SERVER_TIMING_ENABLED = prevServerTiming;
+  }
   assert.equal(pingTaskCalls, 1, '不同窗口仍应复用 30 秒元数据缓存');
   assert.equal(settingsCalls, 1, '不同窗口仍应复用 30 秒元数据缓存');
 }
@@ -642,7 +641,6 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 
 // --- HEAD /nodes/:id/metrics 不执行历史查询、不污染缓存 ---
 {
-  clearMonitorHistoryCache();
   clearMonitorMetricsMetaCache();
   pingTaskCalls = 0;
   settingsCalls = 0;
@@ -671,7 +669,6 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 
 // --- /nodes/:id/metrics 按查询跨度阶梯设置匿名缓存 TTL ---
 {
-  clearMonitorHistoryCache();
   for (const [hours, expectedSeconds] of [
     [1, 10],
     [6, 10],

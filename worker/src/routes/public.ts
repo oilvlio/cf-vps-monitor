@@ -8,7 +8,6 @@ import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
 import { getDatabase } from '../db/provider';
-import { resolveSupabaseApiKey } from '../db/supabase-api/client';
 import { invalidateAdminSessionCache, validateAdminSession } from '../auth/admin-session';
 import { AuthConfigurationError, generateToken, verifyAdminToken } from '../auth/jwt';
 import { decryptTotpSecret, hashRecoveryCode } from '../auth/mfa';
@@ -28,25 +27,15 @@ import type { PublicSettings } from '../settings/schema';
 import { toPublicClient } from '../utils/public-client';
 import type { PublicClient } from '../utils/public-client';
 import { sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
-import { getCloudflareClientIp, getRateLimitClientIp, normalizeRateLimitIp } from '../utils/request-ip';
-import { readRateLimitResult } from '../utils/do-response';
+import { getCloudflareClientIp, getRateLimitClientIp } from '../utils/request-ip';
 import { readJsonWithLimit } from '../utils/request-body';
 import { checkNativeRateLimit, type NativeRateLimitTier } from '../utils/native-rate-limit';
 import { LocalRateLimiter } from '../utils/local-rate-limit';
-import {
-  RATE_LIMIT_OBJECT_NAMES,
-  checkAuthLockout,
-  clearAuthLockout,
-  rateLimitStub,
-  recordAuthLockoutFailure,
-  type LockoutState,
-} from '../utils/rate-limit-object';
 import { buildMonitorMe } from '../monitor/contract';
 import { readFailureResponse } from '../services/read/failure';
 import { TtlCache } from '../monitor/cache/ttl-cache';
 import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
 import type { D1DatabaseLike } from '../db/d1/client';
-import { META_CACHE_KEYS, deleteMetaD1, readMetaD1, writeMetaD1 } from '../monitor/cache/meta-d1';
 
 const publicRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 publicRoutes.onError(readFailureResponse);
@@ -63,11 +52,8 @@ const PUBLIC_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 
 const PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX = 5;
 const LOGIN_IP_REQUEST_RATE_LIMIT_MAX = 20;
-const LOGIN_UNKNOWN_USER_DUMMY_HASH_MAX = 3;
 const PUBLIC_METADATA_CACHE_SECONDS = 30;
 const PUBLIC_METADATA_CACHE_MS = PUBLIC_METADATA_CACHE_SECONDS * 1000;
-const PUBLIC_CLIENTS_CACHE_MAX_AGE_MS = 60 * 60 * 1000;
-const PUBLIC_CLIENTS_CACHE_TTL_SEC = 2 * 60 * 60;
 const ADMIN_SESSION_EDGE_CACHE_SECONDS = 30;
 const LOGOUT_CLEAR_SITE_DATA_HEADER = '"cache"';
 // 迭代次数必须与 auth/password.ts 的 PBKDF2_ITERATIONS 保持一致，
@@ -89,40 +75,36 @@ let publicClientsSnapshotCache: PublicClientsSnapshot | null = null;
 let publicClientsSnapshotPending: Promise<PublicClientsSnapshot> | null = null;
 let publicClientsSnapshotEpoch = 0;
 const loginFailureAuditThrottle = new Map<string, { expiresAt: number }>();
-const loginLockoutCache = new TtlCache<number>(60_000, 1024);
-const loginUnknownUserDummyHashAttempts = new TtlCache<number>(60_000, 1024);
-const recoveryStatusCache = new TtlCache<{ admin_present: boolean; recoverable: boolean }>(60_000, 4);
+type RecoverySecretKind = 'supabase' | 'settings_encryption_key';
+const recoveryStatusCache = new TtlCache<{
+  admin_present: boolean;
+  recoverable: boolean;
+  secret_kind: RecoverySecretKind | null;
+}>(60_000, 4);
+const ME_ANON_CACHE_SECONDS = 15;
+const ME_ANON_SWR_SECONDS = 30;
+const PUBLIC_METADATA_SWR_SECONDS = 60;
 const anonMeEdgeCache = createAnonEdgeCache({
-  seconds: 15,
+  seconds: ME_ANON_CACHE_SECONDS,
+  staleWhileRevalidateSeconds: ME_ANON_SWR_SECONDS,
   header: 'X-CF-VPS-Monitor-Me-Cache',
   cachedAtHeader: 'X-CF-VPS-Monitor-Me-Cached-At',
 });
 const anonPublicSettingsEdgeCache = createAnonEdgeCache({
   seconds: PUBLIC_METADATA_CACHE_SECONDS,
+  staleWhileRevalidateSeconds: PUBLIC_METADATA_SWR_SECONDS,
   header: 'X-CF-VPS-Monitor-Public-Settings-Cache',
   cachedAtHeader: 'X-CF-VPS-Monitor-Public-Settings-Cached-At',
 });
-const PUBLIC_SETTINGS_RAW_CACHE_URL = 'https://cf-monitor.internal/cache/public-settings/v1';
 const THIRD_PARTY_THEME_ROOT_CACHE_URL = 'https://cf-monitor.internal/cache/third-party-theme/root/v1';
 
 export function thirdPartyThemeRootCacheRequest(): Request {
   return new Request(THIRD_PARTY_THEME_ROOT_CACHE_URL, { method: 'GET' });
 }
 
-function publicSettingsRawCacheRequest(): Request {
-  return new Request(PUBLIC_SETTINGS_RAW_CACHE_URL, { method: 'GET' });
-}
-
 export function purgeThirdPartyThemeRootCache(waitUntil?: (task: Promise<unknown>) => void): void {
   if (typeof caches === 'undefined') return;
   const task = caches.default.delete(thirdPartyThemeRootCacheRequest()).catch(() => false);
-  if (waitUntil) waitUntil(task);
-  else void task;
-}
-
-function purgePublicSettingsRawEdgeCache(waitUntil?: (task: Promise<unknown>) => void): void {
-  if (typeof caches === 'undefined') return;
-  const task = caches.default.delete(publicSettingsRawCacheRequest()).catch(() => false);
   if (waitUntil) waitUntil(task);
   else void task;
 }
@@ -134,14 +116,6 @@ function waitUntilFrom(c: PublicContext): ((task: Promise<unknown>) => void) | u
   } catch {
     return undefined;
   }
-}
-
-function shouldRunUnknownUserDummyHash(ip: string, turnstileEnabled: boolean): boolean {
-  if (turnstileEnabled) return false;
-  const key = normalizeRateLimitIp(ip);
-  const count = (loginUnknownUserDummyHashAttempts.get(key) ?? 0) + 1;
-  loginUnknownUserDummyHashAttempts.set(key, count);
-  return count <= LOGIN_UNKNOWN_USER_DUMMY_HASH_MAX;
 }
 
 function adminSessionEdgeCacheRequest(userId: string, sessionVersion: number): Request {
@@ -210,21 +184,19 @@ async function isFreshPublicMetadataRequest(c: PublicContext): Promise<boolean> 
   return Boolean(c.req.query('_fresh')) && await hasAdminSession(c);
 }
 
+export type PublicMetadataCacheScope = 'publicClients' | 'pingTasks' | 'historySettings';
+
 export function invalidatePublicMetadataCache(
-  env?: { DB?: D1DatabaseLike },
+  _env?: { DB?: D1DatabaseLike },
   waitUntil?: (task: Promise<unknown>) => void,
-  keys: readonly string[] = [META_CACHE_KEYS.publicClients, META_CACHE_KEYS.pingTasks, META_CACHE_KEYS.historySettings],
+  scopes: readonly PublicMetadataCacheScope[] = ['publicClients', 'pingTasks', 'historySettings'],
 ): void {
   publicSettingsCache = null;
-  purgePublicSettingsRawEdgeCache(waitUntil);
   purgeThirdPartyThemeRootCache(waitUntil);
-  if (keys.includes(META_CACHE_KEYS.publicClients)) {
+  if (scopes.includes('publicClients')) {
     publicClientsSnapshotEpoch += 1;
     publicClientsSnapshotCache = null;
     publicClientsSnapshotPending = null;
-  }
-  if (env?.DB && keys.length > 0) {
-    void deleteMetaD1(env.DB, keys, waitUntil);
   }
 }
 
@@ -245,23 +217,10 @@ function publicJsonResponse(c: PublicContext, value: unknown, maxAgeSeconds: num
 export async function getPublicSettings(
   database: db.QueryDatabase,
   force = false,
-  waitUntil?: (task: Promise<unknown>) => void,
+  _waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<PublicSettings> {
   const now = Date.now();
   if (!force && cacheIsFresh(publicSettingsCache, now)) return publicSettingsCache!.value;
-
-  if (!force && typeof caches !== 'undefined') {
-    try {
-      const edgeCached = await caches.default.match(publicSettingsRawCacheRequest());
-      if (edgeCached) {
-        const parsed = await edgeCached.json() as PublicSettings;
-        publicSettingsCache = { value: parsed, expiresAt: now + PUBLIC_METADATA_CACHE_MS };
-        return parsed;
-      }
-    } catch {
-      // 边缘缓存读取异常时直接回源，不影响正常请求。
-    }
-  }
 
   const [rawSettings, policies] = await Promise.all([
     db.getSettingsByKeys(database, PUBLIC_SETTING_KEYS, force),
@@ -270,19 +229,6 @@ export async function getPublicSettings(
   const globalResolved = await resolvePolicy({ policies });
   const settings = buildPublicSettings(rawSettings, globalResolved.effective);
   publicSettingsCache = { value: settings, expiresAt: now + PUBLIC_METADATA_CACHE_MS };
-  if (!force && typeof caches !== 'undefined') {
-    const task = caches.default.put(
-      publicSettingsRawCacheRequest(),
-      new Response(JSON.stringify(settings), {
-        headers: {
-          'Content-Type': 'application/json; charset=UTF-8',
-          'Cache-Control': `public, max-age=${PUBLIC_METADATA_CACHE_SECONDS}`,
-        },
-      }),
-    ).catch(() => undefined);
-    if (waitUntil) waitUntil(task);
-    else void task;
-  }
   return settings;
 }
 
@@ -302,43 +248,29 @@ export async function hasAdminSession(c: PublicContext): Promise<boolean> {
 }
 
 export async function refreshPublicClientsD1(
-  env: { DB: D1DatabaseLike },
+  _env: { DB: D1DatabaseLike },
   database: db.QueryDatabase,
-  waitUntil?: (task: Promise<unknown>) => void,
+  _waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<PublicClient[]> {
   const clients = await db.listPublicClientRows(database);
   const publicClients = clients.map(toPublicClient);
-  await writeMetaD1(
-    env.DB,
-    META_CACHE_KEYS.publicClients,
-    publicClients,
-    PUBLIC_CLIENTS_CACHE_TTL_SEC,
-    waitUntil,
-  );
+  publicClientsSnapshotCache = {
+    clients: publicClients,
+    publicClientIds: new Set(publicClients.map(client => client.uuid)),
+    expiresAt: Date.now() + PUBLIC_METADATA_CACHE_MS,
+  };
   return publicClients;
 }
 
-export async function getPublicClientsSnapshot(c: PublicContext, database: db.QueryDatabase, force = false): Promise<PublicClientsSnapshot> {
+export async function getPublicClientsSnapshot(_c: PublicContext, database: db.QueryDatabase, force = false): Promise<PublicClientsSnapshot> {
   const now = Date.now();
   if (!force && cacheIsFresh(publicClientsSnapshotCache, now)) return publicClientsSnapshotCache!;
   if (!force && publicClientsSnapshotPending) return publicClientsSnapshotPending;
 
   const epoch = publicClientsSnapshotEpoch;
-  const d1 = c.env.DB;
-  const waitUntil = c ? waitUntilFrom(c) : undefined;
   const pending = (async (): Promise<PublicClientsSnapshot> => {
-    let publicClients = !force
-      ? await readMetaD1<PublicClient[]>(
-        d1,
-        META_CACHE_KEYS.publicClients,
-        PUBLIC_CLIENTS_CACHE_MAX_AGE_MS,
-      )
-      : null;
-    if (!publicClients) {
-      const clients = await db.listPublicClientRows(database);
-      publicClients = clients.map(toPublicClient);
-      void writeMetaD1(d1, META_CACHE_KEYS.publicClients, publicClients, PUBLIC_CLIENTS_CACHE_TTL_SEC, waitUntil);
-    }
+    const clients = await db.listPublicClientRows(database);
+    const publicClients = clients.map(toPublicClient);
     // 价格字段保持原值下发；各主题自行决定是否展示。
     const publicClientIds = new Set(publicClients.map(client => client.uuid));
     const snapshotExpiresAt = Date.now() + PUBLIC_METADATA_CACHE_MS;
@@ -421,8 +353,7 @@ async function publicNativeRateLimit(
 }
 
 /**
- * 管理员恢复 POST 是低频但敏感的操作：保留 RateLimitDO 的跨机房强一致计数，
- * 只有绑定缺失或异常时才退回本地计数。
+ * 管理员恢复 POST 使用原生 Rate Limiting 绑定，只有绑定缺失或异常时才退回本地计数。
  */
 async function adminRecoverySubmitRateLimit(c: PublicContext): Promise<Response | null> {
   const clientIp = getRateLimitIp(c);
@@ -435,40 +366,10 @@ async function adminRecoverySubmitRateLimit(c: PublicContext): Promise<Response 
     c.header('Cache-Control', 'no-store');
     return c.json({ error: `公开 API 请求过于频繁，请 ${retryAfter} 秒后再试` }, 429);
   }
-  try {
-    const namespace = c.env.RATE_LIMIT;
-    if (!namespace) {
-      return localPublicApiRateLimit(c, 'admin-recovery', PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX);
-    }
-    const stub = rateLimitStub(namespace, RATE_LIMIT_OBJECT_NAMES.publicApi, c.env.DO_LOCATION_HINT);
-    const response = await stub.fetch(new Request('https://do/rate-limit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        bucket: 'admin-recovery',
-        ip: clientIp,
-        max: PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX,
-        windowMs: PUBLIC_RATE_LIMIT_WINDOW_MS,
-      }),
-    }));
-    if (!response.ok) throw new Error(`DO rate limit HTTP ${response.status}`);
-    const result = await readRateLimitResult(response, {
-      limit: PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX,
-      remaining: 0,
-      retryAfter: 1,
-    });
-    if (!result) throw new Error('DO rate limit returned an invalid response');
-    c.header('X-RateLimit-Limit', String(result.limit));
-    c.header('X-RateLimit-Remaining', String(result.remaining));
-    c.header('X-RateLimit-Reset', String(result.reset));
-    if (result.allowed) return null;
-
-    c.header('Retry-After', String(result.retryAfter));
-    c.header('Cache-Control', 'no-store');
-    return c.json({ error: `公开 API 请求过于频繁，请 ${result.retryAfter} 秒后再试` }, 429);
-  } catch {
-    return localPublicApiRateLimit(c, 'admin-recovery', PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX);
+  if (nativeCheck.outcome === 'allowed') {
+    return null;
   }
+  return localPublicApiRateLimit(c, 'admin-recovery', PUBLIC_ADMIN_RECOVERY_RATE_LIMIT_MAX);
 }
 
 export function guardPublicMetadata(c: PublicContext, bucket: string): Promise<Response | null> {
@@ -505,8 +406,32 @@ async function timingSafeEqualString(actual: string | undefined, expected: strin
   return diff === 0;
 }
 
+function resolveRecoverySecret(env: Bindings): { kind: RecoverySecretKind; secret: string; label: string } | null {
+  const supabaseSecret = env.SUPABASE_SECRET_KEY?.trim() || '';
+  if (supabaseSecret) {
+    return {
+      kind: 'supabase',
+      secret: supabaseSecret,
+      label: 'Supabase Secret key',
+    };
+  }
+  const encryptionKey = env.SETTINGS_ENCRYPTION_KEY?.trim() || '';
+  if (encryptionKey) {
+    return {
+      kind: 'settings_encryption_key',
+      secret: encryptionKey,
+      label: 'SETTINGS_ENCRYPTION_KEY',
+    };
+  }
+  return null;
+}
+
 function readRecoverySecretKey(body: Record<string, unknown>): string {
-  const value = body.supabase_secret_key ?? body.supabase_service_role_key ?? body.service_role_key;
+  const value =
+    body.recovery_secret_key ??
+    body.supabase_secret_key ??
+    body.supabase_service_role_key ??
+    body.service_role_key;
   return typeof value === 'string' ? value.trim() : '';
 }
 
@@ -527,61 +452,6 @@ function validateRecoveryUsername(username: string): string | null {
   return null;
 }
 
-function loginRateLimitBuckets(ip: string, _username: string): string[] {
-  ip = normalizeRateLimitIp(ip);
-  return [
-    `login:ip:${ip}`,
-  ];
-}
-
-export type LoginRateLimitStateByBucket = Map<string, LockoutState | null>;
-
-export async function loadLoginRateLimitStates(
-  env: Bindings | undefined,
-  buckets: string[],
-): Promise<LoginRateLimitStateByBucket> {
-  return checkAuthLockout(env, buckets);
-}
-
-export function getLoginRetryAfterSeconds(
-  states: LoginRateLimitStateByBucket,
-  nowMs: number,
-): number {
-  let lockedUntilMs = 0;
-  for (const state of states.values()) {
-    if (typeof state?.locked_until === 'number') {
-      lockedUntilMs = Math.max(lockedUntilMs, state.locked_until);
-    }
-  }
-  if (lockedUntilMs <= nowMs) return 0;
-  return Math.ceil((lockedUntilMs - nowMs) / 1000);
-}
-
-export async function recordLoginFailure(
-  env: Bindings | undefined,
-  buckets: string[],
-  nowMs: number,
-  _states?: LoginRateLimitStateByBucket,
-): Promise<void> {
-  await recordAuthLockoutFailure(env, buckets, nowMs);
-}
-
-export async function clearLoginFailures(
-  env: Bindings | undefined,
-  buckets: string[],
-  observedStates: LoginRateLimitStateByBucket,
-): Promise<void> {
-  const states: LockoutState[] = [];
-  for (const bucket of new Set(buckets)) {
-    const state = observedStates.get(bucket);
-    if (state) states.push(state);
-  }
-  for (const bucket of new Set(buckets)) {
-    loginLockoutCache.delete(bucket);
-  }
-  await clearAuthLockout(env, states);
-}
-
 function runLoginBackground(c: PublicContext, task: Promise<unknown>): void {
   const guarded = task.catch((error) => {
     console.warn('[auth] background login task failed:', sanitizeSetupDiagnosticDetail(error));
@@ -597,7 +467,6 @@ async function completeAdminLogin(
   c: PublicContext,
   database: db.QueryDatabase,
   user: db.User,
-  observedStates: LoginRateLimitStateByBucket,
 ) {
   let token: string;
   try {
@@ -613,9 +482,6 @@ async function completeAdminLogin(
   setAdminSessionCookie(c, token);
   const csrfToken = ensureAdminCsrfCookie(c);
   putAdminSessionEdgeCache(c, user);
-  if ([...observedStates.values()].some(Boolean)) {
-    runLoginBackground(c, clearLoginFailures(c.env, [...observedStates.keys()], observedStates));
-  }
   runLoginBackground(c, db.insertAuditLog(database, user.username, 'login', '用户登录'));
 
   return c.json({
@@ -626,16 +492,6 @@ async function completeAdminLogin(
     },
   });
 }
-
-export function mfaRateLimitBuckets(ip: string, userId: string): string[] {
-  ip = normalizeRateLimitIp(ip);
-  return [
-    `mfa:user:${userId}`,
-    `mfa:ip:${ip}`,
-    `mfa:ip-user:${ip}:${userId}`,
-  ];
-}
-
 
 function loginFailureAuditThrottleKey(username: string, ip: string, reason: string): string {
   return `${reason}:${ip}:${normalizeLoginUsername(username)}`;
@@ -683,9 +539,11 @@ publicRoutes.get('/admin/recovery/status', async (c) => {
   const cached = recoveryStatusCache.get('status');
   if (cached) return c.json(cached, 200, { 'Cache-Control': 'public, max-age=60' });
   const userCount = await db.countUsers(getDatabase(c.env));
+  const recoverySecret = resolveRecoverySecret(c.env);
   const payload = {
     admin_present: userCount > 0,
-    recoverable: userCount <= 1,
+    recoverable: userCount <= 1 && recoverySecret !== null,
+    secret_kind: recoverySecret?.kind ?? null,
   };
   recoveryStatusCache.set('status', payload);
   return c.json(payload, 200, { 'Cache-Control': 'public, max-age=60' });
@@ -709,12 +567,16 @@ publicRoutes.post('/admin/recovery', async (c) => {
 
   // Both initial ownership and recovery require the deployment secret. A stale
   // empty-account observation must never grant authorization to reset an owner.
+  const recoverySecret = resolveRecoverySecret(c.env);
+  if (!recoverySecret) {
+    return c.json({ error: '当前部署未配置 SUPABASE_SECRET_KEY 或 SETTINGS_ENCRYPTION_KEY，无法创建或重置管理员' }, 400);
+  }
   if (
     !serviceRoleKey ||
     serviceRoleKey.length > MAX_ADMIN_RECOVERY_KEY_LENGTH ||
-    !await timingSafeEqualString(serviceRoleKey, resolveSupabaseApiKey(c.env))
+    !await timingSafeEqualString(serviceRoleKey, recoverySecret.secret)
   ) {
-    return c.json({ error: 'Supabase Secret key 无效' }, 403);
+    return c.json({ error: `${recoverySecret.label} 无效` }, 403);
   }
   const database = getDatabase(c.env);
   const userCount = await db.countUsers(database);
@@ -745,7 +607,7 @@ publicRoutes.post('/admin/recovery', async (c) => {
       database,
       username,
       'admin_recovery',
-      userCount === 0 ? '首次创建管理员账号' : '通过 Supabase Secret key 重置管理员账号',
+      userCount === 0 ? '首次创建管理员账号' : `通过 ${recoverySecret.label} 重置管理员账号`,
       'warning',
     ),
   );
@@ -776,47 +638,21 @@ publicRoutes.post('/login', async (c) => {
   const requestLimited = localPublicApiRateLimit(c, 'login-ip', LOGIN_IP_REQUEST_RATE_LIMIT_MAX);
   if (requestLimited) return requestLimited;
 
-  const clientIp = getClientIp(c);
-  const rateLimitBuckets = loginRateLimitBuckets(clientIp, username);
-  const nowMs = Date.now();
-  for (const bucket of rateLimitBuckets) {
-    const lockedUntilMs = loginLockoutCache.get(bucket);
-    if (lockedUntilMs && lockedUntilMs > nowMs) {
-      const cachedRetryAfter = Math.max(1, Math.ceil((lockedUntilMs - nowMs) / 1000));
-      c.header('Retry-After', String(cachedRetryAfter));
-      c.header('Cache-Control', 'no-store');
-      return c.json({ error: `登录尝试过于频繁，请 ${cachedRetryAfter} 秒后再试` }, 429);
-    }
-  }
-
   const database = getDatabase(c.env);
-  const rateLimitStates = await loadLoginRateLimitStates(c.env, rateLimitBuckets);
-  const retryAfter = getLoginRetryAfterSeconds(rateLimitStates, nowMs);
-  if (retryAfter > 0) {
-    const lockedUntilMs = nowMs + retryAfter * 1000;
-    for (const bucket of rateLimitBuckets) {
-      loginLockoutCache.set(bucket, lockedUntilMs);
-    }
-    c.header('Retry-After', String(retryAfter));
-    c.header('Cache-Control', 'no-store');
-    await auditLoginFailure(database, username, clientIp, 'rate_limited', nowMs);
-    return c.json({ error: `登录尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
-  }
+  const clientIp = getClientIp(c);
 
   const turnstile = await db.getSettingsByKeys(database, ['turnstile_enabled', 'turnstile_site_key', 'turnstile_secret_key'], false);
   if (!await verifyLoginTurnstile(turnstile, body.turnstile_token, new URL(c.req.url).hostname, clientIp)) {
-    await recordLoginFailure(c.env, rateLimitBuckets, Date.now());
     return c.json({ error: '人机验证未通过，请重新验证后再试', code: 'TURNSTILE_FAILED' }, 403);
   }
 
   const user = await db.getUserByUsername(database, username);
   if (!user) {
     const userCount = await db.countUsers(database);
-    if (shouldRunUnknownUserDummyHash(clientIp, turnstile.turnstile_enabled === 'true')) {
+    if (turnstile.turnstile_enabled !== 'true') {
       await verifyPassword(password, DUMMY_ADMIN_PASSWORD_HASH);
     }
     const failedAt = Date.now();
-    await recordLoginFailure(c.env, rateLimitBuckets, failedAt, rateLimitStates);
     await auditLoginFailure(database, username, clientIp, 'unknown_user', failedAt);
       if (userCount === 0) {
       return c.json({ error: '请先在登录页创建管理员账号' }, 409);
@@ -827,7 +663,6 @@ publicRoutes.post('/login', async (c) => {
   const valid = await verifyPassword(password, user.passwd);
   if (!valid) {
     const failedAt = Date.now();
-    await recordLoginFailure(c.env, rateLimitBuckets, failedAt, rateLimitStates);
     await auditLoginFailure(database, username, clientIp, 'invalid_password', failedAt);
       return c.json({ error: '用户名或密码错误' }, 401);
   }
@@ -855,12 +690,7 @@ publicRoutes.post('/login', async (c) => {
     }
   }
 
-  return completeAdminLogin(
-    c,
-    database,
-    user,
-    rateLimitStates,
-  );
+  return completeAdminLogin(c, database, user);
 });
 
 publicRoutes.post('/login/mfa', async (c) => {
@@ -907,17 +737,6 @@ publicRoutes.post('/login/mfa', async (c) => {
   }
 
   const clientIp = getClientIp(c);
-  const mfaBuckets = mfaRateLimitBuckets(clientIp, user.uuid);
-  const loginBuckets = loginRateLimitBuckets(clientIp, user.username);
-  const nowMs = Date.now();
-  const rateLimitStates = await loadLoginRateLimitStates(c.env, [...loginBuckets, ...mfaBuckets]);
-  const mfaStates = new Map(mfaBuckets.map(bucket => [bucket, rateLimitStates.get(bucket) || null]));
-  const retryAfter = getLoginRetryAfterSeconds(mfaStates, nowMs);
-  if (retryAfter > 0) {
-    c.header('Retry-After', String(retryAfter));
-    await auditLoginFailure(database, user.username, clientIp, 'mfa_rate_limited', nowMs);
-    return c.json({ code: 'MFA_RATE_LIMITED', error: `验证尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
-  }
 
   let verified = false;
   if (method === 'totp') {
@@ -950,12 +769,11 @@ publicRoutes.post('/login/mfa', async (c) => {
 
   if (!verified) {
     const failedAt = Date.now();
-    await recordLoginFailure(c.env, mfaBuckets, failedAt, rateLimitStates);
     await auditLoginFailure(database, user.username, clientIp, 'invalid_mfa', failedAt);
       return c.json({ code: 'MFA_INVALID', error: '验证码或恢复码无效' }, 401);
   }
 
-  return completeAdminLogin(c, database, user, rateLimitStates);
+  return completeAdminLogin(c, database, user);
 });
 // 退出登录
 publicRoutes.post('/logout', async (c) => {
@@ -1016,14 +834,65 @@ async function authSessionHeadResponse(c: PublicContext): Promise<Response> {
 //   （见 preview/hub.js 的 /api/me），未登录时也要 200 —— 主题只是在页面上显示站名。
 // - 后台前端（AuthContext）：需要 `uuid/username/csrf_token`，且以「能否解析出
 //   uuid/username」判登录，不依赖 401 状态码。
+async function readSiteTitle(database: db.QueryDatabase): Promise<string> {
+  if (cacheIsFresh(publicSettingsCache, Date.now())) {
+    const cached = publicSettingsCache!.value.site_title;
+    return typeof cached === 'string' && cached.trim() !== '' ? cached : 'CF VPS Monitor';
+  }
+  try {
+    const title = await db.getSetting(database, 'site_title');
+    if (typeof title === 'string' && title.trim() !== '') {
+      return title;
+    }
+  } catch {
+    // 数据库未就绪：站名退回默认值，不影响公开形状。
+  }
+  return 'CF VPS Monitor';
+}
+
 publicRoutes.get('/me', async (c) => {
   if (c.req.method === 'HEAD') return authSessionHeadResponse(c);
+  const waitUntil = waitUntilFrom(c);
+  let origin = '';
+  try {
+    origin = new URL(c.req.url).origin;
+  } catch {
+    origin = '';
+  }
+
+  const token = getAdminSessionToken(c);
+  const checkAnonMeEdgeCache = (req: Request) =>
+    anonMeEdgeCache.get(req, {
+      waitUntil,
+      revalidate: async () => {
+        const refreshedTitle = await readSiteTitle(getDatabase(c.env));
+        return new Response(
+          JSON.stringify(buildMonitorMe({ siteUrl: origin, siteName: refreshedTitle, authed: false })),
+          {
+            headers: {
+              'Content-Type': 'application/json; charset=UTF-8',
+              'Cache-Control': `public, max-age=${ME_ANON_CACHE_SECONDS}, s-maxage=${ME_ANON_CACHE_SECONDS}, stale-while-revalidate=${ME_ANON_SWR_SECONDS}`,
+            },
+          },
+        );
+      },
+    });
+
+  // 无管理员会话 token 时先查边缘缓存，命中直接返回并跳过限流（与 /api/nodes、/api/public 对齐）。
+  const anonEdgeReq = !token
+    ? new Request(new URL('/api/me', c.req.url).toString(), { method: 'GET' })
+    : null;
+  if (anonEdgeReq) {
+    const edgeCached = await checkAnonMeEdgeCache(anonEdgeReq);
+    if (edgeCached) return edgeCached;
+  }
+
   const limited = await guardPublicMetadata(c, 'me');
   if (limited) return limited;
 
   // 仅校验一次管理员会话（避免与后续响应组装重复跑 JWT 解析与边缘缓存查询）。
   let sessionUser: { uuid: string; username: string } | null = null;
-  const token = getAdminSessionToken(c);
+  let prefetchedTitle: string | undefined;
   if (token) {
     try {
       const payload = await verifyAdminToken(token, c.env);
@@ -1031,7 +900,12 @@ publicRoutes.get('/me', async (c) => {
         if (await getAdminSessionEdgeCache(payload.userId, payload.sessionVersion)) {
           sessionUser = { uuid: payload.userId, username: payload.username };
         } else {
-          const user = await validateAdminSession(getDatabase(c.env), payload);
+          const database = getDatabase(c.env);
+          const [user, title] = await Promise.all([
+            validateAdminSession(database, payload),
+            readSiteTitle(database),
+          ]);
+          prefetchedTitle = title;
           if (user) {
             putAdminSessionEdgeCache(c, user);
             sessionUser = { uuid: user.uuid, username: user.username };
@@ -1048,34 +922,20 @@ publicRoutes.get('/me', async (c) => {
   }
 
   const meEdgeReq = !sessionUser
-    ? new Request(new URL('/api/me', c.req.url).toString(), { method: 'GET' })
+    ? (anonEdgeReq ?? new Request(new URL('/api/me', c.req.url).toString(), { method: 'GET' }))
     : null;
-  if (meEdgeReq) {
-    const edgeCached = await anonMeEdgeCache.get(meEdgeReq);
+  if (meEdgeReq && !anonEdgeReq) {
+    const edgeCached = await checkAnonMeEdgeCache(meEdgeReq);
     if (edgeCached) return edgeCached;
   }
 
   // 响应随会话变化，不能进共享缓存（匿名缓存分支会显式覆盖为 public）。
   c.header('Cache-Control', 'private, no-store');
 
-  let origin = '';
-  try {
-    origin = new URL(c.req.url).origin;
-  } catch {
-    origin = '';
-  }
-  let title = 'CF VPS Monitor';
-  try {
-    const settings = await getPublicSettings(getDatabase(c.env), false, waitUntilFrom(c));
-    if (typeof settings.site_title === 'string' && settings.site_title.trim() !== '') {
-      title = settings.site_title;
-    }
-  } catch {
-    // 数据库未就绪：站名退回默认值，不影响公开形状。
-  }
+  const title = prefetchedTitle ?? await readSiteTitle(getDatabase(c.env));
   if (!sessionUser) {
     const response = c.json(buildMonitorMe({ siteUrl: origin, siteName: title, authed: false }));
-    if (meEdgeReq) anonMeEdgeCache.put(waitUntilFrom(c), meEdgeReq, response);
+    if (meEdgeReq) anonMeEdgeCache.put(waitUntil, meEdgeReq, response);
     return response;
   }
   return c.json({
@@ -1090,24 +950,37 @@ publicRoutes.get('/me', async (c) => {
 
 // 获取公开设置
 publicRoutes.get('/public', async (c) => {
-  const fresh = await isFreshPublicMetadataRequest(c);
-  const edgeCacheReq = !fresh
+  const waitUntil = waitUntilFrom(c);
+  const wantsFresh = Boolean(c.req.query('_fresh'));
+  const edgeCacheReq = !wantsFresh
     ? new Request(new URL('/api/public', c.req.url).toString(), { method: 'GET' })
     : null;
   if (edgeCacheReq) {
-    const edgeCached = await anonPublicSettingsEdgeCache.get(edgeCacheReq);
+    const edgeCached = await anonPublicSettingsEdgeCache.get(edgeCacheReq, {
+      waitUntil,
+      revalidate: async () => {
+        const settings = await getPublicSettings(getDatabase(c.env), false, waitUntil);
+        return new Response(JSON.stringify(settings), {
+          headers: {
+            'Content-Type': 'application/json; charset=UTF-8',
+            'Cache-Control': `public, max-age=${PUBLIC_METADATA_CACHE_SECONDS}, s-maxage=${PUBLIC_METADATA_CACHE_SECONDS}, stale-while-revalidate=${PUBLIC_METADATA_SWR_SECONDS}`,
+          },
+        });
+      },
+    });
     if (edgeCached) return edgeCached;
   }
 
   const limited = await guardPublicMetadata(c, 'settings');
   if (limited) return limited;
+  const fresh = wantsFresh && await isFreshPublicMetadataRequest(c);
   const response = publicJsonResponse(
     c,
-    await getPublicSettings(getDatabase(c.env), fresh),
+    await getPublicSettings(getDatabase(c.env), fresh, waitUntil),
     PUBLIC_METADATA_CACHE_SECONDS,
     fresh ? 'refresh' : 'hit',
   );
-  if (edgeCacheReq) anonPublicSettingsEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
+  if (edgeCacheReq) anonPublicSettingsEdgeCache.put(waitUntil, edgeCacheReq, response);
   return response;
 });
 

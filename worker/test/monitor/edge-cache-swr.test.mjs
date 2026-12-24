@@ -67,7 +67,11 @@ test('anon edge cache serves stale response and revalidates in background', asyn
   const hit = await edgeCache.get(req);
   assert.ok(hit);
   assert.equal(hit.headers.get('X-Test-Cache'), 'hit');
-  assert.equal(hit.headers.get('Server-Timing'), 'edge-cache;desc="hit";dur=0');
+  assert.equal(hit.headers.get('Server-Timing'), null);
+
+  const hitWithTiming = await edgeCache.get(req, { serverTiming: true });
+  assert.ok(hitWithTiming);
+  assert.equal(hitWithTiming.headers.get('Server-Timing'), 'edge-cache;desc="hit";dur=0');
   assert.deepEqual(await hit.json(), { v: 1 });
 
   // Stale hit at t + 15s -> returns v:1 immediately and triggers revalidate -> updates to v:2
@@ -76,6 +80,7 @@ test('anon edge cache serves stale response and revalidates in background', asyn
   let revalidateCalls = 0;
   const stale = await edgeCache.get(req, {
     waitUntil: (p) => tasks.push(p),
+    serverTiming: true,
     revalidate: async () => {
       revalidateCalls += 1;
       return new Response(JSON.stringify({ v: 2 }), {

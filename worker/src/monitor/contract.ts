@@ -20,8 +20,7 @@ import type { MonitorMetricsBucket, MonitorTrafficTotals, PingHistoryRecord, Pin
 import { RECORD_RETENTION_MAX_HOURS } from '../settings/schema';
 import { toPublicClient, type PublicClient } from '../utils/public-client';
 
-// 公开历史窗口上限为 30 天（RECORD_RETENTION_MAX_HOURS = 720h）。原始记录默认保留
-// host 720h、Ping 168h；较短保留期的旧部署仍由 rollup 补足历史。
+// 公开历史窗口上限为 30 天（RECORD_RETENTION_MAX_HOURS = 720h）；原始层默认保留 168h，超期由 D1 ROLLUP_DB 补足。
 // 实际可查记录仍取决于保留设置与采集时间。
 // monitor 的 history_days 和 hours 上限都用这个窗口上限。
 // 后台把保留时间调低时 history_days 仍报这个值（与保留上限对齐，不随设置动态变化）。
@@ -475,7 +474,7 @@ export function monitorNodeStatic(
 /**
  * 节点流量。cf-vps 的 `net_total_up/down` 已是**当前计费周期**的合计（见
  * utils/traffic-samples.ts：DB 换算增量后回填 report），所以直接对应 month_*。
- * day_* / total_* 来自 `cfm_traffic_totals`（见 monitorTrafficWithTotals）。
+ * day_* / total_* 来自主业务库 D1 的流量统计（见 monitorTrafficWithTotals）。
  */
 export function monitorTrafficFromLive(
   entry: Record<string, unknown> | null | undefined,
@@ -667,9 +666,8 @@ export function buildMonitorNodeFromStatic(args: BuildMonitorNodeFromStaticArgs)
     last_seen: lastSeen,
     last_seen_ago: lastSeenAgo,
     expires_in: monitorExpiresIn(node.expires_at, nowMs),
-    // Traffic totals are accumulated using the Agent's local calendar date. The
-    // ingestion path attaches its exact period start; only legacy reports fall
-    // back to a UTC projection because they do not carry that source metadata.
+    // Traffic totals use the Agent's local calendar date; fall back to UTC
+    // projection when traffic_period_start is absent.
     month_start: monitorDate(stringValue(live, 'traffic_period_start'))
       ?? monitorMonthStart(seenMs > 0 ? seenMs : nowMs, node.traffic_reset_day),
     month_rx: traffic.month_rx,

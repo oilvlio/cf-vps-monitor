@@ -7,16 +7,15 @@
  * 主题站里的主题就能直接装，不需要 fork。
  *
  * 这里实现读侧：`/me`（在 public.ts 上与后台会话形状合并）、`/nodes`、
- * `/nodes/:id/metrics`、`/themes/:short/config`。`/api/ws` 见阶段 4。
+ * `/nodes/:id/metrics`、`/themes/:short/config`（`/api/ws` 位于 `routes/websocket.ts`）。
  *
  * metrics 由 `cfm_records_range_aggregated_raw` 与 D1 `host_rollup` 提供网格聚合桶（含当前未满桶，桶内均值 +
- * 峰值 + 按落库间隔折算的 minutes），`day_*`/`total_*` 由 `cfm_traffic_totals`
+ * 峰值 + 按落库间隔折算的 minutes），`day_*`/`total_*` 由主业务库 D1 流量统计
  * 批量补齐，口径与 hub 对齐。
  */
 
 import { Hono, type Context } from 'hono';
 import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
-import { TtlCache } from '../monitor/cache/ttl-cache';
 import { loadMonitorMetrics, loadMonitorMetricsMeta, clearMetricsMetaCache, findMonitorClient, type MonitorMetricsPayload } from '../monitor/services/metrics';
 import { MonitorMetricsQuota } from '../monitor/services/metrics-quota';
 import {
@@ -32,13 +31,19 @@ import { liveDataStub } from '../utils/live-data-object';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
 import { createHyperdriveSession } from '../db/hyperdrive';
+import { formatD1MetaDesc, type D1QueryMetaInfo } from '../db/d1/client';
 import { getDatabase } from '../db/provider';
 import { verifyAdminWriteRequest } from '../auth/session';
 import { readJsonWithLimit } from '../utils/request-body';
+import { isServerTimingEnabled } from '../utils/server-timing';
 import {
+  buildMonitorNodeFromStatic,
+  buildMonitorStaticNodesFromClients,
   monitorHours,
+  monitorNaturalMonthWindow,
   monitorNumericId,
   monitorStep,
+  monitorTrafficWithTotals,
 } from '../monitor/contract';
 import {
   getPublicClientsSnapshot,
@@ -50,15 +55,15 @@ import {
 /** 测试用：清空 metrics 的元数据缓存（实现已搬到 services/metrics）。 */
 export { clearMetricsMetaCache as clearMonitorMetricsMetaCache };
 
-// 主题配置只在管理员保存时变化；按 isolate 缓存 5 秒，避免每次页面加载都查一次
-// D1。匿名 GET 走 5s 边缘缓存，管理员 GET 返回 private, no-store；保存后会主动清掉本地与边缘缓存。
+// 主题配置匿名 GET 走边缘缓存，管理员 GET 直读 DB 并返回 private, no-store。
 type MonitorContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 
-const THEME_CONFIG_CACHE_MS = 5_000;
+const THEME_CONFIG_ANON_CACHE_SECONDS = 30;
+const THEME_CONFIG_ANON_SWR_SECONDS = 60;
 const THEME_CONFIG_SHORT_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
-const themeConfigCache = new TtlCache<Record<string, unknown>>(THEME_CONFIG_CACHE_MS, 64);
 const anonThemeConfigEdgeCache = createAnonEdgeCache({
-  seconds: 5,
+  seconds: THEME_CONFIG_ANON_CACHE_SECONDS,
+  staleWhileRevalidateSeconds: THEME_CONFIG_ANON_SWR_SECONDS,
   header: 'X-CF-VPS-Monitor-Theme-Cache',
   cachedAtHeader: 'X-CF-VPS-Monitor-Theme-Cached-At',
 });
@@ -67,44 +72,6 @@ function anonThemeConfigCacheRequest(c: MonitorContext, short: string): Request 
   return new Request(new URL(`/api/themes/${encodeURIComponent(short)}/config`, c.req.url).toString(), { method: 'GET' });
 }
 
-/** 测试和保存路径用：清掉一个（或全部）主题配置缓存。 */
-export function clearThemeConfigCache(short?: string): void {
-  if (short) themeConfigCache.delete(short);
-  else themeConfigCache.clear();
-}
-
-// 历史桶在 10s 内不会变化（records 按 report.idleIntervalSec 批量落库），
-// 而主题的实时视图是 5s 一轮、且延迟/丢包视图会按节点扇出请求。用一层进程内
-// 缓存吸收同一 isolate 内的重复查询：同一节点的同一查询 10s 内最多触达一次
-// 数据库，同一 NAT 后面的多个访客也能共享。
-const MONITOR_HISTORY_CACHE_SECONDS = 10;
-const MONITOR_HISTORY_CACHE_MAX_ENTRIES = 256;
-const MONITOR_HISTORY_CACHE_MAX_BYTES = 8 * 1024 * 1024;
-
-function estimateMonitorHistoryBytes(payload: MonitorMetricsPayload): number {
-  let bytes = 128 + payload.metrics.length * 256 + payload.ping.length * 96;
-  for (const [key, value] of Object.entries(payload.probes)) {
-    bytes += key.length + value.length + 16;
-  }
-  bytes += Object.keys(payload.loss).length * 24;
-  return bytes;
-}
-
-const monitorHistoryCache = new TtlCache<MonitorMetricsPayload>(
-  MONITOR_HISTORY_CACHE_SECONDS * 1000,
-  MONITOR_HISTORY_CACHE_MAX_ENTRIES,
-  {
-    maxBytes: MONITOR_HISTORY_CACHE_MAX_BYTES,
-    sizeOf: estimateMonitorHistoryBytes,
-  },
-);
-
-/** 测试用：清空进程内历史缓存。 */
-export function clearMonitorHistoryCache(): void {
-  monitorHistoryCache.clear();
-}
-
-// 只维护历史查询并发预算和相同请求合并。
 export const monitorMetricsQuota = new MonitorMetricsQuota();
 
 function jsonWithCache(c: MonitorContext, value: unknown, seconds: number): Response {
@@ -117,22 +84,18 @@ function jsonWithCache(c: MonitorContext, value: unknown, seconds: number): Resp
 
 // 匿名访客的 /api/nodes 边缘缓存：命中时整条链路（限流 + LIVE_DATA DO + D1）
 // 都可以跳过。实时数字由 WebSocket 推送，几秒的静态元数据滞后对首页没有影响。
-const NODES_ANON_CACHE_SECONDS = 4;
+const NODES_ANON_CACHE_SECONDS = 30;
+const NODES_ANON_SWR_SECONDS = 60;
+// RAW_DB 默认每 120s 落库一次；冷启动直读快照时给足判活窗口，避免首帧误标离线。
+const RAW_NODES_ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const NODES_CACHE_HEADER = 'X-CF-VPS-Monitor-Nodes-Cache';
 const NODES_CACHED_AT_HEADER = 'X-CF-VPS-Monitor-Nodes-Cached-At';
 const anonNodesEdgeCache = createAnonEdgeCache({
   seconds: NODES_ANON_CACHE_SECONDS,
+  staleWhileRevalidateSeconds: NODES_ANON_SWR_SECONDS,
   header: NODES_CACHE_HEADER,
   cachedAtHeader: NODES_CACHED_AT_HEADER,
 });
-// 管理员 /api/nodes 仍不进共享边缘缓存，但保留极短 isolate 内存缓存以吸收连续刷新。
-const ADMIN_NODES_MEMORY_CACHE_MS = 3_000;
-const adminNodesCache = new TtlCache<{ admin: boolean; nodes: unknown[] }>(ADMIN_NODES_MEMORY_CACHE_MS, 2);
-
-export function clearAdminNodesCache(): void {
-  adminNodesCache.clear();
-}
-
 /** 固定缓存键：主题会在 URL 上带随机 query 绕过浏览器缓存，不能让它切碎边缘缓存。 */
 function anonNodesCacheRequest(c: MonitorContext): Request {
   return new Request(new URL('/api/nodes', c.req.url).toString(), { method: 'GET' });
@@ -195,29 +158,93 @@ function anonMetricsCacheRequest(
 export const monitorCompatRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 monitorCompatRoutes.onError(readFailureResponse);
 
-monitorCompatRoutes.get('/nodes', async (c) => {
-  const startedAt = performance.now();
-  // 只有匿名访客能共享边缘缓存。带管理员会话的请求要保留 admin 位，必须绕过
-  // 缓存直达数据层。缓存命中时连限流一起跳过：命中本身不产生 DO/D1 成本。
-  const isAdmin = await hasAdminSession(c);
+type NodesLoadResult = {
+  admin: boolean;
+  nodes: unknown[];
+  cacheStatus: 'd1-snapshot' | 'miss';
+  serverTiming: string;
+};
+
+async function loadMonitorNodes(
+  c: MonitorContext,
+  isAdmin: boolean,
+  startedAt: number,
+  rateLimitMs: number,
+): Promise<NodesLoadResult> {
   const anonymous = !isAdmin;
-  if (anonymous) {
-    const cached = await anonNodesEdgeCache.get(anonNodesCacheRequest(c));
-    if (cached) return cached;
-  } else {
-    const memCached = adminNodesCache.get('admin');
-    if (memCached) {
-      c.header(NODES_CACHE_HEADER, 'admin-memory-hit');
-      return jsonWithCache(c, memCached, 0);
+  // 匿名访客在 RAW D1 模式下直读 D1 元数据 + 最新一条原始记录，跳过 LiveDataDO 冷启动；
+  // 实时指标由前端并行建立的 /api/ws 在 DO 唤醒后原地覆盖刷新。
+  if (anonymous && c.env.RAW_DB) {
+    const d1Started = performance.now();
+    try {
+      const database = getDatabase(c.env);
+      const metaStarted = performance.now();
+      const [activeRawBackend, snapshot] = await Promise.all([
+        db.getActiveRawBackend(database),
+        getPublicClientsSnapshot(c, database),
+      ]);
+      const metaMs = performance.now() - metaStarted;
+      if (activeRawBackend !== 'd1') throw new Error('raw_backend_not_d1');
+      const uuids = snapshot.clients.map(client => client.uuid);
+      const nowMs = Date.now();
+      const monthWindow = monitorNaturalMonthWindow(nowMs);
+      const latestTimings: db.LatestRecordsTimings = {};
+      const totalsLookup: { cached?: boolean; schemaMs?: number; queryMs?: number; meta?: D1QueryMetaInfo } = {};
+      const monthLookup: { cached?: boolean; schemaMs?: number; queryMs?: number; meta?: D1QueryMetaInfo } = {};
+      const [latestRecords, trafficSnapshot] = uuids.length > 0
+        ? await Promise.all([
+          db.getLatestRecordsForClients(database, uuids, latestTimings).then(res => res ?? {}),
+          db.getTrafficSnapshot(database, uuids, monthWindow.start, monthWindow.end, totalsLookup),
+        ])
+        : [{}, { totals: {}, monthTotals: {} }];
+      const { totals, monthTotals } = trafficSnapshot;
+      const staticNodes = buildMonitorStaticNodesFromClients(
+        snapshot.clients,
+        totals,
+        monthTotals,
+        monthWindow.start,
+      );
+      const nodes = staticNodes.map((staticNode) => {
+        const record = latestRecords[staticNode.uuid];
+        const parsedTimeMs = record ? Date.parse(record.time) : 0;
+        const lastReportMs = Number.isFinite(parsedTimeMs) && parsedTimeMs > 0 ? parsedTimeMs : 0;
+        const online = lastReportMs > 0 && nowMs - lastReportMs <= RAW_NODES_ONLINE_WINDOW_MS;
+        const live = record ? (record as unknown as Record<string, unknown>) : null;
+        const traffic = monitorTrafficWithTotals(live, totals[staticNode.uuid]);
+        return buildMonitorNodeFromStatic({
+          node: staticNode,
+          live,
+          online,
+          lastReportMs,
+          traffic,
+          nowMs,
+        });
+      });
+      const schemaMs = Math.max(totalsLookup.schemaMs ?? 0, monthLookup.schemaMs ?? 0);
+      const trafficMs = Math.max(totalsLookup.queryMs ?? 0, monthLookup.queryMs ?? 0);
+      const trafficMeta = totalsLookup.meta ?? monthLookup.meta;
+      const latestMs = latestTimings.recordsMs ?? 0;
+      const missingCount = latestTimings.missingCount ?? 0;
+      const trafficDesc = formatD1MetaDesc(trafficMeta);
+      const latestDesc = formatD1MetaDesc(latestTimings.meta, `missing=${missingCount}`);
+      return {
+        admin: false,
+        nodes,
+        cacheStatus: 'd1-snapshot',
+        serverTiming: [
+          `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
+          `meta;dur=${metaMs.toFixed(1)}`,
+          `schema;dur=${schemaMs.toFixed(1)}`,
+          `traffic;dur=${trafficMs.toFixed(1)}${trafficDesc}`,
+          `latest;dur=${latestMs.toFixed(1)}${latestDesc}`,
+          `d1;dur=${(performance.now() - d1Started).toFixed(1)}`,
+          `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
+        ].join(', '),
+      };
+    } catch {
+      // RAW_DB 快照读取失败时回落到 LIVE_DATA DO，避免影响可用性。
     }
   }
-
-  // 限流现在走 Rate Limiting 绑定（本地计数，约 0ms），所以先挡超限请求再取数：
-  // 被限流的请求不会再去读 LIVE_DATA DO，也不会触发管理员校验。
-  const rateLimitStarted = performance.now();
-  const limited = await guardPublicMetadata(c, 'monitor-nodes');
-  if (limited) return limited;
-  const rateLimitMs = performance.now() - rateLimitStarted;
 
   if (!c.env.LIVE_DATA) {
     throw new ReadUnavailableError();
@@ -229,26 +256,70 @@ monitorCompatRoutes.get('/nodes', async (c) => {
     throw new ReadUnavailableError();
   }
   const payload = await doResponse.json() as { admin: boolean; nodes: unknown[] };
-  const admin = payload.admin;
-  const nodes = payload.nodes;
-  c.header('Server-Timing', [
-    `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
-    `do;dur=${(performance.now() - doStarted).toFixed(1)}`,
-    `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
-  ].join(', '));
+  return {
+    admin: payload.admin,
+    nodes: payload.nodes,
+    cacheStatus: 'miss',
+    serverTiming: [
+      `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
+      `do;dur=${(performance.now() - doStarted).toFixed(1)}`,
+      `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
+    ].join(', '),
+  };
+}
+
+monitorCompatRoutes.get('/nodes', async (c) => {
+  const startedAt = performance.now();
+  const waitUntil = waitUntilFrom(c);
+  const serverTimingEnabled = isServerTimingEnabled(c.env);
+  // 只有匿名访客能共享边缘缓存。带管理员会话的请求要保留 admin 位，必须绕过
+  // 缓存直达数据层。缓存命中时连限流一起跳过：命中本身不产生 DO/D1 成本。
+  const isAdmin = await hasAdminSession(c);
+  const anonymous = !isAdmin;
+  if (anonymous) {
+    const cacheRequest = anonNodesCacheRequest(c);
+    const cached = await anonNodesEdgeCache.get(cacheRequest, {
+      waitUntil,
+      serverTiming: serverTimingEnabled,
+      revalidate: async () => {
+        const refreshed = await loadMonitorNodes(c, false, performance.now(), 0);
+        if (refreshed.admin) return null;
+        return new Response(JSON.stringify({ admin: false, nodes: refreshed.nodes }), {
+          headers: {
+            'Content-Type': 'application/json; charset=UTF-8',
+            'Cache-Control': `public, max-age=${NODES_ANON_CACHE_SECONDS}, s-maxage=${NODES_ANON_CACHE_SECONDS}, stale-while-revalidate=${NODES_ANON_SWR_SECONDS}`,
+            ...(serverTimingEnabled ? { 'Server-Timing': refreshed.serverTiming } : {}),
+            [NODES_CACHE_HEADER]: refreshed.cacheStatus,
+          },
+        });
+      },
+    });
+    if (cached) return cached;
+  }
+
+  // 限流现在走 Rate Limiting 绑定（本地计数，约 0ms），所以先挡超限请求再取数：
+  // 被限流的请求不会再去读 LIVE_DATA DO，也不会触发管理员校验。
+  const rateLimitStarted = performance.now();
+  const limited = await guardPublicMetadata(c, 'monitor-nodes');
+  if (limited) return limited;
+  const rateLimitMs = performance.now() - rateLimitStarted;
+
+  const { admin, nodes, cacheStatus, serverTiming } = await loadMonitorNodes(c, isAdmin, startedAt, rateLimitMs);
+  if (serverTimingEnabled) {
+    c.header('Server-Timing', serverTiming);
+  }
 
   // 含 admin 位的响应绝不能进共享缓存，否则访客可能拿到 admin:true。
   // The public theme home polls this endpoint while its store is hydrated.
   // Keep edge/browser caching short so a fresh Agent sample is not hidden
   // behind a stale nodes snapshot.
   if (!anonymous || admin) {
-    adminNodesCache.set('admin', { admin, nodes });
     return jsonWithCache(c, { admin, nodes }, 0);
   }
   // 匿名访客的浏览器缓存与边缘缓存用同一个 TTL，保证 preload 的响应能被主题复用。
-  c.header(NODES_CACHE_HEADER, 'miss');
+  c.header(NODES_CACHE_HEADER, cacheStatus);
   const response = jsonWithCache(c, { admin, nodes }, NODES_ANON_CACHE_SECONDS);
-  anonNodesEdgeCache.put(waitUntilFrom(c), anonNodesCacheRequest(c), response);
+  anonNodesEdgeCache.put(waitUntil, anonNodesCacheRequest(c), response);
   return response;
 });
 
@@ -314,10 +385,9 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
   const metricsCacheRequest = isValidNumericId
     ? anonMetricsCacheRequest(c, id, hours, step, series)
     : null;
-  const responseCacheSeconds = cacheSeconds;
   const waitUntil = waitUntilFrom(c);
 
-  const computeFreshMetrics = async (bypassMemoryCache: boolean) => {
+  const computeFreshMetrics = async () => {
     const baseDatabase = getDatabase(c.env);
     // 请求级复用同一个 Hyperdrive Postgres 客户端：host 与 ping 查询共用，请求结束统一 end()。
     const hyperdriveSession = c.env?.HYPERDRIVE ? createHyperdriveSession(c.env.HYPERDRIVE) : undefined;
@@ -357,18 +427,6 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
       // 键里带 startSec：窗口起点一变（跨过 step 边界），旧桶自然失效。任务列表
       // 不放进键里：它在缓存期内基本不变，提前命中比多查一次数据库划算。
       const cacheKey = `${uuid}|${hours}|${step}|${series}|${startSec}`;
-      if (!bypassMemoryCache) {
-        const memoryCached = monitorHistoryCache.get(cacheKey);
-        if (memoryCached !== undefined) {
-          return {
-            notFound: false as const,
-            memoryHit: true as const,
-            snapshotMs,
-            payload: memoryCached,
-            cacheSeconds: responseCacheSeconds,
-          };
-        }
-      }
 
       // 任务列表、落库间隔与区间历史都由 services/metrics 装配。
       const pending = monitorMetricsQuota.run(cacheKey, () =>
@@ -377,26 +435,25 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
         return { busy: true as const };
       }
       const loaded = await pending;
-      // 与边缘缓存分档 TTL 对齐，避免长窗口在内存缓存过期后频繁穿透回数据库聚合。
-      monitorHistoryCache.set(cacheKey, loaded.payload, cacheSeconds * 1000);
       return {
         notFound: false as const,
-        memoryHit: false as const,
         snapshotMs,
         loaded,
         payload: loaded.payload,
-        cacheSeconds: responseCacheSeconds,
+        cacheSeconds,
       };
     } finally {
       await hyperdriveSession?.close();
     }
   };
 
+  const serverTimingEnabled = isServerTimingEnabled(c.env);
   if (metricsCacheRequest) {
     const cached = await anonMetricsEdgeCache.get(metricsCacheRequest, {
       waitUntil,
+      serverTiming: serverTimingEnabled,
       revalidate: async () => {
-        const refreshed = await computeFreshMetrics(true);
+        const refreshed = await computeFreshMetrics();
         if ('busy' in refreshed) return null;
         return new Response(JSON.stringify(refreshed.payload), {
           headers: {
@@ -422,7 +479,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
     );
   }
 
-  const fresh = await computeFreshMetrics(false);
+  const fresh = await computeFreshMetrics();
   if ('busy' in fresh) {
     return c.json({ error: '历史查询繁忙，请稍后重试' }, 429, { 'Cache-Control': 'no-store', 'Retry-After': '1' });
   }
@@ -431,29 +488,38 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
     if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntil, metricsCacheRequest, response);
     return response;
   }
-  if (fresh.memoryHit) {
+  if (serverTimingEnabled) {
     c.header('Server-Timing', [
       `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
       `snapshot;dur=${fresh.snapshotMs.toFixed(1)}`,
-      'history;desc="memory";dur=0',
+      `meta;dur=${fresh.loaded.metaMs.toFixed(1)};desc="${fresh.loaded.metaCacheHit ? 'cache' : 'database'}"`,
+      `query;dur=${fresh.loaded.queryMs.toFixed(1)}`,
       `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
     ].join(', '));
-    const response = jsonWithCache(c, fresh.payload, fresh.cacheSeconds);
-    if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntil, metricsCacheRequest, response);
-    return response;
   }
-
-  c.header('Server-Timing', [
-    `rate-limit;dur=${rateLimitMs.toFixed(1)}`,
-    `snapshot;dur=${fresh.snapshotMs.toFixed(1)}`,
-    `meta;dur=${fresh.loaded.metaMs.toFixed(1)};desc="${fresh.loaded.metaCacheHit ? 'cache' : 'database'}"`,
-    `query;dur=${fresh.loaded.queryMs.toFixed(1)}`,
-    `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
-  ].join(', '));
   const response = jsonWithCache(c, fresh.payload, fresh.cacheSeconds);
   if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntil, metricsCacheRequest, response);
   return response;
 });
+
+async function fetchThemeConfigFresh(
+  c: MonitorContext,
+  short: string,
+): Promise<{ config: Record<string, unknown>; cacheSeconds: number }> {
+  const database = getDatabase(c.env);
+  if (short === 'monitor') {
+    const config = await loadThemeConfig(database, short);
+    return { config, cacheSeconds: THEME_CONFIG_ANON_CACHE_SECONDS };
+  }
+  const [activeShort, config] = await Promise.all([
+    activeHostedThemeShort(c.env.ASSETS),
+    loadThemeConfig(database, short),
+  ]);
+  if (short !== activeShort) {
+    return { config: {}, cacheSeconds: 60 };
+  }
+  return { config, cacheSeconds: THEME_CONFIG_ANON_CACHE_SECONDS };
+}
 
 monitorCompatRoutes.get('/themes/:short/config', async (c) => {
   const short = (c.req.param('short') || '').trim();
@@ -462,36 +528,42 @@ monitorCompatRoutes.get('/themes/:short/config', async (c) => {
     return c.json({ error: '主题 ID 无效' }, 400, { 'Cache-Control': 'private, no-store' });
   }
 
-  const limited = await guardPublicMetadata(c, 'theme-config');
-  if (limited) return limited;
-
+  const waitUntil = waitUntilFrom(c);
   const isAnon = !(await hasAdminSession(c));
   const edgeCacheReq = isAnon ? anonThemeConfigCacheRequest(c, short) : null;
   if (edgeCacheReq) {
-    const edgeCached = await anonThemeConfigEdgeCache.get(edgeCacheReq);
+    const edgeCached = await anonThemeConfigEdgeCache.get(edgeCacheReq, {
+      waitUntil,
+      revalidate: async () => {
+        const refreshed = await fetchThemeConfigFresh(c, short);
+        return new Response(JSON.stringify(refreshed.config), {
+          headers: {
+            'Content-Type': 'application/json; charset=UTF-8',
+            'Cache-Control': `public, max-age=${refreshed.cacheSeconds}, s-maxage=${refreshed.cacheSeconds}, stale-while-revalidate=${THEME_CONFIG_ANON_SWR_SECONDS}`,
+          },
+        });
+      },
+    });
     if (edgeCached) return edgeCached;
   }
 
-  let config = themeConfigCache.get(short);
-  if (config === undefined) {
-    try {
-      const database = getDatabase(c.env);
-      if (short !== 'monitor' && short !== await activeHostedThemeShort(c.env.ASSETS)) {
-        const emptyResponse = jsonWithCache(c, {}, 60);
-        if (edgeCacheReq) anonThemeConfigEdgeCache.put(waitUntilFrom(c), edgeCacheReq, emptyResponse);
-        return emptyResponse;
-      }
-      config = await loadThemeConfig(database, short);
-    } catch (error) {
-      // 读取失败不能伪装成空配置：管理页会在读到的对象上继续保存，
-      // 把数据库故障当成 {} 会覆盖已存的值。
-      console.error('[theme-config] load failed:', error);
-      return c.json({ error: '主题配置读取失败' }, 500, { 'Cache-Control': 'private, no-store' });
-    }
-    themeConfigCache.set(short, config);
+  const limited = await guardPublicMetadata(c, 'theme-config');
+  if (limited) return limited;
+
+  let config: Record<string, unknown>;
+  let anonCacheSeconds = THEME_CONFIG_ANON_CACHE_SECONDS;
+  try {
+    const fresh = await fetchThemeConfigFresh(c, short);
+    config = fresh.config;
+    anonCacheSeconds = fresh.cacheSeconds;
+  } catch (error) {
+    // 读取失败不能伪装成空配置：管理页会在读到的对象上继续保存，
+    // 把数据库故障当成 {} 会覆盖已存的值。
+    console.error('[theme-config] load failed:', error);
+    return c.json({ error: '主题配置读取失败' }, 500, { 'Cache-Control': 'private, no-store' });
   }
-  const response = jsonWithCache(c, config, isAnon ? 5 : 0);
-  if (edgeCacheReq) anonThemeConfigEdgeCache.put(waitUntilFrom(c), edgeCacheReq, response);
+  const response = jsonWithCache(c, config, isAnon ? anonCacheSeconds : 0);
+  if (edgeCacheReq) anonThemeConfigEdgeCache.put(waitUntil, edgeCacheReq, response);
   return response;
 });
 
@@ -521,7 +593,6 @@ monitorCompatRoutes.put('/themes/:short/config', async (c) => {
     return c.json({ error: '主题配置过大' }, 413);
   }
   await db.setSetting(database, `${THEME_CONFIG_SETTING_PREFIX}${short}`, serialized);
-  clearThemeConfigCache(short);
   if (typeof caches !== 'undefined') {
     const task = caches.default.delete(anonThemeConfigCacheRequest(c, short)).catch(() => undefined);
     const waitUntil = waitUntilFrom(c);

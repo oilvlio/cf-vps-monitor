@@ -195,7 +195,7 @@ const loader = createWorkerLoader({
 });
 
 const contract = loader.load('worker/src/monitor/contract.ts');
-const { monitorCompatRoutes, clearThemeConfigCache } = loader.load('worker/src/routes/monitor-compat.ts');
+const { monitorCompatRoutes } = loader.load('worker/src/routes/monitor-compat.ts');
 const ID1 = contract.monitorNumericId('node-1');
 const ID2 = contract.monitorNumericId('node-2');
 const get = (path) => monitorCompatRoutes.request(path, { method: 'GET' }, env);
@@ -351,7 +351,6 @@ const onlineNode = contract.buildMonitorNode({
 // 主题配置是任意 JSON 对象。
 {
   themeConfigs.set('monitor_theme_config:monitor', '{"accent":"#fff"}');
-  clearThemeConfigCache();
   const body = await (await get('/themes/monitor/config')).json();
   assert.equal(typeOf(body), golden.endpoints.themeConfig.type);
 }

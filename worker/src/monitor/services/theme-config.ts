@@ -7,23 +7,37 @@ import { recordOrNull } from './json';
 export const THEME_CONFIG_MAX_BYTES = 64 * 1024;
 export const THEME_CONFIG_SETTING_PREFIX = 'monitor_theme_config:';
 
+const hostedThemeShortCache = new WeakMap<object, Promise<string | null>>();
+
 /** 返回当前打包的第三方托管主题 short；未打包或无 manifest 时返回 null。 */
-export async function activeHostedThemeShort(assets?: Fetcher): Promise<string | null> {
+export async function activeHostedThemeShort(assets?: Fetcher, force = false): Promise<string | null> {
   if (!assets || typeof assets.fetch !== 'function') return null;
 
-  const response = await assets.fetch(new Request('https://assets.local/mt/theme.json'));
-  if (response.status === 404) return null;
-  if (!response.ok) throw new Error('Hosted theme manifest unavailable');
-  const contentType = response.headers.get('content-type')?.toLowerCase() || '';
-  if (contentType && !contentType.includes('application/json')) return null;
-  const manifest = recordOrNull(await response.json().catch(() => null));
-  return typeof manifest?.short === 'string' && manifest.short ? manifest.short : null;
+  const key = assets as unknown as object;
+  if (force) hostedThemeShortCache.delete(key);
+  let pending = hostedThemeShortCache.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const response = await assets.fetch(new Request('https://assets.local/mt/theme.json'));
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error('Hosted theme manifest unavailable');
+      const contentType = response.headers.get('content-type')?.toLowerCase() || '';
+      if (contentType && !contentType.includes('application/json')) return null;
+      const manifest = recordOrNull(await response.json().catch(() => null));
+      return typeof manifest?.short === 'string' && manifest.short ? manifest.short : null;
+    })().catch((error) => {
+      hostedThemeShortCache.delete(key);
+      throw error;
+    });
+    hostedThemeShortCache.set(key, pending);
+  }
+  return pending;
 }
 
 /** Built-in monitor theme and the bundled hosted Monitor page are configurable. */
 export async function isConfigurableTheme(assets: Fetcher | undefined, short: string): Promise<boolean> {
   if (short === 'monitor') return true;
-  return (await activeHostedThemeShort(assets)) === short;
+  return (await activeHostedThemeShort(assets, true)) === short;
 }
 
 /**
@@ -38,9 +52,9 @@ export async function loadThemeConfig(
   const saved = await db.getSetting(database, `${THEME_CONFIG_SETTING_PREFIX}${short}`);
   if (saved !== null && saved !== '') {
     try {
-      const config = recordOrNull(JSON.parse(saved));
-      if (config && new TextEncoder().encode(JSON.stringify(config)).byteLength <= THEME_CONFIG_MAX_BYTES) {
-        return config;
+      if (new TextEncoder().encode(saved).byteLength <= THEME_CONFIG_MAX_BYTES) {
+        const config = recordOrNull(JSON.parse(saved));
+        if (config) return config;
       }
     } catch {
       // Ignore malformed stored values and return an empty config.

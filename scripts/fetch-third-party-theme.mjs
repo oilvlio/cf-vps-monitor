@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
@@ -137,10 +137,10 @@ export function extractThemeArchive(compressedBytes) {
  */
 export function rewriteThemeAssetPaths(text) {
   const rewritten = text
-    .replace(/(["'(])\/assets\//g, `$1${THIRD_PARTY_THEME_PREFIX}assets/`)
-    .replace(/(["'(])\/(fonts|images|icons)\//g, `$1${THIRD_PARTY_THEME_PREFIX}$2/`)
+    .replace(/(["'`(])\/assets\//g, `$1${THIRD_PARTY_THEME_PREFIX}assets/`)
+    .replace(/(["'`(])\/(fonts|images|icons)\//g, `$1${THIRD_PARTY_THEME_PREFIX}$2/`)
     .replace(
-      /(["'(])\/(title-probe\.js|manifest\.json|site\.webmanifest|background\.svg)\b/g,
+      /(["'`(])\/(title-probe\.js|manifest\.json|site\.webmanifest|background\.svg)\b/g,
       `$1${THIRD_PARTY_THEME_PREFIX}$2`,
     );
 
@@ -181,10 +181,34 @@ function ensureFetchPreload(html, href) {
   );
 }
 
-export function transformThemeIndexHtml(html, { themeShort = '' } = {}) {
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function injectTitle(html, title) {
+  const safeTitle = escapeHtml(title);
+  if (/<title>.*?<\/title>/is.test(html)) {
+    return html.replace(/<title>.*?<\/title>/is, `<title>${safeTitle}</title>`);
+  }
+  if (/<\/head>/i.test(html)) {
+    return html.replace(/<\/head>/i, `<title>${safeTitle}</title>\n</head>`);
+  }
+  return `<title>${safeTitle}</title>\n${html}`;
+}
+
+export function transformThemeIndexHtml(html, { themeShort = '', siteTitle = '' } = {}) {
   let output = rewriteThemeAssetPaths(
     html.replace(/<meta\b[^>]*http-equiv\s*=\s*["']Content-Security-Policy["'][^>]*>/gi, ''),
   );
+  const title = String(siteTitle || '').trim();
+  if (title) {
+    output = injectTitle(output, title);
+  }
   const apiBaseTag = '<meta name="apiBase" content="">';
   if (/<meta\b[^>]*name\s*=\s*["']apiBase["'][^>]*>/i.test(output)) {
     output = output.replace(/<meta\b[^>]*name\s*=\s*["']apiBase["'][^>]*>/gi, apiBaseTag);
@@ -376,14 +400,26 @@ export async function fetchAndInstallThirdPartyTheme({
   const tag = env.THEME_TAG?.trim() || env.tag?.trim() || '';
   const sha256 = (env.THEME_SHA256 ?? env.sha256 ?? '').trim().toLowerCase();
 
+  const distDir = join(root, 'frontend', 'dist');
+  const rootIndexPath = join(distDir, 'index.html');
+  const adminIndexPath = join(distDir, 'admin', 'index.html');
+  const restoreBuiltInRoot = () => {
+    if (existsSync(adminIndexPath)) {
+      copyFileSync(adminIndexPath, rootIndexPath);
+      rmSync(adminIndexPath, { force: true });
+    }
+  };
+
   if (!themeUrl) {
     rmSync(targetDir, { recursive: true, force: true });
+    restoreBuiltInRoot();
     return { installed: false, files: 0 };
   }
 
   const resolved = resolveThemeDownload({ themeUrl, tag, sha256 });
   if (!resolved) {
     rmSync(targetDir, { recursive: true, force: true });
+    restoreBuiltInRoot();
     return { installed: false, files: 0 };
   }
 
@@ -428,8 +464,17 @@ export async function fetchAndInstallThirdPartyTheme({
     const outPath = join(targetDir, relativePath);
     mkdirSync(dirname(outPath), { recursive: true });
     if (relativePath === 'index.html') {
-      const html = transformThemeIndexHtml(Buffer.from(bytes).toString('utf8'), { themeShort });
+      const siteTitle = (env.SITE_TITLE || '').trim() || 'CF VPS Monitor';
+      const html = transformThemeIndexHtml(Buffer.from(bytes).toString('utf8'), { themeShort, siteTitle });
       writeFileSync(outPath, html, 'utf8');
+      // 保留内置后台入口到 dist/admin/index.html，并将预注入标题后的主题入口提升到 dist/index.html，
+      // 让首页 `/` 与主题 SPA 路由完全跳过 Worker 由 Cloudflare Static Assets 直出。
+      if (existsSync(rootIndexPath) && !existsSync(adminIndexPath)) {
+        mkdirSync(dirname(adminIndexPath), { recursive: true });
+        copyFileSync(rootIndexPath, adminIndexPath);
+      }
+      mkdirSync(distDir, { recursive: true });
+      writeFileSync(rootIndexPath, html, 'utf8');
     } else if (shouldRewriteTextFile(relativePath)) {
       const rewritten = rewriteThemeAssetPaths(Buffer.from(bytes).toString('utf8'));
       writeFileSync(outPath, rewritten, 'utf8');
@@ -438,7 +483,7 @@ export async function fetchAndInstallThirdPartyTheme({
     }
   }
 
-  log(`[third-party-theme] Installed ${files.size} files into frontend/dist/mt/ (sha256:${actualSha256.slice(0, 12)})`);
+  log(`[third-party-theme] Installed ${files.size} files into frontend/dist/mt/ and promoted index.html (sha256:${actualSha256.slice(0, 12)})`);
   return { installed: true, files: files.size, sha256: actualSha256, tag: resolved.tag };
 }
 

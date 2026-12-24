@@ -75,15 +75,9 @@ test('wrangler config declares static asset hosting and run_worker_first rules',
 
   const routes = stringList(assets, 'run_worker_first');
   assert.ok(routes, '根 wrangler.toml 必须声明 run_worker_first');
-  assert.ok(routes.includes('/*'), 'run_worker_first 需要 /*');
-  assert.ok(routes.includes('!/assets/*'), 'run_worker_first 需要排除内置资源目录');
-  assert.ok(routes.includes('!/mt/*'), 'run_worker_first 需要排除构建时打包的第三方主题静态目录');
-  assert.ok(routes.includes('!/images/*'), 'run_worker_first 需要排除静态图片目录');
-  assert.ok(routes.includes('!/favicon*'), 'run_worker_first 需要排除 favicon 静态资源');
-  const allowedExclusions = new Set(['!/assets/*', '!/mt/*', '!/images/*', '!/favicon*']);
-  for (const required of ['/fonts/*', '/nodes', '/node/*', '/me', '/traffic', '/instance/*', '/404']) {
-    assert.ok(!routes.some(rule => rule.startsWith('!') && !allowedExclusions.has(rule) && rule.includes(required.replace('/*', ''))),
-      `run_worker_first 不应排除 ${required}`);
+  assert.ok(!routes.includes('/*'), 'run_worker_first 不应拦截首页 / 及静态资源，应由 CDN 直出');
+  for (const required of ['/api/*', '/admin', '/admin/*', '/login', '/login/*', '/db-init', '/db-init/*', '/agent/*', '/ping', '/mt']) {
+    assert.ok(routes.includes(required), `run_worker_first 必须包含 ${required}`);
   }
 });
 
@@ -104,20 +98,20 @@ test('worker logs stay error-only at the deploy config', () => {
 });
 
 test('wrangler config declares DO lifecycle with exports instead of migrations', () => {
-  assert.match(deployToml, /name = "LIVE_DATA"\s*\nclass_name = "LiveDataDOv2"/, 'LIVE_DATA must bind LiveDataDOv2');
-  assert.match(deployToml, /name = "RATE_LIMIT"\s*\nclass_name = "RateLimitDOv2"/, 'RATE_LIMIT must bind RateLimitDOv2');
+  assert.match(deployToml, /name = "LIVE_DATA"\s*\nclass_name = "LiveDataDO"/, 'LIVE_DATA must bind LiveDataDO');
+  assert.doesNotMatch(deployToml, /name = "RATE_LIMIT"\s*\nclass_name = "RateLimitDO"/, 'RateLimitDO has been removed');
   assert.match(
     deployToml,
-    /\[exports\.LiveDataDOv2\]\s*\ntype = "durable-object"\s*\nstorage = "sqlite"/,
-    'LiveDataDOv2 must be declared as a live sqlite export',
+    /\[exports\.LiveDataDO\]\s*\ntype = "durable-object"\s*\nstorage = "sqlite"/,
+    'LiveDataDO must be declared as a live sqlite export',
   );
   assert.match(
     deployToml,
-    /\[exports\.RateLimitDOv2\]\s*\ntype = "durable-object"\s*\nstorage = "sqlite"/,
-    'RateLimitDOv2 must be declared as a live sqlite export',
+    /\[exports\.RateLimitDO\]\s*\ntype = "durable-object"\s*\nstate = "deleted"/,
+    'RateLimitDO must be retired with a deleted tombstone to clear its provisioned namespace',
   );
   assert.doesNotMatch(deployToml, /\[\[migrations\]\]/, 'migrations cannot be mixed with exports');
-  assert.doesNotMatch(deployToml, /\[exports\.(?:LiveDataDO|RateLimitDO)\]/, 'no stale legacy class tombstones should remain');
+  assert.doesNotMatch(deployToml, /\[exports\.(?:LiveDataDOv2|RateLimitDOv2)\]/, 'no stale legacy class tombstones should remain');
 });
 
 test('wrangler config agrees on public deployment flags and omits placement by default', () => {

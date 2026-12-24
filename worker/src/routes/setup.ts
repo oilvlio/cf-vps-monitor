@@ -3,8 +3,6 @@ import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
 import { maskSupabaseProjectRef, sanitizeSetupDiagnosticDetail } from '../utils/setup-diagnostics';
 import { getCloudflareClientIp } from '../utils/request-ip';
-import { readRateLimitResult } from '../utils/do-response';
-import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
 import { LocalRateLimiter } from '../utils/local-rate-limit';
 import { getDatabase } from '../db/provider';
@@ -19,7 +17,6 @@ const setupRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 type SetupContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 const SETUP_INIT_RATE_LIMIT_WINDOW_MS = 60 * 60_000;
 const SETUP_INIT_RATE_LIMIT_MAX = 5;
-const SETUP_DO_FETCH_TIMEOUT_MS = 1_000;
 const SETUP_INITIALIZED_CACHE_MS = 60 * 60_000;
 const setupInitializedCache = new TtlCache<boolean>(SETUP_INITIALIZED_CACHE_MS, 16);
 const localSetupRateLimiter = new LocalRateLimiter({ sweepEvery: 128, staleAfterMs: SETUP_INIT_RATE_LIMIT_WINDOW_MS });
@@ -35,26 +32,6 @@ function rateLimitResponse(c: SetupContext, retryAfter: number): Response {
   return c.json({ error: `Setup initialization requests are too frequent. Retry after ${retryAfter} seconds.` }, 429);
 }
 
-async function fetchDurableObjectWithTimeout(
-  stub: DurableObjectStub,
-  request: Request,
-  timeoutMs = SETUP_DO_FETCH_TIMEOUT_MS,
-): Promise<Response> {
-  return withTimeout(stub.fetch(request), timeoutMs, 'durable object fetch timed out');
-}
-
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const timeout = new Promise<never>((_, reject) => {
-      timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs);
-    });
-    return await Promise.race([promise, timeout]);
-  } finally {
-    if (timeoutId) clearTimeout(timeoutId);
-  }
-}
-
 function localSetupRateLimit(c: SetupContext, ip: string, bucket: string, max: number, windowMs: number): Response | null {
   const result = localSetupRateLimiter.consume(`${bucket}:${ip}`, max, windowMs);
   c.header('X-RateLimit-Limit', String(max));
@@ -64,11 +41,10 @@ function localSetupRateLimit(c: SetupContext, ip: string, bucket: string, max: n
 }
 
 /**
- * 初始化是一次性敏感操作，保留 RateLimitDO 的跨机房强一致计数，窗口 1 小时，
- * 只有绑定缺失或异常时才退回本地计数。
+ * 初始化是一次性敏感操作，使用原生 Rate Limiting 绑定，只有绑定缺失或异常时才退回本地计数。
  */
 async function setupInitRateLimit(c: SetupContext): Promise<Response | null> {
-  const bucket = RATE_LIMIT_OBJECT_NAMES.setupInit;
+  const bucket = 'setup-init';
   const ip = requestIp(c);
   const nativeCheck = await checkNativeRateLimit(c.env, bucket, ip);
   if (nativeCheck.outcome === 'limited') {
@@ -76,31 +52,10 @@ async function setupInitRateLimit(c: SetupContext): Promise<Response | null> {
     c.header('X-RateLimit-Remaining', '0');
     return rateLimitResponse(c, 60);
   }
-  try {
-    const namespace = c.env.RATE_LIMIT;
-    if (!namespace) return localSetupRateLimit(c, ip, bucket, SETUP_INIT_RATE_LIMIT_MAX, SETUP_INIT_RATE_LIMIT_WINDOW_MS);
-    const stub = rateLimitStub(namespace, bucket, c.env.DO_LOCATION_HINT);
-    const response = await fetchDurableObjectWithTimeout(stub, new Request('https://do/rate-limit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        bucket,
-        ip,
-        max: SETUP_INIT_RATE_LIMIT_MAX,
-        windowMs: SETUP_INIT_RATE_LIMIT_WINDOW_MS,
-      }),
-    }));
-    if (!response.ok) throw new Error(`DO rate limit HTTP ${response.status}`);
-    const result = await readRateLimitResult(response, { limit: SETUP_INIT_RATE_LIMIT_MAX, remaining: 0 });
-    if (!result) throw new Error('DO rate limit returned an invalid response');
-    c.header('X-RateLimit-Limit', String(result.limit));
-    c.header('X-RateLimit-Remaining', String(result.remaining));
-    c.header('X-RateLimit-Reset', String(result.reset));
-    if (result.allowed) return null;
-    return rateLimitResponse(c, result.retryAfter);
-  } catch {
-    return localSetupRateLimit(c, ip, bucket, SETUP_INIT_RATE_LIMIT_MAX, SETUP_INIT_RATE_LIMIT_WINDOW_MS);
+  if (nativeCheck.outcome === 'allowed') {
+    return null;
   }
+  return localSetupRateLimit(c, ip, bucket, SETUP_INIT_RATE_LIMIT_MAX, SETUP_INIT_RATE_LIMIT_WINDOW_MS);
 }
 
 function supabaseProjectRef(env: Bindings): string | null {

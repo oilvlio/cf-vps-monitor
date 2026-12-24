@@ -12,9 +12,8 @@ import { normalizeMonitorReport, type MonitorReportPayload } from '../utils/moni
 import { errorDetail } from '../utils/observability';
 import { getCloudflareClientIp, normalizeRateLimitIp } from '../utils/request-ip';
 import { hashAgentToken, isAgentTokenShape } from '../utils/client';
-import { readClientReportResult, readRateLimitResult, type ClientReportResult } from '../utils/do-response';
+import { readClientReportResult, type ClientReportResult } from '../utils/do-response';
 import { liveDataStub } from '../utils/live-data-object';
-import { RATE_LIMIT_OBJECT_NAMES, rateLimitStub } from '../utils/rate-limit-object';
 import { checkNativeRateLimit } from '../utils/native-rate-limit';
 import { LocalRateLimiter } from '../utils/local-rate-limit';
 import { isWebSocketUpgrade, requestHasValidOrigin } from '../utils/websocket-request';
@@ -33,35 +32,11 @@ async function enforceAgentEnrollRateLimit(c: ClientContext): Promise<Response |
   if (nativeCheck.outcome === 'limited') {
     return rateLimitResponse(c, Math.ceil(AGENT_ENROLL_RATE_LIMIT_WINDOW_MS / 1000), AGENT_ENROLL_RATE_LIMIT_MAX, 0);
   }
-  try {
-    const namespace = c.env.RATE_LIMIT;
-    if (!namespace) {
-      return localAgentRateLimit(c, `${bucket}:${ip}`, AGENT_ENROLL_RATE_LIMIT_MAX, AGENT_ENROLL_RATE_LIMIT_WINDOW_MS);
-    }
-    const stub = rateLimitStub(namespace, RATE_LIMIT_OBJECT_NAMES.agentIngress, c.env.DO_LOCATION_HINT);
-    const response = await stub.fetch(new Request('https://do/rate-limit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        bucket,
-        ip,
-        max: AGENT_ENROLL_RATE_LIMIT_MAX,
-        windowMs: AGENT_ENROLL_RATE_LIMIT_WINDOW_MS,
-      }),
-    }));
-    if (!response.ok) throw new Error(`DO rate limit HTTP ${response.status}`);
-    const result = await readRateLimitResult(response, { limit: AGENT_ENROLL_RATE_LIMIT_MAX, remaining: 0 });
-    if (!result) throw new Error('DO rate limit returned an invalid response');
-    c.header('X-RateLimit-Limit', String(result.limit));
-    c.header('X-RateLimit-Remaining', String(result.remaining));
-    c.header('X-RateLimit-Reset', String(result.reset));
-    if (!result.allowed) {
-      return rateLimitResponse(c, result.retryAfter, result.limit, result.remaining);
-    }
+  // 原生 Rate Limiting 放行时不再重复打一次 DO；仅在其不可用时降级到 DO / 本地计数。
+  if (nativeCheck.outcome === 'allowed') {
     return null;
-  } catch {
-    return localAgentRateLimit(c, `${bucket}:${ip}`, AGENT_ENROLL_RATE_LIMIT_MAX, AGENT_ENROLL_RATE_LIMIT_WINDOW_MS);
   }
+  return localAgentRateLimit(c, `${bucket}:${ip}`, AGENT_ENROLL_RATE_LIMIT_MAX, AGENT_ENROLL_RATE_LIMIT_WINDOW_MS);
 }
 
 clientRoutes.post('/enroll', async (c) => {

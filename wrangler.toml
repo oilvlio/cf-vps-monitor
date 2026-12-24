@@ -10,7 +10,7 @@ preview_urls = true
 [observability]
 enabled = true
 # 只对错误路径全量记录：关闭每个请求的 invocation 日志（agent 每 3 秒上报 +
-# 每 2 分钟 cron 会产生大量噪音，很容易吃满免费额度）。worker 代码只在错误 /
+# 定时 cron 会产生大量噪音，很容易吃满免费额度）。worker 代码只在错误 /
 # 降级路径写 console.error / console.warn，所以采样率保持 1，确保这些日志不被丢弃。
 head_sampling_rate = 1
 
@@ -19,11 +19,13 @@ invocation_logs = false
 head_sampling_rate = 1
 
 [triggers]
-crons = ["*/2 * * * *", "*/6 * * * *", "*/30 * * * *", "17 3 * * *"]
+crons = ["*/6 * * * *", "17 3 * * *"]
 
 # 高频入口（公开读、Agent 正常上报、WebSocket 建连）只用原生
 # Rate Limiting 绑定：按机房近似计数，没有 DO 往返，也不占用 DO 的请求 / 写入额度。
-# 敏感低频入口（管理员恢复 POST、Agent 鉴权失败、setup 初始化）仍走 RATE_LIMIT DO。
+# 已移除 RateLimitDO，全站统一使用原生 Rate Limiting 绑定 + 可选 Turnstile。
+# 配置使用声明式 exports，因此用 deleted tombstone 退役已有的 RateLimitDO namespace
+# （与 migrations.deleted_classes 互斥）。
 [[ratelimits]]
 name = "RATE_LIMIT_120"
 namespace_id = "4039121"
@@ -42,19 +44,16 @@ namespace_id = "4039122"
 
 [[durable_objects.bindings]]
 name = "LIVE_DATA"
-class_name = "LiveDataDOv2"
+class_name = "LiveDataDO"
 
-[[durable_objects.bindings]]
-name = "RATE_LIMIT"
-class_name = "RateLimitDOv2"
-
-[exports.LiveDataDOv2]
+[exports.LiveDataDO]
 type = "durable-object"
 storage = "sqlite"
 
-[exports.RateLimitDOv2]
+# 退役历史上已创建的 RateLimitDO namespace，避免部署时报 orphaned_provisioned_namespace。
+[exports.RateLimitDO]
 type = "durable-object"
-storage = "sqlite"
+state = "deleted"
 
 [vars]
 SUPABASE_URL = "https://PROJECT_REF.supabase.co"
@@ -63,6 +62,17 @@ SUPABASE_URL = "https://PROJECT_REF.supabase.co"
 directory = "frontend/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-# 第三方主题在构建时打包进 frontend/dist/mt/，内置资源在 /assets/*；
-# 静态资源目录直接由 Workers Static Assets 返回，其余路径（含 `/` 标题注入）交给 Worker。
-run_worker_first = ["/*", "!/assets/*", "!/mt/*", "!/images/*", "!/favicon*"]
+# 第三方主题标题在构建期注入并写入 frontend/dist/index.html，内置管理页备份至 frontend/dist/admin/index.html；
+# 仅 API 与内置管理/跳转路径经过 Worker，首页 `/`、主题 SPA 路由与所有静态资源直接由 CDN 返回。
+run_worker_first = [
+  "/api/*",
+  "/admin",
+  "/admin/*",
+  "/login",
+  "/login/*",
+  "/db-init",
+  "/db-init/*",
+  "/agent/*",
+  "/ping",
+  "/mt",
+]

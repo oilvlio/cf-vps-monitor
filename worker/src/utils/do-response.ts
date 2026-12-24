@@ -7,23 +7,8 @@ export type LiveSnapshot = {
   timestamp?: number;
 };
 
-export type RateLimitResult = {
-  allowed: boolean;
-  limit: number;
-  remaining: number;
-  reset: number;
-  retryAfter: number;
-};
-
 export type ClientReportResult = {
   persisted: boolean;
-};
-
-type RateLimitDefaults = {
-  limit: number;
-  remaining: number;
-  reset?: number;
-  retryAfter?: number;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -33,11 +18,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 async function readJsonObject(response: Response): Promise<Record<string, unknown> | null> {
   const value = await response.json().catch(() => null);
   return isRecord(value) ? value : null;
-}
-
-function finiteNumber(value: unknown, fallback: number): number {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) ? numberValue : fallback;
 }
 
 export async function readLiveSnapshot(response: Response): Promise<LiveSnapshot | null> {
@@ -77,17 +57,3 @@ export async function readClientReportResult(response: Response): Promise<Client
   return { persisted: value.persisted };
 }
 
-export async function readRateLimitResult(
-  response: Response,
-  defaults: RateLimitDefaults,
-): Promise<RateLimitResult | null> {
-  const value = await readJsonObject(response);
-  if (!value || typeof value.allowed !== 'boolean') return null;
-  return {
-    allowed: value.allowed,
-    limit: Math.max(1, Math.floor(finiteNumber(value.limit, defaults.limit))),
-    remaining: Math.max(0, Math.floor(finiteNumber(value.remaining, defaults.remaining))),
-    reset: Math.ceil(finiteNumber(value.reset, defaults.reset ?? Date.now() / 1000)),
-    retryAfter: Math.max(1, Math.ceil(finiteNumber(value.retry_after, defaults.retryAfter ?? 60))),
-  };
-}

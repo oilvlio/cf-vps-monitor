@@ -2,7 +2,7 @@
  * LIVE_DATA 对象的统一入口。
  *
  * - 设置了 LIVE_DATA_OBJECT_ID（建议用 `wrangler secret put` 配置）：固定使用该 DO。
- *   ID 属于部署者自己账号下的 LiveDataDOv2 命名空间，不能写进仓库，否则别人 fork 后会因 ID 不属于其命名空间而报错。
+ *   ID 属于部署者自己账号下的 LiveDataDO 命名空间，不能写进仓库，否则别人 fork 后会因 ID 不属于其命名空间而报错。
  *   值被设置但无效时直接抛错，避免悄悄切到空 DO 导致数据“消失”。
  * - 未设置：用固定名称 idFromName('global')，行为确定，不会创建多余的 DO。
  */

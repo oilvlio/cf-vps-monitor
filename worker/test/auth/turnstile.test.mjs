@@ -25,31 +25,19 @@ test('Turnstile checks success, hostname and login action and fails closed', asy
 });
 
 test('login rejects missing Turnstile challenge before user lookup or password verification', async () => {
-  let failures = 0;
   const loader = createWorkerLoader({ db: {
     getSettingsByKeys: async () => settings,
     getUserByUsername: async () => assert.fail('password lookup must not run'),
   } });
   const { publicRoutes } = loader.load('worker/src/routes/public.ts');
-  const rateLimitBinding = {
-    idFromName: name => name,
-    get: () => ({
-      fetch: async (input) => {
-        const url = new URL(typeof input === 'string' ? input : input.url);
-        if (url.pathname === '/lockout/fail') failures++;
-        return Response.json({});
-      },
-    }),
-  };
   const jobs = [];
   const response = await publicRoutes.fetch(new Request('https://monitor.example/login', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username: 'admin', password: 'valid-length-password' }),
-  }), { RATE_LIMIT: rateLimitBinding }, { waitUntil: job => jobs.push(job) });
+  }), {}, { waitUntil: job => jobs.push(job) });
   await Promise.all(jobs);
   assert.equal(response.status, 403);
   assert.equal((await response.json()).code, 'TURNSTILE_FAILED');
-  assert.equal(failures, 1);
 });
 
 test('Turnstile cannot be enabled without both keys and secret is never public', async () => {
@@ -62,12 +50,4 @@ test('Turnstile cannot be enabled without both keys and secret is never public',
   assert.equal(response.status, 400);
   const { buildPublicSettings } = loader.load('worker/src/settings/schema.ts');
   assert.equal(Object.hasOwn(buildPublicSettings(settings), 'turnstile_secret_key'), false);
-});
-
-test('login uses one source bucket regardless of username and isolates other sources', () => {
-  const loader = createWorkerLoader({ expose: { 'worker/src/routes/public.ts': ['loginRateLimitBuckets'] } });
-  const { loginRateLimitBuckets } = loader.load('worker/src/routes/public.ts');
-  assert.deepEqual([...loginRateLimitBuckets('8.8.8.8', 'admin')], ['login:ip:8.8.8.8']);
-  assert.deepEqual([...loginRateLimitBuckets('8.8.8.8', 'other')], ['login:ip:8.8.8.8']);
-  assert.notDeepEqual([...loginRateLimitBuckets('1.1.1.1', 'admin')], ['login:ip:8.8.8.8']);
 });

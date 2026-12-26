@@ -253,7 +253,7 @@ export async function refreshPublicClientsD1(
   _waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<PublicClient[]> {
   const clients = await db.listPublicClientRows(database);
-  const publicClients = clients.map(toPublicClient);
+  const publicClients = clients.filter(client => !client.hidden).map(toPublicClient);
   publicClientsSnapshotCache = {
     clients: publicClients,
     publicClientIds: new Set(publicClients.map(client => client.uuid)),
@@ -270,7 +270,7 @@ export async function getPublicClientsSnapshot(_c: PublicContext, database: db.Q
   const epoch = publicClientsSnapshotEpoch;
   const pending = (async (): Promise<PublicClientsSnapshot> => {
     const clients = await db.listPublicClientRows(database);
-    const publicClients = clients.map(toPublicClient);
+    const publicClients = clients.filter(client => !client.hidden).map(toPublicClient);
     // 价格字段保持原值下发；各主题自行决定是否展示。
     const publicClientIds = new Set(publicClients.map(client => client.uuid));
     const snapshotExpiresAt = Date.now() + PUBLIC_METADATA_CACHE_MS;

@@ -241,6 +241,7 @@ const D1_SCHEMA_STATEMENTS: readonly string[] = [
     expired_at TEXT,
     "group" TEXT NOT NULL DEFAULT '',
     tags TEXT NOT NULL DEFAULT '',
+    hidden INTEGER NOT NULL DEFAULT 0,
     traffic_limit INTEGER NOT NULL DEFAULT 0,
     traffic_limit_type TEXT NOT NULL DEFAULT 'sum',
     traffic_reset_day INTEGER NOT NULL DEFAULT 1 CHECK (traffic_reset_day BETWEEN 1 AND 31),
@@ -473,11 +474,21 @@ async function ensureTrafficTotalColumns(d1: D1DatabaseLike): Promise<void> {
   }
 }
 
+async function ensureClientHiddenColumn(d1: D1DatabaseLike): Promise<void> {
+  try {
+    await d1.prepare(`ALTER TABLE clients ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0`).run();
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error ?? '');
+    if (!/duplicate column name/i.test(msg)) throw error;
+  }
+}
+
 async function initD1Schema(d1: D1DatabaseLike, force: boolean): Promise<void> {
   // 版本一致就只花一次主键查询；原先每次冷启动都要执行全部建表语句。
   if (!force && await readStoredD1SchemaVersion(d1) === getD1SchemaVersion()) return;
   await runD1Batch(d1, D1_SCHEMA_STATEMENTS.map(sql => d1.prepare(sql)));
   await ensureTrafficTotalColumns(d1);
+  await ensureClientHiddenColumn(d1);
   await d1
     .prepare(
       `INSERT INTO schema_meta (key, value) VALUES (?, ?)
@@ -1338,6 +1349,7 @@ function normalizeClientRow(row: Record<string, unknown>): Client {
     expired_at: row.expired_at == null ? null : String(row.expired_at),
     group: String(row.group ?? ''),
     tags: String(row.tags ?? ''),
+    hidden: Number(row.hidden ?? 0) !== 0,
     traffic_limit: Number(row.traffic_limit ?? 0),
     traffic_limit_type: String(row.traffic_limit_type ?? 'sum'),
     traffic_reset_day: Number(row.traffic_reset_day ?? 1),
@@ -1374,6 +1386,7 @@ function normalizePublicClientRow(row: Record<string, unknown>): PublicClientRow
     expired_at: full.expired_at,
     group: full.group,
     tags: full.tags,
+    hidden: full.hidden,
     traffic_limit: full.traffic_limit,
     traffic_limit_type: full.traffic_limit_type,
     traffic_reset_day: full.traffic_reset_day,
@@ -1554,14 +1567,14 @@ const PUBLIC_CLIENT_COLUMNS = [
   'os', 'kernel_version', 'gpu_name', 'ipv4', 'ipv6', 'region',
   'public_remark', 'mem_total', 'swap_total', 'disk_total', 'version',
   'price', 'billing_cycle', 'auto_renewal', 'currency', 'expired_at',
-  '"group"', 'tags', 'traffic_limit', 'traffic_limit_type',
+  '"group"', 'tags', 'hidden', 'traffic_limit', 'traffic_limit_type',
   'traffic_reset_day', 'sort_order', 'created_at', 'updated_at',
 ].join(', ');
 
 export async function listD1PublicClientRows(d1: D1DatabaseLike): Promise<PublicClientRow[]> {
   const { results } = await withD1SchemaFallback(d1, () =>
     getD1ReadSession(d1)
-      .prepare(`SELECT ${PUBLIC_CLIENT_COLUMNS} FROM clients ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC`)
+      .prepare(`SELECT ${PUBLIC_CLIENT_COLUMNS} FROM clients WHERE hidden = 0 ORDER BY sort_order ASC, LOWER(name) ASC, created_at ASC`)
       .all<Record<string, unknown>>(),
   );
   return results.map(normalizePublicClientRow);
@@ -1631,9 +1644,9 @@ export async function createD1Client(d1: D1DatabaseLike, client: Partial<Client>
   await d1
     .prepare(
       `INSERT INTO clients (
-         uuid, token_hash, token_rotated_at, name, "group", sort_order,
+         uuid, token_hash, token_rotated_at, name, "group", hidden, sort_order,
          traffic_limit_type, traffic_reset_day, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       uuid,
@@ -1641,6 +1654,7 @@ export async function createD1Client(d1: D1DatabaseLike, client: Partial<Client>
       now,
       String(client.name ?? ''),
       String(client.group ?? ''),
+      client.hidden ? 1 : 0,
       sortOrder,
       (client.traffic_limit_type || 'sum').trim() || 'sum',
       resetDay,
@@ -1695,6 +1709,11 @@ export async function updateD1ClientAndReturn(
   if ('auto_renewal' in patch) {
     sets.push('auto_renewal = ?');
     const v = patch.auto_renewal;
+    vals.push(v === true || v === 1 || v === 'true' || v === '1' ? 1 : 0);
+  }
+  if ('hidden' in patch) {
+    sets.push('hidden = ?');
+    const v = patch.hidden;
     vals.push(v === true || v === 1 || v === 'true' || v === '1' ? 1 : 0);
   }
   if ('expired_at' in patch) {

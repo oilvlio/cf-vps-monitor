@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS clients (
   expired_at TEXT,
   "group" TEXT NOT NULL DEFAULT '',
   tags TEXT NOT NULL DEFAULT '',
+  hidden INTEGER NOT NULL DEFAULT 0,
   traffic_limit INTEGER NOT NULL DEFAULT 0,
   traffic_limit_type TEXT NOT NULL DEFAULT 'sum',
   traffic_reset_day INTEGER NOT NULL DEFAULT 1 CHECK (traffic_reset_day BETWEEN 1 AND 31),

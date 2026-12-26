@@ -25,6 +25,7 @@ export interface ClientInfo {
   billing_cycle: number;
   currency: string;
   auto_renewal?: boolean;
+  hidden?: boolean;
   expired_at: string | null;
   traffic_limit: number;
   traffic_limit_type: string;

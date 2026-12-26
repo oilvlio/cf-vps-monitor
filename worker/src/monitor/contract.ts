@@ -1,5 +1,5 @@
 /**
- * monitor 主题契约（hub 1.4.3 公开读接口）的纯投影逻辑。
+ * monitor 主题契约（hub 1.5.0 公开读接口）的纯投影逻辑。
  *
  * 契约以 monitor-probe/themes 仓库的 `preview/hub.js` 为准：那份假 hub 与 hub
  * 本体同步维护（"When the hub's public API changes, this file changes with it."），
@@ -37,14 +37,14 @@ export const MONITOR_POINTS_DEFAULT = 1440;
  * - hub commit：monitor 仓库 `2477cef8425d21580eb5ac98c23f03efc7da2a6a`
  *   （node_view() / period_start() 的对照提交）；
  * - 默认主题 pin：monitor/web-theme.pin 的
- *   `v1.4.3 78c83ea0343d0ac06507528407eae93af0773239fdefae54024ca9d16a54c0a8`；
+ *   `v1.5.0 4b8bdb0464daacddf473cec30056d45a56035ff795f9cc3b388ce26718b946b8`；
  * - golden 形状：`worker/test-support/monitor-golden/hub-golden.json` 与同目录
  *   GOLDEN_SOURCE 记录的来源。
  *
  * 主题 pin 带来形状变化时，这里的版本号、`hub-golden.json` 的 contractVersion
  * 和 GOLDEN_SOURCE 必须一起更新，否则 golden 测试会红灯。
  */
-export const MONITOR_CONTRACT_VERSION = '1.4.3';
+export const MONITOR_CONTRACT_VERSION = '1.5.0';
 
 // monitor 的具名账单周期（main.rs NAMED_CYCLES）：其余长度存为 `<n>m`，上限
 // 1200 个月（MAX_CYCLE，100 年）。
@@ -375,6 +375,7 @@ export type MonitorNodeStatic = {
   currency: string;
   price: number;
   expires_at: string | null;
+  traffic_base: number;
   traffic_limit: number;
   traffic_mode: string;
   traffic_reset_day: number;
@@ -440,7 +441,8 @@ export function monitorNodeStatic(
     uuid: client.uuid,
     name: client.name,
     sort: client.sort_order ?? 0,
-    public: true,
+    // 缺字段按隐藏处理：拿不准时宁可不展示。
+    public: client.hidden === false,
     country: monitorCountryCode(client.region),
     group: client.group || '',
     public_remark: client.public_remark || '',
@@ -458,6 +460,7 @@ export function monitorNodeStatic(
     currency: client.currency || '',
     price,
     expires_at: monitorDate(client.expired_at),
+    traffic_base: 1024,
     traffic_limit: client.traffic_limit || 0,
     traffic_mode: monitorTrafficMode(client.traffic_limit_type),
     traffic_reset_day: client.traffic_reset_day || 1,
@@ -582,6 +585,7 @@ export type MonitorNode = {
   price: number;
   expires_at: string | null;
   expires_in: number | null;
+  traffic_base: number;
   traffic_limit: number;
   traffic_mode: string;
   traffic_reset_day: number;

@@ -52,6 +52,7 @@ export function ServerManageDialog({
     region: '',
     public_remark: '',
     auto_renewal: false,
+    hidden: false,
     price: '',
     billing_cycle: '30',
     currency: 'USD',
@@ -74,6 +75,7 @@ export function ServerManageDialog({
       region: client.region || '',
       public_remark: client.public_remark || '',
       auto_renewal: Boolean(client.auto_renewal),
+      hidden: Boolean(client.hidden),
       price: client.price !== undefined && client.price !== null ? String(client.price) : '',
       billing_cycle: String(client.billing_cycle ?? 30),
       currency: client.currency || 'USD',
@@ -101,6 +103,7 @@ export function ServerManageDialog({
           region: profileForm.region.trim(),
           public_remark: profileForm.public_remark.trim(),
           auto_renewal: profileForm.auto_renewal,
+          hidden: profileForm.hidden,
           price: profileForm.price ? Number(profileForm.price) : 0,
           billing_cycle: Number(profileForm.billing_cycle) || 0,
           currency: profileForm.currency.trim() || 'USD',
@@ -338,6 +341,17 @@ export function ServerManageDialog({
                     <Switch
                       checked={profileForm.auto_renewal}
                       onCheckedChange={(checked) => setProfileForm(p => ({ ...p, auto_renewal: checked }))}
+                    />
+                  </div>
+
+                  <div className="sa-dialog-cell-switch">
+                    <div className="sa-dialog-cell-label">
+                      <span>隐藏节点</span>
+                      <HintIcon text="开启后仅管理员可见，不在公开页面和匿名 API 中展示。" />
+                    </div>
+                    <Switch
+                      checked={profileForm.hidden}
+                      onCheckedChange={(checked) => setProfileForm(p => ({ ...p, hidden: checked }))}
                     />
                   </div>
                 </div>

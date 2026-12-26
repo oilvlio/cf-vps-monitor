@@ -189,6 +189,7 @@ eq(me, {
 // --- 节点投影 ---
 const client = {
   uuid: 'node-1',
+  hidden: false,
   name: '东京 · 软银',
   sort_order: 3,
   region: 'JP',

@@ -131,6 +131,7 @@ function SortableServerRow({
         </button>
         <div style={{ display: 'flex', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
           {client.group && <Badge variant="outline">{client.group}</Badge>}
+          {client.hidden && <Badge variant="secondary">隐藏</Badge>}
         </div>
       </td>
       <td className="col-status">

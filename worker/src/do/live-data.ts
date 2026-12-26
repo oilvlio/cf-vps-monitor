@@ -376,6 +376,8 @@ export class LiveDataDO {
   private clientRuntimeTelemetry = new Map<string, { appliedPolicyVersion: string | null; publicIpProbeStatus: unknown; updatedAt: number }>();
 
   private adminClientMetadata = new Map<string, JsonObject>();
+  private clientMetadataComplete = false;
+  private clientMetadataGeneration = 0;
   private clientMetadataPending: Promise<void> | null = null;
   // monitor 主题的静态节点投影：由本对象从 admin 元数据（缺失时从数据库读取）自行
   // 派生。每帧只合入实时数据；`monitorTrafficTotals` 按
@@ -797,23 +799,33 @@ export class LiveDataDO {
    * /api/nodes 一致的排序。
    */
   private async ensureClientMetadataLoaded(database: db.QueryDatabase): Promise<void> {
-    if (this.adminClientMetadata.size > 0) return;
-    if (this.clientMetadataPending) return this.clientMetadataPending;
-    const pending = db.listClients(database)
-      .then((clients) => {
-        if (clients.length === 0 || this.adminClientMetadata.size > 0) return;
-        this.adminClientMetadata = new Map(
-          clients
-            .map(client => this.sanitizeAdminClientSnapshotItem(client as unknown as JsonObject))
-            .filter((client): client is JsonObject => Boolean(client))
-            .map(client => [String(client.uuid), client]),
-        );
-      })
-      .finally(() => {
-        if (this.clientMetadataPending === pending) this.clientMetadataPending = null;
-      });
-    this.clientMetadataPending = pending;
-    await pending;
+    // 不能用 size > 0 判断“已加载”：管理员单节点推送会让 Map 只含部分节点。
+    // 查询期间元数据被作废时 generation 改变，丢弃旧结果后重查。
+    while (!this.clientMetadataComplete) {
+      this.clientMetadataPending ??= this.loadClientMetadata(database)
+        .finally(() => { this.clientMetadataPending = null; });
+      await this.clientMetadataPending;
+    }
+  }
+
+  private async loadClientMetadata(database: db.QueryDatabase): Promise<void> {
+    const generation = this.clientMetadataGeneration;
+    const clients = await db.listClients(database);
+    if (generation !== this.clientMetadataGeneration) return;
+    for (const client of clients) {
+      const safe = this.sanitizeAdminClientSnapshotItem(client as unknown as JsonObject);
+      if (!safe) continue;
+      const uuid = String(safe.uuid);
+      // 查询期间到达的推送比这次读到的行新，保留它覆盖的字段。
+      this.adminClientMetadata.set(uuid, { ...safe, ...this.adminClientMetadata.get(uuid) });
+    }
+    this.clientMetadataComplete = true;
+  }
+
+  /** 让进行中和已完成的全量加载都失效，下次读取时重查数据库。 */
+  private expireClientMetadata(): void {
+    this.clientMetadataGeneration += 1;
+    this.clientMetadataComplete = false;
   }
 
   private buildMonitorStaticNodes(): MonitorNodeStatic[] {
@@ -889,7 +901,8 @@ export class LiveDataDO {
   private buildMonitorFrameText(nowMs: number, admin: boolean): string {
     const meta = this.monitorStaticNodes;
     if (!meta) return JSON.stringify({ admin, nodes: [] });
-    const nodes = meta.map((node) => {
+    const visibleMeta = admin ? meta : meta.filter(node => node.public !== false);
+    const nodes = visibleMeta.map((node) => {
       // online 只看 this.clients（在线上报表）；lastKnownClients 是离线保留值，
       // 用来给离线节点提供 last_seen / 周期流量，不代表在线。
       const liveClient = this.clients.get(node.uuid);
@@ -1633,11 +1646,9 @@ export class LiveDataDO {
   // 此时不下发该字段，让探针保留安装时的取值。
   private async trafficResetDayFor(clientId?: string): Promise<number | undefined> {
     if (!clientId) return undefined;
-    if (this.adminClientMetadata.size === 0) {
-      const database = this.getQueryDatabase();
-      if (database) {
-        await this.ensureClientMetadataLoaded(database).catch(() => undefined);
-      }
+    const database = this.getQueryDatabase();
+    if (database) {
+      await this.ensureClientMetadataLoaded(database).catch(() => undefined);
     }
     const meta = this.adminClientMetadata.get(clientId);
     const day = Number(meta?.traffic_reset_day);
@@ -2091,6 +2102,7 @@ export class LiveDataDO {
         await this.state.storage.put('record:persist:all', Object.fromEntries(this.recordLastPersistAt));
       }
       this.adminClientMetadata.delete(String(meta.uuid));
+      this.expireClientMetadata();
     }
     if (!keepMetadata) {
       this.invalidateMonitorData();
@@ -2125,12 +2137,11 @@ export class LiveDataDO {
     const uuid = String(safe.uuid);
     const previous = this.adminClientMetadata.get(uuid);
     if (fromAgent && !previous) {
-      const current = this.clients.get(uuid);
-      if (!current) return null;
-      const merged = { ...safe, name: current.name };
-      this.adminClientMetadata.set(uuid, merged);
+      // Agent 补丁不含 hidden 等管理字段，不能单独建条目。调用方已先写库，
+      // 这里只要求下次重读完整行。进行中的查询不作废，避免大量上报让它反复重查。
+      this.clientMetadataComplete = false;
       this.invalidateMonitorData();
-      return merged;
+      return null;
     }
     const merged = { ...(previous || {}), ...safe };
     this.adminClientMetadata.set(uuid, merged);
@@ -2409,6 +2420,7 @@ export class LiveDataDO {
 
     if (request.method === 'POST' && url.pathname === '/metadata-refresh') {
       this.adminClientMetadata.clear();
+      this.expireClientMetadata();
       this.invalidateMonitorData();
       this.broadcastMonitorFrame();
       return Response.json({ success: true });

@@ -1,5 +1,5 @@
 /**
- * monitor 主题契约兼容层：把 cf-vps-monitor 的公开数据投影成 monitor hub 1.4.3
+ * monitor 主题契约兼容层：把 cf-vps-monitor 的公开数据投影成 monitor hub 1.5.0
  * 认识的公开读接口形状。
  *
  * 契约与顺序以 monitor-probe/themes 的 `preview/hub.js` 为准（它与 hub 本体同步
@@ -28,6 +28,7 @@ import {
 import { recordOrNull } from '../monitor/services/json';
 import { readFailureResponse, ReadUnavailableError } from '../services/read/failure';
 import { liveDataStub } from '../utils/live-data-object';
+import { toPublicClient } from '../utils/public-client';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
 import { createHyperdriveSession } from '../db/hyperdrive';
@@ -378,16 +379,22 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
     return c.body(null, 200);
   }
 
-  // 该接口对匿名与管理员返回完全相同的公开投影，统一走边缘缓存并跳过会话校验。
+  // 进共享缓存的结果一律按匿名身份计算。公开节点对管理员与匿名返回相同内容，
+  // 照常共用缓存；只有管理员读取非公开节点时绕过缓存。
   // 非法数字 id 不进边缘缓存也不查节点快照，防止随机 id 撑爆缓存键空间。
+  let adminOnly = false;
+  if (isValidNumericId && await hasAdminSession(c)) {
+    const snapshot = await getPublicClientsSnapshot(c, getDatabase(c.env));
+    adminOnly = !findMonitorClient(snapshot.clients, id);
+  }
   const cacheSeconds = metricsAnonCacheSeconds(hours);
   const anonMetricsEdgeCache = anonMetricsEdgeCaches.get(cacheSeconds)!;
-  const metricsCacheRequest = isValidNumericId
+  const metricsCacheRequest = !adminOnly && isValidNumericId
     ? anonMetricsCacheRequest(c, id, hours, step, series)
     : null;
   const waitUntil = waitUntilFrom(c);
 
-  const computeFreshMetrics = async () => {
+  const computeFreshMetrics = async (includeHidden: boolean) => {
     const baseDatabase = getDatabase(c.env);
     // 请求级复用同一个 Hyperdrive Postgres 客户端：host 与 ping 查询共用，请求结束统一 end()。
     const hyperdriveSession = c.env?.HYPERDRIVE ? createHyperdriveSession(c.env.HYPERDRIVE) : undefined;
@@ -406,7 +413,16 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
       const snapshotMs = snapshotResult.ms;
       // 契约里的 id 是整数，DB 主键是 UUID：按同一套哈希映射回来，避免把哈希值当
       // UUID 查库。
-      const client = findMonitorClient(snapshot.clients, id);
+      let client = findMonitorClient(snapshot.clients, id);
+      let isHiddenClient = false;
+      if (!client && includeHidden) {
+        const allClients = await db.listClients(database);
+        const hiddenMatch = findMonitorClient(allClients.map(toPublicClient), id);
+        if (hiddenMatch) {
+          client = hiddenMatch;
+          isHiddenClient = Boolean(hiddenMatch.hidden);
+        }
+      }
       if (!client) {
         return {
           notFound: true as const,
@@ -437,6 +453,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
       const loaded = await pending;
       return {
         notFound: false as const,
+        isHiddenClient,
         snapshotMs,
         loaded,
         payload: loaded.payload,
@@ -453,7 +470,8 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
       waitUntil,
       serverTiming: serverTimingEnabled,
       revalidate: async () => {
-        const refreshed = await computeFreshMetrics();
+        // 后台刷新可能由管理员请求触发，这里不能带管理员视角。
+        const refreshed = await computeFreshMetrics(false);
         if ('busy' in refreshed) return null;
         return new Response(JSON.stringify(refreshed.payload), {
           headers: {
@@ -467,7 +485,8 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
   }
 
   const startedAt = performance.now();
-  const limited = await guardMonitorMetrics(c, 'monitor-metrics');
+  // 隐藏节点没有缓存可命中，已登录管理员不占匿名限流额度。
+  const limited = adminOnly ? null : await guardMonitorMetrics(c, 'monitor-metrics');
   const rateLimitMs = performance.now() - startedAt;
   if (limited) return limited;
 
@@ -479,12 +498,12 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
     );
   }
 
-  const fresh = await computeFreshMetrics();
+  const fresh = await computeFreshMetrics(adminOnly);
   if ('busy' in fresh) {
     return c.json({ error: '历史查询繁忙，请稍后重试' }, 429, { 'Cache-Control': 'no-store', 'Retry-After': '1' });
   }
   if (fresh.notFound) {
-    const response = jsonWithCache(c, fresh.payload, fresh.cacheSeconds);
+    const response = jsonWithCache(c, fresh.payload, adminOnly ? 0 : fresh.cacheSeconds);
     if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntil, metricsCacheRequest, response);
     return response;
   }
@@ -497,7 +516,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
       `total;dur=${(performance.now() - startedAt).toFixed(1)}`,
     ].join(', '));
   }
-  const response = jsonWithCache(c, fresh.payload, fresh.cacheSeconds);
+  const response = jsonWithCache(c, fresh.payload, fresh.isHiddenClient ? 0 : fresh.cacheSeconds);
   if (metricsCacheRequest) anonMetricsEdgeCache.put(waitUntil, metricsCacheRequest, response);
   return response;
 });

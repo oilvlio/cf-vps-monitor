@@ -11,10 +11,11 @@ hub-golden.json 为 monitor 主题契约的形状黄金样本（键集合 + 类�
    period_start() 的形状没有变化；只核对了这两处，其余 hub 改动与公开读形状无关。
 
 2) 默认主题 pin
-   monitor/web-theme.pin 的 `v1.4.3 78c83ea0343d0ac06507528407eae93af0773239fdefae54024ca9d16a54c0a8`
-   （由提交 2840c7b07735771b043c5a824c31e6eb435d0f56 "chore: 默认主题升到
-   1.4.3" 引入）。契约版本（hub-golden.json 的 contractVersion、
-   contract.ts 的 MONITOR_CONTRACT_VERSION）跟随这个 pin 的版本号。
+   monitor/web-theme.pin 的 `v1.5.0 4b8bdb0464daacddf473cec30056d45a56035ff795f9cc3b388ce26718b946b8`
+   （对照 monitor-main 当前版本）。相对 1.4.3，src/api.rs 的 node_view()
+   新增公开字段 `traffic_base`（1000 或 1024，默认 1024）。契约版本
+   （hub-golden.json 的 contractVersion、contract.ts 的
+   MONITOR_CONTRACT_VERSION）跟随这个 pin 的版本号。
 
 3) golden 来源
    形状从上面的 hub commit 手工抽取：src/api.rs 的 node_view() / PUBLIC_METRICS /

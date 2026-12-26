@@ -27,6 +27,7 @@ export interface Client {
   expired_at: string | null;
   group: string;
   tags: string;
+  hidden: boolean;
   /** 流量配额（字节），具体口径见 traffic_limit_type。 */
   traffic_limit: number;
   traffic_limit_type: string;
@@ -42,7 +43,7 @@ export type PublicClientRow = Pick<Client,
   | 'uuid' | 'name' | 'cpu_name' | 'virtualization' | 'arch' | 'cpu_cores' | 'os'
   | 'kernel_version' | 'gpu_name' | 'ipv4' | 'ipv6' | 'region' | 'public_remark'
   | 'mem_total' | 'swap_total' | 'disk_total' | 'version' | 'price' | 'billing_cycle'
-  | 'auto_renewal' | 'currency' | 'expired_at' | 'group' | 'tags'
+  | 'auto_renewal' | 'currency' | 'expired_at' | 'group' | 'tags' | 'hidden'
   | 'traffic_limit' | 'traffic_limit_type' | 'traffic_reset_day' | 'sort_order'
   | 'created_at' | 'updated_at'
 >;

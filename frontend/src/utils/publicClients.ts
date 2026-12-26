@@ -60,6 +60,7 @@ export function normalizePublicClient(payload: unknown): ClientInfo | null {
     billing_cycle: numberField(record, 'billing_cycle'),
     currency: stringField(record, 'currency'),
     auto_renewal: booleanField(record, 'auto_renewal'),
+    hidden: booleanField(record, 'hidden'),
     expired_at: typeof record.expired_at === 'string' ? record.expired_at : null,
     traffic_limit: numberField(record, 'traffic_limit'),
     traffic_limit_type: stringField(record, 'traffic_limit_type'),

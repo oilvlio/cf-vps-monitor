@@ -395,10 +395,9 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
   const waitUntil = waitUntilFrom(c);
 
   const computeFreshMetrics = async (includeHidden: boolean) => {
-    const baseDatabase = getDatabase(c.env);
     // 请求级复用同一个 Hyperdrive Postgres 客户端：host 与 ping 查询共用，请求结束统一 end()。
     const hyperdriveSession = c.env?.HYPERDRIVE ? createHyperdriveSession(c.env.HYPERDRIVE) : undefined;
-    const database = hyperdriveSession ? { ...baseDatabase, hyperdriveSession } : baseDatabase;
+    const database = getDatabase(c.env, { hyperdriveSession });
     try {
       // snapshot 与 meta（Ping 任务 + 采样/保留配置）互不依赖，并行读取（优先 isolate 内存 / D1）。
       const [snapshotResult, prefetchedMeta] = await Promise.all([

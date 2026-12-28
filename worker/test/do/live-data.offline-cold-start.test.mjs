@@ -59,3 +59,49 @@ test('disconnected WebSocket reports retain liveness through the 360s grace peri
   assert.deepEqual(await evaluate(f.object), { lastSeen: receivedAt, offline: true, streak: 1 });
   assert.deepEqual(await evaluate(f.object, f.now), { lastSeen: f.now, offline: false, streak: 0 });
 });
+
+test('offline alarm does not persist stale offline state when a report arrives during delivery', async () => {
+  let now = Date.parse('2026-11-01T00:00:00Z');
+  class Clock extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  }
+  let release;
+  let onDelivery;
+  const deliveryStarted = new Promise(resolve => { onDelivery = resolve; });
+  const pendingDelivery = new Promise(resolve => { release = resolve; });
+  const writes = [];
+  const rule = { id: 1, enabled: true, kind: 'offline', scope: { mode: 'all' }, params: { grace_period_sec: 30, confirm_rounds: 1 } };
+  const client = { uuid: 'node', name: 'Node', group: '', created_at: new Date(now - 60000).toISOString() };
+  const loader = createWorkerLoader({
+    globals: { Date: Clock },
+    overrides: { 'worker/src/utils/notification-dispatch.ts': {
+      NOTIFICATION_DISPATCH_SETTING_KEYS: [],
+      dispatchNotification: async () => { onDelivery(); await pendingDelivery; return true; },
+    } },
+    db: {
+      getSettingsByKeys: async () => ({}), getSetting: async () => null, setSetting: async () => {},
+      listAgentPolicies: async () => [], listAlertRules: async () => [rule], listPingTasks: async () => [],
+      listAlertStates: async () => [], listScheduledClientRows: async () => [client],
+      upsertAlertState: async (...args) => { writes.push(args); }, insertAuditLog: async () => {}, updateClient: async () => {},
+    },
+  });
+  const storage = createDurableState();
+  const { LiveDataDO } = loader.load('worker/src/do/live-data.ts');
+  const object = new LiveDataDO(storage.state, {});
+  await object.stateReady;
+  // Seed liveness and alert context directly to isolate the delivery race.
+  object.lastSeenAt.set('node', now - 31000);
+  object.agentPoliciesCache = { policies: [], alertRules: [rule], expiresAt: now + 60000 };
+  object.alertStatesLoaded = true;
+  object.offlineClientsCache = [client];
+  now += 1000;
+
+  const evaluation = object.evaluateOfflineAlertsFromAlarm(now);
+  await deliveryStarted;
+  object.lastSeenAt.set('node', now);
+  release();
+  await evaluation;
+
+  assert.equal(writes.some(([, , , , state]) => state?.offline_since), false);
+});

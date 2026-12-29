@@ -355,15 +355,13 @@ func executeICMPProbeOnce(parent context.Context, target string, ips []net.IP, t
 			logWarnThrottled("icmp-command", "[probe] ICMP command unavailable for %q: %v", target, err)
 			return -1, err
 		}
-		started := time.Now()
 		output, err := runBoundedCommand(parent, timeout, program, args...)
-		elapsed := time.Since(started)
 		if err == nil {
 			if rtt, ok := parseICMPRTTMillis(output); ok {
 				return rtt, nil
 			}
-			// 假 ping/精简输出没有 RTT 字段时退回进程耗时，保持向后兼容。
-			return float64(elapsed) / float64(time.Millisecond), nil
+			lastOutput, lastErr = output, fmt.Errorf("ping output missing RTT")
+			continue
 		}
 		lastOutput, lastErr = output, err
 	}

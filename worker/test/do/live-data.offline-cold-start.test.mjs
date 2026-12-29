@@ -102,24 +102,21 @@ function client(uuid = 'node') {
   return { uuid, name: uuid, group: '', created_at: '2026-10-31T00:00:00Z' };
 }
 
-test('legacy rule notifies at the equivalent deadline without intermediate confirmations', async () => {
+test('rule with legacy params falls back to the default 600s duration', async () => {
   const rule = { ...offlineRule(), params: { grace_period_sec: 120, confirm_rounds: 3 } };
   const f = fixture({ rules: [rule], clients: [client()] });
   await f.report(f.object);
   await f.storage.drain();
   const lastSeen = f.now;
-  for (let round = 1; round <= 3; round += 1) {
-    // The HTTP report TTL may also have left an earlier wakeup.
-    const deadline = lastSeen + round * 120_000;
-    while (f.alarmAt !== null && f.alarmAt <= deadline) {
-      f.advance(f.alarmAt - f.now);
-      await f.alarm(f.cold());
-      await f.storage.drain();
-    }
-    assert.equal(f.events.length, round === 3 ? 1 : 0);
+  const deadline = lastSeen + 600_000;
+  // The HTTP report TTL may also have left an earlier wakeup.
+  while (f.alarmAt !== null && f.alarmAt <= deadline) {
+    f.advance(f.alarmAt - f.now);
+    await f.alarm(f.cold());
+    await f.storage.drain();
   }
   assert.deepEqual(f.events, [['node', '离线告警']]);
-  assert.equal(f.states.get('1:node').last_notified, new Date(lastSeen + 360_000).toISOString());
+  assert.equal(f.states.get('1:node').last_notified, new Date(deadline).toISOString());
 });
 
 for (const transport of ['HTTP', 'WebSocket']) {

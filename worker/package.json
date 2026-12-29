@@ -1,6 +1,6 @@
 {
   "name": "cf-vps-monitor",
-  "version": "0.0.1",
+  "version": "1.0.0",
   "description": "Cloudflare Worker VPS monitor system",
   "license": "MIT",
   "type": "module",

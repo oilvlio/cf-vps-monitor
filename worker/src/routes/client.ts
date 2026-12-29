@@ -195,7 +195,7 @@ function requestClientIp(c: ClientContext): string {
 }
 
 function liveReportTtlMs(report: MonitorReportPayload): number {
-  const intervalSec = Number(report.report_interval ?? report.interval_sec ?? report.interval);
+  const intervalSec = Number(report.report_interval);
   if (!Number.isFinite(intervalSec) || intervalSec <= 0) return HTTP_LIVE_TTL_FALLBACK_MS;
   return Math.min(Math.max(intervalSec * 3 * 1000, 30_000), HTTP_LIVE_TTL_MAX_MS);
 }

@@ -113,7 +113,6 @@ const OFFLINE_ALERT_RETRIES_KEY = 'offline:alert-retries:v1';
 const OFFLINE_ALERT_RETRY_MS = 60_000;
 const OFFLINE_ALERT_SEND_CONCURRENCY = 4;
 type OfflineAlertRetry = { deadline: number; nextAt: number };
-const LEGACY_CLIENT_LAST_SEEN_KEY = 'client-last-seen';
 // 单独保存服务端接收时间，不写指标；30 秒的规则不能依赖 60 秒前的检查点。
 const CLIENT_LAST_SEEN_PREFIX = 'client-last-seen:';
 const AGENT_ATTACHMENT_FLUSH_MS = 60_000;
@@ -270,8 +269,8 @@ interface PingPersistenceResult {
   taskId: number;
   value: number;
   intervalSec?: number;
-  /** Agent 记录的探测开始时间；缺省表示老版本 Agent，沿用收到报告的时间。 */
-  observedAtMs?: number;
+  /** Agent 记录的探测开始时间。 */
+  observedAtMs: number;
 }
 
 interface PendingTrafficWrite {
@@ -502,27 +501,7 @@ export class LiveDataDO {
   }
 
   private async loadLastSeen(): Promise<void> {
-    const [legacy, stored] = await Promise.all([
-      this.state.storage.get<Record<string, number>>(LEGACY_CLIENT_LAST_SEEN_KEY),
-      this.state.storage.list<number>({ prefix: CLIENT_LAST_SEEN_PREFIX }),
-    ]);
-    const entries: Record<string, number> = {};
-    for (const [uuid, value] of Object.entries(legacy ?? {})) {
-      const key = CLIENT_LAST_SEEN_PREFIX + uuid;
-      if (Number.isFinite(value) && value > 0 && !stored.has(key)) {
-        entries[key] = value;
-        stored.set(key, value);
-      }
-    }
-    if (legacy) {
-      // Migrate the old compact checkpoint once; a removed node must not reappear on restart.
-      const keys = Object.keys(entries);
-      for (let offset = 0; offset < keys.length; offset += 128) {
-        const batch = keys.slice(offset, offset + 128).map(key => [key, entries[key]]);
-        await this.state.storage.put(Object.fromEntries(batch));
-      }
-      await this.state.storage.delete(LEGACY_CLIENT_LAST_SEEN_KEY);
-    }
+    const stored = await this.state.storage.list<number>({ prefix: CLIENT_LAST_SEEN_PREFIX });
     for (const [key, value] of stored) {
       const uuid = key.slice(CLIENT_LAST_SEEN_PREFIX.length);
       if (typeof value === 'number' && Number.isFinite(value) && value > 0) this.lastSeenAt.set(uuid, value);
@@ -2118,7 +2097,6 @@ export class LiveDataDO {
       this.pendingPersist.delete(meta.uuid);
       await this.state.storage.delete([
         CLIENT_LAST_SEEN_PREFIX + meta.uuid,
-        `record:persist:${meta.uuid}`,
         `offline:streak:${meta.uuid}`,
       ]);
       if (this.recordPersistAllLoaded) {
@@ -3249,12 +3227,7 @@ export class LiveDataDO {
 
   private async lastPersistedAt(clientId: string): Promise<number> {
     await this.ensureRecordPersistMapLoaded();
-    let lastPersist = this.recordLastPersistAt.get(clientId);
-    if (lastPersist === undefined) {
-      // 兼容升级前按单台存储的旧 key
-      lastPersist = Number(await this.state.storage.get<number>(`record:persist:${clientId}`) || 0);
-      this.recordLastPersistAt.set(clientId, lastPersist);
-    }
+    const lastPersist = this.recordLastPersistAt.get(clientId) ?? 0;
     return Math.max(lastPersist, this.recordQueuedAt.get(clientId) || 0);
   }
 
@@ -3402,7 +3375,7 @@ export class LiveDataDO {
         const accepted = this.normalizePingObservedAt(validated.results, reportTime);
         if (accepted.length === 0) continue;
         for (const result of accepted) {
-          const roundTime = result.observedAtMs ?? reportTime;
+          const roundTime = result.observedAtMs;
           let byTask = rounds.get(roundTime);
           if (!byTask) {
             byTask = new Map();
@@ -3704,16 +3677,11 @@ export class LiveDataDO {
 
   /**
    * 批量上报的结果按探测时间归档，超出保留期的丢弃，晚于报告时间的钳到报告时间。
-   * 旧版 Agent 未提供探测时间时，落库使用该条报告的时间。
    */
   private normalizePingObservedAt(results: PingPersistenceResult[], nowMs: number): PingPersistenceResult[] {
     const oldestMs = nowMs - this.pingObservedMaxAgeMs;
     const normalized: PingPersistenceResult[] = [];
     for (const result of results) {
-      if (result.observedAtMs === undefined) {
-        normalized.push(result);
-        continue;
-      }
       if (result.observedAtMs < oldestMs) continue;
       normalized.push({ ...result, observedAtMs: Math.min(result.observedAtMs, nowMs) });
     }

@@ -209,7 +209,7 @@ export function validatePingTaskInput(
   const targetError = validateTarget(type, target);
   if (targetError) errors.push(targetError);
 
-  const intervalValue = Number(body.interval_sec ?? body.interval ?? 60);
+  const intervalValue = Number(body.interval_sec ?? 60);
   if (
     !Number.isInteger(intervalValue) ||
     intervalValue < MIN_PING_INTERVAL_SEC ||

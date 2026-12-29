@@ -4,7 +4,7 @@ type JsonObject = Record<string, unknown>;
 
 export type MonitorReportPayload = JsonObject & {
   cpu: number;
-  // null = 探针检测到 GPU 但一张卡都读不到利用率；缺字段（旧探针、没有 GPU）仍按 0。
+  // null = 探针未提供 GPU 利用率或检测到 GPU 但一张卡都读不到利用率。
   gpu: number | null;
   ram: number;
   ram_total: number;

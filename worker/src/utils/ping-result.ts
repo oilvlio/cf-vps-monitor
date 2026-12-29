@@ -7,8 +7,8 @@ export const PING_LOSS_VALUE = -1;
 export interface ValidatedPingResult {
   taskId: number;
   value: number;
-  /** Agent 上报的探测开始时间（Unix 毫秒）。结果会先在 Agent 本地积压，所以不能用收到报告的时间代替。老版本 Agent 不带该字段。 */
-  observedAtMs?: number;
+  /** Agent 上报的探测开始时间（Unix 毫秒）。结果会先在 Agent 本地积压，不能用收到报告的时间代替。 */
+  observedAtMs: number;
 }
 
 type ValidationResult =
@@ -63,12 +63,11 @@ export function validatePingResults(
     }
 
     const observedAtMs = Number(result.timestamp);
-    const hasTimestamp = Number.isFinite(observedAtMs) && observedAtMs > 0;
-    const normalizedTs = hasTimestamp ? Math.floor(observedAtMs) : 0;
-    const dedupKey = hasTimestamp ? `${taskId}:${normalizedTs}` : `${taskId}:none`;
-    deduped.set(dedupKey, hasTimestamp
-      ? { taskId, value, observedAtMs: normalizedTs }
-      : { taskId, value });
+    if (!Number.isFinite(observedAtMs) || observedAtMs <= 0) {
+      return { ok: false, status: 400, error: 'Ping 结果缺少有效的探测时间' };
+    }
+    const normalizedTs = Math.floor(observedAtMs);
+    deduped.set(`${taskId}:${normalizedTs}`, { taskId, value, observedAtMs: normalizedTs });
   }
 
   return { ok: true, results: Array.from(deduped.values()) };

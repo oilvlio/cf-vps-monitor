@@ -31,7 +31,7 @@ test('alert_state upsert keeps last_notified unless given and clears it on recov
     name: 'Synthetic offline rule',
     enabled: true,
     scope: { mode: 'all', ids: [] },
-    params: { grace_period_sec: 300 },
+    params: { offline_after_sec: 300, notify_never_reported: true },
   });
   const readState = () => {
     const [row] = database.query("select last_notified, state from alert_state where rule_id = ? and client = 'offline-gate'", rule.id);

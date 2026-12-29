@@ -61,7 +61,7 @@ func runHTTPReporterWithState(ctx context.Context, preparer *reportPreparer, pin
 				policyExpiresAt = time.Now().Add(time.Duration(ttl) * time.Second)
 				pingState.applyPolicy(policy)
 				applyAgentPolicyMeta(policy, preparer)
-				nextSampleInterval, nextUploadInterval := policyDurations(policy, currentSampleInterval)
+				nextSampleInterval, nextUploadInterval := policyDurations(policy)
 				if nextSampleInterval != currentSampleInterval || nextUploadInterval != currentUploadInterval {
 					currentSampleInterval = nextSampleInterval
 					currentUploadInterval = nextUploadInterval
@@ -369,10 +369,14 @@ func runWebSocketSession(
 			if policy.Type != "policy" {
 				continue
 			}
+			if err := validatePolicyIntervals(policy); err != nil {
+				logWarnThrottled("ws-policy-invalid", "[transport] WebSocket policy rejected: %v", err)
+				continue
+			}
 			pingState.applyPolicy(policy)
 			probeEnabledNow := applyAgentPolicyMeta(policy, preparer)
 			triggerImmediateReport := policy.ReportNow || probeEnabledNow
-			nextInterval, nextUploadInterval := policyDurations(policy, currentInterval)
+			nextInterval, nextUploadInterval := policyDurations(policy)
 			now := time.Now()
 			resetSample := nextInterval != currentInterval || triggerImmediateReport
 			resetUpload := nextUploadInterval != currentUploadInterval || triggerImmediateReport
@@ -412,16 +416,20 @@ func runWebSocketSession(
 	}
 }
 
-func policyDurations(policy agentPolicy, fallback time.Duration) (time.Duration, time.Duration) {
-	upload := fallback
-	if policy.ReportIntervalMs > 0 {
-		upload = time.Duration(policy.ReportIntervalMs) * time.Millisecond
-	}
-	sample := upload
-	if policy.SampleIntervalMs > 0 {
-		sample = time.Duration(policy.SampleIntervalMs) * time.Millisecond
-	}
+func policyDurations(policy agentPolicy) (time.Duration, time.Duration) {
+	sample := time.Duration(policy.SampleIntervalMs) * time.Millisecond
+	upload := time.Duration(policy.ReportIntervalMs) * time.Millisecond
 	return normalizeReportDuration(sample), normalizeReportDuration(upload)
+}
+
+func validatePolicyIntervals(policy agentPolicy) error {
+	if policy.ReportIntervalMs < 1 {
+		return fmt.Errorf("invalid policy report interval %dms", policy.ReportIntervalMs)
+	}
+	if policy.SampleIntervalMs < 1 {
+		return fmt.Errorf("invalid policy sample interval %dms", policy.SampleIntervalMs)
+	}
+	return nil
 }
 
 func normalizeReportDuration(interval time.Duration) time.Duration {
@@ -566,11 +574,8 @@ func fetchAgentPolicy(ctx context.Context) (agentPolicy, error) {
 	if policy.Type != "policy" {
 		return agentPolicy{}, fmt.Errorf("unexpected policy type %q", policy.Type)
 	}
-	if policy.ReportIntervalMs < 1 {
-		return agentPolicy{}, fmt.Errorf("invalid policy interval %dms", policy.ReportIntervalMs)
-	}
-	if policy.SampleIntervalMs < 1 {
-		policy.SampleIntervalMs = policy.ReportIntervalMs
+	if err := validatePolicyIntervals(policy); err != nil {
+		return agentPolicy{}, err
 	}
 	return policy, nil
 }

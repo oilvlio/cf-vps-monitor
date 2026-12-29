@@ -94,7 +94,7 @@ test('runScheduled no longer triggers cron-based offline notifications', async (
       with recursive n(n) as (select 1 union all select n+1 from n where n < 10)
       insert into clients(uuid,name,created_at) select 'node-'||n,'Node '||n,'2026-01-01' from n;
       insert into alert_rules(kind,name,enabled,scope,params)
-        values ('offline','Batch Offline',1,'{"mode":"all","ids":[]}','{"grace_period_sec":30,"confirm_rounds":1,"notify_never_reported":true}');
+        values ('offline','Batch Offline',1,'{"mode":"all","ids":[]}','{"offline_after_sec":30,"notify_never_reported":true}');
     `);
     const functions = await loadTypeScriptFunctions(new URL('../src/index.ts', import.meta.url), null, {
       ...dispatch,

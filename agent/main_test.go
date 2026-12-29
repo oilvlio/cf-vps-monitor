@@ -445,22 +445,18 @@ func TestPolicyDurationsKeepRealtimeAndBackgroundUploadsDistinct(t *testing.T) {
 			Mode:             "active",
 			SampleIntervalMs: millis,
 			ReportIntervalMs: millis,
-		}, 120*time.Second)
+		})
 		want := time.Duration(max(millis, 1000)) * time.Millisecond
 		if realtimeSample != want || realtimeUpload != want {
 			t.Fatalf("%dms realtime policy = sample %s upload %s, want %s/%s", millis, realtimeSample, realtimeUpload, want, want)
 		}
-	}
-	fallback := 1500 * time.Millisecond
-	if sample, upload := policyDurations(agentPolicy{}, fallback); sample != fallback || upload != fallback {
-		t.Fatalf("fallback policy = sample %s upload %s, want %s/%s", sample, upload, fallback, fallback)
 	}
 
 	backgroundSample, backgroundUpload := policyDurations(agentPolicy{
 		Mode:             "idle",
 		SampleIntervalMs: 120_000,
 		ReportIntervalMs: 120_000,
-	}, 3*time.Second)
+	})
 	if backgroundSample != 120*time.Second || backgroundUpload != 120*time.Second {
 		t.Fatalf("background policy = sample %s upload %s, want 120s/120s", backgroundSample, backgroundUpload)
 	}
@@ -1090,12 +1086,12 @@ func TestExecuteICMPPingUsesResolvedPublicIP(t *testing.T) {
 	var script string
 	if runtime.GOOS == "windows" {
 		script = filepath.Join(dir, "ping.bat")
-		if err := os.WriteFile(script, []byte("@echo off\r\necho %* > \"%PING_ARGS_FILE%\"\r\nexit /b 0\r\n"), 0o755); err != nil {
+		if err := os.WriteFile(script, []byte("@echo off\r\necho %* > \"%PING_ARGS_FILE%\"\r\necho Reply from 2606:4700:4700::1111: time=12.3 ms\r\nexit /b 0\r\n"), 0o755); err != nil {
 			t.Fatalf("write fake ping: %v", err)
 		}
 	} else {
 		script = filepath.Join(dir, "ping")
-		if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$PING_ARGS_FILE\"\nexit 0\n"), 0o755); err != nil {
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$PING_ARGS_FILE\"\nprintf '64 bytes from %s: icmp_seq=1 ttl=57 time=12.3 ms\\n' \"$*\"\nexit 0\n"), 0o755); err != nil {
 			t.Fatalf("write fake ping: %v", err)
 		}
 	}

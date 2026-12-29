@@ -570,17 +570,13 @@ async function queryLatestRowsFromTable(
   return result;
 }
 
-/**
- * 批量读取 RAW_DB 中各节点最新一条原始记录（基于 (client, time_ms) 主键逆序 LIMIT 1），
- * 供冷启动 /api/nodes 在不唤醒 LiveDataDO 的前提下组装首屏快照。
- * 表轮换时已将各节点最新一条回写至 `records`，这里不再探测 `sqlite_master` / `records_old`。
- */
 export interface LatestRecordsTimings {
   recordsMs?: number;
   missingCount?: number;
   meta?: D1QueryMetaInfo;
 }
 
+/** 为冷启动节点快照读取每个节点的最新原始记录；表轮换时会将这些记录保留在 `records`。 */
 export async function getD1LatestRecordsForClients(
   d1: D1DatabaseLike,
   clients: string[],

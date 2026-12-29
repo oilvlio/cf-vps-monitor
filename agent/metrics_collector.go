@@ -470,9 +470,7 @@ func includeNetworkInterface(name string, includeFilters []string, excludeFilter
 
 // selectTrafficInterfaces 决定参与统计的网卡集合。
 //
-// **累计流量与实时速率必须共用同一个集合**，否则两个数字会互相矛盾（曾出现过：
-// 速率按网卡独立基线算、流量按标量汇总算，同一台机器上速率正常而总量翻倍）。
-// 因此这里只算一次，两条路径都吃这份结果。
+// 累计流量与实时速率共用同一个网卡集合，避免统计口径不一致。
 //
 // 规则（优先级由上到下）：
 //  1. 显式 --nic-include：完全听用户的，只在其中再应用 --nic-exclude。
@@ -772,13 +770,8 @@ func networkDelta(previous, current map[string]interfaceCounters) (int64, int64)
 
 // ===== 负载可信度判定 =====
 //
-// LXC 容器上 lxcfs 若没开 lxcfs.loadavg=1，/proc/loadavg 会**直接透传宿主机数值**。
-// test2-LXC 实测：1 核容器上报负载 9.29，而容器内 CPU 只有 26%、进程数 17，
-// loadavg 的任务总数却是 9500——这个数字只可能来自宿主机。
-// 后果是任何「负载 > N」的告警规则在这类容器上长期处于触发态。
-//
-// 判定只在**容器里**做，物理机 / KVM 一律直接信任 /proc/loadavg，
-// 从结构上保证非容器环境零回归。
+// lxcfs 未虚拟化 /proc/loadavg 时，LXC 容器会读到宿主机负载，可能误触发容器告警。
+// 只在容器内检查负载来源；非容器环境直接信任 /proc/loadavg。
 
 // 任务总数超过本机可见线程数这么多倍，且绝对差额也够大，才判为宿主机穿透。
 // 用线程数而不是进程数比较：容器内跑多线程应用（17 进程 500 线程）时，
@@ -1293,7 +1286,7 @@ func (p *reportPreparer) prepareReportForInterval(report Report, intervalSec int
 		// 新接口（隧道/VPN 起来）本轮只建基线，其历史累计流量不会被算成本周期增量。
 		upDelta, downDelta = networkDelta(p.lastNetPerInterface, report.netPerInterface)
 	} else {
-		// 拿不到分接口数据时退回汇总差值，并保留原有的负值钳位。
+		// 缺少分接口数据时使用汇总差值，负值按 0 处理。
 		upDelta = speedTotalUp - p.lastNetUp
 		downDelta = speedTotalDown - p.lastNetDown
 		if upDelta < 0 {
@@ -1345,5 +1338,4 @@ func (p *reportPreparer) attachBasicInfoIfDue(report *Report, now time.Time) {
 		p.lastBasicInfoAt = now
 	}
 }
-
 

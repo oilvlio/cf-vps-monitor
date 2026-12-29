@@ -3694,9 +3694,8 @@ export class LiveDataDO {
   }
 
   /**
-   * Agent 会把探测结果先积压在本地、随下一次上报一起发来，所以带探测时间的结果
-   * 应按它自己的探测时间记录。晚于收到时间的略微钳到收到时间；早于保留期的直接丢弃
-   * （写进去也会马上被清理）。老版本 Agent 不带时间，保持原样。
+   * 批量上报的结果按探测时间归档，超出保留期的丢弃，晚于报告时间的钳到报告时间。
+   * 旧版 Agent 未提供探测时间时，落库使用该条报告的时间。
    */
   private normalizePingObservedAt(results: PingPersistenceResult[], nowMs: number): PingPersistenceResult[] {
     const oldestMs = nowMs - this.pingObservedMaxAgeMs;

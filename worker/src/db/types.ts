@@ -113,12 +113,6 @@ export interface MonitorTrafficMonth {
 
 export type LoadNotificationMetric = 'cpu' | 'ram' | 'load' | 'disk' | 'temp';
 
-export interface LoadMetricWindowStats {
-  samples: number;
-  exceeded: number;
-  avg_value: number;
-}
-
 export type DeleteOldRowsOptions = {
   maxBatches?: number;
 };

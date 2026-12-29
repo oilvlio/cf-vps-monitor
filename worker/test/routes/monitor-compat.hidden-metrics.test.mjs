@@ -37,7 +37,6 @@ function fixture() {
           payload: { metrics: [{ uuid }], ping: [], step: 60, probes: {}, loss: {} },
           metaMs: 0, queryMs: 0, metaCacheHit: false,
         }),
-        clearMetricsMetaCache: () => {},
       },
     },
   });

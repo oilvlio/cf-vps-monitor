@@ -276,31 +276,6 @@ export function buildAgentUninstallCommand({
   }
 }
 
-export function buildAgentUninstallAllCommand({
-  platform,
-  releaseTag = '',
-  scriptRef = '',
-}: {
-  platform: AgentInstallPlatform;
-  releaseTag?: string;
-  scriptRef?: string;
-}) {
-  const scriptUrl = (file: 'install.sh' | 'install-windows.ps1') =>
-    cfMonitorAgentScriptUrl(file, releaseTag, scriptRef);
-  switch (platform) {
-    case 'windows':
-      return powershellCommand(
-        `iwr ${psQuote(scriptUrl('install-windows.ps1'))} -UseBasicParsing -OutFile 'install-windows.ps1'; & '.\\install-windows.ps1' -UninstallAll -Yes`,
-      );
-    case 'unix':
-    default:
-      return shPipe(
-        `wget -qO- ${shellQuote(scriptUrl('install.sh'))}`,
-        ['--uninstall-all', '--yes'],
-      );
-  }
-}
-
 export const INSTALL_DEFAULTS_STORAGE_KEY = 'cf_vps_monitor_install_defaults_v2';
 
 export function loadSavedInstallDefaults(): AgentInstallOptions {

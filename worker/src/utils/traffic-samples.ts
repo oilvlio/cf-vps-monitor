@@ -1,11 +1,5 @@
-// 流量统计（Worker 侧的纯逻辑）
-//
-// Agent 只上报各网卡的内核累计读数（report.traffic_sample）。Worker 负责：
-//   1. 校验并限幅这些读数；
-//   2. 按约 2 分钟一次的节奏把样本交给 Supabase（cfm_traffic_apply_samples），由数据库在一个事务里
-//      换算增量、累加到 Agent 本地日期的日桶、更新读数，并返回当前计费周期 [重置日, 今天] 的合计；
-//   3. 用这个合计（加上两次落库之间的内存估算增量）覆盖 report 的 net_total_up/down，下游（实时推送、records、公开接口）无需感知。
-// 这里只放不依赖 DO / 数据库的部分，便于单测。
+// 账期流量以主库 D1 的日增量为准，按 Agent 本地日期归档。
+// 两次落库之间用累计读数估算增量，补齐实时报告的账期合计。
 
 type JsonObject = Record<string, unknown>;
 
@@ -159,7 +153,7 @@ const REBOOT_UPTIME_WINDOW_SECONDS = 10 * 60;
 /**
  * 判断开机时间变化是否真的代表重启。boot 是墙上时钟推导值，NTP / 手动校时也会
  * 整体移动它，所以还要求计数器确实回退，或样本显示机器刚启动不久（uptime 很小）。
- * 规则与 cfm_traffic_apply_samples 保持一致。
+ * 规则须与主库 D1 的流量落库逻辑保持一致。
  */
 function isTrafficReboot(base: TrafficSample, current: TrafficSample): boolean {
   if (!(current.boot > 0 && base.boot > 0)) return false;
@@ -174,7 +168,7 @@ function isTrafficReboot(base: TrafficSample, current: TrafficSample): boolean {
 }
 
 /**
- * 估算「当前样本」相对「已落库的基线样本」还没入库的增量，规则与 cfm_traffic_apply_samples 逐条一致：
+ * 估算当前样本相对已落库基线的增量，规则须与主库 D1 一致：
  *   * scope 不同 / 没有基线：只起基线，增量为 0（数据库同样不记）；
  *   * 开机时间相差 60 秒以上，且计数器回退或样本显示刚开机不久：视为重启，当前读数整体都是增量；
  *   * 否则逐网卡逐方向：读数不小于基线取差值，变小视为回绕 / 清零，取当前读数；

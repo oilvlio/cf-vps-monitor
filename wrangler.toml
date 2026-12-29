@@ -23,9 +23,6 @@ crons = ["*/6 * * * *", "17 3 * * *"]
 
 # 高频入口（公开读、Agent 正常上报、WebSocket 建连）只用原生
 # Rate Limiting 绑定：按机房近似计数，没有 DO 往返，也不占用 DO 的请求 / 写入额度。
-# 已移除 RateLimitDO，全站统一使用原生 Rate Limiting 绑定 + 可选 Turnstile。
-# 配置使用声明式 exports，因此用 deleted tombstone 退役已有的 RateLimitDO namespace
-# （与 migrations.deleted_classes 互斥）。
 [[ratelimits]]
 name = "RATE_LIMIT_120"
 namespace_id = "4039121"
@@ -50,7 +47,7 @@ class_name = "LiveDataDO"
 type = "durable-object"
 storage = "sqlite"
 
-# 退役历史上已创建的 RateLimitDO namespace，避免部署时报 orphaned_provisioned_namespace。
+# 声明式删除标记：用于部署前已存在的 RateLimitDO namespace，不与 migrations.deleted_classes 混用。
 [exports.RateLimitDO]
 type = "durable-object"
 state = "deleted"

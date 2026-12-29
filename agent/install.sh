@@ -305,10 +305,6 @@ cron_shell_quote() {
   } }'
 }
 
-agent_config_line() {
-  grep -Fqx -- "$2" "$1" || grep -Fqx -- "$3" "$1"
-}
-
 agent_systemd_path_decode() {
   awk '{
     decoded = "";
@@ -737,8 +733,8 @@ apply_defaults() {
       ;;
     launchctl)
       [ -n "$INSTALL_DIR" ] || INSTALL_DIR="/usr/local/cf-vps-monitor/${BASE_ID}"
-      # System modes no longer create or use STATE_DIR; the path is kept only so the ownership
-      # marker of existing installs still matches and uninstall still cleans a leftover directory.
+      # Keep STATE_DIR in the ownership marker so uninstall recognizes existing
+      # system installs and can remove any leftover state directory.
       STATE_DIR="${INSTALL_DIR}/state"
       ENV_FILE=""
       PLIST_FILE="/Library/LaunchDaemons/${SERVICE_NAME}.plist"

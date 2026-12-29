@@ -484,7 +484,7 @@ async function ensureClientHiddenColumn(d1: D1DatabaseLike): Promise<void> {
 }
 
 async function initD1Schema(d1: D1DatabaseLike, force: boolean): Promise<void> {
-  // 版本一致就只花一次主键查询；原先每次冷启动都要执行全部建表语句。
+  // 版本一致时跳过建表和列升级。
   if (!force && await readStoredD1SchemaVersion(d1) === getD1SchemaVersion()) return;
   await runD1Batch(d1, D1_SCHEMA_STATEMENTS.map(sql => d1.prepare(sql)));
   await ensureTrafficTotalColumns(d1);

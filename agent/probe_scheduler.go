@@ -9,7 +9,7 @@ import (
 const maxConcurrentProbes = 4
 
 // pingSchedulerLagWarnThreshold 是任务超过采样格多久后提示调度落后。
-// 并发已打满时不再无限排队等待，而是让运维看到「探测频率跟不上任务量」。
+// 并发满且仍有到期任务时，按等待时间判断是否告警。
 const pingSchedulerLagWarnThreshold = 30 * time.Second
 
 func probeConcurrencyLimit(taskCount int) int {

@@ -105,8 +105,6 @@ test('runScheduled no longer triggers cron-based offline notifications', async (
       db: queries,
       getDatabase: () => connection,
       buildAdminSettings,
-      refreshPublicClientsD1: async () => {},
-      refreshMetricsMetaD1: async () => {},
       liveDataStub,
       bestEffortRecordHealthEvent: health,
       errorDetail: error => String(error),

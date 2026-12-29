@@ -653,11 +653,6 @@ func TestProcDefaultRouteInterfacesMissingFilesIsEmpty(t *testing.T) {
 	}
 }
 
-// ===== 负载可信度判定 =====
-//
-// test2-LXC 实测：1 核 LXC 容器上报负载 9.29，而 /proc/loadavg 的任务总数是 9500，
-// 容器里只有 17 个进程——那个负载是宿主机的。lxcfs 挂了但没开 lxcfs.loadavg=1。
-
 func TestLoadAverageTrustworthy(t *testing.T) {
 	cases := []struct {
 		name           string
@@ -667,7 +662,7 @@ func TestLoadAverageTrustworthy(t *testing.T) {
 		want           bool
 	}{
 		{"物理机一律信任", 9500, 60, false, true},
-		{"LXC 透传宿主机（实测数量级）", 9482, 60, true, false},
+		{"LXC 透传宿主机", 9482, 60, true, false},
 		{"容器内 lxcfs 已虚拟化", 55, 40, true, true},
 		{"容器内多线程应用不算穿透", 500, 500, true, true},
 		{"差额小于绝对门限不判穿透", 125, 30, true, true},

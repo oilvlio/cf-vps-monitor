@@ -112,11 +112,7 @@ function isUnsafeWebhookHostname(hostname: string): boolean {
   return isBlockedIPv6(host);
 }
 
-/**
- * selfHost 传入本 Worker 自己的主机名时，指向自身的 webhook 会被拒。
- * 不传则不做这项检查——已有调用方（发送路径、设置读取路径）不知道自己的域名，
- * 行为保持原样。
- */
+/** 传入 selfHost 时拒绝指向该主机的 Webhook。 */
 export function validateWebhookUrl(
   rawUrl: string,
   selfHost?: string,

@@ -741,12 +741,6 @@ export async function getPingRollupRangeWithStats(
 
 export type TrafficSamplePayload = sba.TrafficSamplePayload;
 
-export function invalidateTrafficCaches(database: QueryDatabase): void {
-  const env = database.env as unknown as object;
-  trafficTotalsCache.delete(env);
-  trafficMonthCache.delete(env);
-}
-
 export async function applyTrafficSamples(
   database: QueryDatabase,
   client: string,
@@ -894,4 +888,3 @@ export async function insertAuditLog(
   const redactedDetail = redactDatabaseSecrets(detail);
   return d1.insertD1AuditLog(database.d1, user, action, redactedDetail, level);
 }
-

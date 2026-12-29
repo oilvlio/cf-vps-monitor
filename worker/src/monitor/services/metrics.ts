@@ -20,7 +20,6 @@ import { parseRollupBucketSec } from '../../settings/schema';
 import { loadAggregatedHostHistory, loadPingHistory, loadPingRollupWithStats, loadPingWindowStats } from '../../services/read/history';
 import { RAW_RETENTION_MIN_HOURS, RECORD_RETENTION_DEFAULT_HOURS, RECORD_RETENTION_MAX_HOURS } from '../../settings/schema';
 import { TtlCache } from '../cache/ttl-cache';
-import type { D1DatabaseLike } from '../../db/d1/client';
 import { ReadUnavailableError } from '../../services/read/failure';
 
 const monitorClientIndexes = new WeakMap<readonly PublicClient[], ReadonlyMap<number, PublicClient>>();
@@ -103,10 +102,7 @@ let metricsMetaEpoch = 0;
 
 export type MetricsMetaCacheScope = 'pingTasks' | 'historySettings';
 
-/** 测试与管理员变更用：清空 metrics 的元数据内存缓存。 */
 export function clearMetricsMetaCache(
-  _env?: { DB?: D1DatabaseLike },
-  _waitUntil?: (task: Promise<unknown>) => void,
   scopes: readonly MetricsMetaCacheScope[] = ['pingTasks', 'historySettings'],
 ): void {
   metricsMetaEpoch += 1;
@@ -120,23 +116,8 @@ export function clearMetricsMetaCache(
   }
 }
 
-export async function refreshMetricsMetaD1(
-  _env: { DB: D1DatabaseLike },
-  database: db.QueryDatabase,
-  _waitUntil?: (task: Promise<unknown>) => void,
-): Promise<void> {
-  const [tasks, settings] = await Promise.all([
-    db.listPingTasks(database),
-    recordSampleSeconds(database),
-  ]);
-  monitorPingTasksCache.set(METRICS_META_CACHE_KEY, tasks);
-  monitorRecordSampleCache.set(METRICS_META_CACHE_KEY, settings);
-}
-
 async function cachedPingTasks(
   database: db.QueryDatabase,
-  _d1: D1DatabaseLike,
-  _waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<{ tasks: Awaited<ReturnType<typeof db.listPingTasks>>; hit: boolean }> {
   const cached = monitorPingTasksCache.get(METRICS_META_CACHE_KEY);
   if (cached !== undefined) return { tasks: cached, hit: true };
@@ -163,8 +144,6 @@ async function cachedPingTasks(
 
 async function cachedRecordSampleSeconds(
   database: db.QueryDatabase,
-  _d1: D1DatabaseLike,
-  _waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<{ value: HistorySettings; hit: boolean }> {
   const cached = monitorRecordSampleCache.get(METRICS_META_CACHE_KEY);
   if (cached !== undefined) return { value: cached, hit: true };
@@ -189,15 +168,10 @@ async function cachedRecordSampleSeconds(
 }
 
 const HISTORY_BUCKET_LIMIT = 1500;
-// 分桶 RPC 的上限必须覆盖 monitor 的点预算（1440）+ 窗口两端的边界桶。
-// SQL 侧的 safe_limit 同步放宽到 2000；两边改一处时必须同时改另一处，否则
-// 绘图桶会被静默截断，窗口丢包率也会只覆盖被返回的那一段。
+// 查询上限须覆盖点数预算（1440）和边界桶，避免截断绘图；整窗丢包率单独聚合。
 const PING_BUCKET_LIMIT = 2000;
 
 type MonitorPingWindowStatsMap = Record<string, MonitorPingWindowStats>;
-
-// loadPingWindowStats 见 services/read/history：与内置 Ping window 共用
-// 同一套 raw/rollup 选择。失败向上传递，不能用绘图点估算完整窗口。
 
 export type MonitorMetricsMeta = {
   pingTasksResult: { tasks: Awaited<ReturnType<typeof db.listPingTasks>>; hit: boolean };
@@ -208,13 +182,11 @@ export type MonitorMetricsMeta = {
 export async function loadMonitorMetricsMeta(
   database: db.QueryDatabase,
   series: string,
-  d1: D1DatabaseLike,
-  waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<MonitorMetricsMeta> {
   const metaAt = performance.now();
   const [pingTasksResult, sampleResult] = await Promise.all([
-    series === 'metrics' ? Promise.resolve({ tasks: [], hit: true }) : cachedPingTasks(database, d1, waitUntil),
-    cachedRecordSampleSeconds(database, d1, waitUntil),
+    series === 'metrics' ? Promise.resolve({ tasks: [], hit: true }) : cachedPingTasks(database),
+    cachedRecordSampleSeconds(database),
   ]);
   return {
     pingTasksResult,
@@ -229,11 +201,8 @@ export type LoadMetricsArgs = {
   step: number;
   series: string;
   /** Nominal range before the route snaps the start to the output grid. */
-  rangeMs?: number;
-  prefetchedMeta?: MonitorMetricsMeta;
-  /** 未预取 meta 时回退读取所用的 D1 `DB` 与 waitUntil。 */
-  d1: D1DatabaseLike;
-  waitUntil?: (task: Promise<unknown>) => void;
+  rangeMs: number;
+  prefetchedMeta: MonitorMetricsMeta;
 };
 
 export type LoadMetricsResult = {
@@ -248,17 +217,13 @@ export async function loadMonitorMetrics(
   uuid: string,
   args: LoadMetricsArgs,
 ): Promise<LoadMetricsResult> {
-  const { start, end, series } = args;
-
-  // 任务列表与落库间隔互不依赖，并行取；命中缓存时不再触达数据库。
-  const { pingTasksResult, sampleResult, metaMs } = args.prefetchedMeta
-    ?? await loadMonitorMetricsMeta(database, series, args.d1, args.waitUntil);
+  const { start, end, series, rangeMs } = args;
+  const { pingTasksResult, sampleResult, metaMs } = args.prefetchedMeta;
   const tasks = monitorTasksForClient(pingTasksResult.tasks, uuid);
   const taskIds = monitorTaskIds(tasks);
   const taskOrder = new Map(taskIds.map((taskId, index) => [taskId, index]));
   const sampleSec = sampleResult.value.sampleSec;
   const rollupBucketSec = sampleResult.value.rollupBucketSec ?? PING_ROLLUP_BUCKET_SEC;
-  const rangeMs = args.rangeMs ?? Date.parse(end) - Date.parse(start);
   const endMs = Date.parse(end);
   const pingPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.pingHours, endMs, Date.now(), rollupBucketSec).plan;
   const hostPlan = resolveHistoryWindow(rangeMs, args.step, sampleResult.value.hostHours, endMs, Date.now(), rollupBucketSec).plan;

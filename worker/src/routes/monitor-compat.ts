@@ -2,21 +2,13 @@
  * monitor 主题契约兼容层：把 cf-vps-monitor 的公开数据投影成 monitor hub 1.5.0
  * 认识的公开读接口形状。
  *
- * 契约与顺序以 monitor-probe/themes 的 `preview/hub.js` 为准（它与 hub 本体同步
- * 维护）。收录检查会把每个主题装进最新版 hub 再核对，所以只要这 5 个接口对得上，
- * 主题站里的主题就能直接装，不需要 fork。
- *
- * 这里实现读侧：`/me`（在 public.ts 上与后台会话形状合并）、`/nodes`、
- * `/nodes/:id/metrics`、`/themes/:short/config`（`/api/ws` 位于 `routes/websocket.ts`）。
- *
- * metrics 由 `cfm_records_range_aggregated_raw` 与 D1 `host_rollup` 提供网格聚合桶（含当前未满桶，桶内均值 +
- * 峰值 + 按落库间隔折算的 minutes），`day_*`/`total_*` 由主业务库 D1 流量统计
- * 批量补齐，口径与 hub 对齐。
+ * 兼容接口的形状与顺序见 monitor-probe/themes 的 `preview/hub.js`。
+ * `/api/me` 由 public.ts 提供，`/api/ws` 由 websocket.ts 提供。
  */
 
 import { Hono, type Context } from 'hono';
 import { createAnonEdgeCache } from '../monitor/cache/edge-cache';
-import { loadMonitorMetrics, loadMonitorMetricsMeta, clearMetricsMetaCache, findMonitorClient, type MonitorMetricsPayload } from '../monitor/services/metrics';
+import { loadMonitorMetrics, loadMonitorMetricsMeta, findMonitorClient, type MonitorMetricsPayload } from '../monitor/services/metrics';
 import { MonitorMetricsQuota } from '../monitor/services/metrics-quota';
 import {
   activeHostedThemeShort,
@@ -53,10 +45,6 @@ import {
   hasAdminSession,
 } from './public';
 
-/** 测试用：清空 metrics 的元数据缓存（实现已搬到 services/metrics）。 */
-export { clearMetricsMetaCache as clearMonitorMetricsMetaCache };
-
-// 主题配置匿名 GET 走边缘缓存，管理员 GET 直读 DB 并返回 private, no-store。
 type MonitorContext = Context<{ Bindings: Bindings; Variables: Variables }>;
 
 const THEME_CONFIG_ANON_CACHE_SECONDS = 30;
@@ -298,8 +286,7 @@ monitorCompatRoutes.get('/nodes', async (c) => {
     if (cached) return cached;
   }
 
-  // 限流现在走 Rate Limiting 绑定（本地计数，约 0ms），所以先挡超限请求再取数：
-  // 被限流的请求不会再去读 LIVE_DATA DO，也不会触发管理员校验。
+  // 缓存未命中时，先限流再读取节点数据。
   const rateLimitStarted = performance.now();
   const limited = await guardPublicMetadata(c, 'monitor-nodes');
   if (limited) return limited;
@@ -406,7 +393,7 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
           const value = await getPublicClientsSnapshot(c, database, false);
           return { value, ms: performance.now() - snapshotAt };
         })(),
-        loadMonitorMetricsMeta(database, series, c.env.DB, waitUntil),
+        loadMonitorMetricsMeta(database, series),
       ]);
       const snapshot = snapshotResult.value;
       const snapshotMs = snapshotResult.ms;
@@ -443,9 +430,8 @@ monitorCompatRoutes.get('/nodes/:id/metrics', async (c) => {
       // 不放进键里：它在缓存期内基本不变，提前命中比多查一次数据库划算。
       const cacheKey = `${uuid}|${hours}|${step}|${series}|${startSec}`;
 
-      // 任务列表、落库间隔与区间历史都由 services/metrics 装配。
       const pending = monitorMetricsQuota.run(cacheKey, () =>
-        loadMonitorMetrics(database, uuid, { start, end, step, series, rangeMs: hours * 3_600_000, prefetchedMeta, d1: c.env.DB, waitUntil }));
+        loadMonitorMetrics(database, uuid, { start, end, step, series, rangeMs: hours * 3_600_000, prefetchedMeta }));
       if (!pending) {
         return { busy: true as const };
       }
@@ -616,7 +602,6 @@ monitorCompatRoutes.put('/themes/:short/config', async (c) => {
     const waitUntil = waitUntilFrom(c);
     if (waitUntil) waitUntil(task);
   }
-  // 主题当前只检查 PUT 状态码、不读响应体；把新配置带回来是为了让其他客户端
-  // （或以后版本的主题）保存后立刻用上新值，而不必等 5 秒缓存过期。
+  // 返回已保存的配置，调用方无需再发 GET。
   return c.json({ success: true, config }, 200, { 'Cache-Control': 'no-store' });
 });

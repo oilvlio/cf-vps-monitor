@@ -187,14 +187,6 @@ function invalidateAllowedClientIdsCache(): void {
   allowedClientIdsCache = null;
 }
 
-function invalidateAdminPingTasksCache(c?: AdminContext): void {
-  clearMetricsMetaCache(c?.env, adminWaitUntil(c));
-}
-
-function invalidateAdminSettingsCache(): void {
-  // 后台设置已改为直读 DB，无需清理 isolate 内存缓存。
-}
-
 function adminWaitUntil(c?: AdminContext): ((task: Promise<unknown>) => void) | undefined {
   try {
     const ctx = c?.executionCtx;
@@ -857,8 +849,7 @@ adminRoutes.post('/ping/add', async (c) => {
 
     const task = await timed(metrics, 'db_create_ping', () => db.createPingTask(database, validated.task));
 
-    invalidateAdminPingTasksCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), ['pingTasks']);
+    clearMetricsMetaCache();
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_add', pingTaskAuditDetail('添加 Ping 任务', task)));
     setServerTiming(c, metrics);
@@ -891,8 +882,7 @@ adminRoutes.post('/ping/edit', async (c) => {
     const task = await timed(metrics, 'db_update_ping', () => db.updatePingTaskAndReturn(database, id, validated.task));
     if (!task) return c.json({ error: 'Ping 任务不存在' }, 404);
 
-    invalidateAdminPingTasksCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), ['pingTasks']);
+    clearMetricsMetaCache();
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(
       database,
@@ -938,8 +928,7 @@ adminRoutes.post('/ping/assign', async (c) => {
     const updated = result.tasks;
 
     if (updated.length > 0) {
-      invalidateAdminPingTasksCache(c);
-        clearMetricsMetaCache(c.env, adminWaitUntil(c), ['pingTasks']);
+      clearMetricsMetaCache();
       runAdminBackground(c, refreshLivePingTasks(c));
       runAdminBackground(c, db.insertAuditLog(
         database,
@@ -975,8 +964,7 @@ adminRoutes.post('/ping/reorder', async (c) => {
 
     const database = getDatabase(c.env);
     const updated = await timed(metrics, 'db_reorder_ping', () => db.reorderPingTasks(database, ids));
-    invalidateAdminPingTasksCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), ['pingTasks']);
+    clearMetricsMetaCache();
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_reorder', `调整 Ping 任务排序: ${ids.join(',')}`));
     setServerTiming(c, metrics);
@@ -1002,8 +990,7 @@ adminRoutes.post('/ping/delete', async (c) => {
     }
     const deleted = await timed(metrics, 'db_delete_ping', () => db.deletePingTask(database, id));
     if (!deleted) return c.json({ error: 'Ping 任务不存在' }, 404);
-    invalidateAdminPingTasksCache(c);
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), ['pingTasks']);
+    clearMetricsMetaCache();
     runAdminBackground(c, refreshLivePingTasks(c));
     runAdminBackground(c, db.insertAuditLog(database, c.get('username')!, 'ping_delete', pingTaskAuditDetail(`删除 Ping 任务 ${id}`, deleted)));
     setServerTiming(c, metrics);
@@ -1141,13 +1128,12 @@ adminRoutes.post('/settings', async (c) => {
     }
 
     await db.setSettings(database, changedSettings);
-    invalidateAdminSettingsCache();
     const background: Promise<unknown>[] = [];
     if (changedKeys.some((key) => SETTING_SCHEMA[key as keyof typeof SETTING_SCHEMA]?.public)) {
       invalidateAdminPublicMetadata(c, []).catch(() => undefined);
     }
     if (changedKeys.some(key => HISTORY_RETENTION_SETTING_KEYS.has(key))) {
-      clearMetricsMetaCache(c.env, adminWaitUntil(c), ['historySettings']);
+      clearMetricsMetaCache(['historySettings']);
     }
     const recordPersistenceSettingsChanged =
       changedKeys.some((key) => RECORD_PERSISTENCE_SETTING_KEYS.has(key));
@@ -1253,7 +1239,7 @@ async function handlePutAgentPolicy(c: AdminContext, scope: db.PolicyScope, scop
   const nextPatch = parsedBody === null || Object.keys(validated.patch).length === 0 ? null : validated.patch;
   const saved = await db.setAgentPolicy(database, scope, scopeId, nextPatch);
   if (scope === 'global') {
-    clearMetricsMetaCache(c.env, adminWaitUntil(c), ['historySettings']);
+    clearMetricsMetaCache(['historySettings']);
   }
   const stub = await liveDataObjectStub(c.env);
   c.executionCtx?.waitUntil(
@@ -1493,7 +1479,6 @@ adminRoutes.put('/alert-channels', async (c) => {
     }
 
     await db.setSettings(database, changedSettings);
-    invalidateAdminSettingsCache();
     // 审计只记键名，不记值。
     c.executionCtx?.waitUntil(
       db.insertAuditLog(database, c.get('username')!, 'settings_edit', `修改通知渠道: ${changedKeys.join(',')}`)

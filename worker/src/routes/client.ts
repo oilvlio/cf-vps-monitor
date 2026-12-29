@@ -32,10 +32,10 @@ async function enforceAgentEnrollRateLimit(c: ClientContext): Promise<Response |
   if (nativeCheck.outcome === 'limited') {
     return rateLimitResponse(c, Math.ceil(AGENT_ENROLL_RATE_LIMIT_WINDOW_MS / 1000), AGENT_ENROLL_RATE_LIMIT_MAX, 0);
   }
-  // 原生 Rate Limiting 放行时不再重复打一次 DO；仅在其不可用时降级到 DO / 本地计数。
   if (nativeCheck.outcome === 'allowed') {
     return null;
   }
+  // 原生限流绑定不可用时，回退到 isolate 本地计数。
   return localAgentRateLimit(c, `${bucket}:${ip}`, AGENT_ENROLL_RATE_LIMIT_MAX, AGENT_ENROLL_RATE_LIMIT_WINDOW_MS);
 }
 

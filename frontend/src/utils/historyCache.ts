@@ -1,5 +1,4 @@
-// 详情页历史数据的会话内缓存：来回切换时间档/页签时命中缓存、不重复请求，
-// 但缓存有有效期——放得太久，曲线最新的一段会一直停在多久以前。
+// 详情页切换时间档或页签时复用缓存；TTL 限制曲线末端的数据滞后。
 export const HISTORY_CACHE_TTL_MS = 5 * 60 * 1000;
 
 export interface HistoryCacheEntry<T> {

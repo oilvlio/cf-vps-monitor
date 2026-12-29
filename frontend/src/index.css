@@ -2103,12 +2103,7 @@ html[data-theme-appearance='dark'] .lp-info .lp-info-value:not([data-tone='red']
   white-space: nowrap;
 }
 
-/* ========== 节点详情页（LuminaPlus 版式） ==========
-   结构照搬 LuminaPlus：无侧栏的单列页面 → 概览卡（系统 / 资源 / 网络三组）→ 负载|Ping 切换 →
-   图表面板。页面容器最宽 1720px 并随视口铺满（原先被限制在 50% + 460px，大屏两边空一大片）。
-   配色：卡片 / 描边 / 文字沿用当前显示主题的 --monitor-* 变量，与首页保持一致；
-   图表色（CPU 蓝、内存紫、磁盘橙、网络绿……）取自 LuminaPlus。要换成 Lumina 原色，
-   只改下面 .lp-inst-page 里这一组 --lp-* 变量即可。 */
+/* 节点详情页：界面配色跟随首页的 --monitor-* 变量，图表使用独立的 --lp-* 色板。 */
 .lp-inst-page {
   --lp-surface: var(--monitor-panel-strong);
   --lp-elev: var(--monitor-panel-muted);

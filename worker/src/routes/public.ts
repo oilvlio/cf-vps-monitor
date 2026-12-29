@@ -247,21 +247,6 @@ export async function hasAdminSession(c: PublicContext): Promise<boolean> {
   }
 }
 
-export async function refreshPublicClientsD1(
-  _env: { DB: D1DatabaseLike },
-  database: db.QueryDatabase,
-  _waitUntil?: (task: Promise<unknown>) => void,
-): Promise<PublicClient[]> {
-  const clients = await db.listPublicClientRows(database);
-  const publicClients = clients.filter(client => !client.hidden).map(toPublicClient);
-  publicClientsSnapshotCache = {
-    clients: publicClients,
-    publicClientIds: new Set(publicClients.map(client => client.uuid)),
-    expiresAt: Date.now() + PUBLIC_METADATA_CACHE_MS,
-  };
-  return publicClients;
-}
-
 export async function getPublicClientsSnapshot(_c: PublicContext, database: db.QueryDatabase, force = false): Promise<PublicClientsSnapshot> {
   const now = Date.now();
   if (!force && cacheIsFresh(publicClientsSnapshotCache, now)) return publicClientsSnapshotCache!;

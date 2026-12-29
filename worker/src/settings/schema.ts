@@ -2,11 +2,8 @@ import { validateWebhookUrl } from '../utils/webhook.ts';
 import { isValidTelegramBotToken } from '../utils/telegram.ts';
 
 /**
- * 历史保留时间（小时）。
- * 默认值必须与 supabase/migrations/1_schema.sql 的 seed 一致（seed 写的是真实行，
- * 只对新装生效；存量部署保留各自已存的值，需要在后台「保留时间」里手动调整）。
- * host 原始层默认 7 天（168 小时），Ping 原始层默认 7 天，汇总层默认 750 小时（上限 750 小时）。
- * monitor 兼容层的 history_days / hours 上限（MONITOR_HISTORY_DAYS）也跟随这个上限。
+ * 历史保留时间（小时）。默认值须与 supabase/migrations/1_schema.sql 中的初始值一致。
+ * Monitor 的 history_days 和 hours 上限取主机原始记录的保留上限。
  */
 export const RECORD_RETENTION_DEFAULT_HOURS = 168;
 export const RECORD_RETENTION_MAX_HOURS = 720;
@@ -327,8 +324,6 @@ export function normalizeSettingValue(
     case 'string':
       if (key === 'script_domain') normalized = normalizeScriptDomain(value);
       else if (key === 'webhook_url') {
-        // 不传 selfHost 时 normalizeWebhookUrl 的行为与改动前完全一致；
-        // 这里走详细版只为把 self_host 的提示带出去。
         const result = normalizeWebhookUrlForWrite(value, selfHost);
         if (!result.ok) return result;
         normalized = result.value;

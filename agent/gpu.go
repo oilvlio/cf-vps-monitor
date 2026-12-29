@@ -155,8 +155,7 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 	return names, details
 }
 
-// GPU 指标允许为 nil（读不到时序列化为 null），日志里要按「不可用」打印，
-// 不能直接解引用，否则一张虚拟卡就能让整个 agent 编译失败/崩溃。
+// 无法读取的 GPU 指标序列化为 null，日志里显示为 n/a，不与零值混淆。
 func formatOptionalFloat(value *float64) string {
 	if value == nil {
 		return "n/a"
@@ -314,6 +313,3 @@ func detectAMDGPU() ([]string, []GPUInfo) {
 
 	return parseAMDGPUOutput(string(output))
 }
-
-// ==================== Ping Execution ====================
-

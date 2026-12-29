@@ -227,11 +227,6 @@ function Resolve-ReleaseBase {
 
 $releaseBase = Resolve-ReleaseBase
 
-function ConvertTo-PowerShellLiteral {
-  param([string]$Value)
-  return "'" + ($Value -replace "'", "''") + "'"
-}
-
 function Assert-HttpsUrl {
   param(
     [Parameter(Mandatory = $true)]

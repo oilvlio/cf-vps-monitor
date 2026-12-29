@@ -221,7 +221,8 @@ const loader = createWorkerLoader({
   },
 });
 
-const { monitorCompatRoutes, clearMonitorMetricsMetaCache } = loader.load('worker/src/routes/monitor-compat.ts');
+const { monitorCompatRoutes } = loader.load('worker/src/routes/monitor-compat.ts');
+const { clearMetricsMetaCache } = loader.load('worker/src/monitor/services/metrics.ts');
 const { monitorNumericId } = loader.load('worker/src/monitor/contract.ts');
 // 契约里的 id 是整数（UUID 经 monitorNumericId 映射），路径与查找都用这个。
 const ID1 = monitorNumericId('node-1');
@@ -384,7 +385,7 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
   assert.equal(body.step, 60);
 }
 
-// --- 用 UUID 直接当 id 不再匹配（契约里 id 是整数）---
+// --- Monitor 指标路径只接受数字 ID ---
 {
   const body = await (await get('/nodes/node-1/metrics?hours=6')).json();
   assert.deepEqual(body.metrics, [], 'UUID 不是合法 id，应查不到节点');
@@ -470,7 +471,7 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
       assert.equal(loaded.headers.get('Cache-Control'), 'private, no-store');
       assert.deepEqual(await loaded.json(), config);
 
-      // 已移除主题配置 isolate 内存缓存，管理员 GET 直接读取最新 DB 值。
+      // 管理员 GET 直接读取最新配置。
       monitorThemeConfigs.set(
         'monitor_theme_config:HostedTheme',
         JSON.stringify({ accent: '#000' }),
@@ -594,9 +595,9 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
   assert.doesNotMatch(res.headers.get('Cache-Control'), /public/);
 }
 
-// --- metrics 元数据缓存：任务列表/落库间隔 30 秒内只查一次 ---
+// --- 相同窗口和不同窗口均复用 metrics 元数据缓存 ---
 {
-  clearMonitorMetricsMetaCache();
+  clearMetricsMetaCache();
   pingTaskCalls = 0;
   settingsCalls = 0;
   recordCalls.length = 0;
@@ -622,8 +623,8 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
     if (prevServerTiming === undefined) delete env.SERVER_TIMING_ENABLED;
     else env.SERVER_TIMING_ENABLED = prevServerTiming;
   }
-  assert.equal(pingTaskCalls, 1, '不同窗口仍应复用 30 秒元数据缓存');
-  assert.equal(settingsCalls, 1, '不同窗口仍应复用 30 秒元数据缓存');
+  assert.equal(pingTaskCalls, 1, '不同窗口仍应复用 Ping 任务缓存');
+  assert.equal(settingsCalls, 1, '不同窗口仍应复用落库设置缓存');
 }
 
 // --- 拒绝重复查询参数与未知 series ---
@@ -641,7 +642,7 @@ const get = path => monitorCompatRoutes.request(path, { method: 'GET' }, env);
 
 // --- HEAD /nodes/:id/metrics 不执行历史查询、不污染缓存 ---
 {
-  clearMonitorMetricsMetaCache();
+  clearMetricsMetaCache();
   pingTaskCalls = 0;
   settingsCalls = 0;
   recordCalls.length = 0;

@@ -649,6 +649,3 @@ func logFilter(label string, value string) {
 		logInfof("[config] %s: %s", label, value)
 	}
 }
-
-// ==================== GPU Detection ====================
-

@@ -8,8 +8,6 @@ const loader = createWorkerLoader({ db: null });
 const d1 = loader.load('worker/src/db/d1/client.ts');
 const { hashAgentToken } = loader.load('worker/src/utils/client.ts');
 
-// 节点凭据与 enrollment 已迁到 D1（DB），Supabase 不再保存 clients。
-
 test('final schema stores hash-only credentials without plaintext token column', async t => {
   const db = createD1Database();
   t.after(() => db.close());

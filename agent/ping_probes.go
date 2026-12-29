@@ -441,6 +441,3 @@ func dialTCPProbeWithContext(parent context.Context, address string, ips []net.I
 	_ = conn.Close()
 	return float64(elapsed) / float64(time.Millisecond), nil
 }
-
-// ==================== Original Functions (Enhanced) ====================
-

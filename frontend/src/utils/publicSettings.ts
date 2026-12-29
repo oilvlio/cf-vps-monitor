@@ -1,4 +1,5 @@
 import { fetchWithBootstrapRetry } from './api.ts';
+import { normalizeActivePollIntervalSec } from '../contexts/livePolling.ts';
 
 const PUBLIC_SETTINGS_CACHE_MS = 30_000;
 
@@ -64,7 +65,7 @@ export function normalizePublicSettings(payload: unknown): PublicSettings | null
     site_subtitle: stringSetting(record.site_subtitle, DEFAULT_PUBLIC_SETTINGS.site_subtitle, 128),
     site_description: stringSetting(record.site_description, DEFAULT_PUBLIC_SETTINGS.site_description, 512),
     script_domain: stringSetting(record.script_domain, DEFAULT_PUBLIC_SETTINGS.script_domain, 256),
-    live_poll_active_interval_sec: secondsSetting(record.live_poll_active_interval_sec, '3', 2, 300),
+    live_poll_active_interval_sec: String(normalizeActivePollIntervalSec(record.live_poll_active_interval_sec)),
     live_poll_idle_interval_sec: secondsSetting(record.live_poll_idle_interval_sec, '120', 60, 3600),
     live_poll_active_max_duration_sec: secondsSetting(record.live_poll_active_max_duration_sec, '120', 10, 120),
   };

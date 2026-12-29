@@ -1,4 +1,5 @@
 import type { AlertKind, AlertRuleInput, AlertScope } from '../db/types.ts';
+import { DEFAULT_OFFLINE_AFTER_SEC, MIN_OFFLINE_AFTER_SEC, MAX_OFFLINE_AFTER_SEC } from './offline-notification.ts';
 
 const ALERT_KINDS = new Set<AlertKind>(['offline', 'expiry', 'load', 'ip_change']);
 const LOAD_METRICS = new Set(['cpu', 'ram', 'load', 'disk', 'temp']);
@@ -60,13 +61,11 @@ function validateAlertParams(
   const errors: string[] = [];
 
   if (kind === 'offline') {
-    const gracePeriodSec = integerField(paramsObj.grace_period_sec ?? 360);
-    if (!Number.isInteger(gracePeriodSec) || gracePeriodSec < 30 || gracePeriodSec > 86400) {
-      errors.push('grace_period_sec 必须是 30 到 86400 秒之间的整数');
-    }
-    const confirmRounds = integerField(paramsObj.confirm_rounds ?? 3);
-    if (!Number.isInteger(confirmRounds) || confirmRounds < 1 || confirmRounds > 10) {
-      errors.push('confirm_rounds 必须是 1 到 10 之间的整数');
+    const rawAfter = paramsObj.offline_after_sec;
+    const afterSec = rawAfter === undefined ? DEFAULT_OFFLINE_AFTER_SEC
+      : typeof rawAfter === 'number' || typeof rawAfter === 'string' ? Number(rawAfter) : NaN;
+    if (!Number.isInteger(afterSec) || afterSec < MIN_OFFLINE_AFTER_SEC || afterSec > MAX_OFFLINE_AFTER_SEC) {
+      errors.push(`离线多久后通知必须是 ${MIN_OFFLINE_AFTER_SEC} 到 ${MAX_OFFLINE_AFTER_SEC} 秒之间的整数`);
     }
     const notifyNeverReported = paramsObj.notify_never_reported === undefined
       ? true
@@ -75,8 +74,7 @@ function validateAlertParams(
     return {
       ok: true,
       params: {
-        grace_period_sec: gracePeriodSec,
-        confirm_rounds: confirmRounds,
+        offline_after_sec: afterSec,
         notify_never_reported: notifyNeverReported,
       },
     };
@@ -138,7 +136,7 @@ export function validateAlertRuleInput(
   if (!options.isUpdate && !ALERT_KINDS.has(kindRaw as AlertKind)) {
     errors.push('kind 必须是 offline、expiry、load 或 ip_change');
   }
-  const effectiveKind = (ALERT_KINDS.has(kindRaw as AlertKind) ? kindRaw : options.existingKind) as AlertKind | undefined;
+  const effectiveKind = options.isUpdate ? options.existingKind : kindRaw as AlertKind;
 
   const out: AlertRuleInput = {};
   if (!options.isUpdate && effectiveKind) {
@@ -165,7 +163,7 @@ export function validateAlertRuleInput(
     else out.scope = scopeRes.scope;
   }
 
-  if (effectiveKind && (!options.isUpdate || 'params' in input)) {
+  if (effectiveKind && ALERT_KINDS.has(effectiveKind) && (!options.isUpdate || 'params' in input)) {
     const paramsRes = validateAlertParams(effectiveKind, input.params ?? {});
     if (!paramsRes.ok) errors.push(...paramsRes.errors);
     else out.params = paramsRes.params;

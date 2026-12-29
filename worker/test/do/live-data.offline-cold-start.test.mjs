@@ -30,7 +30,7 @@ function fixture({ rules = [], clients = [], dispatch, getSettings } = {}) {
       getSetting: async () => null,
       setSetting: async () => {},
       listAgentPolicies: async () => [],
-      listAlertRules: async () => rules,
+      listAlertRules: async () => structuredClone(rules),
       listAlertStates: async () => [...states.values()],
       listScheduledClientRows: async () => clients,
       upsertAlertState: async (_db, rule_id, client, at, state) => {
@@ -94,21 +94,22 @@ test('disconnected WebSocket reports retain liveness through the 360s grace peri
   assert.deepEqual(await evaluate(f.object, f.now), { lastSeen: f.now, offline: false, streak: 0 });
 });
 
-function offlineRule(rounds = 1, grace = 30) {
-  return { id: 1, enabled: true, kind: 'offline', scope: { mode: 'all' }, params: { grace_period_sec: grace, confirm_rounds: rounds } };
+function offlineRule(after = 30, notifyNeverReported = true) {
+  return { id: 1, enabled: true, kind: 'offline', scope: { mode: 'all' }, params: { offline_after_sec: after, notify_never_reported: notifyNeverReported } };
 }
 
 function client(uuid = 'node') {
   return { uuid, name: uuid, group: '', created_at: '2026-10-31T00:00:00Z' };
 }
 
-test('alarm completes three paced confirmation rounds without traffic, across cold starts', async () => {
-  const f = fixture({ rules: [offlineRule(3, 120)], clients: [client()] });
+test('legacy rule notifies at the equivalent deadline without intermediate confirmations', async () => {
+  const rule = { ...offlineRule(), params: { grace_period_sec: 120, confirm_rounds: 3 } };
+  const f = fixture({ rules: [rule], clients: [client()] });
   await f.report(f.object);
   await f.storage.drain();
   const lastSeen = f.now;
   for (let round = 1; round <= 3; round += 1) {
-    // Consume any watchdog alarm along the way, just as the runtime would.
+    // The HTTP report TTL may also have left an earlier wakeup.
     const deadline = lastSeen + round * 120_000;
     while (f.alarmAt !== null && f.alarmAt <= deadline) {
       f.advance(f.alarmAt - f.now);
@@ -117,6 +118,83 @@ test('alarm completes three paced confirmation rounds without traffic, across co
     }
     assert.equal(f.events.length, round === 3 ? 1 : 0);
   }
+  assert.deepEqual(f.events, [['node', '离线告警']]);
+  assert.equal(f.states.get('1:node').last_notified, new Date(lastSeen + 360_000).toISOString());
+});
+
+for (const transport of ['HTTP', 'WebSocket']) {
+  test(`cold alarm uses latest ${transport} report even within old 60s checkpoint window`, async () => {
+    const f = fixture({ rules: [offlineRule()], clients: [client()] });
+    const socket = createSocket({ role: 'agent', clientId: 'node', clientName: 'Node' });
+    f.object.registerSession(socket.ws, socket.ws.deserializeAttachment());
+    const report = async () => {
+      if (transport === 'HTTP') await f.report(f.object);
+      else await f.object.webSocketMessage(socket.ws, JSON.stringify({ type: 'report', data: { timestamp: f.now, cpu: 10 } }));
+      await f.storage.drain();
+    };
+    await report();
+    f.advance(25_000);
+    await report();
+    if (transport === 'WebSocket') {
+      socket.ws.readyState = 3;
+      await f.object.webSocketClose(socket.ws);
+    }
+    const latest = f.now;
+    f.advance(5_000);
+    await f.alarm(f.cold());
+    await f.storage.drain();
+    assert.deepEqual(f.events, []);
+    assert.equal(f.alarmAt, latest + 30_000);
+    f.advance(25_000);
+    await f.alarm(f.cold());
+    await f.storage.drain();
+    assert.deepEqual(f.events, [['node', '离线告警']]);
+    assert.equal(f.states.get('1:node').state.offline_since, new Date(latest).toISOString());
+  });
+}
+
+test('never-reported nodes use creation time only when the rule opts in', async () => {
+  const rule = offlineRule(30, false);
+  const clients = [client()];
+  const f = fixture({ rules: [rule], clients });
+  clients[0].created_at = new Date(f.now).toISOString();
+  const refresh = () => f.object.fetch(new Request('https://do/policy-refresh', { method: 'POST' }));
+  await refresh();
+  f.advance(1_000);
+  await f.alarm(f.object);
+  await f.storage.drain();
+  assert.equal(f.alarmAt, null);
+  rule.params.notify_never_reported = true;
+  await refresh();
+  f.advance(1_000);
+  await f.alarm(f.object);
+  await f.storage.drain();
+  assert.equal(f.alarmAt, Date.parse(clients[0].created_at) + 30_000);
+  f.advance(28_000);
+  await f.alarm(f.object);
+  await f.storage.drain();
+  assert.deepEqual(f.events, [['node', '离线告警']]);
+  assert.equal(f.states.get('1:node').state.offline_since, clients[0].created_at);
+});
+
+test('changing the rule duration recalculates the deadline from the last report', async () => {
+  const rule = offlineRule(360);
+  const f = fixture({ rules: [rule], clients: [client()] });
+  await f.report(f.object);
+  await f.storage.drain();
+  const lastSeen = f.now;
+  f.advance(26_000);
+  rule.params.offline_after_sec = 30;
+  const response = await f.object.fetch(new Request('https://do/policy-refresh', { method: 'POST' }));
+  assert.equal(response.status, 200);
+  f.advance(1_000);
+  await f.alarm(f.object);
+  await f.storage.drain();
+  assert.deepEqual(f.events, []);
+  assert.equal(f.alarmAt, lastSeen + 30_000);
+  f.advance(3_000);
+  await f.alarm(f.object);
+  await f.storage.drain();
   assert.deepEqual(f.events, [['node', '离线告警']]);
 });
 
@@ -186,7 +264,7 @@ test('failed offline delivery retries without unrelated traffic and does not spi
   assert.equal(f.states.size, 0);
   assert.equal(f.alarmAt, f.now + 60_000);
   f.advance(60_000);
-  await f.alarm(f.object);
+  await f.alarm(f.cold());
   await f.storage.drain();
   assert.equal(attempts, 2);
   assert.ok(f.states.get('1:node').last_notified);

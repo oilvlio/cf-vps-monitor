@@ -24,7 +24,7 @@ var Version = "dev"
 
 const basicInfoRefreshInterval = 30 * time.Minute
 const defaultPingIntervalSec = 120
-const minReportInterval = 2 * time.Second
+const minReportInterval = time.Second
 const maxHTTPErrorBodyBytes = 4096
 const publicIPProbeTimeout = 3 * time.Second
 const publicIPProbeBodyLimit = 4096
@@ -122,7 +122,7 @@ var defaultExcludedNetworkInterfacePrefixes = []string{
 var (
 	token               string
 	serverURL           string
-	reportInterval      int
+	reportInterval      float64
 	clientName          string
 	reportMode          string
 	reconnectInterval   int
@@ -152,11 +152,11 @@ var (
 	appliedPolicyVersion   atomic.Value // string
 	publicIPPolicyState    = struct {
 		sync.RWMutex
-		probeMode   string // "auto" | "on" | "off"
-		okTTL       time.Duration
-		retryTTL    time.Duration
-		v4URLs      []string
-		v6URLs      []string
+		probeMode string // "auto" | "on" | "off"
+		okTTL     time.Duration
+		retryTTL  time.Duration
+		v4URLs    []string
+		v6URLs    []string
 	}{
 		probeMode: "auto",
 		okTTL:     basicInfoRefreshInterval,
@@ -219,18 +219,18 @@ type Report struct {
 	// cannot be attributed to the current container. Keep JSON null explicit.
 	Disk      *int64 `json:"disk"`
 	DiskTotal *int64 `json:"disk_total"`
-	NetIn  int64 `json:"net_in"`
-	NetOut int64 `json:"net_out"`
+	NetIn     int64  `json:"net_in"`
+	NetOut    int64  `json:"net_out"`
 	// TrafficSample 是各网卡的累计读数，服务端据此换算增量并记入每日流量。
-	TrafficSample  *TrafficSample `json:"traffic_sample,omitempty"`
-	ProcessCount   int            `json:"process_count"`
-	Connections    int            `json:"connections"`
-	ConnectionsUdp int            `json:"connections_udp"`
-	Uptime         *int64         `json:"uptime"`
-	Version        string         `json:"version"`
-	Name           string         `json:"name,omitempty"`
-	ReportInterval int            `json:"report_interval,omitempty"`
-	Timestamp      int64          `json:"timestamp,omitempty"`
+	TrafficSample        *TrafficSample       `json:"traffic_sample,omitempty"`
+	ProcessCount         int                  `json:"process_count"`
+	Connections          int                  `json:"connections"`
+	ConnectionsUdp       int                  `json:"connections_udp"`
+	Uptime               *int64               `json:"uptime"`
+	Version              string               `json:"version"`
+	Name                 string               `json:"name,omitempty"`
+	ReportInterval       int                  `json:"report_interval,omitempty"`
+	Timestamp            int64                `json:"timestamp,omitempty"`
 	IPv4                 string               `json:"ipv4,omitempty"`
 	IPv6                 string               `json:"ipv6,omitempty"`
 	AppliedPolicyVersion string               `json:"applied_policy_version,omitempty"`
@@ -279,8 +279,8 @@ type serverMessage struct {
 	Code              string     `json:"code,omitempty"`
 	Timestamp         int64      `json:"timestamp,omitempty"`
 	Mode              string     `json:"mode,omitempty"`
-	SampleIntervalSec int        `json:"sample_interval_sec,omitempty"`
-	ReportIntervalSec int        `json:"report_interval_sec,omitempty"`
+	SampleIntervalMs  int        `json:"sample_interval_ms,omitempty"`
+	ReportIntervalMs  int        `json:"report_interval_ms,omitempty"`
 	PingIntervalSec   int        `json:"ping_interval_sec,omitempty"`
 	PingPolicyVersion string     `json:"ping_policy_version,omitempty"`
 	PingTasks         []PingTask `json:"ping_tasks,omitempty"`
@@ -329,7 +329,7 @@ func init() {
 	flag.BoolVar(&enrollOnly, "enroll-only", false, "Enroll and print the local credential for the installer")
 	flag.StringVar(&token, "token", "", "Agent runtime credential (or set CF_MONITOR_TOKEN)")
 	flag.StringVar(&serverURL, "server", "", "Worker URL, for example https://cf-vps-monitor.example.workers.dev")
-	flag.IntVar(&reportInterval, "interval", 120, "Report interval in seconds")
+	flag.Float64Var(&reportInterval, "interval", 120, "Report interval in seconds")
 	flag.StringVar(&clientName, "name", "", "Optional node name override")
 	flag.StringVar(&reportMode, "mode", "websocket", "Report mode: websocket or http")
 	flag.IntVar(&reconnectInterval, "reconnect-interval", 5, "WebSocket reconnect interval in seconds")
@@ -359,8 +359,8 @@ func main() {
 		currentLogLevel.Store(level)
 	}
 
-	if reportInterval < int(minReportInterval/time.Second) {
-		reportInterval = int(minReportInterval / time.Second)
+	if !(reportInterval >= 1 && reportInterval < float64(1<<63)/float64(time.Second)) {
+		reportInterval = minReportInterval.Seconds()
 	}
 	if reconnectInterval < 1 {
 		reconnectInterval = 1
@@ -375,9 +375,13 @@ func main() {
 	}
 	serverURL = normalizedServer
 	if enrollOnly {
-		if credentialFile == "" { logFatalf("[config] --credential-file is required") }
+		if credentialFile == "" {
+			logFatalf("[config] --credential-file is required")
+		}
 		value, err := enrollAgent(serverURL, enrollmentCode, credentialFile, token)
-		if err != nil { logFatalf("[config] %v", err) }
+		if err != nil {
+			logFatalf("[config] %v", err)
+		}
 		fmt.Println(value)
 		return
 	}
@@ -389,7 +393,7 @@ func main() {
 
 	logInfof("CF VPS Monitor Agent %s", Version)
 	logInfof("[config] server: %s", serverURL)
-	logInfof("[config] interval: %ds", reportInterval)
+	logInfof("[config] interval: %gs", reportInterval)
 	logInfof("[config] mode: %s", reportMode)
 	logInfof("[config] ping interval: every %ds", pingInterval)
 	logInfof("[config] traffic: counters are reported as-is; daily totals and the reset day are kept on the server")
@@ -530,7 +534,7 @@ func applyEnvDefaults() {
 		clientName = v
 	}
 	if v := strings.TrimSpace(lookupConfigValue(cfg, "CF_MONITOR_INTERVAL")); !flagWasSet("interval") && v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+		if parsed, err := strconv.ParseFloat(v, 64); err == nil && parsed > 0 {
 			reportInterval = parsed
 		}
 	}

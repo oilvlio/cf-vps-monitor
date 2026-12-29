@@ -36,6 +36,12 @@ interface LivePollSettings {
   live_poll_active_max_duration_sec?: unknown;
 }
 
+export function normalizeActivePollIntervalSec(value: unknown): number {
+  const seconds = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+  return seconds >= 1 && seconds <= 300 && Number.isInteger(seconds * 2)
+    ? seconds : LIVE_POLL_INTERVAL_ACTIVE / 1000;
+}
+
 export const DEFAULT_LIVE_POLL_CONFIG: LivePollConfig = {
   activeIntervalMs: LIVE_POLL_INTERVAL_ACTIVE,
   idleIntervalMs: LIVE_POLL_INTERVAL_IDLE,
@@ -55,7 +61,7 @@ function secondsToMsSetting(
 
 export function normalizeLivePollConfig(settings: LivePollSettings | null | undefined): LivePollConfig {
   return {
-    activeIntervalMs: secondsToMsSetting(settings?.live_poll_active_interval_sec, 3, 2, 300),
+    activeIntervalMs: normalizeActivePollIntervalSec(settings?.live_poll_active_interval_sec) * 1000,
     idleIntervalMs: secondsToMsSetting(settings?.live_poll_idle_interval_sec, 120, 60, 3600),
     activeMaxDurationMs: secondsToMsSetting(settings?.live_poll_active_max_duration_sec, 120, 10, 120),
   };

@@ -482,8 +482,8 @@ clientRoutes.get('/policy', clientIdentityAuth, async (c) => {
     return c.json({
       type: 'policy',
       mode: 'idle',
-      sample_interval_sec: 120,
-      report_interval_sec: 120,
+      sample_interval_ms: 120_000,
+      report_interval_ms: 120_000,
       ping_interval_sec: 120,
       ping_policy_version: 'fallback',
       ping_tasks: [],

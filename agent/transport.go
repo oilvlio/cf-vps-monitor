@@ -33,7 +33,7 @@ func runHTTPReporterWithState(ctx context.Context, preparer *reportPreparer, pin
 		pingState = newPingReportState()
 		defer pingState.close()
 	}
-	currentSampleInterval := normalizeReportDuration(time.Duration(reportInterval) * time.Second)
+	currentSampleInterval := normalizeReportDuration(time.Duration(reportInterval * float64(time.Second)))
 	currentUploadInterval := currentSampleInterval
 	nextUploadAt := time.Now()
 	nextSampleAt := time.Now()
@@ -65,7 +65,7 @@ func runHTTPReporterWithState(ctx context.Context, preparer *reportPreparer, pin
 				if nextSampleInterval != currentSampleInterval || nextUploadInterval != currentUploadInterval {
 					currentSampleInterval = nextSampleInterval
 					currentUploadInterval = nextUploadInterval
-					reportInterval = int(currentSampleInterval / time.Second)
+					reportInterval = currentSampleInterval.Seconds()
 					nextSampleAt = time.Now()
 					nextUploadAt = time.Now().Add(currentUploadInterval)
 					logInfof("[transport] HTTP policy: mode=%s sample=%s upload=%s cache=%ds",
@@ -156,7 +156,7 @@ func runWebSocketReporter(ctx context.Context) {
 			conn,
 			preparer,
 			pingState,
-			time.Duration(reportInterval)*time.Second,
+			time.Duration(reportInterval*float64(time.Second)),
 			30*time.Second,
 		)
 		// 稳定连接过一段时间才清零退避；反复握手后立刻断开也应继续退避。
@@ -383,7 +383,7 @@ func runWebSocketSession(
 				nextUploadAt = now.Add(nextUploadInterval)
 			}
 			currentInterval, currentUploadInterval = nextInterval, nextUploadInterval
-			reportInterval = int(currentInterval / time.Second)
+			reportInterval = currentInterval.Seconds()
 			if triggerImmediateReport {
 				pending = appendBounded(pending, prepareReportsWithPing(preparer, pingState, currentInterval), maxReportsPerEnvelope)
 				uploadReady = true
@@ -413,16 +413,15 @@ func runWebSocketSession(
 }
 
 func policyDurations(policy agentPolicy, fallback time.Duration) (time.Duration, time.Duration) {
-	reportSec := policy.ReportIntervalSec
-	if reportSec < 1 {
-		reportSec = intervalSeconds(fallback)
+	upload := fallback
+	if policy.ReportIntervalMs > 0 {
+		upload = time.Duration(policy.ReportIntervalMs) * time.Millisecond
 	}
-	sampleSec := policy.SampleIntervalSec
-	if sampleSec < 1 {
-		sampleSec = reportSec
+	sample := upload
+	if policy.SampleIntervalMs > 0 {
+		sample = time.Duration(policy.SampleIntervalMs) * time.Millisecond
 	}
-	return normalizeReportDuration(time.Duration(sampleSec) * time.Second),
-		normalizeReportDuration(time.Duration(reportSec) * time.Second)
+	return normalizeReportDuration(sample), normalizeReportDuration(upload)
 }
 
 func normalizeReportDuration(interval time.Duration) time.Duration {
@@ -430,10 +429,6 @@ func normalizeReportDuration(interval time.Duration) time.Duration {
 		return minReportInterval
 	}
 	return interval
-}
-
-func intervalSeconds(interval time.Duration) int {
-	return int(normalizeReportDuration(interval) / time.Second)
 }
 
 // nextReportDeadline keeps the original cadence and skips missed slots rather
@@ -469,7 +464,6 @@ func waitForContext(ctx context.Context, d time.Duration) bool {
 		return true
 	}
 }
-
 
 func buildJSONArrayEnvelope(prefix string, rawItems [][]byte, suffix string) []byte {
 	total := len(prefix) + len(suffix)
@@ -572,15 +566,14 @@ func fetchAgentPolicy(ctx context.Context) (agentPolicy, error) {
 	if policy.Type != "policy" {
 		return agentPolicy{}, fmt.Errorf("unexpected policy type %q", policy.Type)
 	}
-	if policy.ReportIntervalSec < 1 {
-		return agentPolicy{}, fmt.Errorf("invalid policy interval %d", policy.ReportIntervalSec)
+	if policy.ReportIntervalMs < 1 {
+		return agentPolicy{}, fmt.Errorf("invalid policy interval %dms", policy.ReportIntervalMs)
 	}
-	if policy.SampleIntervalSec < 1 {
-		policy.SampleIntervalSec = policy.ReportIntervalSec
+	if policy.SampleIntervalMs < 1 {
+		policy.SampleIntervalMs = policy.ReportIntervalMs
 	}
 	return policy, nil
 }
-
 
 func sendWebSocketReportsWithRaw(conn *safeWebSocketConn, reports []Report, rawItems [][]byte) error {
 	if len(reports) == 0 {
@@ -627,7 +620,6 @@ func formatMemoryBytes(value int64) string {
 	}
 	return fmt.Sprintf("%.1fGiB", float64(value)/1024/1024/1024)
 }
-
 
 func postJSONWithContext(ctx context.Context, endpoint string, data interface{}, bearerToken string) error {
 	resp, err := postJSONResponse(ctx, endpoint, data, bearerToken)
@@ -735,7 +727,6 @@ func webSocketEndpoint(server string, _ string) (string, error) {
 	parsed.RawQuery = ""
 	return parsed.String(), nil
 }
-
 
 func connectWebSocket(endpoint string, agentToken string) (*safeWebSocketConn, error) {
 	dialer := websocket.Dialer{

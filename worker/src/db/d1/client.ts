@@ -23,6 +23,7 @@ import type {
   ScheduledClientRow,
 } from '../types';
 import { hashAgentToken } from '../../utils/client';
+import { normalizeOfflineRuleParams } from '../../utils/offline-notification';
 
 interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -155,13 +156,14 @@ function normalizeAlertRuleRow(row: Record<string, unknown>): AlertRule {
   const kindRaw = String(row.kind ?? 'offline');
   const kind: AlertKind =
     kindRaw === 'expiry' || kindRaw === 'load' || kindRaw === 'ip_change' ? kindRaw : 'offline';
+  const params = parseJsonObject(row.params, {});
   return {
     id: Number(row.id),
     kind,
     name: String(row.name ?? ''),
     enabled: Number(row.enabled ?? 1) !== 0,
     scope: normalizeAlertScope(row.scope),
-    params: parseJsonObject(row.params, {}),
+    params: kind === 'offline' ? normalizeOfflineRuleParams(params) : params,
     created_at: String(row.created_at ?? ''),
     updated_at: String(row.updated_at ?? ''),
   };

@@ -44,10 +44,12 @@ const KIND_META: Record<AlertKind, { label: string; variant: 'danger' | 'warning
   ip_change: { label: 'IP 变更', variant: 'success' },
 };
 
+const DEFAULT_OFFLINE_AFTER_SEC = 600;
+
 function defaultParamsForKind(kind: AlertKind): Record<string, unknown> {
   switch (kind) {
     case 'offline':
-      return { grace_period_sec: 360, confirm_rounds: 3, notify_never_reported: true };
+      return { offline_after_sec: DEFAULT_OFFLINE_AFTER_SEC, notify_never_reported: true };
     case 'expiry':
       return { advance_days: 7 };
     case 'load':
@@ -69,7 +71,7 @@ function formatParamsSummary(rule: AlertRule): string {
   const p = rule.params || {};
   switch (rule.kind) {
     case 'offline':
-      return `宽限 ${p.grace_period_sec ?? 360}s · 连续 ${p.confirm_rounds ?? 3} 轮${p.notify_never_reported === false ? ' · 忽略未上报' : ''}`;
+      return `离线 ${p.offline_after_sec ?? DEFAULT_OFFLINE_AFTER_SEC} 秒后通知${p.notify_never_reported === false ? ' · 忽略未上报' : ''}`;
     case 'expiry':
       return `提前 ${p.advance_days ?? 7} 天提醒`;
     case 'load':
@@ -341,19 +343,18 @@ export default function AlertRulesPage() {
 
           {formKind === 'offline' && (
             <div className="sa-form-grid">
-              <FormInput
-                label="离线宽限期（秒）"
-                type="number"
-                value={String(formParams.grace_period_sec ?? 360)}
-                onChange={(v) => setFormParams(prev => ({ ...prev, grace_period_sec: Number(v) || 360 }))}
-              />
-              <FormInput
-                label="连续确认轮数"
-                type="number"
-                tip="默认宽限 360 秒后按退避间隔（上限 2 分钟）由 Durable Object alarm 连续检查 3 轮确认离线。"
-                value={String(formParams.confirm_rounds ?? 3)}
-                onChange={(v) => setFormParams(prev => ({ ...prev, confirm_rounds: Number(v) || 3 }))}
-              />
+              <div className="sa-form-span">
+                <FormInput
+                  label="离线多久后通知"
+                  type="number"
+                  min={30}
+                  max={87480}
+                  step={1}
+                  hint="单位：秒。从最后一次收到上报起计时；从未上报的节点从创建时起计时。"
+                  value={String(formParams.offline_after_sec ?? DEFAULT_OFFLINE_AFTER_SEC)}
+                  onChange={(v) => setFormParams(prev => ({ ...prev, offline_after_sec: v === '' ? '' : Number(v) }))}
+                />
+              </div>
               <div className="sa-form-switch-box sa-form-span">
                 <SwitchRow
                   label="从未上报节点也计入离线"

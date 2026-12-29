@@ -185,7 +185,7 @@ func TestReadWebSocketMessagesQueuesPoliciesOnly(t *testing.T) {
 
 		_ = conn.WriteMessage(websocket.TextMessage, []byte("{bad-json"))
 		_ = conn.WriteJSON(serverMessage{Type: "ack", Timestamp: 123})
-		_ = conn.WriteJSON(serverMessage{Type: "policy", SampleIntervalSec: 3, ReportIntervalSec: 7, ReportNow: true})
+		_ = conn.WriteJSON(serverMessage{Type: "policy", SampleIntervalMs: 1500, ReportIntervalMs: 7000, ReportNow: true})
 		_ = conn.WriteJSON(serverMessage{Type: "notice"})
 	}))
 	defer server.Close()
@@ -203,7 +203,7 @@ func TestReadWebSocketMessagesQueuesPoliciesOnly(t *testing.T) {
 
 	select {
 	case policy := <-policies:
-		if policy.Type != "policy" || policy.SampleIntervalSec != 3 || policy.ReportIntervalSec != 7 || !policy.ReportNow {
+		if policy.Type != "policy" || policy.SampleIntervalMs != 1500 || policy.ReportIntervalMs != 7000 || !policy.ReportNow {
 			t.Fatalf("policy = %#v, want forwarded policy message", policy)
 		}
 	case <-time.After(time.Second):
@@ -220,7 +220,7 @@ func TestReadWebSocketMessagesQueuesPoliciesOnly(t *testing.T) {
 }
 
 func TestPolicyDecodesNumericAllClients(t *testing.T) {
-	raw := []byte(`{"type":"policy","sample_interval_sec":120,"report_interval_sec":120,"ping_tasks":[{"id":1,"name":"tcp","type":"tcp","target":"example.com:80","interval_sec":120,"clients":[],"all_clients":1}]}`)
+	raw := []byte(`{"type":"policy","sample_interval_ms":120000,"report_interval_ms":120000,"ping_tasks":[{"id":1,"name":"tcp","type":"tcp","target":"example.com:80","interval_sec":120,"clients":[],"all_clients":1}]}`)
 	var policy serverMessage
 	if err := json.Unmarshal(raw, &policy); err != nil {
 		t.Fatalf("decode policy with numeric all_clients: %v", err)
@@ -235,7 +235,7 @@ func TestPolicyDecodesNumericAllClients(t *testing.T) {
 
 func TestDefaultIntervalsStartInBackgroundMode(t *testing.T) {
 	if reportInterval != 120 {
-		t.Fatalf("default report interval = %d, want 120 seconds", reportInterval)
+		t.Fatalf("default report interval = %g, want 120 seconds", reportInterval)
 	}
 	if pingInterval != defaultPingIntervalSec {
 		t.Fatalf("default ping interval = %d, want %d seconds", pingInterval, defaultPingIntervalSec)
@@ -440,22 +440,26 @@ func TestDetectContainerFromCgroupFindsLXC(t *testing.T) {
 }
 
 func TestPolicyDurationsKeepRealtimeAndBackgroundUploadsDistinct(t *testing.T) {
-	for _, seconds := range []int{1, 2, 3} {
+	for _, millis := range []int{500, 1000, 1500, 3000} {
 		realtimeSample, realtimeUpload := policyDurations(agentPolicy{
-			Mode:              "active",
-			SampleIntervalSec: seconds,
-			ReportIntervalSec: seconds,
+			Mode:             "active",
+			SampleIntervalMs: millis,
+			ReportIntervalMs: millis,
 		}, 120*time.Second)
-		want := time.Duration(max(seconds, 2)) * time.Second
+		want := time.Duration(max(millis, 1000)) * time.Millisecond
 		if realtimeSample != want || realtimeUpload != want {
-			t.Fatalf("%ds realtime policy = sample %s upload %s, want %s/%s", seconds, realtimeSample, realtimeUpload, want, want)
+			t.Fatalf("%dms realtime policy = sample %s upload %s, want %s/%s", millis, realtimeSample, realtimeUpload, want, want)
 		}
+	}
+	fallback := 1500 * time.Millisecond
+	if sample, upload := policyDurations(agentPolicy{}, fallback); sample != fallback || upload != fallback {
+		t.Fatalf("fallback policy = sample %s upload %s, want %s/%s", sample, upload, fallback, fallback)
 	}
 
 	backgroundSample, backgroundUpload := policyDurations(agentPolicy{
-		Mode:              "idle",
-		SampleIntervalSec: 120,
-		ReportIntervalSec: 120,
+		Mode:             "idle",
+		SampleIntervalMs: 120_000,
+		ReportIntervalMs: 120_000,
 	}, 3*time.Second)
 	if backgroundSample != 120*time.Second || backgroundUpload != 120*time.Second {
 		t.Fatalf("background policy = sample %s upload %s, want 120s/120s", backgroundSample, backgroundUpload)
@@ -937,7 +941,7 @@ func TestPreparedReportDoesNotSerializeToken(t *testing.T) {
 	token = "agent-secret"
 	defer func() { token = oldToken }()
 
-	report := (&reportPreparer{}).prepareReportForInterval(Report{Timestamp: 1000}, 3)
+	report := (&reportPreparer{}).prepareReportForInterval(Report{Timestamp: 1000}, 3*time.Second)
 	report.hasRawNetTotals = true
 	report.rawNetTotalUp = 123
 	report.rawNetTotalDown = 456
@@ -959,14 +963,14 @@ func TestPreparedReportUsesRawCountersForNetworkSpeed(t *testing.T) {
 		hasRawNetTotals: true,
 		rawNetTotalUp:   50_000,
 		rawNetTotalDown: 80_000,
-	}, 10)
+	}, 10*time.Second)
 
 	report := preparer.prepareReportForInterval(Report{
 		Timestamp:       11_000,
 		hasRawNetTotals: true,
 		rawNetTotalUp:   50_400,
 		rawNetTotalDown: 80_900,
-	}, 10)
+	}, 10*time.Second)
 	if report.NetOut != 40 || report.NetIn != 90 {
 		t.Fatalf("speed from raw counters = %d/%d, want 40/90", report.NetOut, report.NetIn)
 	}
@@ -976,7 +980,7 @@ func TestPreparedReportUsesRawCountersForNetworkSpeed(t *testing.T) {
 		hasRawNetTotals: true,
 		rawNetTotalUp:   50_480,
 		rawNetTotalDown: 81_080,
-	}, 2)
+	}, 2*time.Second)
 	if report.ReportInterval != 2 || report.NetOut != 40 || report.NetIn != 90 {
 		t.Fatalf("2s report = interval %ds, speed %d/%d; want 2s, 40/90", report.ReportInterval, report.NetOut, report.NetIn)
 	}
@@ -989,14 +993,14 @@ func TestPreparedReportUsesElapsedMillisecondsForNetworkSpeed(t *testing.T) {
 		hasRawNetTotals: true,
 		rawNetTotalUp:   10_000,
 		rawNetTotalDown: 20_000,
-	}, 2)
+	}, 2*time.Second)
 
 	report := preparer.prepareReportForInterval(Report{
 		Timestamp:       3_500,
 		hasRawNetTotals: true,
 		rawNetTotalUp:   10_050,
 		rawNetTotalDown: 20_050,
-	}, 2)
+	}, 2*time.Second)
 	if report.NetOut != 20 || report.NetIn != 20 {
 		t.Fatalf("jittered 2.5s report = %d/%d B/s, want 20/20 (rounding to 3s would report 16)",
 			report.NetOut, report.NetIn)
@@ -1465,7 +1469,7 @@ func TestPrepareReportDoesNotSpikeOnInterfaceAppearance(t *testing.T) {
 			"eth0": {sent: 1_000, recv: 1_000},
 		},
 	}
-	p.prepareReportForInterval(first, 120)
+	p.prepareReportForInterval(first, 120*time.Second)
 
 	// 120 秒后 wg0 出现，带着 30GB 历史累计
 	second := Report{
@@ -1478,7 +1482,7 @@ func TestPrepareReportDoesNotSpikeOnInterfaceAppearance(t *testing.T) {
 			"wg0":  {sent: 30 << 30, recv: 30 << 30},
 		},
 	}
-	out := p.prepareReportForInterval(second, 120)
+	out := p.prepareReportForInterval(second, 120*time.Second)
 
 	if out.NetOut != 10 {
 		t.Fatalf("NetOut = %d, want 10 (1200 字节 / 120 秒)", out.NetOut)

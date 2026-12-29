@@ -5,6 +5,7 @@ import {
   POLICY_KEYS,
   POLICY_SCHEMA,
   normalizePolicyValue,
+  reportIntervalMs,
   type PolicyKey,
   type PolicyValues,
   type PublicIpProbeMode,
@@ -166,8 +167,8 @@ export function buildAgentPolicyWirePayload(options: {
   return {
     type: 'policy' as const,
     mode,
-    sample_interval_sec: reportIntervalSec,
-    report_interval_sec: reportIntervalSec,
+    sample_interval_ms: reportIntervalMs(reportIntervalSec),
+    report_interval_ms: reportIntervalMs(reportIntervalSec),
     ping_interval_sec: pingIntervalSec,
     ping_policy_version: resolved.version,
     policy_version: resolved.version,

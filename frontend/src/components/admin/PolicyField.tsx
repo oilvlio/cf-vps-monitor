@@ -77,18 +77,24 @@ export function PolicyField({
         />
       );
     }
-    if (meta.type === 'integer') {
+    if (meta.type === 'integer' || meta.type === 'number') {
       return (
         <div className={`sa-input-wrap${meta.unit ? ' has-suffix' : ''}`} style={{ width: '100%' }}>
           <input
             type="number"
             className="sa-input"
+            aria-label={meta.label}
             min={meta.min}
             max={meta.max}
+            step={meta.step ?? 1}
             value={value === undefined || value === null ? '' : String(value)}
             disabled={disabled}
             onChange={(e) => {
               const raw = e.target.value.trim();
+              if (meta.type === 'number') {
+                onChange(raw === '' ? '' : e.target.valueAsNumber);
+                return;
+              }
               if (!raw) return;
               const num = Number(raw);
               if (Number.isFinite(num)) onChange(Math.floor(num));

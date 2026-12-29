@@ -35,10 +35,11 @@ export interface PolicyValues {
 }
 
 export interface PolicyFieldSpec {
-  type: 'integer' | 'enum' | 'string_list' | 'boolean' | 'url_template';
+  type: 'integer' | 'number' | 'enum' | 'string_list' | 'boolean' | 'url_template';
   defaultValue: PolicyValues[PolicyKey];
   min?: number;
   max?: number;
+  step?: number;
   values?: readonly string[];
   globalOnly?: boolean;
   maxItems?: number;
@@ -62,7 +63,7 @@ export const POLICY_DEFAULTS: PolicyValues = {
 };
 
 export const POLICY_SCHEMA: Record<PolicyKey, PolicyFieldSpec> = {
-  'report.activeIntervalSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['report.activeIntervalSec'], min: 2, max: 300, globalOnly: true },
+  'report.activeIntervalSec': { type: 'number', defaultValue: POLICY_DEFAULTS['report.activeIntervalSec'], min: 1, max: 300, step: 0.5, globalOnly: true },
   'report.idleIntervalSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['report.idleIntervalSec'], min: 60, max: 3600 },
   'ping.intervalSec': { type: 'integer', defaultValue: POLICY_DEFAULTS['ping.intervalSec'], min: 60, max: 3600 },
   'publicIp.probe': { type: 'enum', defaultValue: POLICY_DEFAULTS['publicIp.probe'], values: ['auto', 'on', 'off'] },
@@ -99,11 +100,16 @@ export function normalizePolicyValue(
 ): { ok: true; value: PolicyValues[PolicyKey] } | { ok: false; error: string } {
   const spec = POLICY_SCHEMA[key];
   switch (spec.type) {
-    case 'integer': {
+    case 'integer':
+    case 'number': {
       const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value.trim()) : NaN;
-      if (!Number.isInteger(n)) return { ok: false, error: `${key} 必须是整数` };
+      if (spec.type === 'integer' && !Number.isInteger(n)) return { ok: false, error: `${key} 必须是整数` };
+      if (!Number.isFinite(n)) return { ok: false, error: `${key} 必须是数字` };
       if (spec.min !== undefined && n < spec.min) return { ok: false, error: `${key} 不能小于 ${spec.min}` };
       if (spec.max !== undefined && n > spec.max) return { ok: false, error: `${key} 不能大于 ${spec.max}` };
+      if (spec.step !== undefined && !Number.isInteger((n - (spec.min ?? 0)) / spec.step)) {
+        return { ok: false, error: `${key} 必须按 ${spec.step} 步进` };
+      }
       return { ok: true, value: n as PolicyValues[PolicyKey] };
     }
     case 'enum': {
@@ -160,6 +166,10 @@ export function normalizePolicyValue(
       return { ok: true, value: cleaned as PolicyValues[PolicyKey] };
     }
   }
+}
+
+export function reportIntervalMs(seconds: number): number {
+  return seconds * 1000;
 }
 
 export function validatePolicyPatch(

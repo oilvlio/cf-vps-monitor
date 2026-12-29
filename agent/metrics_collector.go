@@ -1222,13 +1222,13 @@ func collectReportWithInterval(intervalSec int) Report {
 }
 
 func (p *reportPreparer) prepareForInterval(interval time.Duration) Report {
-	intervalSec := intervalSeconds(interval)
+	interval = normalizeReportDuration(interval)
 	collect := p.collect
 	if collect == nil {
 		collect = collectReportWithInterval
 	}
-	report := collect(intervalSec)
-	prepared := p.prepareReportForInterval(report, intervalSec)
+	report := collect(int((interval + 500*time.Millisecond) / time.Second))
+	prepared := p.prepareReportForInterval(report, interval)
 	p.attachBasicInfoIfDue(&prepared, time.Now())
 	return prepared
 }
@@ -1246,12 +1246,9 @@ func prepareReportsWithPing(preparer *reportPreparer, pingState *pingReportState
 	return pingState.appendPendingReports(first)
 }
 
-
-func (p *reportPreparer) prepareReportForInterval(report Report, intervalSec int) Report {
-	if intervalSec < 1 {
-		intervalSec = 1
-	}
-	report.ReportInterval = intervalSec
+func (p *reportPreparer) prepareReportForInterval(report Report, interval time.Duration) Report {
+	interval = normalizeReportDuration(interval)
+	report.ReportInterval = int((interval + 500*time.Millisecond) / time.Second)
 	if clientName != "" {
 		report.Name = clientName
 	}
@@ -1299,8 +1296,8 @@ func (p *reportPreparer) prepareReportForInterval(report Report, intervalSec int
 
 	// 速率分母用真实经过的毫秒数，而不是四舍五入后的整数秒：
 	// 定时器抖动/网络延迟会把 2.5s 的真实间隔算成 3s，速率被低估约 17%。
-	// 上报的 report_interval 字段仍保持整数秒（并受 2s 下限约束）。
-	effectiveIntervalMs := float64(intervalSec) * 1000
+	// 上报的 report_interval 字段仍保持整数秒，不用于控制采样节拍。
+	effectiveIntervalMs := float64(interval) / float64(time.Millisecond)
 	if report.Timestamp > 0 && p.lastTimestampMs > 0 {
 		elapsedMs := report.Timestamp - p.lastTimestampMs
 		if elapsedMs > 0 {
@@ -1338,4 +1335,3 @@ func (p *reportPreparer) attachBasicInfoIfDue(report *Report, now time.Time) {
 		p.lastBasicInfoAt = now
 	}
 }
-

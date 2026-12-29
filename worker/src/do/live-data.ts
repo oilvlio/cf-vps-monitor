@@ -33,7 +33,7 @@ import { notifyReportedIpChange } from '../utils/ip-change';
 import { compactLiveReport, serializedBytes } from '../utils/live-report-state';
 import { buildMonitorNodeFromStatic, buildMonitorStaticNodesFromClients, monitorNaturalMonthWindow, monitorTrafficWithTotals, type MonitorNodeStatic } from '../monitor/contract';
 import { buildAgentPolicyWirePayload, resolvePolicy } from '../policy/resolve';
-import { POLICY_DEFAULTS } from '../policy/schema';
+import { normalizePolicyValue, POLICY_DEFAULTS, reportIntervalMs } from '../policy/schema';
 import { verifyAdminToken } from '../auth/jwt';
 import { validateAdminSession } from '../auth/admin-session';
 import { doesAlertScopeMatchClient } from '../policy/resolve';
@@ -48,11 +48,7 @@ import {
   formatOfflineDuration,
   type NotificationMessage,
 } from '../utils/notification-templates';
-import {
-  evaluateOfflineNotificationEvent,
-  DEFAULT_OFFLINE_CONFIRM_ROUNDS,
-  DEFAULT_OFFLINE_GRACE_PERIOD_SEC,
-} from '../utils/offline-notification';
+import { normalizeOfflineRuleParams, offlineSinceMs } from '../utils/offline-notification';
 
 type FflateModule = typeof import('fflate');
 let fflateModulePromise: Promise<FflateModule> | null = null;
@@ -113,16 +109,14 @@ const HTTP_CLIENT_REPORT_MAX_BODY_BYTES = 512 * 1024;
 const HTTP_CLIENT_META_MAX_BODY_BYTES = 16 * 1024;
 // 连续离线次数只用于告警去重，超过上限后继续累加没有意义。
 const MAX_OFFLINE_STREAK = 100;
-const OFFLINE_ALERT_PROGRESS_KEY = 'offline:alert-progress:v1';
+const OFFLINE_ALERT_RETRIES_KEY = 'offline:alert-retries:v1';
 const OFFLINE_ALERT_RETRY_MS = 60_000;
 const OFFLINE_ALERT_SEND_CONCURRENCY = 4;
-type OfflineAlertProgress = { lastSeenMs: number; rounds: number; nextAt: number };
-// 每个节点最近一次上报的服务端时间，合并成一个键批量落盘，只用于 DO 被回收后的离线判活。
-// 它不保存任何指标内容；写入最多每 CLIENT_LAST_SEEN_FLUSH_MS 一次，与节点数量无关。
-const CLIENT_LAST_SEEN_KEY = 'client-last-seen';
-const CLIENT_LAST_SEEN_FLUSH_MS = 60_000;
+type OfflineAlertRetry = { deadline: number; nextAt: number };
+const LEGACY_CLIENT_LAST_SEEN_KEY = 'client-last-seen';
+// 单独保存服务端接收时间，不写指标；30 秒的规则不能依赖 60 秒前的检查点。
+const CLIENT_LAST_SEEN_PREFIX = 'client-last-seen:';
 const AGENT_ATTACHMENT_FLUSH_MS = 60_000;
-const CLIENT_LAST_SEEN_RETAIN_MS = 7 * 24 * 60 * 60 * 1000;
 // 批量落库失败后的指数退避，避免数据库故障时持续打满连接。
 const RECORD_PERSIST_BACKOFF_BASE_MS = 5_000;
 const RECORD_PERSIST_BACKOFF_MAX_MS = 5 * 60_000;
@@ -205,7 +199,7 @@ interface LiveSnapshot {
 }
 
 interface AgentPolicySettings {
-  activeIntervalSec: number;
+  activeIntervalMs: number;
   idleIntervalSec: number;
   viewerHoldSec: number;
   pingIntervalSec: number;
@@ -335,8 +329,6 @@ export class LiveDataDO {
   private clients: Map<string, ClientState>; // 在线客户端状态
   private lastKnownClients = new Map<string, ClientState>();
   private lastSeenAt = new Map<string, number>();
-  private lastSeenDirty = false;
-  private lastSeenFlushedAt = 0;
   private clientReportWrites = new Map<string, Promise<unknown>>();
   private clientRemovalVersions = new Map<string, number>();
   private clientReportBackgroundCounts = new Map<string, number>();
@@ -355,7 +347,7 @@ export class LiveDataDO {
   private batchPersistFailures = 0;
   private persistBatchFlushInFlight: Promise<void> | null = null;
   private policySettings: AgentPolicySettings = {
-    activeIntervalSec: POLICY_DEFAULTS['report.activeIntervalSec'],
+    activeIntervalMs: reportIntervalMs(POLICY_DEFAULTS['report.activeIntervalSec']),
     idleIntervalSec: POLICY_DEFAULTS['report.idleIntervalSec'],
     viewerHoldSec: POLICY_DEFAULTS['viewer.holdSec'],
     pingIntervalSec: POLICY_DEFAULTS['ping.intervalSec'],
@@ -370,7 +362,7 @@ export class LiveDataDO {
   private alertStatesMap = new Map<string, db.AlertState>();
   private alertStatesLoaded = false;
   private alertStatesPending: Promise<void> | null = null;
-  private offlineAlertProgress = new Map<string, OfflineAlertProgress>();
+  private offlineAlertRetries = new Map<string, OfflineAlertRetry>();
   private loadAlertWindows = new Map<string, Array<{ minute: number; samples: number; exceeded: number; sumValue: number }>>();
   private offlineClientsCache: db.ScheduledClientRow[] | null = null;
   private nextOfflineCheckAt: number | null = null;
@@ -438,13 +430,14 @@ export class LiveDataDO {
 
   private applyGlobalPolicySettings(policies: db.AgentPolicyRow[], checkedAt: number): void {
     const globalPatch = policies.find(row => row.scope === 'global' && row.scope_id === '')?.patch ?? {};
-    const activeIntervalSec = this.boundIntegerSetting(String(globalPatch['report.activeIntervalSec'] ?? ''), POLICY_DEFAULTS['report.activeIntervalSec'], 2, 300);
+    const activeInterval = normalizePolicyValue('report.activeIntervalSec', globalPatch['report.activeIntervalSec']);
+    const activeIntervalMs = reportIntervalMs(activeInterval.ok ? Number(activeInterval.value) : POLICY_DEFAULTS['report.activeIntervalSec']);
     const idleIntervalSec = this.boundIntegerSetting(String(globalPatch['report.idleIntervalSec'] ?? ''), POLICY_DEFAULTS['report.idleIntervalSec'], 60, 3600);
     const viewerHoldSec = this.boundIntegerSetting(String(globalPatch['viewer.holdSec'] ?? ''), POLICY_DEFAULTS['viewer.holdSec'], 10, 120);
     const pingIntervalSec = this.boundIntegerSetting(String(globalPatch['ping.intervalSec'] ?? ''), POLICY_DEFAULTS['ping.intervalSec'], 60, 3600);
 
     this.policySettings = {
-      activeIntervalSec,
+      activeIntervalMs,
       idleIntervalSec,
       viewerHoldSec,
       pingIntervalSec,
@@ -478,13 +471,13 @@ export class LiveDataDO {
   }
 
   private async hydrateStoredState(): Promise<void> {
-    const [lastLeftAt, storedOverrides, alertProgress, scheduledAlarm] = await Promise.all([
+    const [lastLeftAt, storedOverrides, alertRetries, scheduledAlarm] = await Promise.all([
       this.state.storage.get<number>(VIEWER_LAST_LEFT_AT_KEY),
       this.state.storage.get<Record<string, Partial<Record<'ipv4' | 'ipv6' | 'region', string>>>>(DO_MANUAL_NETWORK_OVERRIDES_KEY),
-      this.state.storage.get<[string, OfflineAlertProgress][]>(OFFLINE_ALERT_PROGRESS_KEY),
+      this.state.storage.get<[string, OfflineAlertRetry][]>(OFFLINE_ALERT_RETRIES_KEY),
       this.state.storage.getAlarm(),
     ]);
-    if (alertProgress) this.offlineAlertProgress = new Map(alertProgress);
+    if (alertRetries) this.offlineAlertRetries = new Map(alertRetries);
     this.scheduledAlarmAt = scheduledAlarm;
     if (storedOverrides && isObjectPayload(storedOverrides)) {
       for (const [uuid, entry] of Object.entries(storedOverrides)) {
@@ -509,39 +502,45 @@ export class LiveDataDO {
   }
 
   private async loadLastSeen(): Promise<void> {
-    const stored = await this.state.storage.get<Record<string, unknown>>(CLIENT_LAST_SEEN_KEY);
-    if (!stored || typeof stored !== 'object') return;
-    for (const [uuid, value] of Object.entries(stored)) {
+    const [legacy, stored] = await Promise.all([
+      this.state.storage.get<Record<string, number>>(LEGACY_CLIENT_LAST_SEEN_KEY),
+      this.state.storage.list<number>({ prefix: CLIENT_LAST_SEEN_PREFIX }),
+    ]);
+    const entries: Record<string, number> = {};
+    for (const [uuid, value] of Object.entries(legacy ?? {})) {
+      const key = CLIENT_LAST_SEEN_PREFIX + uuid;
+      if (Number.isFinite(value) && value > 0 && !stored.has(key)) {
+        entries[key] = value;
+        stored.set(key, value);
+      }
+    }
+    if (legacy) {
+      // Migrate the old compact checkpoint once; a removed node must not reappear on restart.
+      const keys = Object.keys(entries);
+      for (let offset = 0; offset < keys.length; offset += 128) {
+        const batch = keys.slice(offset, offset + 128).map(key => [key, entries[key]]);
+        await this.state.storage.put(Object.fromEntries(batch));
+      }
+      await this.state.storage.delete(LEGACY_CLIENT_LAST_SEEN_KEY);
+    }
+    for (const [key, value] of stored) {
+      const uuid = key.slice(CLIENT_LAST_SEEN_PREFIX.length);
       if (typeof value === 'number' && Number.isFinite(value) && value > 0) this.lastSeenAt.set(uuid, value);
     }
   }
 
-  /**
-   * 记录节点最近一次上报时间。内存里每条上报都更新；落盘按时间窗批量合并，
-   * 这样 DO 被回收后，HTTP 节点不会因为只剩「落库记录时间」（最多落后一个落库间隔）而被误判离线。
-   * 落盘失败只影响重启后的判活精度，不影响上报本身。
-   */
   private async noteClientSeen(uuid: string, at: number): Promise<void> {
-    if (!(this.lastSeenAt.get(uuid)! >= at)) this.lastSeenAt.set(uuid, at);
-    this.lastSeenDirty = true;
-    await this.flushLastSeen(false);
-  }
-
-  private async flushLastSeen(force: boolean): Promise<void> {
-    const now = Date.now();
-    if (!this.lastSeenDirty || (!force && now - this.lastSeenFlushedAt < CLIENT_LAST_SEEN_FLUSH_MS)) return;
-    this.lastSeenFlushedAt = now;
-    this.lastSeenDirty = false;
-    const snapshot: Record<string, number> = {};
-    for (const [uuid, at] of this.lastSeenAt) {
-      if (now - at > CLIENT_LAST_SEEN_RETAIN_MS) this.lastSeenAt.delete(uuid);
-      else snapshot[uuid] = at;
-    }
+    const previous = this.lastSeenAt.get(uuid) ?? 0;
+    if (previous >= at) return;
+    this.lastSeenAt.set(uuid, at);
     try {
-      await this.state.storage.put(CLIENT_LAST_SEEN_KEY, snapshot);
+      await this.state.storage.put(CLIENT_LAST_SEEN_PREFIX + uuid, at);
     } catch (error) {
-      this.lastSeenDirty = true;
-      console.warn('[do] last-seen persistence failed:', errorDetail(error));
+      if (this.lastSeenAt.get(uuid) === at) {
+        if (previous > 0) this.lastSeenAt.set(uuid, previous);
+        else this.lastSeenAt.delete(uuid);
+      }
+      throw error;
     }
   }
 
@@ -990,10 +989,10 @@ export class LiveDataDO {
     // 没有 monitor 订阅者就不刷新也不出帧：totals 的数据库查询只在有观看者时发生。
     if (!this.hasOpenMonitorSubscriber()) return;
     const now = Date.now();
-    const intervalMs = Math.max(1000, this.policySettings.activeIntervalSec * 1000);
+    const intervalMs = this.policySettings.activeIntervalMs;
     if (!force) {
       // 固定节拍出帧：统一对齐到 intervalMs 网格，由 DO Alarm 按固定节奏推帧。
-      if (this.monitorFramePendingAt <= now) {
+      if (this.monitorFramePendingAt === 0) {
         this.monitorFramePendingAt = this.nextAlignedMonitorTick(now, intervalMs);
         this.state.waitUntil(this.scheduleExpiryAlarm(now));
       }
@@ -1135,8 +1134,9 @@ export class LiveDataDO {
     }
     const next: ClientState = { uuid: clientId, ...control, lastReportTime: now, lastReport: report, expiresAt };
 
-    this.lastKnownClients.set(clientId, { ...next, lastReport: compactLiveReport(next.lastReport) });
     await this.noteClientSeen(clientId, now);
+    this.assertReportCurrent(lifecycle);
+    this.lastKnownClients.set(clientId, { ...next, lastReport: compactLiveReport(next.lastReport) });
     const online = !ws || (this.sessions.get(clientId) === ws && ws.readyState === WebSocket.READY_STATE_OPEN);
     if (online) {
       this.clients.set(clientId, next);
@@ -1366,19 +1366,19 @@ export class LiveDataDO {
 
     const pending = Promise.all([
       db.listAgentPolicies(database),
-      db.listAlertRules(database),
+      db.listAlertRules(database, forceRefresh),
     ]).then(async ([policies, alertRules]) => {
-      const previousIntervalSec = this.policySettings.activeIntervalSec;
+      if (this.agentPoliciesPending !== pending) return { policies, alertRules };
+      const previousIntervalMs = this.policySettings.activeIntervalMs;
       this.agentPoliciesCache = {
         policies,
         alertRules,
         expiresAt: now + POLICY_SETTING_CACHE_MS,
       };
       this.applyGlobalPolicySettings(policies, now);
-      if (previousIntervalSec !== this.policySettings.activeIntervalSec && this.hasOpenMonitorSubscriber()) {
-        if (this.monitorFramePendingAt) {
-          const intervalMs = Math.max(1000, this.policySettings.activeIntervalSec * 1000);
-          this.monitorFramePendingAt = this.nextAlignedMonitorTick(Date.now(), intervalMs);
+      if (previousIntervalMs !== this.policySettings.activeIntervalMs && this.hasOpenMonitorSubscriber()) {
+        if (this.monitorFramePendingAt > Date.now()) {
+          this.monitorFramePendingAt = this.nextAlignedMonitorTick(Date.now(), this.policySettings.activeIntervalMs);
         }
         this.state.waitUntil(this.scheduleExpiryAlarm(Date.now()));
       }
@@ -1485,10 +1485,14 @@ export class LiveDataDO {
     this.agentPoliciesCache = null;
     this.agentPoliciesPending = null;
     this.policySettingsCheckedAt = 0;
-    this.alertStatesLoaded = false;
+    this.invalidateOfflineClients();
+    this.offlineAlertRetryAt = 0;
+  }
+
+  private invalidateOfflineClients(): void {
+    this.alertStatesPending = null;
     this.offlineClientsCache = null;
     this.nextOfflineCheckAt = null;
-    this.offlineAlertRetryAt = 0;
   }
 
   private clientGroupFor(clientId?: string): string {
@@ -1787,6 +1791,9 @@ export class LiveDataDO {
       if (!this.offlineAlertEvalInFlight) {
         this.nextOfflineCheckAt = this.computeOfflineAlertDeadline(now);
         if (this.nextOfflineCheckAt !== null) expiries.push(this.nextOfflineCheckAt);
+        // A viewer or report may wake a hibernated DO before its offline alarm.
+        // Don't cancel that durable wakeup before loading the rules.
+        else if (!this.agentPoliciesCache && this.scheduledAlarmAt !== null) expiries.push(this.scheduledAlarmAt);
       } else {
         // Leave a durable wakeup if deployment/reset interrupts background delivery.
         expiries.push(now + OFFLINE_ALERT_RETRY_MS);
@@ -2057,6 +2064,9 @@ export class LiveDataDO {
     }
     this.invalidateMonitorData();
     this.broadcastMonitorFrame();
+    this.invalidateOfflineClients();
+    await this.getPolicyBundle(Date.now());
+    await this.scheduleExpiryAlarm(Date.now());
 
     return new Response(JSON.stringify({ success: true }), {
       headers: { 'Content-Type': 'application/json' },
@@ -2093,10 +2103,7 @@ export class LiveDataDO {
     this.lastKnownClients.delete(meta.uuid);
     this.networkMetadataLifecycles.delete(meta.uuid);
     if (!keepMetadata) {
-      if (this.lastSeenAt.delete(meta.uuid)) {
-        this.lastSeenDirty = true;
-        await this.flushLastSeen(true);
-      }
+      this.lastSeenAt.delete(meta.uuid);
       this.basicInfoSignatures.delete(meta.uuid);
       this.networkMetadataSignatures.delete(meta.uuid);
       if (this.manualNetworkOverrides.delete(meta.uuid)) {
@@ -2110,6 +2117,7 @@ export class LiveDataDO {
       this.recordQueuedAt.delete(meta.uuid);
       this.pendingPersist.delete(meta.uuid);
       await this.state.storage.delete([
+        CLIENT_LAST_SEEN_PREFIX + meta.uuid,
         `record:persist:${meta.uuid}`,
         `offline:streak:${meta.uuid}`,
       ]);
@@ -2121,6 +2129,9 @@ export class LiveDataDO {
     }
     if (!keepMetadata) {
       this.invalidateMonitorData();
+      this.invalidateOfflineClients();
+      await this.getPolicyBundle(Date.now());
+      await this.scheduleExpiryAlarm(Date.now());
     }
     if (existing || !keepMetadata) {
       this.broadcastMonitorFrame();
@@ -2384,6 +2395,7 @@ export class LiveDataDO {
       this.invalidatePingTasksCache();
       await this.refreshDoSettings(Date.now(), true);
       await this.broadcastAgentPolicy(Date.now(), false, true);
+      if (!this.agentPoliciesCache) return Response.json({ error: 'Policy could not be loaded' }, { status: 503 });
       await this.scheduleExpiryAlarm(Date.now());
       return Response.json({ success: true });
     }
@@ -2821,19 +2833,17 @@ export class LiveDataDO {
   private async ensureAlertContextLoaded(database: db.QueryDatabase): Promise<void> {
     if (this.alertStatesLoaded && this.offlineClientsCache !== null) return;
     if (this.alertStatesPending) return this.alertStatesPending;
-    const pending = (async () => {
-      const [states, clients] = await Promise.all([
-        db.listAlertStates(database),
-        db.listScheduledClientRows(database),
-      ]);
-      const nextMap = new Map<string, db.AlertState>();
-      for (const s of states) {
-        nextMap.set(this.alertStateKey(s.rule_id, s.client), s);
+    const pending = Promise.all([
+      this.alertStatesLoaded ? null : db.listAlertStates(database),
+      db.listScheduledClientRows(database),
+    ]).then(([states, clients]) => {
+      if (this.alertStatesPending !== pending) return;
+      if (states) {
+        for (const s of states) this.alertStatesMap.set(this.alertStateKey(s.rule_id, s.client), s);
+        this.alertStatesLoaded = true;
       }
-      this.alertStatesMap = nextMap;
       this.offlineClientsCache = clients;
-      this.alertStatesLoaded = true;
-    })();
+    });
     this.alertStatesPending = pending;
     try {
       await pending;
@@ -2867,6 +2877,12 @@ export class LiveDataDO {
     );
   }
 
+  private offlineAlertDeadline(key: string, since: number, afterSec: number): number {
+    const deadline = since + afterSec * 1000;
+    const retry = this.offlineAlertRetries.get(key);
+    return retry?.deadline === deadline ? Math.max(deadline, retry.nextAt) : deadline;
+  }
+
   private computeOfflineAlertDeadline(now: number): number | null {
     if (this.offlineAlertRetryAt > now) return this.offlineAlertRetryAt;
     const rules = this.getEnabledAlertRules('offline');
@@ -2875,20 +2891,15 @@ export class LiveDataDO {
     if (!clients) return now;
     let earliest: number | null = null;
     for (const rule of rules) {
-      const gracePeriodSec = Math.max(30, Number(rule.params?.grace_period_sec ?? DEFAULT_OFFLINE_GRACE_PERIOD_SEC));
-      const graceMs = gracePeriodSec * 1000;
-      const notifyNeverReported = rule.params?.notify_never_reported !== false;
+      const { offline_after_sec: afterSec, notify_never_reported: notifyNeverReported } = normalizeOfflineRuleParams(rule.params);
       for (const client of clients) {
         if (!doesAlertScopeMatchClient(rule.scope, client.uuid, client.group || '')) continue;
         const key = this.alertStateKey(rule.id, client.uuid);
         const st = this.alertStatesMap.get(key);
         if (st?.last_notified) continue;
-        const lastSeenMs = this.getEffectiveLastSeenMs(client.uuid);
-        const createdMs = Date.parse(client.created_at || '');
-        const baseMs = lastSeenMs > 0 ? lastSeenMs : (notifyNeverReported && Number.isFinite(createdMs) ? createdMs : 0);
-        if (baseMs <= 0) continue;
-        const progress = this.offlineAlertProgress.get(key);
-        const candidate = Math.max(baseMs + graceMs, progress?.lastSeenMs === lastSeenMs ? progress.nextAt : 0);
+        const since = offlineSinceMs(this.getEffectiveLastSeenMs(client.uuid), client.created_at, notifyNeverReported);
+        if (since <= 0) continue;
+        const candidate = this.offlineAlertDeadline(key, since, afterSec);
         if (earliest === null || candidate < earliest) earliest = candidate;
       }
     }
@@ -2903,52 +2914,38 @@ export class LiveDataDO {
     const rules = this.getEnabledAlertRules('offline');
     if (rules.length === 0) return;
     await this.ensureAlertContextLoaded(database);
-    const clients = this.offlineClientsCache ?? [];
+    const clients = this.offlineClientsCache;
+    if (!clients) return;
+    now = Date.now();
     const nowDate = new Date(now);
-    const nextProgress = new Map<string, OfflineAlertProgress>();
+    const nextRetries = new Map<string, OfflineAlertRetry>();
     const deliveries: Array<() => Promise<void>> = [];
 
     for (const rule of rules) {
-      const gracePeriodSec = Math.max(30, Number(rule.params?.grace_period_sec ?? DEFAULT_OFFLINE_GRACE_PERIOD_SEC));
-      const confirmRounds = Math.max(1, Number(rule.params?.confirm_rounds ?? DEFAULT_OFFLINE_CONFIRM_ROUNDS));
-      const notifyNeverReported = rule.params?.notify_never_reported !== false;
+      const { offline_after_sec: afterSec, notify_never_reported: notifyNeverReported } = normalizeOfflineRuleParams(rule.params);
       for (const client of clients) {
         if (!doesAlertScopeMatchClient(rule.scope, client.uuid, client.group || '')) continue;
         const key = this.alertStateKey(rule.id, client.uuid);
         const st = this.alertStatesMap.get(key);
+        if (st?.last_notified) continue;
         const lastSeenMs = this.getEffectiveLastSeenMs(client.uuid);
-        const lastTime = lastSeenMs > 0 ? new Date(lastSeenMs).toISOString() : undefined;
-
-        const event = evaluateOfflineNotificationEvent({
-          now: nowDate,
-          clientCreatedAt: client.created_at,
-          lastTime,
-          lastNotified: st?.last_notified ?? null,
-          gracePeriodSec,
-          notifyNeverReported,
-        });
-        if (event?.type !== 'offline') continue;
-        const progress = this.offlineAlertProgress.get(key);
-        const previous = progress?.lastSeenMs === lastSeenMs ? progress : undefined;
-        if (previous && now < previous.nextAt) {
-          nextProgress.set(key, previous);
+        const since = offlineSinceMs(lastSeenMs, client.created_at, notifyNeverReported);
+        if (since <= 0) continue;
+        const deadline = since + afterSec * 1000;
+        if (now < this.offlineAlertDeadline(key, since, afterSec)) {
+          const retry = this.offlineAlertRetries.get(key);
+          if (retry?.deadline === deadline) nextRetries.set(key, retry);
           continue;
         }
-        const rounds = Math.min((previous?.rounds ?? 0) + 1, confirmRounds);
-        const delay = rounds < confirmRounds ? Math.max(30_000, Math.min(gracePeriodSec * 1000, 120_000)) : OFFLINE_ALERT_RETRY_MS;
-        nextProgress.set(key, { lastSeenMs, rounds, nextAt: now + delay });
-        if (rounds < confirmRounds) continue;
-
-        const offlineMinutes = Math.floor(event.offlineMs / 60000);
-        const offlineSinceMs = event.neverReported
-          ? Date.parse(event.createdAt || '')
-          : Date.parse(event.lastSeenLabel);
-        const offlineSince = new Date(Number.isFinite(offlineSinceMs) ? offlineSinceMs : now).toISOString();
+        nextRetries.set(key, { deadline, nextAt: now + OFFLINE_ALERT_RETRY_MS });
+        const offlineMinutes = Math.floor((now - since) / 60_000);
+        const offlineSince = new Date(since).toISOString();
+        const lastSeen = lastSeenMs > 0 ? offlineSince : '从未上报';
         const message = buildOfflineNotification({
           nodeName: client.name || client.uuid,
           offlineMinutes,
-          lastSeen: event.lastSeenLabel,
-          createdAt: event.createdAt,
+          lastSeen,
+          createdAt: lastSeenMs > 0 ? undefined : client.created_at,
           eventTime: nowDate,
         });
         const prevState = (st?.state && typeof st.state === 'object') ? st.state : {};
@@ -2956,6 +2953,7 @@ export class LiveDataDO {
         const notifiedAt = nowDate.toISOString();
         deliveries.push(() => this.withOfflineAlertLock(key, async () => {
           const shouldSend = () => this.getEnabledAlertRules('offline').includes(rule)
+            && this.offlineClientsCache === clients
             && this.getEffectiveLastSeenMs(client.uuid) === lastSeenMs
             && !this.alertStatesMap.get(key)?.last_notified;
           if (!shouldSend()) return;
@@ -2973,21 +2971,19 @@ export class LiveDataDO {
             return true;
           }, shouldSend);
           if (!sent) return;
-          const lastSeenLabel = event.neverReported ? event.lastSeenLabel : formatNotificationTime(event.lastSeenLabel);
+          const lastSeenLabel = lastSeenMs > 0 ? formatNotificationTime(lastSeen) : lastSeen;
           const ruleLabel = rule.name ? `规则#${rule.id} ${rule.name}` : `规则#${rule.id}`;
           await db.insertAuditLog(database, 'system', 'offline_notify', `已发送离线告警 [${ruleLabel}]: ${client.name || client.uuid}，离线 ${offlineMinutes} 分钟，最后上报 ${lastSeenLabel}`);
         }));
       }
     }
 
-    if (nextProgress.size || this.offlineAlertProgress.size) {
-      const entries = [...nextProgress];
-      if (entries.length !== this.offlineAlertProgress.size ||
-          entries.some(([key, value]) => this.offlineAlertProgress.get(key) !== value)) {
-        if (entries.length) await this.state.storage.put(OFFLINE_ALERT_PROGRESS_KEY, entries);
-        else await this.state.storage.delete(OFFLINE_ALERT_PROGRESS_KEY);
-        this.offlineAlertProgress = nextProgress;
-      }
+    const entries = [...nextRetries];
+    if (entries.length !== this.offlineAlertRetries.size ||
+        entries.some(([key, value]) => this.offlineAlertRetries.get(key) !== value)) {
+      if (entries.length) await this.state.storage.put(OFFLINE_ALERT_RETRIES_KEY, entries);
+      else await this.state.storage.delete(OFFLINE_ALERT_RETRIES_KEY);
+      this.offlineAlertRetries = nextRetries;
     }
     let cursor = 0;
     const failures: unknown[] = [];
@@ -3030,6 +3026,7 @@ export class LiveDataDO {
     if (this.hasEnabledOfflineRules()) await this.scheduleExpiryAlarm(Date.now());
     if (!this.hasEnabledReactiveAlertRules()) return;
     await this.ensureAlertContextLoaded(database);
+    if (!this.offlineClientsCache) return;
     const client = this.offlineClientsCache?.find(c => c.uuid === clientId);
     const clientGroup = client?.group || this.clientGroupFor(clientId);
     const nodeName = client?.name || String(this.adminClientMetadata.get(clientId)?.name || clientId);

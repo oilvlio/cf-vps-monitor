@@ -36,19 +36,18 @@ func TestWebSocketReportCadence(t *testing.T) {
 	t.Cleanup(func() { reportInterval = previousInterval })
 	for _, tc := range []struct {
 		name        string
-		sampleSec   int
+		sampleMs    int
 		cost        time.Duration
 		policyEvery time.Duration
-		uploadSec   int
+		uploadMs    int
 	}{
-		{"2s collection does not extend sample period", 2, time.Second, 0, 2},
-		{"2s unchanged policies do not postpone sampling", 2, 0, 200 * time.Millisecond, 2},
-		{"collection does not extend sample period", 3, time.Second, 0, 3},
-		{"unchanged policies do not postpone sampling", 3, 0, 200 * time.Millisecond, 3},
-		{"unchanged policies do not postpone batch upload", 3, 0, 200 * time.Millisecond, 6},
+		{"1s collection does not extend sample period", 1000, 450 * time.Millisecond, 0, 1000},
+		{"1s unchanged policies do not postpone sampling", 1000, 0, 200 * time.Millisecond, 1000},
+		{"1.5s unchanged policies do not postpone sampling", 1500, 0, 200 * time.Millisecond, 1500},
+		{"unchanged policies do not postpone batch upload", 3000, 0, 200 * time.Millisecond, 6000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			samplePeriod := time.Duration(tc.sampleSec) * time.Second
+			samplePeriod := time.Duration(tc.sampleMs) * time.Millisecond
 			reports := make(chan []Report, 16)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				peer, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
@@ -72,7 +71,7 @@ func TestWebSocketReportCadence(t *testing.T) {
 							case <-ack:
 								message.Type = "ack"
 							case <-ticker.C:
-								message = serverMessage{Type: "policy", SampleIntervalSec: tc.sampleSec, ReportIntervalSec: tc.uploadSec}
+								message = serverMessage{Type: "policy", SampleIntervalMs: tc.sampleMs, ReportIntervalMs: tc.uploadMs}
 							}
 							if peer.WriteJSON(message) != nil {
 								return
@@ -148,21 +147,21 @@ func TestWebSocketReportCadence(t *testing.T) {
 			first := receive()[0]
 			second := receive()
 			gap := time.Duration(second[0].Timestamp-first.Timestamp) * time.Millisecond
-			if gap < samplePeriod-300*time.Millisecond || gap > samplePeriod+500*time.Millisecond {
+			if gap < samplePeriod-250*time.Millisecond || gap > samplePeriod+350*time.Millisecond {
 				t.Fatalf("sample gap = %s, want approximately %s", gap, samplePeriod)
 			}
-			if tc.uploadSec > tc.sampleSec {
+			if tc.uploadMs > tc.sampleMs {
 				if len(second) < 2 {
 					second = append(second, receive()...)
 				}
 				gap = time.Duration(second[1].Timestamp-second[0].Timestamp) * time.Millisecond
-				if gap < samplePeriod-300*time.Millisecond || gap > samplePeriod+500*time.Millisecond {
+				if gap < samplePeriod-250*time.Millisecond || gap > samplePeriod+350*time.Millisecond {
 					t.Fatalf("batched sample gap = %s", gap)
 				}
 			} else {
 				third := receive()[0]
 				gap = time.Duration(third.Timestamp-second[0].Timestamp) * time.Millisecond
-				if gap < samplePeriod-300*time.Millisecond || gap > samplePeriod+500*time.Millisecond {
+				if gap < samplePeriod-250*time.Millisecond || gap > samplePeriod+350*time.Millisecond {
 					t.Fatalf("subsequent sample gap = %s, want approximately %s", gap, samplePeriod)
 				}
 			}
@@ -172,13 +171,20 @@ func TestWebSocketReportCadence(t *testing.T) {
 }
 
 func TestHTTPReportCadenceIncludesCollectionAndDelivery(t *testing.T) {
+	for _, interval := range []time.Duration{time.Second, 1500 * time.Millisecond} {
+		t.Run(interval.String(), func(t *testing.T) { testHTTPReportCadence(t, interval) })
+	}
+}
+
+func testHTTPReportCadence(t *testing.T, interval time.Duration) {
 	oldURL, oldInterval := serverURL, reportInterval
 	t.Cleanup(func() { serverURL, reportInterval = oldURL, oldInterval })
-	reportInterval = 2
+	reportInterval = 120
 	reports := make(chan int64, 8)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/clients/policy" {
-			_ = json.NewEncoder(w).Encode(agentPolicy{Type: "policy", Mode: "active", SampleIntervalSec: 2, ReportIntervalSec: 2, ReportNow: true})
+			ms := int(interval.Milliseconds())
+			_ = json.NewEncoder(w).Encode(agentPolicy{Type: "policy", Mode: "active", SampleIntervalMs: ms, ReportIntervalMs: ms, ReportNow: true})
 			return
 		}
 		var report Report
@@ -186,7 +192,7 @@ func TestHTTPReportCadenceIncludesCollectionAndDelivery(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 		reports <- report.Timestamp
 		_, _ = w.Write([]byte(`{"success":true}`))
 	}))
@@ -196,7 +202,7 @@ func TestHTTPReportCadenceIncludesCollectionAndDelivery(t *testing.T) {
 	done := make(chan struct{})
 	preparer := &reportPreparer{lastBasicInfoAt: time.Now(), collect: func(interval int) Report {
 		at := time.Now().UnixMilli()
-		time.Sleep(time.Second)
+		time.Sleep(250 * time.Millisecond)
 		return Report{CPU: 42, Timestamp: at, ReportInterval: interval, Version: "fixture"}
 	}}
 	go func() { defer close(done); runHTTPReporterWithPreparer(ctx, preparer) }()
@@ -214,8 +220,8 @@ func TestHTTPReportCadenceIncludesCollectionAndDelivery(t *testing.T) {
 		case at := <-reports:
 			if i > 0 {
 				gap := time.Duration(at-first) * time.Millisecond
-				if gap < 1700*time.Millisecond || gap > 2500*time.Millisecond {
-					t.Fatalf("HTTP sample gap = %s, want approximately 2s", gap)
+				if gap < interval-250*time.Millisecond || gap > interval+350*time.Millisecond {
+					t.Fatalf("HTTP sample gap = %s, want approximately %s", gap, interval)
 				}
 				t.Logf("HTTP sample gap: %s", gap)
 			}

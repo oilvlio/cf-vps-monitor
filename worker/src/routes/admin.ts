@@ -282,6 +282,11 @@ async function refreshLivePingTasks(c: AdminContext): Promise<void> {
   }
 }
 
+async function refreshLiveAlertRules(c: AdminContext): Promise<void> {
+  const stub = await liveDataObjectStub(c.env);
+  await postLiveDataRefreshWithRetry(stub, '/policy-refresh');
+}
+
 async function broadcastLiveMetadataChanged(c: AdminContext, detail: Record<string, unknown>): Promise<void> {
   try {
     const stub = await liveDataObjectStub(c.env);
@@ -1374,9 +1379,8 @@ adminRoutes.post('/alert-rules', async (c) => {
       return c.json({ error: '告警规则校验失败', details: validated.errors }, 400);
     }
     const created = await db.createAlertRule(database, validated.rule);
-    if (created.kind === 'ip_change') {
-      const stub = await liveDataObjectStub(c.env);
-      c.executionCtx?.waitUntil(postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch(() => undefined));
+    if (created.kind === 'offline' || created.kind === 'ip_change') {
+      runAdminBackground(c, refreshLiveAlertRules(c));
     }
     return c.json(created, 201);
   } catch {
@@ -1408,9 +1412,8 @@ adminRoutes.put('/alert-rules/:id', async (c) => {
     }
     const updated = await db.updateAlertRule(database, id, validated.rule);
     if (!updated) return c.json({ error: '告警规则不存在' }, 404);
-    if (updated.kind === 'ip_change') {
-      const stub = await liveDataObjectStub(c.env);
-      c.executionCtx?.waitUntil(postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch(() => undefined));
+    if (updated.kind === 'offline' || updated.kind === 'ip_change') {
+      runAdminBackground(c, refreshLiveAlertRules(c));
     }
     return c.json(updated);
   } catch {
@@ -1428,9 +1431,8 @@ adminRoutes.delete('/alert-rules/:id', async (c) => {
   const existing = existingList.find(rule => rule.id === id);
   const deleted = await db.deleteAlertRule(database, id);
   if (!deleted) return c.json({ error: '告警规则不存在' }, 404);
-  if (existing?.kind === 'ip_change') {
-    const stub = await liveDataObjectStub(c.env);
-    c.executionCtx?.waitUntil(postLiveDataRefreshWithRetry(stub, '/policy-refresh').catch(() => undefined));
+  if (existing?.kind === 'offline' || existing?.kind === 'ip_change') {
+    runAdminBackground(c, refreshLiveAlertRules(c));
   }
   return c.json({ success: true });
 });

@@ -20,10 +20,11 @@ export interface PolicyFieldMeta {
   group: 'report' | 'ping' | 'publicIp' | 'runtime' | 'geoip' | 'viewer';
   label: string;
   hint: string;
-  type: 'integer' | 'enum' | 'string_list' | 'boolean' | 'url_template';
+  type: 'integer' | 'number' | 'enum' | 'string_list' | 'boolean' | 'url_template';
   defaultValue: unknown;
   min?: number;
   max?: number;
+  step?: number;
   unit?: string;
   options?: Array<{ value: string; label: string }>;
   globalOnly?: boolean;
@@ -34,11 +35,12 @@ export const POLICY_FIELDS: PolicyFieldMeta[] = [
     key: 'report.activeIntervalSec',
     group: 'report',
     label: '活跃上报间隔',
-    hint: '有前台或后台观看连接时，Agent 采样并推送实时 WS 帧的间隔（不单独触发历史落库，仅全局）。',
-    type: 'integer',
+    hint: '有观看连接时 Agent 的采样、上报间隔；首页也按此间隔合并推送更新。最低 1 秒，每档 0.5 秒，不改变历史落库间隔。',
+    type: 'number',
     defaultValue: 3,
-    min: 2,
+    min: 1,
     max: 300,
+    step: 0.5,
     unit: '秒',
     globalOnly: true,
   },
@@ -175,4 +177,3 @@ export const POLICY_FIELDS: PolicyFieldMeta[] = [
     globalOnly: true,
   },
 ];
-

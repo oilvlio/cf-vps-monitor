@@ -19,12 +19,15 @@ const wranglerDeployArgs = deployArgs.filter(arg => arg !== '--skip-migrations')
 const deployCommand = process.env.CF_MONITOR_DEPLOY_COMMAND === 'versions-upload'
   ? ['versions', 'upload']
   : ['deploy'];
+const buildCommit = currentGitCommit();
+if (!isDryRun && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(buildCommit)) {
+  fail('Deployment stopped: could not read the Git commit for this build. Deploy from a Git checkout.');
+}
 
 // This is also the entrypoint used by the Wrangler wrapper and Workers Builds.
 // Reuse the same commit's GitHub verification in Workers Builds. Local deploys
 // still verify locally. Neither path may publish before its checks pass.
 if (!isDryRun && isWorkersBuild) {
-  const verifiedCommit = currentGitCommit();
   const ci = spawnSync(process.execPath, [join(root, 'scripts', 'github-ci-gate.mjs')], {
     cwd: root, env: process.env, stdio: 'inherit', windowsHide: true,
   });
@@ -36,7 +39,7 @@ if (!isDryRun && isWorkersBuild) {
   });
   if (build.status !== 0) fail('Deployment stopped: build did not pass.');
   const unchanged = spawnSync('git', ['diff', '--quiet', 'HEAD', '--'], { cwd: root, windowsHide: true });
-  if (!verifiedCommit || currentGitCommit() !== verifiedCommit || unchanged.status !== 0) {
+  if (currentGitCommit() !== buildCommit || unchanged.status !== 0) {
     fail('Deployment stopped: source changed after GitHub CI verification.');
   }
 } else if (!isDryRun) {
@@ -243,7 +246,7 @@ function writeDeployConfig() {
       'refusing to overwrite the deployed value or frontend bundle with synthetic/repository.',
     );
   }
-  // DO_LOCATION_HINT and CURRENT_GIT_COMMIT are intentionally not persisted into [vars].
+  // DO_LOCATION_HINT is intentionally not persisted into [vars].
   // Always honor existing Worker runtime vars via --keep-vars before falling back to HYPERDRIVE_ID inference.
   const effectiveRawStorageBackend =
     rawStorageBackend || (isExistingWorker() ? '' : (hasHyperdriveConfig ? 'supabase' : 'd1'));
@@ -332,6 +335,8 @@ function checkSecrets() {
 
 function buildWranglerDeployArgs() {
   const args = [...deployCommand, '--config', deployConfig, ...wranglerDeployArgs];
+  // Bake the checkout SHA into this bundle; --keep-vars must not preserve an old SHA.
+  if (buildCommit) args.push('--define', `__CF_MONITOR_BUILD_COMMIT__:${JSON.stringify(buildCommit)}`);
   // 名字来自 CF_WORKER_NAME 时要显式传给 wrangler，否则它会用配置里的默认名。
   if (workerNameFromEnv) args.push('--name', workerName);
   // 更新既有 Worker 且未显式覆盖 RAW_STORAGE_BACKEND 时带 --keep-vars，

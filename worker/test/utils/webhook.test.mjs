@@ -207,6 +207,21 @@ const retryResult = await sendWebhookMessage(
 assert.equal(retryCalls.length, 3);
 assert.equal(retryResult.ok, true);
 
+let staleCalls = 0;
+const staleResult = await sendWebhookMessage(
+  { url: 'https://hooks.example.com/hook', format: 'custom', retryCount: 3 },
+  notification,
+  {
+    shouldSend: () => staleCalls === 0,
+    fetch: async () => {
+      staleCalls += 1;
+      return new Response('fail', { status: 500 });
+    },
+  },
+);
+assert.equal(staleCalls, 1);
+assert.equal(staleResult.error, 'cancelled');
+
 // 自指拦截：webhook 指向本站会让告警绕回自己——Worker 收到自己发的请求，
 // 轻则把 404 记成一次发送失败再写一条健康 error，重则在告警风暴里自激。
 assert.equal(

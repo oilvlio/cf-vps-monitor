@@ -37,6 +37,7 @@ type WebhookRequest = {
 
 type WebhookIo = {
   fetch?: typeof fetch;
+  shouldSend?: () => boolean;
 };
 
 function errorDetail(error: unknown): string {
@@ -421,6 +422,7 @@ export async function sendWebhookMessage(
 
   let lastResult: WebhookSendResult = { ok: false, host: request.host, error: 'not_sent' };
   for (let attempt = 0; attempt < normalizedRetryCount(config.retryCount); attempt += 1) {
+    if (io.shouldSend && !io.shouldSend()) return { ok: false, host: request.host, error: 'cancelled' };
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
     try {

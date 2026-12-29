@@ -94,6 +94,7 @@ export function createDurableState(initial = [], sockets = []) {
           .map(([key, value]) => [key, structuredClone(value)]),
       ),
       setAlarm: async () => {},
+      getAlarm: async () => null,
       deleteAlarm: async () => {},
     },
   };

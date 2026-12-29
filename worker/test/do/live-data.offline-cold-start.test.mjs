@@ -2,20 +2,40 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDurableState, createSocket, createWorkerLoader } from '../../test-support/worker-module.mjs';
 
-function fixture() {
+function fixture({ rules = [], clients = [], dispatch, getSettings } = {}) {
   let now = Date.parse('2026-11-01T00:00:00Z');
   class Clock extends Date {
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
   }
   const storage = createDurableState();
+  const states = new Map();
+  const events = [];
+  let alarmAt = null;
+  storage.state.storage.setAlarm = async at => { alarmAt = at; };
+  storage.state.storage.getAlarm = async () => alarmAt;
+  storage.state.storage.deleteAlarm = async () => { alarmAt = null; };
   const loader = createWorkerLoader({
     globals: { Date: Clock },
+    overrides: { 'worker/src/utils/notification-dispatch.ts': {
+      NOTIFICATION_DISPATCH_SETTING_KEYS: ['notification_method'],
+      dispatchNotification: async (_db, _settings, message, options) => {
+        if (options.shouldSend && !options.shouldSend()) return false;
+        events.push([message.clients, message.event]);
+        return dispatch ? dispatch(message) : true;
+      },
+    } },
     db: {
-      getSettingsByKeys: async () => ({ record_enabled: 'false' }),
+      getSettingsByKeys: getSettings ?? (async () => ({ record_enabled: 'false' })),
       getSetting: async () => null,
       setSetting: async () => {},
       listAgentPolicies: async () => [],
+      listAlertRules: async () => rules,
+      listAlertStates: async () => [...states.values()],
+      listScheduledClientRows: async () => clients,
+      upsertAlertState: async (_db, rule_id, client, at, state) => {
+        states.set(`${rule_id}:${client}`, { rule_id, client, last_notified: at || null, state });
+      },
       listPingTasks: async () => [],
       insertAuditLog: async () => {},
       updateClient: async () => {},
@@ -26,9 +46,23 @@ function fixture() {
   return {
     object,
     storage,
+    states,
+    events,
     cold: () => new LiveDataDO(storage.state, {}),
     get now() { return now; },
+    get alarmAt() { return alarmAt; },
     advance: ms => { now += ms; },
+    async report(object, uuid = 'node') {
+      const response = await object.fetch(new Request('https://do/client-report', {
+        method: 'POST', body: JSON.stringify({ uuid, report: { timestamp: now, cpu: 10 } }),
+      }));
+      assert.equal(response.status, 200);
+    },
+    async alarm(object) {
+      assert.ok(alarmAt !== null && alarmAt <= now, `expected an alarm by ${now}, found ${alarmAt}`);
+      alarmAt = null;
+      await object.alarm();
+    },
   };
 }
 
@@ -60,48 +94,100 @@ test('disconnected WebSocket reports retain liveness through the 360s grace peri
   assert.deepEqual(await evaluate(f.object, f.now), { lastSeen: f.now, offline: false, streak: 0 });
 });
 
-test('offline alarm does not persist stale offline state when a report arrives during delivery', async () => {
-  let now = Date.parse('2026-11-01T00:00:00Z');
-  class Clock extends Date {
-    constructor(...args) { super(...(args.length ? args : [now])); }
-    static now() { return now; }
+function offlineRule(rounds = 1, grace = 30) {
+  return { id: 1, enabled: true, kind: 'offline', scope: { mode: 'all' }, params: { grace_period_sec: grace, confirm_rounds: rounds } };
+}
+
+function client(uuid = 'node') {
+  return { uuid, name: uuid, group: '', created_at: '2026-10-31T00:00:00Z' };
+}
+
+test('alarm completes three paced confirmation rounds without traffic, across cold starts', async () => {
+  const f = fixture({ rules: [offlineRule(3, 120)], clients: [client()] });
+  await f.report(f.object);
+  await f.storage.drain();
+  const lastSeen = f.now;
+  for (let round = 1; round <= 3; round += 1) {
+    // Consume any watchdog alarm along the way, just as the runtime would.
+    const deadline = lastSeen + round * 120_000;
+    while (f.alarmAt !== null && f.alarmAt <= deadline) {
+      f.advance(f.alarmAt - f.now);
+      await f.alarm(f.cold());
+      await f.storage.drain();
+    }
+    assert.equal(f.events.length, round === 3 ? 1 : 0);
   }
-  let release;
-  let onDelivery;
-  const deliveryStarted = new Promise(resolve => { onDelivery = resolve; });
-  const pendingDelivery = new Promise(resolve => { release = resolve; });
-  const writes = [];
-  const rule = { id: 1, enabled: true, kind: 'offline', scope: { mode: 'all' }, params: { grace_period_sec: 30, confirm_rounds: 1 } };
-  const client = { uuid: 'node', name: 'Node', group: '', created_at: new Date(now - 60000).toISOString() };
-  const loader = createWorkerLoader({
-    globals: { Date: Clock },
-    overrides: { 'worker/src/utils/notification-dispatch.ts': {
-      NOTIFICATION_DISPATCH_SETTING_KEYS: [],
-      dispatchNotification: async () => { onDelivery(); await pendingDelivery; return true; },
-    } },
-    db: {
-      getSettingsByKeys: async () => ({}), getSetting: async () => null, setSetting: async () => {},
-      listAgentPolicies: async () => [], listAlertRules: async () => [rule], listPingTasks: async () => [],
-      listAlertStates: async () => [], listScheduledClientRows: async () => [client],
-      upsertAlertState: async (...args) => { writes.push(args); }, insertAuditLog: async () => {}, updateClient: async () => {},
+  assert.deepEqual(f.events, [['node', '离线告警']]);
+});
+
+test('a report during notification settings lookup suppresses a stale never-reported alert', { timeout: 4000 }, async () => {
+  const settingsLookup = Promise.withResolvers();
+  const releaseSettings = Promise.withResolvers();
+  const f = fixture({
+    rules: [offlineRule()], clients: [client()],
+    getSettings: async (_db, keys) => {
+      if (keys.includes('notification_method')) {
+        settingsLookup.resolve();
+        await releaseSettings.promise;
+      }
+      return { record_enabled: 'false' };
     },
   });
-  const storage = createDurableState();
-  const { LiveDataDO } = loader.load('worker/src/do/live-data.ts');
-  const object = new LiveDataDO(storage.state, {});
-  await object.stateReady;
-  // Seed liveness and alert context directly to isolate the delivery race.
-  object.lastSeenAt.set('node', now - 31000);
-  object.agentPoliciesCache = { policies: [], alertRules: [rule], expiresAt: now + 60000 };
-  object.alertStatesLoaded = true;
-  object.offlineClientsCache = [client];
-  now += 1000;
+  await f.object.fetch(new Request('https://do/policy-refresh', { method: 'POST' }));
+  f.advance(1000);
+  await f.alarm(f.object);
+  await settingsLookup.promise;
+  await f.report(f.object);
+  releaseSettings.resolve();
+  await f.storage.drain();
+  assert.deepEqual(f.events, []);
+  assert.equal(f.states.size, 0);
+});
 
-  const evaluation = object.evaluateOfflineAlertsFromAlarm(now);
-  await deliveryStarted;
-  object.lastSeenAt.set('node', now);
-  release();
-  await evaluation;
+test('slow accepted offline delivery does not block other nodes or reports and is followed by one recovery', { timeout: 4000 }, async () => {
+  const started = Promise.withResolvers();
+  const fast = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = fixture({
+    rules: [offlineRule()], clients: [client(), client('other')],
+    dispatch: async message => {
+      if (message.event === '离线告警') {
+        if (message.clients === 'node') {
+          started.resolve();
+          await release.promise;
+        } else fast.resolve();
+      }
+      return true;
+    },
+  });
+  await f.report(f.object);
+  await f.report(f.object, 'other');
+  await f.storage.drain();
+  f.advance(30_000);
+  await f.alarm(f.object);
+  await Promise.all([started.promise, fast.promise]);
+  await f.report(f.object);
+  await f.report(f.object);
+  release.resolve();
+  await f.storage.drain();
+  assert.deepEqual(f.events.filter(([uuid]) => uuid === 'node'), [['node', '离线告警'], ['node', '恢复上线']]);
+  assert.equal(f.states.get('1:node').last_notified, null);
+});
 
-  assert.equal(writes.some(([, , , , state]) => state?.offline_since), false);
+test('failed offline delivery retries without unrelated traffic and does not spin', async () => {
+  let attempts = 0;
+  const f = fixture({ rules: [offlineRule()], clients: [client()], dispatch: async () => ++attempts > 1 });
+  await f.report(f.object);
+  await f.storage.drain();
+  f.advance(30_000);
+  await f.alarm(f.object);
+  await f.storage.drain();
+  assert.equal(attempts, 1);
+  assert.equal(f.states.size, 0);
+  assert.equal(f.alarmAt, f.now + 60_000);
+  f.advance(60_000);
+  await f.alarm(f.object);
+  await f.storage.drain();
+  assert.equal(attempts, 2);
+  assert.ok(f.states.get('1:node').last_notified);
 });

@@ -98,6 +98,7 @@ type DispatchOptions = {
   channel?: string;
   auditUser?: string;
   deps?: DispatchDependencies;
+  shouldSend?: () => boolean;
 };
 
 type NotificationSettings = Record<string, string | undefined>;
@@ -178,6 +179,7 @@ async function dispatchWebhook(
   notification: NotificationMessage,
   deps: DispatchDependencies,
   auditUser?: string,
+  shouldSend?: () => boolean,
 ): Promise<boolean> {
   const url = settings.webhook_url || '';
   if (!url) {
@@ -195,13 +197,14 @@ async function dispatchWebhook(
     username: settings.webhook_username || undefined,
     password: settings.webhook_password || undefined,
     retryCount: Number(settings.webhook_retry_count || 1),
-  }, notification);
+  }, notification, shouldSend ? { shouldSend } : undefined);
   if (result.ok) {
     await record(deps, database, 'webhook', 'ok', `Webhook notification sent: host=${result.host}; status=${result.status}`, {
       successThrottleMs: 60 * 60 * 1000,
     });
     return true;
   }
+  if (result.error === 'cancelled') return false;
   await record(
     deps,
     database,
@@ -219,6 +222,7 @@ export async function dispatchNotification(
   notification: NotificationMessage,
   options: DispatchOptions = {},
 ): Promise<boolean> {
+  if (options.shouldSend && !options.shouldSend()) return false;
   const deps = options.deps || {};
   const channel = options.channel || settings.notification_method || 'telegram';
   switch (channel) {
@@ -226,7 +230,7 @@ export async function dispatchNotification(
       await record(deps, database, 'notification', 'disabled', 'notification_method is none');
       return false;
     case 'webhook':
-      return dispatchWebhook(database, settings, notification, deps, options.auditUser);
+      return dispatchWebhook(database, settings, notification, deps, options.auditUser, options.shouldSend);
     case 'telegram':
     default:
       return dispatchTelegram(database, settings, notification, deps, options.auditUser);

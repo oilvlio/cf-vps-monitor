@@ -113,6 +113,10 @@ const HTTP_CLIENT_REPORT_MAX_BODY_BYTES = 512 * 1024;
 const HTTP_CLIENT_META_MAX_BODY_BYTES = 16 * 1024;
 // 连续离线次数只用于告警去重，超过上限后继续累加没有意义。
 const MAX_OFFLINE_STREAK = 100;
+const OFFLINE_ALERT_PROGRESS_KEY = 'offline:alert-progress:v1';
+const OFFLINE_ALERT_RETRY_MS = 60_000;
+const OFFLINE_ALERT_SEND_CONCURRENCY = 4;
+type OfflineAlertProgress = { lastSeenMs: number; rounds: number; nextAt: number };
 // 每个节点最近一次上报的服务端时间，合并成一个键批量落盘，只用于 DO 被回收后的离线判活。
 // 它不保存任何指标内容；写入最多每 CLIENT_LAST_SEEN_FLUSH_MS 一次，与节点数量无关。
 const CLIENT_LAST_SEEN_KEY = 'client-last-seen';
@@ -366,15 +370,14 @@ export class LiveDataDO {
   private alertStatesMap = new Map<string, db.AlertState>();
   private alertStatesLoaded = false;
   private alertStatesPending: Promise<void> | null = null;
-  private offlineAlertStreaks = new Map<string, number>();
+  private offlineAlertProgress = new Map<string, OfflineAlertProgress>();
   private loadAlertWindows = new Map<string, Array<{ minute: number; samples: number; exceeded: number; sumValue: number }>>();
   private offlineClientsCache: db.ScheduledClientRow[] | null = null;
   private nextOfflineCheckAt: number | null = null;
-  private lastOfflineAlertEvalAt = 0;
+  private offlineAlertRetryAt = 0;
   private offlineAlertEvalInFlight: Promise<void> | null = null;
-  private offlineAlertInFlightKeys = new Set<string>();
-  private offlineAlertEpochs = new Map<string, number>();
   private offlineAlertQueues = new Map<string, Promise<void>>();
+  private offlineRecoveryPending = new Set<string>();
   private clientRuntimeTelemetry = new Map<string, { appliedPolicyVersion: string | null; publicIpProbeStatus: unknown; updatedAt: number }>();
 
   private adminClientMetadata = new Map<string, JsonObject>();
@@ -475,10 +478,14 @@ export class LiveDataDO {
   }
 
   private async hydrateStoredState(): Promise<void> {
-    const [lastLeftAt, storedOverrides] = await Promise.all([
+    const [lastLeftAt, storedOverrides, alertProgress, scheduledAlarm] = await Promise.all([
       this.state.storage.get<number>(VIEWER_LAST_LEFT_AT_KEY),
       this.state.storage.get<Record<string, Partial<Record<'ipv4' | 'ipv6' | 'region', string>>>>(DO_MANUAL_NETWORK_OVERRIDES_KEY),
+      this.state.storage.get<[string, OfflineAlertProgress][]>(OFFLINE_ALERT_PROGRESS_KEY),
+      this.state.storage.getAlarm(),
     ]);
+    if (alertProgress) this.offlineAlertProgress = new Map(alertProgress);
+    this.scheduledAlarmAt = scheduledAlarm;
     if (storedOverrides && isObjectPayload(storedOverrides)) {
       for (const [uuid, entry] of Object.entries(storedOverrides)) {
         if (!isObjectPayload(entry)) continue;
@@ -1136,7 +1143,7 @@ export class LiveDataDO {
       if (ws) this.rememberAgentReportAttachment(ws, clientId, next.name, report, now, expiresAt);
     }
     this.broadcastMonitorFrame();
-    if (this.hasEnabledReactiveAlertRules()) {
+    if (!this.agentPoliciesCache || this.hasEnabledReactiveAlertRules()) {
       this.runBackground('notification', this.evaluateAlertsOnReport(clientId, report, now));
     }
     if (syncNetworkMetadata) this.runBackground('do_live_network_metadata', this.syncNetworkMetadataFromReport(clientId, next.name, report, now, normalizeMonitorReport(data)));
@@ -1481,6 +1488,7 @@ export class LiveDataDO {
     this.alertStatesLoaded = false;
     this.offlineClientsCache = null;
     this.nextOfflineCheckAt = null;
+    this.offlineAlertRetryAt = 0;
   }
 
   private clientGroupFor(clientId?: string): string {
@@ -1777,8 +1785,11 @@ export class LiveDataDO {
       if (this.activeViewerCount(now) === 0 && holdUntil > now) expiries.push(holdUntil);
       // 离线评估仍在等待通知发送完成时，避免因 last_notified 尚未落库而排 1 秒后的重复 alarm。
       if (!this.offlineAlertEvalInFlight) {
-        const offlineDeadline = this.computeOfflineAlertDeadline(now);
-        if (offlineDeadline !== null) expiries.push(offlineDeadline);
+        this.nextOfflineCheckAt = this.computeOfflineAlertDeadline(now);
+        if (this.nextOfflineCheckAt !== null) expiries.push(this.nextOfflineCheckAt);
+      } else {
+        // Leave a durable wakeup if deployment/reset interrupts background delivery.
+        expiries.push(now + OFFLINE_ALERT_RETRY_MS);
       }
       const nextExpiry = expiries.sort((a, b) => a - b)[0];
 
@@ -1792,7 +1803,9 @@ export class LiveDataDO {
 
       const minimumDelay = nextExpiry === this.monitorFramePendingAt ? 1 : 1000;
       const target = Math.max(nextExpiry, now + minimumDelay);
-      if (this.scheduledAlarmAt === target) return;
+      // An earlier wakeup can recompute the deadlines. Do not push an already
+      // due check forward on every report when several nodes report at once.
+      if (this.scheduledAlarmAt !== null && this.scheduledAlarmAt <= target) return;
       await this.state.storage.setAlarm(target);
       this.scheduledAlarmAt = target;
     } catch {
@@ -2734,8 +2747,8 @@ export class LiveDataDO {
   }
 
   async alarm(): Promise<void> {
-    this.scheduledAlarmAt = null;
     await this.stateReady;
+    this.scheduledAlarmAt = null;
     if (this.hasOpenMonitorSubscriber()) await this.getAgentPolicySettings(Date.now());
     const now = Date.now();
     if (this.pendingPersist.size > 0 && (this.pendingPersistNextFlushAt === 0 || now >= this.pendingPersistNextFlushAt)) {
@@ -2743,18 +2756,20 @@ export class LiveDataDO {
     }
     await this.removeExpiredClients(now);
     this.removeExpiredViewers(now);
-    if (
-      !this.offlineAlertEvalInFlight
-      && this.hasEnabledOfflineRules()
-      && (this.nextOfflineCheckAt === null || now >= this.nextOfflineCheckAt)
-    ) {
-      const evalPromise = this.evaluateOfflineAlertsFromAlarm(now).finally(() => {
-        if (this.offlineAlertEvalInFlight === evalPromise) {
-          this.offlineAlertEvalInFlight = null;
-        }
+    const offlineCheckAt = this.nextOfflineCheckAt ?? this.computeOfflineAlertDeadline(now);
+    if (!this.offlineAlertEvalInFlight && now >= this.offlineAlertRetryAt && (
+      !this.agentPoliciesCache || (offlineCheckAt !== null && now >= offlineCheckAt)
+    )) {
+      const evalPromise = this.evaluateOfflineAlertsFromAlarm(now).catch(error => {
+        this.offlineAlertRetryAt = Date.now() + OFFLINE_ALERT_RETRY_MS;
+        throw error;
+      }).finally(async () => {
+        this.offlineAlertEvalInFlight = null;
+        await this.scheduleExpiryAlarm(Date.now());
       });
       this.offlineAlertEvalInFlight = evalPromise;
       this.runBackground('notification', evalPromise);
+      await this.scheduleExpiryAlarm(now);
     }
     if (this.hasOpenMonitorSubscriber()) {
       const pendingDue = this.monitorFramePendingAt > 0 && this.monitorFramePendingAt <= now;
@@ -2831,11 +2846,13 @@ export class LiveDataDO {
     database: db.QueryDatabase,
     notification: NotificationMessage,
     onDelivered: () => Promise<boolean>,
+    shouldSend?: () => boolean,
   ): Promise<boolean> {
     const rawSettings = await db.getSettingsByKeys(database, [...NOTIFICATION_DISPATCH_SETTING_KEYS]);
     const settings = buildAdminSettings(rawSettings);
     const sent = await dispatchNotification(database, settings, notification, {
       deps: { recordHealth: bestEffortRecordHealthEvent },
+      shouldSend,
     });
     return sent && await onDelivered();
   }
@@ -2851,23 +2868,15 @@ export class LiveDataDO {
   }
 
   private computeOfflineAlertDeadline(now: number): number | null {
+    if (this.offlineAlertRetryAt > now) return this.offlineAlertRetryAt;
     const rules = this.getEnabledAlertRules('offline');
-    if (rules.length === 0) {
-      this.nextOfflineCheckAt = null;
-      return null;
-    }
+    if (rules.length === 0) return null;
     const clients = this.offlineClientsCache;
-    if (!clients || clients.length === 0) {
-      // 尚未加载客户列表/告警状态时，很快触发一次 alarm 完成初始化与首轮评估。
-      const soon = now + 5_000;
-      this.nextOfflineCheckAt = soon;
-      return soon;
-    }
+    if (!clients) return now;
     let earliest: number | null = null;
     for (const rule of rules) {
       const gracePeriodSec = Math.max(30, Number(rule.params?.grace_period_sec ?? DEFAULT_OFFLINE_GRACE_PERIOD_SEC));
       const graceMs = gracePeriodSec * 1000;
-      const confirmRounds = Math.max(1, Number(rule.params?.confirm_rounds ?? DEFAULT_OFFLINE_CONFIRM_ROUNDS));
       const notifyNeverReported = rule.params?.notify_never_reported !== false;
       for (const client of clients) {
         if (!doesAlertScopeMatchClient(rule.scope, client.uuid, client.group || '')) continue;
@@ -2878,30 +2887,26 @@ export class LiveDataDO {
         const createdMs = Date.parse(client.created_at || '');
         const baseMs = lastSeenMs > 0 ? lastSeenMs : (notifyNeverReported && Number.isFinite(createdMs) ? createdMs : 0);
         if (baseMs <= 0) continue;
-        const streak = this.offlineAlertStreaks.get(key) ?? 0;
-        const candidate = baseMs + graceMs + (streak > 0 && streak < confirmRounds ? Math.max(30_000, Math.min(graceMs, 120_000)) * streak : 0);
+        const progress = this.offlineAlertProgress.get(key);
+        const candidate = Math.max(baseMs + graceMs, progress?.lastSeenMs === lastSeenMs ? progress.nextAt : 0);
         if (earliest === null || candidate < earliest) earliest = candidate;
       }
     }
-    this.nextOfflineCheckAt = earliest;
     return earliest;
   }
 
   private async evaluateOfflineAlertsFromAlarm(now: number): Promise<void> {
-    if (now - this.lastOfflineAlertEvalAt < 1_000) return;
-    this.lastOfflineAlertEvalAt = now;
     const database = this.getQueryDatabase();
     if (!database) return;
     await this.getPolicyBundle(now);
+    if (!this.agentPoliciesCache) throw new Error('Offline alert rules could not be loaded');
     const rules = this.getEnabledAlertRules('offline');
-    if (rules.length === 0) {
-      this.nextOfflineCheckAt = null;
-      return;
-    }
+    if (rules.length === 0) return;
     await this.ensureAlertContextLoaded(database);
     const clients = this.offlineClientsCache ?? [];
     const nowDate = new Date(now);
-    let nextCheck: number | null = null;
+    const nextProgress = new Map<string, OfflineAlertProgress>();
+    const deliveries: Array<() => Promise<void>> = [];
 
     for (const rule of rules) {
       const gracePeriodSec = Math.max(30, Number(rule.params?.grace_period_sec ?? DEFAULT_OFFLINE_GRACE_PERIOD_SEC));
@@ -2910,8 +2915,6 @@ export class LiveDataDO {
       for (const client of clients) {
         if (!doesAlertScopeMatchClient(rule.scope, client.uuid, client.group || '')) continue;
         const key = this.alertStateKey(rule.id, client.uuid);
-        if (this.offlineAlertInFlightKeys.has(key)) continue;
-        const epoch = this.offlineAlertEpochs.get(key) ?? 0;
         const st = this.alertStatesMap.get(key);
         const lastSeenMs = this.getEffectiveLastSeenMs(client.uuid);
         const lastTime = lastSeenMs > 0 ? new Date(lastSeenMs).toISOString() : undefined;
@@ -2924,19 +2927,17 @@ export class LiveDataDO {
           gracePeriodSec,
           notifyNeverReported,
         });
-        if (!event) {
-          this.offlineAlertStreaks.delete(key);
+        if (event?.type !== 'offline') continue;
+        const progress = this.offlineAlertProgress.get(key);
+        const previous = progress?.lastSeenMs === lastSeenMs ? progress : undefined;
+        if (previous && now < previous.nextAt) {
+          nextProgress.set(key, previous);
           continue;
         }
-        if (event.type !== 'offline') continue;
-
-        const streak = Math.min((this.offlineAlertStreaks.get(key) ?? 0) + 1, MAX_OFFLINE_STREAK);
-        this.offlineAlertStreaks.set(key, streak);
-        if (streak < confirmRounds) {
-          const retryAt = now + Math.max(30_000, Math.min(gracePeriodSec * 1000, 120_000));
-          if (nextCheck === null || retryAt < nextCheck) nextCheck = retryAt;
-          continue;
-        }
+        const rounds = Math.min((previous?.rounds ?? 0) + 1, confirmRounds);
+        const delay = rounds < confirmRounds ? Math.max(30_000, Math.min(gracePeriodSec * 1000, 120_000)) : OFFLINE_ALERT_RETRY_MS;
+        nextProgress.set(key, { lastSeenMs, rounds, nextAt: now + delay });
+        if (rounds < confirmRounds) continue;
 
         const offlineMinutes = Math.floor(event.offlineMs / 60000);
         const offlineSinceMs = event.neverReported
@@ -2953,20 +2954,15 @@ export class LiveDataDO {
         const prevState = (st?.state && typeof st.state === 'object') ? st.state : {};
         const nextState = { ...prevState, offline_since: offlineSince };
         const notifiedAt = nowDate.toISOString();
-        this.offlineAlertInFlightKeys.add(key);
-        const sent = await this.withOfflineAlertLock(key, async () => {
-          // The alarm may have waited behind a report/recovery task.
-          const latestBeforeSend = this.getEffectiveLastSeenMs(client.uuid);
-          if (!event.neverReported && latestBeforeSend > offlineSinceMs) return false;
-          try {
-            return await this.sendDoNotification(database, message, async () => {
-            // Notification delivery is asynchronous: a fresh report may have
-            // arrived while it was in flight. Never persist an obsolete outage.
-            if ((this.offlineAlertEpochs.get(key) ?? 0) !== epoch) return false;
-            const latestSeenMs = this.getEffectiveLastSeenMs(client.uuid);
-            if (!event.neverReported && latestSeenMs > offlineSinceMs) return false;
+        deliveries.push(() => this.withOfflineAlertLock(key, async () => {
+          const shouldSend = () => this.getEnabledAlertRules('offline').includes(rule)
+            && this.getEffectiveLastSeenMs(client.uuid) === lastSeenMs
+            && !this.alertStatesMap.get(key)?.last_notified;
+          if (!shouldSend()) return;
+          const sent = await this.sendDoNotification(database, message, async () => {
+            // Once accepted by the channel, record it even if the node reported
+            // during delivery. Recovery waits on this same key and follows it.
             await db.upsertAlertState(database, rule.id, client.uuid, notifiedAt, nextState);
-            if ((this.offlineAlertEpochs.get(key) ?? 0) !== epoch) return false;
             this.alertStatesMap.set(key, {
               rule_id: rule.id,
               client: client.uuid,
@@ -2975,25 +2971,36 @@ export class LiveDataDO {
               updated_at: notifiedAt,
             });
             return true;
-          });
-          } finally {
-            this.offlineAlertInFlightKeys.delete(key);
-          }
-        });
-        if (!sent) continue;
-        const lastSeenLabel = event.lastSeenLabel === '从未上报'
-          ? '从未上报'
-          : formatNotificationTime(event.lastSeenLabel);
-        const ruleLabel = rule.name ? `规则#${rule.id} ${rule.name}` : `规则#${rule.id}`;
-        await db.insertAuditLog(database, 'system', 'offline_notify', `已发送离线告警 [${ruleLabel}]: ${client.name || client.uuid}，离线 ${offlineMinutes} 分钟，最后上报 ${lastSeenLabel}`);
+          }, shouldSend);
+          if (!sent) return;
+          const lastSeenLabel = event.neverReported ? event.lastSeenLabel : formatNotificationTime(event.lastSeenLabel);
+          const ruleLabel = rule.name ? `规则#${rule.id} ${rule.name}` : `规则#${rule.id}`;
+          await db.insertAuditLog(database, 'system', 'offline_notify', `已发送离线告警 [${ruleLabel}]: ${client.name || client.uuid}，离线 ${offlineMinutes} 分钟，最后上报 ${lastSeenLabel}`);
+        }));
       }
     }
 
-    const computed = this.computeOfflineAlertDeadline(Date.now());
-    this.nextOfflineCheckAt = computed !== null && nextCheck !== null
-      ? Math.min(computed, nextCheck)
-      : (nextCheck ?? computed);
-    await this.scheduleExpiryAlarm(Date.now());
+    if (nextProgress.size || this.offlineAlertProgress.size) {
+      const entries = [...nextProgress];
+      if (entries.length !== this.offlineAlertProgress.size ||
+          entries.some(([key, value]) => this.offlineAlertProgress.get(key) !== value)) {
+        if (entries.length) await this.state.storage.put(OFFLINE_ALERT_PROGRESS_KEY, entries);
+        else await this.state.storage.delete(OFFLINE_ALERT_PROGRESS_KEY);
+        this.offlineAlertProgress = nextProgress;
+      }
+    }
+    let cursor = 0;
+    const failures: unknown[] = [];
+    await Promise.all(Array.from({ length: Math.min(OFFLINE_ALERT_SEND_CONCURRENCY, deliveries.length) }, async () => {
+      while (cursor < deliveries.length) {
+        try {
+          await deliveries[cursor++]();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+    }));
+    if (failures.length) throw failures[0];
   }
 
   private extractLoadMetricValue(report: MonitorReportPayload, metric: db.LoadNotificationMetric): number | null {
@@ -3019,6 +3026,9 @@ export class LiveDataDO {
   private async evaluateAlertsOnReport(clientId: string, report: MonitorReportPayload, now: number): Promise<void> {
     const database = this.getQueryDatabase();
     if (!database) return;
+    if (!this.agentPoliciesCache) await this.getPolicyBundle(now);
+    if (this.hasEnabledOfflineRules()) await this.scheduleExpiryAlarm(Date.now());
+    if (!this.hasEnabledReactiveAlertRules()) return;
     await this.ensureAlertContextLoaded(database);
     const client = this.offlineClientsCache?.find(c => c.uuid === clientId);
     const clientGroup = client?.group || this.clientGroupFor(clientId);
@@ -3029,56 +3039,58 @@ export class LiveDataDO {
     for (const rule of this.getEnabledAlertRules('offline')) {
       if (!doesAlertScopeMatchClient(rule.scope, clientId, clientGroup)) continue;
       const key = this.alertStateKey(rule.id, clientId);
-      await this.withOfflineAlertLock(key, async () => {
-      const reportEpoch = (this.offlineAlertEpochs.get(key) ?? 0) + 1;
-      this.offlineAlertEpochs.set(key, reportEpoch);
-      this.offlineAlertStreaks.delete(key);
-      const st = this.alertStatesMap.get(key);
-      if (!st?.last_notified) return;
+      if (!this.offlineAlertQueues.has(key) && !this.alertStatesMap.get(key)?.last_notified) continue;
+      if (this.offlineRecoveryPending.has(key)) continue;
+      this.offlineRecoveryPending.add(key);
+      const recovery = this.withOfflineAlertLock(key, async () => {
+        const latestState = this.alertStatesMap.get(key);
+        if (!latestState?.last_notified) return;
 
-      const latestState = this.alertStatesMap.get(key);
-      if (!latestState?.last_notified) return;
+        const currentState = (latestState.state && typeof latestState.state === 'object') ? latestState.state : {};
+        const offlineSinceMs = Date.parse(String(currentState.offline_since || latestState.last_notified));
+        // A delayed report from an older episode cannot recover a newer one.
+        if (Number.isFinite(offlineSinceMs) && now <= offlineSinceMs) return;
+        const fullOfflineMs = Number.isFinite(offlineSinceMs) ? Math.max(0, now - offlineSinceMs) : 0;
+        const offlineMinutes = Math.max(1, Math.round(fullOfflineMs / 60000));
+        const monthKey = beijingMonthKey(nowDate);
+        const monthStartMs = beijingMonthStartMs(nowDate);
+        const offlineInMonthMs = Number.isFinite(offlineSinceMs)
+          ? Math.max(0, now - Math.max(offlineSinceMs, monthStartMs))
+          : 0;
+        const previousMonthMs = currentState.month_key === monthKey ? Number(currentState.month_offline_ms || 0) : 0;
+        const monthOfflineMs = previousMonthMs + offlineInMonthMs;
+        const recoveredAt = nowDate.toISOString();
 
-      const currentState = (latestState.state && typeof latestState.state === 'object') ? latestState.state : {};
-      const offlineSinceMs = Date.parse(String(currentState.offline_since || latestState.last_notified || ''));
-      const fullOfflineMs = Number.isFinite(offlineSinceMs) ? Math.max(0, now - offlineSinceMs) : 0;
-      const offlineMinutes = Math.max(1, Math.round(fullOfflineMs / 60000));
-      const monthKey = beijingMonthKey(nowDate);
-      const monthStartMs = beijingMonthStartMs(nowDate);
-      const offlineInMonthMs = Number.isFinite(offlineSinceMs)
-        ? Math.max(0, now - Math.max(offlineSinceMs, monthStartMs))
-        : 0;
-      const previousMonthMs = currentState.month_key === monthKey ? Number(currentState.month_offline_ms || 0) : 0;
-      const monthOfflineMs = previousMonthMs + offlineInMonthMs;
-      const recoveredAt = nowDate.toISOString();
-
-      const message = buildNodeRecoveryNotification({
-        nodeName,
-        recoveredAt,
-        offlineMinutes,
-        monthOfflineMs,
-        eventTime: nowDate,
-      });
-      const nextState = {
-        offline_since: null,
-        month_key: monthKey,
-        month_offline_ms: monthOfflineMs,
-      };
-      const sent = await this.sendDoNotification(database, message, async () => {
-        if ((this.offlineAlertEpochs.get(key) ?? 0) !== reportEpoch) return false;
-        await db.upsertAlertState(database, rule.id, clientId, '', nextState);
-        this.alertStatesMap.set(key, {
-          rule_id: rule.id,
-          client: clientId,
-          last_notified: null,
-          state: nextState,
-          updated_at: recoveredAt,
+        const message = buildNodeRecoveryNotification({
+          nodeName,
+          recoveredAt,
+          offlineMinutes,
+          monthOfflineMs,
+          eventTime: nowDate,
         });
-        return true;
+        const nextState = {
+          offline_since: null,
+          month_key: monthKey,
+          month_offline_ms: monthOfflineMs,
+        };
+        const sent = await this.sendDoNotification(database, message, async () => {
+          await db.upsertAlertState(database, rule.id, clientId, '', nextState);
+          this.alertStatesMap.set(key, {
+            rule_id: rule.id,
+            client: clientId,
+            last_notified: null,
+            state: nextState,
+            updated_at: recoveredAt,
+          });
+          return true;
+        }, () => this.getEnabledAlertRules('offline').includes(rule));
+        if (!sent) return;
+        await this.scheduleExpiryAlarm(Date.now());
+        await db.insertAuditLog(database, 'system', 'online_notify', `已发送恢复上线: ${nodeName}，离线 ${offlineMinutes} 分钟后恢复上线，本月累计离线 ${formatOfflineDuration(monthOfflineMs)}，最新上报 ${formatNotificationTime(recoveredAt)}`);
+      }).finally(() => {
+        this.offlineRecoveryPending.delete(key);
       });
-      if (!sent) return;
-      await db.insertAuditLog(database, 'system', 'online_notify', `已发送恢复上线: ${nodeName}，离线 ${offlineMinutes} 分钟后恢复上线，本月累计离线 ${formatOfflineDuration(monthOfflineMs)}，最新上报 ${formatNotificationTime(recoveredAt)}`);
-      });
+      this.runBackground('notification', recovery);
     }
 
     // 2. 负载告警：基于内存分钟桶滑动窗口，冷却期内直接跳过。

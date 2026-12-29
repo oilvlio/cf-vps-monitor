@@ -45,7 +45,6 @@ import { doesAlertScopeMatchClient } from './policy/resolve';
 type RuntimeBindings = {
   JWT_SECRET?: string;
   SETTINGS_ENCRYPTION_KEY?: string;
-  CURRENT_GIT_COMMIT?: string;
   CF_MONITOR_AGENT_REPOSITORY?: string;
   DO_LOCATION_HINT?: string;
   SERVER_TIMING_ENABLED?: string;
@@ -76,6 +75,10 @@ app.onError((error, c) => {
   return c.json({ error: 'Internal Server Error' }, 500, { 'Cache-Control': 'no-store' });
 });
 const BUNDLED_VERSION = APP_VERSION;
+declare const __CF_MONITOR_BUILD_COMMIT__: string | undefined;
+const BUNDLED_COMMIT = shortGitSha(
+  typeof __CF_MONITOR_BUILD_COMMIT__ === 'string' ? __CF_MONITOR_BUILD_COMMIT__ : undefined,
+);
 const CSRF_REJECTION_AUDIT_THROTTLE_MS = 60_000;
 const CSRF_REJECTION_AUDIT_THROTTLE_MAX_ENTRIES = 512;
 const ADMIN_SESSION_EDGE_CACHE_SECONDS = 30;
@@ -416,12 +419,11 @@ app.get('/api/version', async (c) => {
     return c.json({ error: 'Too Many Requests' }, 429, { 'Retry-After': '60', 'Cache-Control': 'no-store' });
   }
   const appVersion = BUNDLED_VERSION;
-  const gitCommit = shortGitSha(c.env.CURRENT_GIT_COMMIT);
   return c.json({
     version: appVersion,
     name: 'CF VPS Monitor',
-    hash: gitCommit || 'dev',
-    build: gitCommit || `release-${appVersion}`,
+    hash: BUNDLED_COMMIT || 'dev',
+    build: BUNDLED_COMMIT || `release-${appVersion}`,
   }, 200, {
     'Cache-Control': 'public, max-age=60, s-maxage=60',
   });

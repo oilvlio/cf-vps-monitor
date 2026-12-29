@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
+import { confirmDiscard } from '../../utils/confirmDiscard';
 import {
   Badge,
   Button,
@@ -88,6 +89,8 @@ export default function AlertRulesPage() {
   const [clients, setClients] = useState<ClientSummary[]>([]);
   const [editing, setEditing] = useState<AlertRule | null>(null);
   const [creating, setCreating] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const formBaselineRef = useRef('');
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AlertRule | null>(null);
 
@@ -99,6 +102,7 @@ export default function AlertRulesPage() {
 
   const loadData = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const [rulesRes, clientsRes] = await Promise.all([
         apiFetch<AlertRule[]>('/admin/alert-rules'),
@@ -107,7 +111,9 @@ export default function AlertRulesPage() {
       setRules(Array.isArray(rulesRes) ? rulesRes : []);
       setClients(Array.isArray(clientsRes) ? clientsRes : []);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '加载通知规则失败');
+      const msg = error instanceof Error ? error.message : '加载通知规则失败';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -133,6 +139,7 @@ export default function AlertRulesPage() {
     setFormEnabled(true);
     setFormScope({ mode: 'all', ids: [] });
     setFormParams(defaultParamsForKind('offline'));
+    formBaselineRef.current = JSON.stringify(['offline', '', true, { mode: 'all', ids: [] }, defaultParamsForKind('offline')]);
     setCreating(true);
   };
 
@@ -144,11 +151,18 @@ export default function AlertRulesPage() {
     setFormEnabled(rule.enabled);
     setFormScope(rule.scope || { mode: 'all', ids: [] });
     setFormParams({ ...defaultParamsForKind(rule.kind), ...(rule.params || {}) });
+    formBaselineRef.current = JSON.stringify([rule.kind, rule.name, rule.enabled, rule.scope || { mode: 'all', ids: [] }, { ...defaultParamsForKind(rule.kind), ...(rule.params || {}) }]);
   };
 
   const closeModal = () => {
     setCreating(false);
     setEditing(null);
+  };
+
+  const requestClose = () => {
+    const current = JSON.stringify([formKind, formName, formEnabled, formScope, formParams]);
+    if (current !== formBaselineRef.current && !confirmDiscard()) return;
+    closeModal();
   };
 
   const handleToggleRule = async (rule: AlertRule, enabled: boolean) => {
@@ -169,6 +183,27 @@ export default function AlertRulesPage() {
       toast.error('请输入规则名称');
       return;
     }
+    const ranges: Record<AlertKind, Array<[string, string, number, number, boolean]>> = {
+      offline: [['offline_after_sec', '离线时长', 30, 87480, true]],
+      expiry: [['advance_days', '提前提醒天数', 1, 365, true]],
+      load: [
+        ['threshold', '通知阈值', 0, Number.MAX_SAFE_INTEGER, false],
+        ['ratio', '超标样本占比', 0, 1, false],
+        ['interval_min', '统计窗口', 1, 10080, true],
+      ],
+      ip_change: [],
+    };
+    const params = { ...formParams };
+    for (const [key, label, min, max, integer] of ranges[formKind]) {
+      const raw = String(params[key] ?? '').trim();
+      const num = Number(raw);
+      if (!raw || !Number.isFinite(num) || num < min || num > max || (integer && !Number.isInteger(num))) {
+        const range = max === Number.MAX_SAFE_INTEGER ? `不小于 ${min}` : `${min} 到 ${max} 之间`;
+        toast.error(`${label}必须是${range}的${integer ? '整数' : '数字'}`);
+        return;
+      }
+      params[key] = num;
+    }
     setSaving(true);
     try {
       const payload = {
@@ -176,7 +211,7 @@ export default function AlertRulesPage() {
         name: formName.trim(),
         enabled: formEnabled,
         scope: formScope,
-        params: formParams,
+        params,
       };
       if (editing) {
         await apiFetch(`/admin/alert-rules/${editing.id}`, {
@@ -237,11 +272,17 @@ export default function AlertRulesPage() {
 
       <Card>
         <CardHeader title={`规则列表 (${rules.length})`} description="所有通知规则通过配置好的通知渠道发送。" />
-        {loading ? (
+        {loadError && (
+          <div className="sa-alert" role="alert">
+            <span>加载失败：{loadError}</span>
+            <Button variant="outline" size="sm" onClick={() => void loadData()} disabled={loading}>重试</Button>
+          </div>
+        )}
+        {loading && rules.length === 0 ? (
           <div style={{ padding: 24 }} className="sa-muted">加载中…</div>
         ) : rules.length === 0 ? (
           <div style={{ padding: 24, textAlign: 'center' }} className="sa-muted">
-            暂无通知规则，点击右上角「新建规则」添加。
+            {loadError ? '暂时无法显示规则。' : '暂无通知规则，点击右上角「新建规则」添加。'}
           </div>
         ) : (
           <Rows>
@@ -267,7 +308,7 @@ export default function AlertRulesPage() {
                     <Button variant="outline" size="sm" onClick={() => openEdit(rule)}>
                       <Pencil size={13} /> 编辑
                     </Button>
-                    <Button variant="outline" size="sm" onClick={() => setDeleteTarget(rule)}>
+                    <Button variant="outline" size="sm" onClick={() => setDeleteTarget(rule)} aria-label={`删除规则 ${rule.name}`}>
                       <Trash2 size={13} />
                     </Button>
                   </div>
@@ -280,12 +321,12 @@ export default function AlertRulesPage() {
 
       <Dialog
         open={creating || Boolean(editing)}
-        onOpenChange={(open) => { if (!open) closeModal(); }}
+        onOpenChange={(open) => { if (!open) requestClose(); }}
         title={editing ? '编辑通知规则' : '新建通知规则'}
         size="lg"
         footer={(
           <>
-            <Button variant="outline" onClick={closeModal}>取消</Button>
+            <Button variant="outline" onClick={requestClose}>取消</Button>
             <Button onClick={() => void handleSave()} disabled={saving}>
               {saving ? '保存中…' : '保存'}
             </Button>
@@ -304,10 +345,10 @@ export default function AlertRulesPage() {
                   setFormParams(defaultParamsForKind(nextKind));
                 }}
                 options={[
-                  { value: 'offline', label: '离线通知 (offline)' },
-                  { value: 'expiry', label: '到期提醒 (expiry)' },
-                  { value: 'load', label: '负载通知 (load)' },
-                  { value: 'ip_change', label: 'IP 变更 (ip_change)' },
+                  { value: 'offline', label: '离线通知' },
+                  { value: 'expiry', label: '到期提醒' },
+                  { value: 'load', label: '负载通知' },
+                  { value: 'ip_change', label: 'IP 变更' },
                 ]}
               />
             )}
@@ -352,7 +393,7 @@ export default function AlertRulesPage() {
                   step={1}
                   hint="单位：秒。从最后一次收到上报起计时；从未上报的节点从创建时起计时。"
                   value={String(formParams.offline_after_sec ?? DEFAULT_OFFLINE_AFTER_SEC)}
-                  onChange={(v) => setFormParams(prev => ({ ...prev, offline_after_sec: v === '' ? '' : Number(v) }))}
+                  onChange={(v) => setFormParams(prev => ({ ...prev, offline_after_sec: v }))}
                 />
               </div>
               <div className="sa-form-switch-box sa-form-span">
@@ -372,7 +413,7 @@ export default function AlertRulesPage() {
                   label="提前提醒天数"
                   type="number"
                   value={String(formParams.advance_days ?? 7)}
-                  onChange={(v) => setFormParams(prev => ({ ...prev, advance_days: Number(v) || 7 }))}
+                  onChange={(v) => setFormParams(prev => ({ ...prev, advance_days: v }))}
                 />
               </div>
             </div>
@@ -396,7 +437,7 @@ export default function AlertRulesPage() {
                 label="通知阈值"
                 type="number"
                 value={String(formParams.threshold ?? 80)}
-                onChange={(v) => setFormParams(prev => ({ ...prev, threshold: Number(v) || 80 }))}
+                onChange={(v) => setFormParams(prev => ({ ...prev, threshold: v }))}
               />
               <FormInput
                 label="超标样本占比 (0 ~ 1)"
@@ -404,13 +445,13 @@ export default function AlertRulesPage() {
                 step="0.05"
                 tip="例如 0.8 表示统计窗口内 80% 以上样本超过阈值时触发通知。"
                 value={String(formParams.ratio ?? 0.8)}
-                onChange={(v) => setFormParams(prev => ({ ...prev, ratio: Number(v) || 0.8 }))}
+                onChange={(v) => setFormParams(prev => ({ ...prev, ratio: v }))}
               />
               <FormInput
                 label="统计窗口与冷却期（分钟）"
                 type="number"
                 value={String(formParams.interval_min ?? 15)}
-                onChange={(v) => setFormParams(prev => ({ ...prev, interval_min: Number(v) || 15 }))}
+                onChange={(v) => setFormParams(prev => ({ ...prev, interval_min: v }))}
               />
             </div>
           )}

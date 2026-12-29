@@ -20,6 +20,7 @@ import { Activity, Globe, Grip, ListChecks, Pencil, Plus, Save, Search, Server, 
 import { toast } from 'sonner';
 import Loading from '../../components/Loading';
 import { useApi } from '../../contexts/AuthContext';
+import { confirmDiscard } from '../../utils/confirmDiscard';
 import { useAdminAction } from '../../hooks/useAdminAction';
 import { sortClientsByAdminOrder } from '../../utils/adminNodeOrder';
 import { lockXClampYToBounds, type DragBounds } from '../../utils/dragModifiers';
@@ -104,31 +105,41 @@ function TaskDialog({
   const apiFetch = useApi();
   const [saving, setSaving] = useState(false);
   const [formData, setFormData] = useState<Record<string, unknown>>({});
+  const baselineRef = useRef('');
 
   useEffect(() => {
     if (!open) return;
 
     if (editingTask) {
-      setFormData({
+      const initial = {
         name: editingTask.name,
         type: editingTask.type,
         target: editingTask.target,
         timeout_ms: String(editingTask.timeout_ms ?? DEFAULT_PING_TIMEOUT_MS),
         clients: editingTask.clients || [],
         all_clients: editingTask.all_clients,
-      });
+      };
+      baselineRef.current = JSON.stringify(initial);
+      setFormData(initial);
       return;
     }
 
-    setFormData({
+    const empty = {
       name: '',
       type: 'icmp',
       target: '',
       timeout_ms: String(DEFAULT_PING_TIMEOUT_MS),
       clients: [],
       all_clients: false,
-    });
+    };
+    baselineRef.current = JSON.stringify(empty);
+    setFormData(empty);
   }, [open, editingTask]);
+
+  const requestOpenChange = (next: boolean) => {
+    if (!next && JSON.stringify(formData) !== baselineRef.current && !confirmDiscard()) return;
+    onOpenChange(next);
+  };
 
   const selectedClients = (formData.clients as string[] | undefined) || [];
   const allClients = Boolean(formData.all_clients);
@@ -200,12 +211,12 @@ function TaskDialog({
   return (
     <MinimalDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={requestOpenChange}
       title={editingTask ? '编辑探测任务' : '添加探测任务'}
       size="lg"
       footer={(
         <>
-          <SaButton variant="outline" onClick={() => onOpenChange(false)}>取消</SaButton>
+          <SaButton variant="outline" onClick={() => requestOpenChange(false)}>取消</SaButton>
           <SaButton onClick={handleSave} disabled={saving}>{saving ? '保存中...' : '保存'}</SaButton>
         </>
       )}
@@ -836,7 +847,7 @@ export default function AdminPingTasks() {
           <div className="sa-toolbar-group">
             <div className="admin-ping-interval-bar">
               <span className="sa-form-label">探测间隔</span>
-              <InfoTip text="全局延迟探测周期（60–3600 秒），所有探测任务共用；单机覆盖可在「服务器 → 管理」中配置。" />
+              <InfoTip text="全局延迟探测周期（60–3600 秒），所有探测任务共用；单机覆盖可在「服务器 → 更多」中配置。" />
               <input
                 type="number"
                 className="sa-input"

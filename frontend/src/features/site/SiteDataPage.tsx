@@ -1,21 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import { Info, Save } from 'lucide-react';
+import { Save } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
-import { Button, Card, CardHeader, Notice, Switch } from '../../components/ui/minimal';
+import { Button, Card, CardHeader, Notice, Switch, InfoTip } from '../../components/ui/minimal';
 import { notifyPublicDataUpdated } from '../../utils/publicDataEvents';
-
-function HintIcon({ text }: { text: string }) {
-  return (
-    <span
-      title={text}
-      aria-label={text}
-      style={{ display: 'inline-flex', alignItems: 'center', opacity: 0.55, cursor: 'help' }}
-    >
-      <Info size={13} />
-    </span>
-  );
-}
 
 const CELL_STYLE = {
   display: 'flex',
@@ -123,7 +111,7 @@ export default function SiteDataPage() {
           <div style={{ ...CELL_STYLE, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>启用历史记录持久化</span>
-              <HintIcon text="关闭后仅保留实时内存看板，不向数据库写入历史记录。" />
+              <InfoTip text="关闭后仅保留实时内存看板，不向数据库写入历史记录。" />
             </div>
             <Switch
               checked={form.record_enabled !== 'false'}
@@ -134,7 +122,7 @@ export default function SiteDataPage() {
           <div style={CELL_STYLE}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>原始数据存储引擎</span>
-              <HintIcon text="已改为部署期环境变量 RAW_STORAGE_BACKEND（d1 / supabase）控制，账期流量统计始终位于主库 DB。" />
+              <InfoTip text="已改为部署期环境变量 RAW_STORAGE_BACKEND（d1 / supabase）控制，账期流量统计始终位于主库 DB。" />
             </div>
             <div className="sa-muted" style={{ fontSize: 12 }}>
               由部署期环境变量 <code>RAW_STORAGE_BACKEND</code> 控制（<code>d1</code> 或 <code>supabase</code>）。
@@ -149,7 +137,7 @@ export default function SiteDataPage() {
           <div style={CELL_STYLE}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>主机监控原始记录 (record_preserve_time)</span>
-              <HintIcon text="48 ~ 720 小时，默认 72 小时（3 天）。" />
+              <InfoTip text="48 ~ 720 小时，默认 72 小时（3 天）。" />
             </div>
             <input
               type="number"
@@ -162,7 +150,7 @@ export default function SiteDataPage() {
           <div style={CELL_STYLE}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>延迟探测原始记录 (ping_record_preserve_time)</span>
-              <HintIcon text="48 ~ 720 小时，默认 72 小时（3 天）。" />
+              <InfoTip text="48 ~ 720 小时，默认 72 小时（3 天）。" />
             </div>
             <input
               type="number"
@@ -175,7 +163,7 @@ export default function SiteDataPage() {
           <div style={CELL_STYLE}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>汇总数据保留 (rollup_preserve_time)</span>
-              <HintIcon text="168 ~ 750 小时，默认 360 小时。" />
+              <InfoTip text="168 ~ 750 小时，默认 360 小时。" />
             </div>
             <input
               type="number"
@@ -188,7 +176,7 @@ export default function SiteDataPage() {
           <div style={CELL_STYLE}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>汇总分桶粒度 (rollup_bucket_minutes)</span>
-              <HintIcon text="仅对后续新写入的 D1 汇总桶生效（需为 6 分钟整数倍以对齐 Cron）；调大可按比例降低 D1 写入行数与存储占用。" />
+              <InfoTip text="仅对后续新写入的 D1 汇总桶生效（需为 6 分钟整数倍以对齐 Cron）；调大可按比例降低 D1 写入行数与存储占用。" />
             </div>
             <select
               className="sa-input"
@@ -205,7 +193,7 @@ export default function SiteDataPage() {
           <div style={CELL_STYLE}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>审计日志保留 (audit_log_preserve_time)</span>
-              <HintIcon text="24 ~ 750 小时，默认 360 小时。" />
+              <InfoTip text="24 ~ 750 小时，默认 360 小时。" />
             </div>
             <input
               type="number"

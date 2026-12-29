@@ -244,8 +244,9 @@ export function buildAgentInstallCommand({
       // 开关参数必须排在最后：下面按奇偶位置给取值加引号。
       if (enableGpu) args.push('-EnableGpu');
       const proxyArg = downloadProxy ? ` -Proxy ${psQuote(downloadProxy)}` : '';
+      const scriptPath = '"$env:TEMP\\cf-vps-monitor-install-windows.ps1"';
       return powershellCommand(
-        `iwr ${psQuote(cfMonitorAgentScriptUrl('install-windows.ps1', releaseTag, scriptRef))}${proxyArg} -UseBasicParsing -OutFile 'install-windows.ps1'; & '.\\install-windows.ps1' ${args.map((arg, index) => index % 2 === 0 ? arg : psQuote(arg)).join(' ')}`,
+        `iwr ${psQuote(cfMonitorAgentScriptUrl('install-windows.ps1', releaseTag, scriptRef))}${proxyArg} -UseBasicParsing -OutFile ${scriptPath}; & ${scriptPath} ${args.map((arg, index) => index % 2 === 0 ? arg : psQuote(arg)).join(' ')}`,
       );
     }
     default:
@@ -267,10 +268,12 @@ export function buildAgentUninstallCommand({
   const scriptUrl = (file: 'install.sh' | 'install-windows.ps1') =>
     cfMonitorAgentScriptUrl(file, releaseTag, scriptRef);
   switch (platform) {
-    case 'windows':
+    case 'windows': {
+      const scriptPath = '"$env:TEMP\\cf-vps-monitor-install-windows.ps1"';
       return powershellCommand(
-        `iwr ${psQuote(scriptUrl('install-windows.ps1'))} -UseBasicParsing -OutFile 'install-windows.ps1'; & '.\\install-windows.ps1' -Uninstall -InstanceId ${psQuote(instanceId)}`,
+        `iwr ${psQuote(scriptUrl('install-windows.ps1'))} -UseBasicParsing -OutFile ${scriptPath}; & ${scriptPath} -Uninstall -InstanceId ${psQuote(instanceId)}`,
       );
+    }
     case 'unix':
     default:
       return shPipe(

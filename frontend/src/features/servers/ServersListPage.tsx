@@ -192,6 +192,7 @@ export default function ServersListPage() {
   const { liveData } = useLiveData();
   const [loading, setLoading] = useState(true);
   const [clients, setClients] = useState<ClientInfo[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [groupFilter, setGroupFilter] = useState('__all__');
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -222,6 +223,7 @@ export default function ServersListPage() {
 
   const loadClients = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await apiFetch<ClientInfo[]>('/admin/clients');
       const list = Array.isArray(res) ? res : [];
@@ -230,7 +232,9 @@ export default function ServersListPage() {
       setInstallTarget(prev => (prev ? list.find(c => c.uuid === prev.uuid) ?? prev : null));
       setPolicyTarget(prev => (prev ? list.find(c => c.uuid === prev.uuid) ?? prev : null));
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '加载服务器列表失败');
+      const msg = error instanceof Error ? error.message : '加载服务器列表失败';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -468,11 +472,18 @@ export default function ServersListPage() {
 
         <CardHeader title={`服务器列表 (${filtered.length})`} />
 
-        {loading ? (
+        {loadError && (
+          <div className="sa-alert" role="alert">
+            <span>加载失败：{loadError}</span>
+            <Button variant="outline" size="sm" onClick={() => void loadClients()} disabled={loading}>重试</Button>
+          </div>
+        )}
+
+        {loading && clients.length === 0 ? (
           <div style={{ padding: 24 }} className="sa-muted">加载中…</div>
         ) : filtered.length === 0 ? (
           <div style={{ padding: 32, textAlign: 'center' }} className="sa-muted">
-            没有匹配的服务器。
+            {clients.length > 0 ? '没有匹配的服务器。' : loadError ? '暂时无法显示服务器。' : '还没有服务器，点击右上角「添加服务器」。'}
           </div>
         ) : (
           <DndContext

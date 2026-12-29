@@ -60,7 +60,11 @@ export function InfoTip({ text }: { text: string }) {
     <Tooltip.Provider delayDuration={120} skipDelayDuration={300}>
       <Tooltip.Root open={open} onOpenChange={setOpen}>
         <Tooltip.Trigger asChild>
-          <button type="button" className="sa-info" aria-label="查看说明" onClick={() => setOpen((value) => !value)}>
+          <button type="button" className="sa-info" aria-label="查看说明" onClick={(event) => {
+            // 阻止 Radix 在点击时自动关闭，否则触屏点按永远打不开。
+            event.preventDefault();
+            setOpen((value) => !value);
+          }}>
             <Info size={15} aria-hidden="true" />
           </button>
         </Tooltip.Trigger>

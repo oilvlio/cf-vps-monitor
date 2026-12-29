@@ -4,6 +4,7 @@ import { RefreshCw, RotateCcw, Save, Zap } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
 import type { ClientInfo } from '../../types';
 import { Badge, Button, Dialog } from '../../components/ui/minimal';
+import { confirmDiscard } from '../../utils/confirmDiscard';
 import { PolicyField } from '../../components/admin/PolicyField';
 import { POLICY_FIELDS, type PolicyFieldMeta, type PolicyKey, type PolicySource } from '../agent/policySchema';
 
@@ -159,7 +160,10 @@ export function ServerPolicyDialog({
   return (
     <Dialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(next) => {
+        if (!next && policyDirty && !confirmDiscard()) return;
+        onOpenChange(next);
+      }}
       title={client ? `更多 · ${client.name || client.uuid}` : '更多'}
       size="xl"
     >

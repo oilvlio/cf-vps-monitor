@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Search, Shield, Clock3, User, FileText } from 'lucide-react';
 import Loading from '../../components/Loading';
 import { useApi } from '../../contexts/AuthContext';
-import { formatAuditLogDetailText, formatAuditLogRawDetailText, getAuditLogDetailText } from '../../utils/audit-log';
+import { describeAuditDetail, formatAuditLogRawDetailText } from '../../utils/audit-log';
 import { AuditLogEntry, normalizeAuditLogsPage } from '../../utils/audit-log-response';
 import {
   Badge,
@@ -24,15 +24,15 @@ const actionLabels: Record<string, { label: string; variant: BadgeVariant }> = {
   client_batch_hide: { label: '批量隐藏服务器', variant: 'warning' },
   client_batch_remove: { label: '批量删除服务器', variant: 'danger' },
   client_reorder: { label: '调整服务器排序', variant: 'secondary' },
-  client_token_rotate: { label: '重置服务器 Token', variant: 'warning' },
+  client_token_rotate: { label: '重置服务器接入凭证', variant: 'warning' },
   chpasswd: { label: '修改密码', variant: 'warning' },
   ip_change: { label: 'IP 变更', variant: 'warning' },
   settings_edit: { label: '修改设置', variant: 'info' },
-  ping_add: { label: '添加 Ping', variant: 'info' },
-  ping_edit: { label: '编辑 Ping', variant: 'info' },
-  ping_assign: { label: '分配 Ping', variant: 'info' },
-  ping_delete: { label: '删除 Ping', variant: 'danger' },
-  ping_reorder: { label: '调整 Ping 排序', variant: 'secondary' },
+  ping_add: { label: '添加探测任务', variant: 'info' },
+  ping_edit: { label: '编辑探测任务', variant: 'info' },
+  ping_assign: { label: '分配探测任务', variant: 'info' },
+  ping_delete: { label: '删除探测任务', variant: 'danger' },
+  ping_reorder: { label: '调整探测任务排序', variant: 'secondary' },
   cron_cleanup: { label: '定时清理', variant: 'secondary' },
   cron_cleanup_error: { label: '定时清理失败', variant: 'danger' },
   cron_load: { label: '负载通知检查', variant: 'secondary' },
@@ -54,19 +54,19 @@ const actionLabels: Record<string, { label: string; variant: BadgeVariant }> = {
   mfa_disabled: { label: '关闭双重验证', variant: 'warning' },
   mfa_recovery_codes_regenerated: { label: '重新生成恢复码', variant: 'warning' },
   mfa_step_up: { label: '敏感操作二次确认', variant: 'info' },
-  csrf_rejected: { label: '拒绝 CSRF 请求', variant: 'warning' },
+  csrf_rejected: { label: '拒绝跨站请求', variant: 'warning' },
   admin_recovery: { label: '管理员账号恢复', variant: 'warning' },
   agent_policy_edit: { label: '编辑运行策略', variant: 'info' },
-  agent_policy_error: { label: 'Agent 策略错误', variant: 'danger' },
-  do_agent_policy_background_error: { label: 'Agent 策略后台错误', variant: 'danger' },
+  agent_policy_error: { label: '探针策略错误', variant: 'danger' },
+  do_agent_policy_background_error: { label: '探针策略后台错误', variant: 'danger' },
   do_live_network_metadata_background_error: { label: '实时网络信息后台错误', variant: 'danger' },
   do_record_persistence_background_error: { label: '记录持久化后台错误', variant: 'danger' },
   do_viewer_expiry_background_error: { label: '查看器过期后台错误', variant: 'danger' },
-  ping_persistence_background_error: { label: 'Ping 持久化后台错误', variant: 'danger' },
+  ping_persistence_background_error: { label: '探测结果写入后台错误', variant: 'danger' },
   traffic_error: { label: '流量统计错误', variant: 'danger' },
   do_basic_info_sync_error: { label: '基础信息同步错误', variant: 'danger' },
   do_record_persistence_error: { label: '记录持久化错误', variant: 'danger' },
-  ping_persistence_error: { label: 'Ping 持久化错误', variant: 'danger' },
+  ping_persistence_error: { label: '探测结果写入错误', variant: 'danger' },
   telegram_error: { label: 'Telegram 通知错误', variant: 'danger' },
   webhook_error: { label: 'Webhook 通知错误', variant: 'danger' },
   third_party_theme_update: { label: '更新第三方主题', variant: 'info' },
@@ -80,12 +80,14 @@ function actionInfo(action?: string | null) {
   if (!action) return { label: '-', variant: 'secondary' as BadgeVariant };
   return actionLabels[action]
     || actionLabels[normalizeActionKey(action)]
-    || { label: action, variant: 'secondary' as BadgeVariant };
+    || { label: '其他操作', variant: 'secondary' as BadgeVariant };
 }
+
+const LEVEL_LABELS: Record<string, string> = { info: '普通', warn: '警告', warning: '警告', error: '错误' };
 
 const HIGH_RISK_ACTIONS = new Set(['client_remove', 'client_batch_remove', 'ping_delete', 'mfa_disabled']);
 
-function SummaryCards({ logs, total, hasMore }: { logs: AuditLogEntry[]; total: number; hasMore: boolean }) {
+function SummaryCards({ logs, total }: { logs: AuditLogEntry[]; total: number }) {
   const userCount = new Set(logs.map((log) => log.user).filter(Boolean)).size;
   const highRiskCount = logs.filter((log) => HIGH_RISK_ACTIONS.has(log.action || '')).length;
   const todayCount = logs.filter((log) => {
@@ -98,7 +100,7 @@ function SummaryCards({ logs, total, hasMore }: { logs: AuditLogEntry[]; total: 
     <StatGrid
       label="审计日志概览"
       items={[
-        { label: '匹配日志总数', value: hasMore ? `${total}+` : String(total), detail: `当前页 ${logs.length} 条`, icon: <FileText /> },
+        { label: '匹配日志总数', value: String(total), detail: `当前页 ${logs.length} 条`, icon: <FileText /> },
         { label: '当前页活跃用户', value: String(userCount), icon: <User /> },
         { label: '当前页今日操作', value: String(todayCount), icon: <Clock3 /> },
         { label: '当前页高风险动作', value: String(highRiskCount), icon: <Shield /> },
@@ -125,6 +127,16 @@ export default function AdminAuditLogs() {
   const [pageSize, setPageSize] = useState('50');
   const [selectedLog, setSelectedLog] = useState<AuditLogEntry | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // 服务器名称只用来把日志里的 UUID 换成可读名字，取不到时显示 UUID 前 8 位。
+  const [serverNames, setServerNames] = useState<ReadonlyMap<string, string>>(() => new Map());
+  useEffect(() => {
+    apiFetch<Array<{ uuid: string; name?: string }>>('/admin/clients')
+      .then(list => {
+        if (Array.isArray(list)) setServerNames(new Map(list.filter(c => c.name).map(c => [c.uuid, c.name!])));
+      })
+      .catch(() => undefined);
+  }, [apiFetch]);
 
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
@@ -187,8 +199,8 @@ export default function AdminAuditLogs() {
 
   const isFiltering = filter !== 'all' || search !== '';
   const knownPages = Math.max(page, Math.ceil(total / Number(pageSize || 50)));
-  const pageLabel = hasMore ? `第 ${page} 页，至少 ${total} 条` : `第 ${page} / ${knownPages} 页，共 ${total} 条`;
-  const resultLabel = hasMore ? `匹配 至少 ${total} 条` : `匹配 ${total} 条`;
+  const pageLabel = `第 ${page} / ${knownPages} 页，共 ${total} 条`;
+  const resultLabel = `匹配 ${total} 条`;
 
   if (!initialLoaded && loading) return <Loading />;
 
@@ -200,7 +212,7 @@ export default function AdminAuditLogs() {
         </div>
       </div>
 
-      <SummaryCards logs={logs} total={total} hasMore={hasMore} />
+      <SummaryCards logs={logs} total={total} />
 
       {error && (
         <div className="sa-alert" role="alert">
@@ -249,45 +261,35 @@ export default function AdminAuditLogs() {
         </div>
 
         <div className="sa-table-scroll" aria-busy={loading} style={loading ? { opacity: 0.55, transition: 'opacity 120ms' } : undefined}>
-          <table className="sa-table">
+          <table className="sa-table audit-table">
             <thead>
               <tr>
-                <th className="sa-col-md" style={{ width: 84 }}>ID</th>
                 <th style={{ width: 170 }}>时间</th>
                 <th style={{ width: 120 }}>用户</th>
-                <th style={{ width: 150 }}>操作</th>
-                <th>详情</th>
+                <th style={{ width: 170 }}>操作</th>
+                <th>摘要</th>
               </tr>
             </thead>
             <tbody>
               {logs.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="sa-empty">
+                  <td colSpan={4} className="sa-empty">
                     {isFiltering ? '没有匹配的日志' : '暂无日志记录'}
                   </td>
                 </tr>
               ) : (
                 logs.map(log => {
                   const info = actionInfo(log.action);
+                  const { summary } = describeAuditDetail(log.detail, serverNames);
                   return (
-                    <tr className="sa-tr" key={log.id}>
-                      <td className="sa-col-md">
-                        <Button variant="outline" size="sm" onClick={() => setSelectedLog(log)} aria-label={`查看日志 ${log.id}`}>
-                          {log.id}
-                        </Button>
-                      </td>
+                    <tr className="sa-tr audit-row" key={log.id} onClick={() => setSelectedLog(log)}>
                       <td><span className="sa-mono sa-muted">{new Date(log.time).toLocaleString('zh-CN')}</span></td>
                       <td>{log.user || '-'}</td>
                       <td><Badge variant={info.variant}>{info.label}</Badge></td>
-                      <td>
-                        <button
-                          type="button"
-                          className="sa-clamp"
-                          onClick={() => setSelectedLog(log)}
-                          title="查看完整详情"
-                          aria-label={`查看日志 ${log.id} 完整详情`}
-                        >
-                          {getAuditLogDetailText(log.detail)}
+                      <td className="audit-summary-cell">
+                        {/* 点击事件冒泡到整行；按钮保证键盘可达 */}
+                        <button type="button" className="audit-summary" aria-label={`查看详情：${summary}`}>
+                          {summary}
                         </button>
                       </td>
                     </tr>
@@ -319,39 +321,32 @@ export default function AdminAuditLogs() {
       >
         {selectedLog && (() => {
           const info = actionInfo(selectedLog.action);
-          const detailText = formatAuditLogDetailText(selectedLog.detail);
-          const rawDetailText = formatAuditLogRawDetailText(selectedLog.detail);
-          const showRawDetail = rawDetailText !== '-' && rawDetailText !== detailText;
+          const { summary, fields } = describeAuditDetail(selectedLog.detail, serverNames);
+          const rows = [
+            { label: '用户', value: selectedLog.user || '-' },
+            { label: '级别', value: LEVEL_LABELS[selectedLog.level || 'info'] ?? '普通' },
+            { label: '编号', value: String(selectedLog.id) },
+            ...fields,
+          ];
           return (
             <div className="sa-detail-stack">
               <div className="sa-detail-meta">
                 <Badge variant={info.variant}>{info.label}</Badge>
                 <span className="sa-muted sa-mono">{new Date(selectedLog.time).toLocaleString('zh-CN')}</span>
               </div>
+              <div className="audit-detail-summary">{summary}</div>
               <div className="sa-kv">
-                <div className="sa-kv-row"><span className="sa-kv-label">ID</span><span className="sa-kv-value">{selectedLog.id}</span></div>
-                <div className="sa-kv-row"><span className="sa-kv-label">用户</span><span className="sa-kv-value">{selectedLog.user || '-'}</span></div>
-                <div className="sa-kv-row"><span className="sa-kv-label">级别</span><span className="sa-kv-value">{selectedLog.level || 'info'}</span></div>
-                <div className="sa-kv-row">
-                  <span className="sa-kv-label">动作</span>
-                  <span className="sa-kv-value">
-                    {info.label}
-                    {selectedLog.action && selectedLog.action !== info.label && (
-                      <span className="sa-muted sa-mono"> ({selectedLog.action})</span>
-                    )}
-                  </span>
-                </div>
+                {rows.map((row, index) => (
+                  <div className="sa-kv-row" key={index}>
+                    <span className="sa-kv-label">{row.label}</span>
+                    <span className="sa-kv-value audit-detail-value">{row.value}</span>
+                  </div>
+                ))}
               </div>
-              <div>
-                <div className="sa-form-label">详情</div>
-                <pre className="sa-code-block sa-pre">{detailText}</pre>
-              </div>
-              {showRawDetail && (
-                <div>
-                  <div className="sa-form-label">原始详情</div>
-                  <pre className="sa-code-block sa-pre">{rawDetailText}</pre>
-                </div>
-              )}
+              <details key={selectedLog.id}>
+                <summary className="sa-form-label">原始记录</summary>
+                <pre className="sa-code-block sa-pre">{formatAuditLogRawDetailText(selectedLog.detail)}</pre>
+              </details>
             </div>
           );
         })()}

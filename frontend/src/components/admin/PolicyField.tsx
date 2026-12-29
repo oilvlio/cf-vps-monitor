@@ -1,5 +1,6 @@
-import { Info, RotateCcw } from 'lucide-react';
-import { Badge, Button, Switch } from '../ui/minimal';
+import { useState } from 'react';
+import { RotateCcw } from 'lucide-react';
+import { Badge, Button, Switch, InfoTip } from '../ui/minimal';
 import type { PolicyFieldMeta, PolicySource } from '../../features/agent/policySchema';
 
 const SOURCE_LABELS: Record<PolicySource, { label: string; variant: 'secondary' | 'info' | 'warning' | 'success' }> = {
@@ -7,6 +8,31 @@ const SOURCE_LABELS: Record<PolicySource, { label: string; variant: 'secondary' 
   global: { label: '全局', variant: 'info' },
   server: { label: '本机', variant: 'success' },
 };
+
+function ListTextarea({ label, text, disabled, onChange }: {
+  label: string;
+  text: string;
+  disabled?: boolean;
+  onChange: (list: string[]) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <textarea
+      className="sa-textarea"
+      aria-label={label}
+      rows={3}
+      value={draft ?? text}
+      disabled={disabled}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        onChange(e.target.value.split(/\r?\n/).map(item => item.trim()).filter(Boolean));
+      }}
+      onBlur={() => setDraft(null)}
+      placeholder="每行一个 URL"
+      style={{ width: '100%', fontFamily: 'var(--font-mono, monospace)', fontSize: 12 }}
+    />
+  );
+}
 
 export function PolicyField({
   meta,
@@ -59,23 +85,7 @@ export function PolicyField({
     }
     if (meta.type === 'string_list') {
       const text = Array.isArray(value) ? value.join('\n') : String(value ?? '');
-      return (
-        <textarea
-          className="sa-textarea"
-          rows={3}
-          value={text}
-          disabled={disabled}
-          onChange={(e) => {
-            const list = e.target.value
-              .split(/\r?\n/)
-              .map(item => item.trim())
-              .filter(Boolean);
-            onChange(list);
-          }}
-          placeholder="每行一个 URL"
-          style={{ width: '100%', fontFamily: 'var(--font-mono, monospace)', fontSize: 12 }}
-        />
-      );
+      return <ListTextarea label={meta.label} text={text} disabled={disabled} onChange={onChange} />;
     }
     if (meta.type === 'integer' || meta.type === 'number') {
       return (
@@ -121,13 +131,7 @@ export function PolicyField({
       <div className="sa-policy-head" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
           <span style={{ fontWeight: 500, fontSize: 13 }}>{meta.label}</span>
-          <span
-            title={meta.hint}
-            aria-label={meta.hint}
-            style={{ display: 'inline-flex', alignItems: 'center', opacity: 0.55, cursor: 'help' }}
-          >
-            <Info size={13} />
-          </span>
+          <InfoTip text={meta.hint} />
           <Badge variant={badge.variant}>{badge.label}</Badge>
           {forcedNote && <Badge variant="warning">{forcedNote}</Badge>}
         </div>

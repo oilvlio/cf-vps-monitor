@@ -42,7 +42,12 @@ export default function AlertChannelsPage() {
     try {
       await apiFetch('/admin/alert-channels', {
         method: 'PUT',
-        body: JSON.stringify(form),
+        // 清空的字段按默认值保存。
+        body: JSON.stringify({
+          ...form,
+          ...(form.webhook_retry_count === '' && { webhook_retry_count: '1' }),
+          ...(form.webhook_body_template === '' && { webhook_body_template: '{"message":"{{message}}","title":"{{title}}"}' }),
+        }),
       });
       toast.success('通知渠道已保存');
       await loadChannels();
@@ -191,7 +196,7 @@ export default function AlertChannelsPage() {
             <Field
               label="重试次数 (1~3)"
               type="number"
-              value={form.webhook_retry_count || '1'}
+              value={form.webhook_retry_count ?? '1'}
               onChange={(v) => update('webhook_retry_count', v)}
             />
             {form.webhook_format === 'custom' && (
@@ -210,13 +215,13 @@ export default function AlertChannelsPage() {
                 </div>
                 <Field
                   label="Content-Type"
-                  value={form.webhook_content_type || 'application/json'}
+                  value={form.webhook_content_type ?? 'application/json'}
                   onChange={(v) => update('webhook_content_type', v)}
                 />
                 <Field
                   label="自定义请求体模板"
                   hint="支持 {{title}} 和 {{message}} 占位符。"
-                  value={form.webhook_body_template || '{"message":"{{message}}","title":"{{title}}"}'}
+                  value={form.webhook_body_template ?? '{"message":"{{message}}","title":"{{title}}"}'}
                   onChange={(v) => update('webhook_body_template', v)}
                 />
               </>

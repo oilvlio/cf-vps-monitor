@@ -1254,13 +1254,23 @@ export async function listD1AuditLogsPaged(
     level: String(row.level ?? 'info'),
   }));
 
+  // 本页已经到底时可直接推算总数，否则按同样的筛选条件计数。
+  let total = offset + logs.length;
+  if (hasMore || (offset > 0 && logs.length === 0)) {
+    const row = await readDb
+      .prepare(`SELECT COUNT(*) AS total FROM audit_logs ${whereSql}`)
+      .bind(...params)
+      .first<{ total: number }>();
+    total = Number(row?.total ?? total);
+  }
+
   const { results: actionRows } = await readDb
     .prepare("SELECT DISTINCT action FROM audit_logs WHERE action <> '' ORDER BY action ASC")
     .all<{ action: string }>();
 
   return {
     logs,
-    total: offset + logs.length + (hasMore ? 1 : 0),
+    total,
     has_more: hasMore,
     actions: actionRows.map(row => String(row.action)),
   };

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { ChevronDown, ChevronRight, Copy, Info, KeyRound, RotateCcw, Save, Terminal } from 'lucide-react';
+import { ChevronDown, ChevronRight, Copy, KeyRound, RotateCcw, Save, Terminal } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
 import { useLiveData } from '../../contexts/LiveDataContext';
 import { monitorNumericId } from '../../utils/monitorNodes';
@@ -15,19 +15,7 @@ import {
   type AgentInstallOptions,
   type AgentInstallPlatform,
 } from '../../utils/agentInstallCommand';
-import { Badge, Button, Dialog, Segmented, Switch } from '../../components/ui/minimal';
-
-function HintIcon({ text }: { text: string }) {
-  return (
-    <span
-      title={text}
-      aria-label={text}
-      style={{ display: 'inline-flex', alignItems: 'center', opacity: 0.55, cursor: 'help' }}
-    >
-      <Info size={13} />
-    </span>
-  );
-}
+import { Badge, Button, Dialog, Segmented, Switch, InfoTip } from '../../components/ui/minimal';
 
 export function ServerInstallDialog({
   client,
@@ -258,7 +246,7 @@ export function ServerInstallDialog({
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label sa-install-cell-label">
                       <span>连接传输模式</span>
-                      <HintIcon text="默认 WebSocket 长连接；受限网络可切换 HTTP 轮询。" />
+                      <InfoTip text="默认 WebSocket 长连接；受限网络可切换 HTTP 轮询。" />
                     </div>
                     <select
                       className="sa-input sa-select"
@@ -274,7 +262,7 @@ export function ServerInstallDialog({
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label sa-install-cell-label">
                       <span>Unix 安装模式</span>
-                      <HintIcon text="auto 自动判断 root 与非 root 用户服务。" />
+                      <InfoTip text="auto 自动判断 root 与非 root 用户服务。" />
                     </div>
                     <select
                       className="sa-input sa-select"
@@ -293,7 +281,7 @@ export function ServerInstallDialog({
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label sa-install-cell-label">
                       <span>运行时 HTTP 代理</span>
-                      <HintIcon text="Agent 自身连接面板时使用的代理地址。" />
+                      <InfoTip text="Agent 自身连接面板时使用的代理地址。" />
                     </div>
                     <input
                       type="text"
@@ -307,7 +295,7 @@ export function ServerInstallDialog({
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label sa-install-cell-label">
                       <span>安装目录</span>
-                      <HintIcon text="留空使用脚本默认目录。" />
+                      <InfoTip text="留空使用脚本默认目录。" />
                     </div>
                     <input
                       type="text"
@@ -321,7 +309,7 @@ export function ServerInstallDialog({
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label sa-install-cell-label">
                       <span>服务名称</span>
-                      <HintIcon text="systemd / Windows 服务名。" />
+                      <InfoTip text="systemd / Windows 服务名。" />
                     </div>
                     <input
                       type="text"
@@ -337,7 +325,7 @@ export function ServerInstallDialog({
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label sa-install-cell-label">
                       <span>挂载点白名单</span>
-                      <HintIcon text="逗号分隔需要采集的挂载点路径 (--mount-include)。" />
+                      <InfoTip text="逗号分隔需要采集的挂载点路径 (--mount-include)。" />
                     </div>
                     <input
                       type="text"
@@ -350,7 +338,7 @@ export function ServerInstallDialog({
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label sa-install-cell-label">
                       <span>挂载点黑名单</span>
-                      <HintIcon text="逗号分隔需要排除的挂载点路径 (--mount-exclude)。" />
+                      <InfoTip text="逗号分隔需要排除的挂载点路径 (--mount-exclude)。" />
                     </div>
                     <input
                       type="text"
@@ -363,7 +351,7 @@ export function ServerInstallDialog({
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label sa-install-cell-label">
                       <span>网卡白名单</span>
-                      <HintIcon text="逗号分隔需要统计流量的网卡名称 (--nic-include)。" />
+                      <InfoTip text="逗号分隔需要统计流量的网卡名称 (--nic-include)。" />
                     </div>
                     <input
                       type="text"
@@ -376,7 +364,7 @@ export function ServerInstallDialog({
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label sa-install-cell-label">
                       <span>网卡黑名单</span>
-                      <HintIcon text="逗号分隔需要排除的网卡名称 (--nic-exclude)。" />
+                      <InfoTip text="逗号分隔需要排除的网卡名称 (--nic-exclude)。" />
                     </div>
                     <input
                       type="text"
@@ -389,7 +377,7 @@ export function ServerInstallDialog({
                   <div className="sa-dialog-cell-switch sa-dialog-span">
                     <div className="sa-dialog-cell-label sa-install-cell-label">
                       <span>启用 GPU 探测</span>
-                      <HintIcon text="开启后调用 nvidia-smi / rocm-smi 采集 GPU (--enable-gpu)。" />
+                      <InfoTip text="开启后调用 nvidia-smi / rocm-smi 采集 GPU (--enable-gpu)。" />
                     </div>
                     <Switch
                       checked={options.enableGpu}
@@ -402,7 +390,7 @@ export function ServerInstallDialog({
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
                         <div className="sa-dialog-cell-label sa-install-cell-label">
                           <span>允许宿主机负载</span>
-                          <HintIcon text="关闭后追加 --no-host-load，避免容器透传宿主机负载。" />
+                          <InfoTip text="关闭后追加 --no-host-load，避免容器透传宿主机负载。" />
                         </div>
                         <Switch
                           checked={options.allowHostLoad}
@@ -414,7 +402,7 @@ export function ServerInstallDialog({
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flex: '1 1 220px', justifyContent: 'flex-end' }}>
                           <div className="sa-dialog-cell-label sa-install-cell-label" style={{ whiteSpace: 'nowrap' }}>
                             <span>宿主机 CPU 核数折算</span>
-                            <HintIcon text="配合宿主机负载按核数折算，留空不折算。" />
+                            <InfoTip text="配合宿主机负载按核数折算，留空不折算。" />
                           </div>
                           <input
                             type="text"

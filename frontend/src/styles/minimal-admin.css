@@ -2448,3 +2448,24 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ---------- 审计日志：列表单行摘要，详情完整展示 ---------- */
+.sa-scope .audit-row { cursor: pointer; }
+.sa-scope td.audit-summary-cell { width: 100%; max-width: 0; }
+.sa-scope .audit-summary {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sa-scope .audit-table { min-width: 720px; }
+.sa-scope .audit-detail-summary { font-weight: 600; overflow-wrap: anywhere; }
+.sa-scope .audit-detail-value { white-space: pre-wrap; }

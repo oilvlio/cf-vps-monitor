@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { Info, Save, Trash2 } from 'lucide-react';
+import { Save, Trash2 } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
 import { notifyPublicDataUpdated } from '../../utils/publicDataEvents';
 import type { ClientInfo } from '../../types';
@@ -9,24 +9,14 @@ import {
   serializeTrafficLimitFormValue,
   type TrafficLimitFormValue,
 } from '../../utils/traffic';
+import { confirmDiscard } from '../../utils/confirmDiscard';
 import {
   Button,
   ConfirmDialog,
   Dialog,
   Switch,
+  InfoTip,
 } from '../../components/ui/minimal';
-
-function HintIcon({ text }: { text: string }) {
-  return (
-    <span
-      title={text}
-      aria-label={text}
-      style={{ display: 'inline-flex', alignItems: 'center', opacity: 0.55, cursor: 'help' }}
-    >
-      <Info size={13} />
-    </span>
-  );
-}
 
 export function ServerManageDialog({
   client,
@@ -44,6 +34,7 @@ export function ServerManageDialog({
   const apiFetch = useApi();
   const [savingProfile, setSavingProfile] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const baselineRef = useRef('');
   const initializedUuidRef = useRef<string | null>(null);
 
   const [profileForm, setProfileForm] = useState({
@@ -69,7 +60,7 @@ export function ServerManageDialog({
     // 仅在打开弹窗或切换服务器时初始化表单，避免列表刷新时冲掉未保存的草稿。
     if (initializedUuidRef.current === client.uuid) return;
     initializedUuidRef.current = client.uuid;
-    setProfileForm({
+    const profile = {
       name: client.name || '',
       group: client.group || '',
       region: client.region || '',
@@ -81,8 +72,11 @@ export function ServerManageDialog({
       currency: client.currency || 'USD',
       expired_at: client.expired_at ? client.expired_at.slice(0, 10) : '',
       traffic_reset_day: String(client.traffic_reset_day || 1),
-    });
-    setTrafficForm(createTrafficLimitFormValue(client.traffic_limit, client.traffic_limit_type));
+    };
+    const traffic = createTrafficLimitFormValue(client.traffic_limit, client.traffic_limit_type);
+    baselineRef.current = JSON.stringify([profile, traffic]);
+    setProfileForm(profile);
+    setTrafficForm(traffic);
   }, [open, client]);
 
   const handleSaveProfile = async () => {
@@ -113,6 +107,7 @@ export function ServerManageDialog({
           traffic_reset_day: resetDay,
         }),
       });
+      baselineRef.current = JSON.stringify([profileForm, trafficForm]);
       toast.success('服务器配置已保存');
       notifyPublicDataUpdated({ clients: { upsert: [{ uuid: client.uuid }] } });
       onUpdated();
@@ -141,7 +136,10 @@ export function ServerManageDialog({
     <>
       <Dialog
         open={open}
-        onOpenChange={onOpenChange}
+        onOpenChange={(next) => {
+          if (!next && JSON.stringify([profileForm, trafficForm]) !== baselineRef.current && !confirmDiscard()) return;
+          onOpenChange(next);
+        }}
         title={client ? `编辑 · ${client.name || client.uuid}` : '编辑服务器'}
         size="lg"
         footer={client ? (
@@ -165,8 +163,9 @@ export function ServerManageDialog({
               <h3 style={{ fontSize: 13, fontWeight: 600, margin: 0 }}>基本信息</h3>
               <div className="sa-dialog-grid-2">
                 <div className="sa-dialog-cell">
-                  <div className="sa-dialog-cell-label"><span>服务器名称</span></div>
+                  <div className="sa-dialog-cell-label"><label htmlFor="server-field-0">服务器名称</label></div>
                   <input
+                    id="server-field-0"
                     type="text"
                     className="sa-input"
                     value={profileForm.name}
@@ -175,8 +174,9 @@ export function ServerManageDialog({
                 </div>
 
                 <div className="sa-dialog-cell">
-                  <div className="sa-dialog-cell-label"><span>分组</span></div>
+                  <div className="sa-dialog-cell-label"><label htmlFor="server-field-1">分组</label></div>
                   <input
+                    id="server-field-1"
                     type="text"
                     className="sa-input"
                     value={profileForm.group}
@@ -186,10 +186,11 @@ export function ServerManageDialog({
 
                 <div className="sa-dialog-cell">
                   <div className="sa-dialog-cell-label">
-                    <span>地区代码</span>
-                    <HintIcon text="例如 JP / US / SG，留空由 GeoIP 自动识别。" />
+                    <label htmlFor="server-field-2">地区代码</label>
+                    <InfoTip text="例如 JP / US / SG，留空由 GeoIP 自动识别。" />
                   </div>
                   <input
+                    id="server-field-2"
                     type="text"
                     className="sa-input"
                     value={profileForm.region}
@@ -200,10 +201,11 @@ export function ServerManageDialog({
 
                 <div className="sa-dialog-cell">
                   <div className="sa-dialog-cell-label">
-                    <span>公开备注</span>
-                    <HintIcon text="展示在公开监控页面。" />
+                    <label htmlFor="server-field-3">公开备注</label>
+                    <InfoTip text="展示在公开监控页面。" />
                   </div>
                   <input
+                    id="server-field-3"
                     type="text"
                     className="sa-input"
                     value={profileForm.public_remark}
@@ -221,9 +223,10 @@ export function ServerManageDialog({
                   style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}
                 >
                   <div className="sa-dialog-cell">
-                    <div className="sa-dialog-cell-label"><span>价格 / 币种</span></div>
+                    <div className="sa-dialog-cell-label"><label htmlFor="server-field-4">价格 / 币种</label></div>
                     <div className="sa-dialog-input-row">
                       <input
+                    id="server-field-4"
                         type="number"
                         className="sa-input"
                         value={profileForm.price}
@@ -234,6 +237,7 @@ export function ServerManageDialog({
                       <input
                         type="text"
                         className="sa-input"
+                        aria-label="币种"
                         value={profileForm.currency}
                         onChange={(e) => setProfileForm(p => ({ ...p, currency: e.target.value }))}
                         style={{ width: 72, flexShrink: 0 }}
@@ -243,11 +247,12 @@ export function ServerManageDialog({
 
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label">
-                      <span>月流量限额 (GB)</span>
-                      <HintIcon text="0 或留空表示不限制。" />
+                      <label htmlFor="server-field-5">月流量限额 (GB)</label>
+                      <InfoTip text="0 或留空表示不限制。" />
                     </div>
                     <div className="sa-dialog-input-row">
                       <input
+                    id="server-field-5"
                         type="number"
                         className="sa-input"
                         value={trafficForm.mode === 'unlimited' ? '' : trafficForm.value}
@@ -280,10 +285,11 @@ export function ServerManageDialog({
 
                   <div className="sa-dialog-cell">
                     <div className="sa-dialog-cell-label">
-                      <span>流量重置日</span>
-                      <HintIcon text="每月按该日期（1–31）重置流量统计，修改会重新切分当期累计。" />
+                      <label htmlFor="server-field-6">流量重置日</label>
+                      <InfoTip text="每月按该日期（1–31）重置流量统计，修改会重新切分当期累计。" />
                     </div>
                     <input
+                    id="server-field-6"
                       type="number"
                       min={1}
                       max={31}
@@ -301,8 +307,9 @@ export function ServerManageDialog({
                   style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}
                 >
                   <div className="sa-dialog-cell">
-                    <div className="sa-dialog-cell-label"><span>计费模式</span></div>
+                    <div className="sa-dialog-cell-label"><label htmlFor="server-field-7">计费模式</label></div>
                     <select
+                    id="server-field-7"
                       className="sa-input sa-select"
                       aria-label="计费模式"
                       value={profileForm.billing_cycle}
@@ -324,8 +331,9 @@ export function ServerManageDialog({
                   </div>
 
                   <div className="sa-dialog-cell">
-                    <div className="sa-dialog-cell-label"><span>到期时间</span></div>
+                    <div className="sa-dialog-cell-label"><label htmlFor="server-field-8">到期时间</label></div>
                     <input
+                    id="server-field-8"
                       type="date"
                       className="sa-input"
                       value={profileForm.expired_at}
@@ -335,10 +343,11 @@ export function ServerManageDialog({
 
                   <div className="sa-dialog-cell-switch">
                     <div className="sa-dialog-cell-label">
-                      <span>自动续费</span>
-                      <HintIcon text="标记该服务器是否开启自动续费，用于账单展示。" />
+                      <label htmlFor="server-field-9">自动续费</label>
+                      <InfoTip text="标记该服务器是否开启自动续费，用于账单展示。" />
                     </div>
                     <Switch
+                    id="server-field-9"
                       checked={profileForm.auto_renewal}
                       onCheckedChange={(checked) => setProfileForm(p => ({ ...p, auto_renewal: checked }))}
                     />
@@ -346,10 +355,11 @@ export function ServerManageDialog({
 
                   <div className="sa-dialog-cell-switch">
                     <div className="sa-dialog-cell-label">
-                      <span>隐藏节点</span>
-                      <HintIcon text="开启后仅管理员可见，不在公开页面和匿名 API 中展示。" />
+                      <label htmlFor="server-field-10">隐藏节点</label>
+                      <InfoTip text="开启后仅管理员可见，不在公开页面和匿名 API 中展示。" />
                     </div>
                     <Switch
+                    id="server-field-10"
                       checked={profileForm.hidden}
                       onCheckedChange={(checked) => setProfileForm(p => ({ ...p, hidden: checked }))}
                     />

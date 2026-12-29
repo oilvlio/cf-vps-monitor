@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Search, Shield, Clock3, User, FileText } from 'lucide-react';
 import Loading from '../../components/Loading';
 import { useApi } from '../../contexts/AuthContext';
-import { describeAuditDetail, formatAuditLogRawDetailText } from '../../utils/audit-log';
+import { formatAuditLogDetailText, formatAuditLogRawDetailText, summarizeAuditDetail } from '../../utils/audit-log';
 import { AuditLogEntry, normalizeAuditLogsPage } from '../../utils/audit-log-response';
 import {
   Badge,
@@ -280,7 +280,7 @@ export default function AdminAuditLogs() {
               ) : (
                 logs.map(log => {
                   const info = actionInfo(log.action);
-                  const { summary } = describeAuditDetail(log.detail, serverNames);
+                  const summary = summarizeAuditDetail(log.detail, serverNames);
                   return (
                     <tr className="sa-tr audit-row" key={log.id} onClick={() => setSelectedLog(log)}>
                       <td><span className="sa-mono sa-muted">{new Date(log.time).toLocaleString('zh-CN')}</span></td>
@@ -321,32 +321,36 @@ export default function AdminAuditLogs() {
       >
         {selectedLog && (() => {
           const info = actionInfo(selectedLog.action);
-          const { summary, fields } = describeAuditDetail(selectedLog.detail, serverNames);
-          const rows = [
-            { label: '用户', value: selectedLog.user || '-' },
-            { label: '级别', value: LEVEL_LABELS[selectedLog.level || 'info'] ?? '普通' },
-            { label: '编号', value: String(selectedLog.id) },
-            ...fields,
-          ];
+          const detailText = formatAuditLogDetailText(selectedLog.detail);
+          const rawDetailText = formatAuditLogRawDetailText(selectedLog.detail);
+          const showRawDetail = rawDetailText !== '-' && rawDetailText !== detailText;
           return (
             <div className="sa-detail-stack">
               <div className="sa-detail-meta">
                 <Badge variant={info.variant}>{info.label}</Badge>
                 <span className="sa-muted sa-mono">{new Date(selectedLog.time).toLocaleString('zh-CN')}</span>
               </div>
-              <div className="audit-detail-summary">{summary}</div>
               <div className="sa-kv">
-                {rows.map((row, index) => (
-                  <div className="sa-kv-row" key={index}>
-                    <span className="sa-kv-label">{row.label}</span>
-                    <span className="sa-kv-value audit-detail-value">{row.value}</span>
-                  </div>
-                ))}
+                <div className="sa-kv-row"><span className="sa-kv-label">ID</span><span className="sa-kv-value">{selectedLog.id}</span></div>
+                <div className="sa-kv-row"><span className="sa-kv-label">用户</span><span className="sa-kv-value">{selectedLog.user || '-'}</span></div>
+                <div className="sa-kv-row"><span className="sa-kv-label">级别</span><span className="sa-kv-value">{LEVEL_LABELS[selectedLog.level || 'info'] ?? '普通'}</span></div>
+                <div className="sa-kv-row">
+                  <span className="sa-kv-label">动作</span>
+                  <span className="sa-kv-value">
+                    {info.label}
+                  </span>
+                </div>
               </div>
-              <details key={selectedLog.id}>
-                <summary className="sa-form-label">原始记录</summary>
-                <pre className="sa-code-block sa-pre">{formatAuditLogRawDetailText(selectedLog.detail)}</pre>
-              </details>
+              <div>
+                <div className="sa-form-label">详情</div>
+                <pre className="sa-code-block sa-pre">{detailText}</pre>
+              </div>
+              {showRawDetail && (
+                <div>
+                  <div className="sa-form-label">原始详情</div>
+                  <pre className="sa-code-block sa-pre">{rawDetailText}</pre>
+                </div>
+              )}
             </div>
           );
         })()}

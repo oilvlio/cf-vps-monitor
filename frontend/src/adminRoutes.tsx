@@ -3,9 +3,8 @@ import {
   Activity,
   Bell,
   FileText,
-  Globe,
   Server,
-  Shield,
+  Settings,
 } from 'lucide-react';
 
 export interface AdminSubRoute {
@@ -15,7 +14,7 @@ export interface AdminSubRoute {
 }
 
 export interface AdminTopSection {
-  key: 'servers' | 'probe' | 'alerts' | 'account' | 'audit' | 'site';
+  key: 'servers' | 'probe' | 'alerts' | 'audit' | 'settings';
   path: string;
   matchPrefix: string;
   label: string;
@@ -35,13 +34,8 @@ export const adminSections: AdminTopSection[] = [
     key: 'probe',
     path: '/admin/probe/tasks',
     matchPrefix: '/admin/probe',
-    label: '探测与数据',
+    label: '探测任务',
     icon: <Activity size={18} />,
-    children: [
-      { path: '/admin/probe/tasks', label: '探测任务', title: '探测任务' },
-      { path: '/admin/probe/policy', label: '运行策略', title: '探针运行策略' },
-      { path: '/admin/probe/data', label: '数据保留', title: '数据保留与持久化' },
-    ],
   },
   {
     key: 'alerts',
@@ -55,29 +49,25 @@ export const adminSections: AdminTopSection[] = [
     ],
   },
   {
-    key: 'site',
-    path: '/admin/site/general',
-    matchPrefix: '/admin/site',
-    label: '站点',
-    icon: <Globe size={18} />,
-    children: [
-      { path: '/admin/site/general', label: '站点信息', title: '站点信息' },
-      { path: '/admin/site/about', label: '关于', title: '关于' },
-    ],
-  },
-  {
-    key: 'account',
-    path: '/admin/account',
-    matchPrefix: '/admin/account',
-    label: '账户与安全',
-    icon: <Shield size={18} />,
-  },
-  {
     key: 'audit',
     path: '/admin/audit',
     matchPrefix: '/admin/audit',
     label: '审计日志',
     icon: <FileText size={18} />,
+  },
+  {
+    key: 'settings',
+    path: '/admin/settings/site',
+    matchPrefix: '/admin/settings',
+    label: '设置',
+    icon: <Settings size={18} />,
+    children: [
+      { path: '/admin/settings/site', label: '站点信息', title: '站点信息' },
+      { path: '/admin/settings/agent', label: 'Agent 策略', title: 'Agent 策略' },
+      { path: '/admin/settings/data', label: '数据保留', title: '数据保留与持久化' },
+      { path: '/admin/settings/account', label: '账号与密码', title: '账号与密码' },
+      { path: '/admin/settings/security', label: '安全验证', title: '安全验证' },
+    ],
   },
 ];
 
@@ -108,7 +98,7 @@ export function findActiveAdminSection(pathname: string): AdminTopSection | unde
 
 export function getAdminPageTitle(pathname: string): string {
   if (pathname === '/admin' || pathname === '/admin/' || pathname === '/admin/servers') return '服务器';
-  if (pathname === '/admin/site/about' || pathname.startsWith('/admin/site/about/')) return '关于';
+  if (pathname === '/admin/settings/about') return '关于';
   for (const section of adminSections) {
     const child = section.children?.find(c => pathname === c.path || pathname.startsWith(`${c.path}/`));
     if (child) return child.title;

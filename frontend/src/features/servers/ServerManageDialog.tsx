@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { Save, Trash2 } from 'lucide-react';
+import { Save } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
 import { notifyPublicDataUpdated } from '../../utils/publicDataEvents';
 import type { ClientInfo } from '../../types';
@@ -12,7 +12,6 @@ import {
 import { confirmDiscard } from '../../utils/confirmDiscard';
 import {
   Button,
-  ConfirmDialog,
   Dialog,
   Switch,
   InfoTip,
@@ -23,17 +22,14 @@ export function ServerManageDialog({
   open,
   onOpenChange,
   onUpdated,
-  onDeleted,
 }: {
   client: ClientInfo | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onUpdated: () => void;
-  onDeleted: () => void;
 }) {
   const apiFetch = useApi();
   const [savingProfile, setSavingProfile] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const baselineRef = useRef('');
   const initializedUuidRef = useRef<string | null>(null);
 
@@ -118,20 +114,6 @@ export function ServerManageDialog({
     }
   };
 
-  const handleDeleteServer = async () => {
-    if (!client) return;
-    try {
-      await apiFetch(`/admin/clients/${client.uuid}/remove`, { method: 'POST' });
-      toast.success('服务器已删除');
-      notifyPublicDataUpdated({ clients: { remove: [client.uuid] } });
-      setConfirmDelete(false);
-      onOpenChange(false);
-      onDeleted();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '删除失败');
-    }
-  };
-
   return (
     <>
       <Dialog
@@ -143,10 +125,7 @@ export function ServerManageDialog({
         title={client ? `编辑 · ${client.name || client.uuid}` : '编辑服务器'}
         size="lg"
         footer={client ? (
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: 8 }}>
-            <Button variant="destructive" size="sm" onClick={() => setConfirmDelete(true)}>
-              <Trash2 size={13} /> 删除服务器
-            </Button>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', width: '100%' }}>
             <Button size="sm" onClick={() => void handleSaveProfile()} disabled={savingProfile}>
               <Save size={13} /> {savingProfile ? '保存中…' : '保存'}
             </Button>
@@ -371,15 +350,6 @@ export function ServerManageDialog({
         )}
       </Dialog>
 
-      <ConfirmDialog
-        open={confirmDelete}
-        onOpenChange={setConfirmDelete}
-        title="删除服务器"
-        description={`将删除「${client?.name || client?.uuid || ''}」，历史数据与单机策略也会一并清理。如服务器上仍运行着探针，请先执行「卸载 Agent」再删除服务器。`}
-        confirmLabel="确认"
-        destructive
-        onConfirm={() => void handleDeleteServer()}
-      />
     </>
   );
 }

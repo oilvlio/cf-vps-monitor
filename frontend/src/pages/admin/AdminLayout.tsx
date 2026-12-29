@@ -230,7 +230,7 @@ export default function AdminLayout() {
           <Button variant="outline" size="sm" className="admin-sidebar-action admin-sidebar-logout" onClick={() => void handleLogout()} disabled={loggingOut}>
             <LogOut size={14} /> {loggingOut ? '退出中…' : '退出登录'}
           </Button>
-          <button type="button" className="admin-sidebar-version" onClick={() => { closeSidebar(); void navigate("/admin/site/about"); }}>
+          <button type="button" className="admin-sidebar-version" onClick={() => { closeSidebar(); void navigate("/admin/settings/about"); }}>
             {version}
           </button>
         </div>

@@ -1,5 +1,5 @@
 import React, { Suspense, lazy } from 'react';
-import { Navigate, Routes, Route } from 'react-router-dom';
+import { Navigate, Routes, Route, useLocation } from 'react-router-dom';
 import { Toaster } from 'sonner';
 import { AuthProvider } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
@@ -36,6 +36,12 @@ const SiteDataPage = lazy(adminChunkLoaders.siteData);
 const AdminAccount = lazy(adminChunkLoaders.systemAccount);
 const AdminLogs = lazy(adminChunkLoaders.systemAudit);
 const AdminAbout = lazy(adminChunkLoaders.systemAbout);
+
+function LegacyAccountRedirect() {
+  const { search } = useLocation();
+  const tab = new URLSearchParams(search).get('tab') === 'security' ? 'security' : 'account';
+  return <Navigate to={`/admin/settings/${tab}`} replace />;
+}
 
 const LOGIN_PATHS = new Set(['/login']);
 
@@ -129,21 +135,30 @@ export default function App() {
 
                   <Route path="probe" element={<Navigate to="/admin/probe/tasks" replace />} />
                   <Route path="probe/tasks" element={<AgentTasksPage />} />
-                  <Route path="probe/policy" element={<AgentPolicyPage />} />
-                  <Route path="probe/data" element={<SiteDataPage />} />
 
                   <Route path="alerts" element={<Navigate to="/admin/alerts/rules" replace />} />
                   <Route path="alerts/rules" element={<AlertRulesPage />} />
                   <Route path="alerts/channels" element={<AlertChannelsPage />} />
 
-                  <Route path="account" element={<AdminAccount />} />
                   <Route path="audit" element={<AdminLogs />} />
 
-                  <Route path="site" element={<Navigate to="/admin/site/general" replace />} />
-                  <Route path="site/general" element={<SiteGeneralPage />} />
-                  <Route path="site/themes" element={<Navigate to="/admin/site/general" replace />} />
-                  <Route path="site/data" element={<Navigate to="/admin/probe/data" replace />} />
-                  <Route path="site/about" element={<AdminAbout />} />
+                  <Route path="settings" element={<Navigate to="/admin/settings/site" replace />} />
+                  <Route path="settings/site" element={<SiteGeneralPage />} />
+                  <Route path="settings/agent" element={<AgentPolicyPage />} />
+                  <Route path="settings/data" element={<SiteDataPage />} />
+                  <Route path="settings/account" element={<AdminAccount tab="credentials" />} />
+                  <Route path="settings/security" element={<AdminAccount tab="security" />} />
+                  <Route path="settings/about" element={<AdminAbout />} />
+
+                  {/* 旧地址跳转，保住收藏的链接 */}
+                  <Route path="probe/policy" element={<Navigate to="/admin/settings/agent" replace />} />
+                  <Route path="probe/data" element={<Navigate to="/admin/settings/data" replace />} />
+                  <Route path="site" element={<Navigate to="/admin/settings/site" replace />} />
+                  <Route path="site/general" element={<Navigate to="/admin/settings/site" replace />} />
+                  <Route path="site/themes" element={<Navigate to="/admin/settings/site" replace />} />
+                  <Route path="site/data" element={<Navigate to="/admin/settings/data" replace />} />
+                  <Route path="site/about" element={<Navigate to="/admin/settings/about" replace />} />
+                  <Route path="account" element={<LegacyAccountRedirect />} />
                 </Route>
 
                 <Route path="*" element={<NotFound />} />

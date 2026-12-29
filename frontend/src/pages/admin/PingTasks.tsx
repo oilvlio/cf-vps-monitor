@@ -847,7 +847,7 @@ export default function AdminPingTasks() {
           <div className="sa-toolbar-group">
             <div className="admin-ping-interval-bar">
               <span className="sa-form-label">探测间隔</span>
-              <InfoTip text="全局延迟探测周期（60–3600 秒），所有探测任务共用；单机覆盖可在「服务器 → 更多」中配置。" />
+              <InfoTip text="全局延迟探测周期（60–3600 秒），所有探测任务共用；单机覆盖可在服务器列表的「Agent」中配置。" />
               <input
                 type="number"
                 className="sa-input"

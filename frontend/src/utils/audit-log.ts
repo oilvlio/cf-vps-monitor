@@ -110,107 +110,35 @@ export function formatAuditLogRawDetailText(detail: unknown) {
   return formatAuditLogJsonText(getAuditLogRawDetailText(detail));
 }
 
-
-export interface AuditDetailField {
-  label: string;
-  value: string;
-}
-
-const FIELD_LABELS: Record<string, string> = {
-  removed: '已删除',
-  missing: '未找到',
-  deleted_records: '清理的记录',
-  name: '名称',
-  type: '类型',
-  target: '目标',
-  interval_sec: '间隔（秒）',
-  timeout_ms: '超时（毫秒）',
-  scope: '范围',
-  username: '用户名',
-  ip: 'IP',
-  reason: '原因',
-};
-
-const REASON_LABELS: Record<string, string> = {
-  invalid_password: '密码错误',
-  unknown_user: '用户不存在',
-  invalid_mfa: '动态验证码错误',
-  invalid_mfa_step_up: '二次验证失败',
-  invalid_mfa_setup_password: '绑定时密码错误',
-  invalid_mfa_enrollment_code: '绑定验证码错误',
-};
-
 const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
-function parseObject(text: string): Record<string, unknown> | null {
-  try {
-    const value: unknown = JSON.parse(text);
-    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-}
+// 通知类日志只留「谁、多久」；规则名、上报时间、累计时长等进详情。
+const NOTIFY_SUMMARIES: Array<[RegExp, (m: RegExpMatchArray) => string]> = [
+  [/^已发送离线告警 \[.*?\]: (.+?)，离线 (\d+ 分钟)/, (m) => `${m[1]} · 离线 ${m[2]}`],
+  [/^已发送恢复上线: (.+?)，离线 (\d+ 分钟)后恢复上线/, (m) => `${m[1]} · 离线 ${m[2]}`],
+  [/^已发送到期提醒: (.+) - (-?\d+) 天$/, (m) => `${m[1]} · 剩余 ${m[2]} 天`],
+  [/^已发送负载告警: (.+) - (.+)$/, (m) => `${m[1]} · ${m[2]}`],
+  [/^IP 变更: (\S+) /, (m) => m[1]!],
+];
 
-function toFields(record: Record<string, unknown>, prefix = ''): AuditDetailField[] {
-  return Object.entries(record).map(([key, value]) => ({
-    label: prefix + (FIELD_LABELS[key] ?? key),
-    value: key === 'reason' ? REASON_LABELS[String(value)] ?? String(value)
-      : value && typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value),
-  }));
-}
-
-/** 把审计详情拆成列表用的一行摘要和详情弹窗用的字段。 */
-export function describeAuditDetail(detail: unknown, names: ReadonlyMap<string, string> = new Map()) {
+/** 列表里的一行摘要。完整内容只在详情里看。 */
+export function summarizeAuditDetail(detail: unknown, names: ReadonlyMap<string, string> = new Map()) {
   const raw = getAuditLogRawDetailText(detail);
   const named = (text: string) => text.replace(UUID_PATTERN, (id) => names.get(id) ?? id.slice(0, 8));
-  const json = parseObject(raw);
 
+  for (const [pattern, format] of NOTIFY_SUMMARIES) {
+    const match = raw.match(pattern);
+    if (match) return format(match);
+  }
+
+  const json = readStructuredAuditDetail(raw) as Record<string, unknown> | null;
   if (json) {
-    const task = json.task as Record<string, unknown> | undefined;
-    if (task && typeof task === 'object') {
-      const previous = json.previous as Record<string, unknown> | undefined;
-      return {
-        summary: `${String(json.event ?? '探测任务')}：${String(task.name ?? '')}`,
-        fields: [...toFields(task), ...(previous ? toFields(previous, '修改前') : [])],
-      };
-    }
-    if (typeof json.reason === 'string') {
-      return {
-        summary: `${String(json.username ?? '')}：${REASON_LABELS[json.reason] ?? json.reason}（${String(json.ip ?? '')}）`,
-        fields: toFields(json),
-      };
-    }
-    return { summary: named(getAuditLogDetailText(detail)), fields: toFields(json) };
+    const task = json.task as { name?: unknown } | undefined;
+    if (task?.name) return String(task.name);
+    if (typeof json.username === 'string') return `${json.username}（${String(json.ip ?? '')}）`;
   }
 
-  const [head = '', ...rest] = raw.split(/;\s*/);
-  const fields: AuditDetailField[] = [];
-  let summary = head.replace(/客户端/g, '服务器');
-
-  const embedded = summary.match(/^(.*?)[:：]\s*(\{.*\})$/);
-  const embeddedJson = embedded && parseObject(embedded[2]);
-  const list = summary.match(/^(.*?)[:：]\s*([\w-]+(?:,[\w-]+)+)$/);
-  if (embedded && embeddedJson) {
-    summary = embedded[1];
-    fields.push(...toFields(embeddedJson));
-  } else if (list) {
-    const items = list[2].split(',');
-    summary = `${list[1]}（${items.length} 项）`;
-    fields.push({ label: '对象', value: items.map(named).join('\n') });
-  }
-
-  for (const part of rest) {
-    const pair = part.match(/^([^:=：]+?)\s*[:=：]\s*(.*)$/);
-    if (!pair) {
-      fields.push({ label: '说明', value: named(part) });
-      continue;
-    }
-    const nested = parseObject(pair[2]);
-    fields.push({
-      label: FIELD_LABELS[pair[1]] ?? pair[1],
-      value: nested ? JSON.stringify(nested, null, 2) : named(pair[2]) || '无',
-    });
-  }
-
-  return { summary: named(summary), fields };
+  const head = named(getAuditLogDetailText(detail).split(/;|: \{/)[0]!.replace(/客户端/g, '服务器'));
+  const list = head.match(/^(.*?)[:：]\s*[^,:：]+((?:,[^,]+)+)$/);
+  return list ? `${list[1]}（${list[2]!.split(',').length} 项）` : head;
 }

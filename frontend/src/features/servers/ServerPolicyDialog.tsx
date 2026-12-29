@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { RefreshCw, RotateCcw, Save, Zap } from 'lucide-react';
+import { RefreshCw, Save, Zap } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
 import type { ClientInfo } from '../../types';
 import { Badge, Button, Dialog } from '../../components/ui/minimal';
@@ -38,12 +38,10 @@ export function ServerPolicyDialog({
   client,
   open,
   onOpenChange,
-  onRotateToken,
 }: {
   client: ClientInfo | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onRotateToken?: (client: ClientInfo) => void;
 }) {
   const apiFetch = useApi();
   const [loading, setLoading] = useState(false);
@@ -164,7 +162,7 @@ export function ServerPolicyDialog({
         if (!next && policyDirty && !confirmDiscard()) return;
         onOpenChange(next);
       }}
-      title={client ? `更多 · ${client.name || client.uuid}` : '更多'}
+      title={client ? `Agent · ${client.name || client.uuid}` : 'Agent'}
       size="xl"
     >
       {client && (
@@ -200,11 +198,6 @@ export function ServerPolicyDialog({
               )}
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              {onRotateToken && (
-                <Button variant="destructive" size="sm" onClick={() => onRotateToken(client)}>
-                  <RotateCcw size={13} /> 轮换 Token
-                </Button>
-              )}
               <Button variant="outline" size="sm" onClick={() => void handlePushPolicy()} disabled={pushing || !ready}>
                 <RefreshCw size={13} /> 强制下发
               </Button>

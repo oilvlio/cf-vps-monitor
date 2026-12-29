@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   DndContext,
   KeyboardSensor,
@@ -17,7 +17,8 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { toast } from 'sonner';
-import { Copy, GripVertical, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Server, Terminal, Trash2 } from 'lucide-react';
+import { Tooltip } from 'radix-ui';
+import { Bot, Copy, GripVertical, KeyRound, Pencil, Plus, RefreshCw, Search, Server, Terminal, Trash2 } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
 import { notifyPublicDataUpdated } from '../../utils/publicDataEvents';
 import { useLiveData } from '../../contexts/LiveDataContext';
@@ -39,6 +40,34 @@ import { ServerInstallDialog } from './ServerInstallDialog';
 import { ServerManageDialog } from './ServerManageDialog';
 import { ServerPolicyDialog } from './ServerPolicyDialog';
 
+/** 只显示图标的行操作；名称放在悬停提示和无障碍标签里。 */
+function RowAction({ label, serverName, danger, onClick, children }: {
+  label: string;
+  serverName: string;
+  danger?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger asChild>
+        <Button
+          variant="outline"
+          size="sm"
+          className={danger ? 'admin-row-action is-danger' : 'admin-row-action'}
+          aria-label={`${label} ${serverName}`}
+          onClick={onClick}
+        >
+          {children}
+        </Button>
+      </Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Content className="sa-scope sa-tooltip" side="top" sideOffset={6}>{label}</Tooltip.Content>
+      </Tooltip.Portal>
+    </Tooltip.Root>
+  );
+}
+
 function SortableServerRow({
   client,
   online,
@@ -48,7 +77,9 @@ function SortableServerRow({
   onCopyIp,
   onInstall,
   onManage,
-  onMore,
+  onAgent,
+  onRotate,
+  onDelete,
 }: {
   client: ClientInfo;
   online: boolean;
@@ -58,7 +89,9 @@ function SortableServerRow({
   onCopyIp: (ip: string) => void;
   onInstall: (client: ClientInfo) => void;
   onManage: (client: ClientInfo) => void;
-  onMore: (client: ClientInfo) => void;
+  onAgent: (client: ClientInfo) => void;
+  onRotate: (client: ClientInfo) => void;
+  onDelete: (client: ClientInfo) => void;
 }) {
   const {
     attributes,
@@ -172,15 +205,22 @@ function SortableServerRow({
       </td>
       <td className="sa-td-actions">
         <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
-          <Button variant="outline" size="sm" onClick={() => onInstall(client)}>
-            <Terminal size={13} /> 安装
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => onManage(client)}>
-            <Pencil size={13} /> 编辑
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => onMore(client)}>
-            <MoreHorizontal size={13} /> 更多
-          </Button>
+          <RowAction label="安装" serverName={client.name || client.uuid} onClick={() => onInstall(client)}>
+            <Terminal size={14} aria-hidden="true" />
+          </RowAction>
+          <RowAction label="编辑" serverName={client.name || client.uuid} onClick={() => onManage(client)}>
+            <Pencil size={14} aria-hidden="true" />
+          </RowAction>
+          <RowAction label="Agent" serverName={client.name || client.uuid} onClick={() => onAgent(client)}>
+            <Bot size={14} aria-hidden="true" />
+          </RowAction>
+          <span className="admin-row-action-divider" aria-hidden="true" />
+          <RowAction label="轮换 Token" serverName={client.name || client.uuid} danger onClick={() => onRotate(client)}>
+            <KeyRound size={14} aria-hidden="true" />
+          </RowAction>
+          <RowAction label="删除" serverName={client.name || client.uuid} danger onClick={() => onDelete(client)}>
+            <Trash2 size={14} aria-hidden="true" />
+          </RowAction>
         </div>
       </td>
     </tr>
@@ -206,6 +246,7 @@ export default function ServersListPage() {
   const [installTarget, setInstallTarget] = useState<ClientInfo | null>(null);
   const [policyTarget, setPolicyTarget] = useState<ClientInfo | null>(null);
   const [rotateTarget, setRotateTarget] = useState<ClientInfo | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ClientInfo | null>(null);
 
   const clientListRef = useRef<HTMLTableSectionElement>(null);
   const clientDragBoundsRef = useRef<DragBounds | null>(null);
@@ -344,6 +385,21 @@ export default function ServersListPage() {
       await loadClients();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '轮换 Token 失败');
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!deleteTarget) return;
+    const { uuid } = deleteTarget;
+    try {
+      await apiFetch(`/admin/clients/${uuid}/remove`, { method: 'POST' });
+      toast.success('服务器已删除');
+      notifyPublicDataUpdated({ clients: { remove: [uuid] } });
+      setSelected(prev => new Set([...prev].filter(id => id !== uuid)));
+      setDeleteTarget(null);
+      await loadClients();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '删除失败');
     }
   };
 
@@ -486,6 +542,7 @@ export default function ServersListPage() {
             {clients.length > 0 ? '没有匹配的服务器。' : loadError ? '暂时无法显示服务器。' : '还没有服务器，点击右上角「添加服务器」。'}
           </div>
         ) : (
+          <Tooltip.Provider delayDuration={120}>
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
@@ -525,7 +582,9 @@ export default function ServersListPage() {
                         onCopyIp={(ip) => void copyIp(ip)}
                         onInstall={setInstallTarget}
                         onManage={setManageTarget}
-                        onMore={setPolicyTarget}
+                        onAgent={setPolicyTarget}
+                        onRotate={setRotateTarget}
+                        onDelete={setDeleteTarget}
                       />
                     ))}
                   </tbody>
@@ -533,6 +592,7 @@ export default function ServersListPage() {
               </div>
             </SortableContext>
           </DndContext>
+          </Tooltip.Provider>
         )}
       </Card>
 
@@ -575,14 +635,12 @@ export default function ServersListPage() {
         open={Boolean(manageTarget)}
         onOpenChange={(open) => { if (!open) setManageTarget(null); }}
         onUpdated={() => void loadClients()}
-        onDeleted={() => void loadClients()}
       />
 
       <ServerPolicyDialog
         client={policyTarget}
         open={Boolean(policyTarget)}
         onOpenChange={(open) => { if (!open) setPolicyTarget(null); }}
-        onRotateToken={setRotateTarget}
       />
 
       <ConfirmDialog
@@ -599,6 +657,16 @@ export default function ServersListPage() {
         confirmLabel="确认"
         destructive
         onConfirm={() => void handleBulkDelete()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
+        title="删除服务器"
+        description={`将删除「${deleteTarget?.name || deleteTarget?.uuid || ''}」，历史数据与单机策略也会一并清理，此操作不可撤销。如服务器上仍运行着探针，请先执行「卸载 Agent」再删除。`}
+        confirmLabel="删除"
+        destructive
+        onConfirm={() => void handleDelete()}
       />
 
       <ConfirmDialog

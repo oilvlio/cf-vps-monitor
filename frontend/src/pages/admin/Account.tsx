@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
 import {
   Copy,
   Download,
@@ -26,7 +25,6 @@ import {
   FormInput,
   Notice,
   Rows,
-  Segmented,
   SwitchRow,
 } from '../../components/ui/minimal';
 
@@ -50,17 +48,9 @@ type TurnstileForm = {
   turnstile_secret_key: string;
 };
 
-export default function AdminAccount() {
+export default function AdminAccount({ tab: activeTab }: { tab: AccountTab }) {
   const apiFetch = useApi();
   const { user, updateUser } = useAuth();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab: AccountTab = searchParams.get('tab') === 'security' ? 'security' : 'credentials';
-  const setActiveTab = (tab: AccountTab) => {
-    const next = new URLSearchParams(searchParams);
-    if (tab === 'credentials') next.delete('tab');
-    else next.set('tab', tab);
-    setSearchParams(next, { replace: true });
-  };
   const [username, setUsername] = useState(user?.username || '');
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -292,20 +282,8 @@ export default function AdminAccount() {
     <div className="sa-scope sa-page sa-page-narrow">
       <div className="sa-page-head">
         <div>
-          <h1 className="sa-page-title">账户与安全</h1>
+          <h1 className="sa-page-title">{activeTab === 'security' ? '安全验证' : '账号与密码'}</h1>
         </div>
-      </div>
-
-      <div className="sa-page-actions">
-        <Segmented
-          label="账户与安全分类"
-          value={activeTab}
-          onChange={setActiveTab}
-          options={[
-            { value: 'credentials', label: '账号与密码' },
-            { value: 'security', label: '安全验证' },
-          ]}
-        />
       </div>
 
       {activeTab === 'credentials' && (

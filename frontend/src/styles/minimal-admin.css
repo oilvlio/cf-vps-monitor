@@ -2467,5 +2467,8 @@
   cursor: pointer;
 }
 .sa-scope .audit-table { min-width: 720px; }
-.sa-scope .audit-detail-summary { font-weight: 600; overflow-wrap: anywhere; }
-.sa-scope .audit-detail-value { white-space: pre-wrap; }
+
+/* ---------- 服务器列表：图标行操作 ---------- */
+.sa-scope .admin-row-action { width: 30px; padding: 0; justify-content: center; }
+.sa-scope .admin-row-action.is-danger { color: var(--sa-destructive); }
+.sa-scope .admin-row-action-divider { width: 1px; height: 18px; background: var(--sa-border); }

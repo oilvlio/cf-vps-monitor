@@ -162,9 +162,9 @@ export default function AgentPolicyPage() {
     <div className="sa-page">
       <div className="sa-page-head">
         <div>
-          <h1 className="sa-page-title">探针运行策略</h1>
+          <h1 className="sa-page-title">Agent 策略</h1>
           <p className="sa-page-desc">
-            生效优先级：系统默认 → 全局 → 单机（说明悬停 <code style={{ fontSize: 12 }}>ⓘ</code> 查看，单机覆盖请在「服务器 → 更多」中配置，延迟探测间隔请在「探测任务」中配置）。
+            生效优先级：系统默认 → 全局 → 单机（说明悬停 <code style={{ fontSize: 12 }}>ⓘ</code> 查看，单机覆盖请在服务器列表的「Agent」中配置，延迟探测间隔请在「探测任务」中配置）。
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>

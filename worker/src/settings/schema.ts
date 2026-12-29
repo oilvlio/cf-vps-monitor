@@ -5,12 +5,12 @@ import { isValidTelegramBotToken } from '../utils/telegram.ts';
  * 历史保留时间（小时）。默认值须与 supabase/migrations/1_schema.sql 中的初始值一致。
  * Monitor 的 history_days 和 hours 上限取主机原始记录的保留上限。
  */
-export const RECORD_RETENTION_DEFAULT_HOURS = 168;
+export const RECORD_RETENTION_DEFAULT_HOURS = 72;
 export const RECORD_RETENTION_MAX_HOURS = 720;
 export const RAW_RETENTION_MIN_HOURS = 48;
-export const PING_RAW_RETENTION_DEFAULT_HOURS = 168;
+export const PING_RAW_RETENTION_DEFAULT_HOURS = 72;
 export const PING_RAW_RETENTION_MAX_HOURS = 720;
-export const ROLLUP_RETENTION_DEFAULT_HOURS = 750;
+export const ROLLUP_RETENTION_DEFAULT_HOURS = 360;
 export const ROLLUP_RETENTION_MIN_HOURS = 168;
 export const ROLLUP_RETENTION_MAX_HOURS = 750;
 export const ROLLUP_RETENTION_SAFETY_MARGIN_HOURS = 2;
@@ -89,7 +89,7 @@ export const SETTING_SCHEMA = {
   rollup_preserve_time: {
     type: 'integer',
     defaultValue: String(ROLLUP_RETENTION_DEFAULT_HOURS),
-    public: false,
+    public: true,
     min: ROLLUP_RETENTION_MIN_HOURS,
     max: ROLLUP_RETENTION_MAX_HOURS,
   },
@@ -101,7 +101,7 @@ export const SETTING_SCHEMA = {
   },
   audit_log_preserve_time: {
     type: 'integer',
-    defaultValue: '750',
+    defaultValue: '360',
     public: false,
     min: 24,
     max: 750,

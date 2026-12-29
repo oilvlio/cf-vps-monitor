@@ -13,6 +13,7 @@ export interface PublicSettings {
   live_poll_active_interval_sec: string;
   live_poll_idle_interval_sec: string;
   live_poll_active_max_duration_sec: string;
+  rollup_preserve_time: string;
 }
 
 const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
@@ -25,6 +26,7 @@ const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
   live_poll_active_interval_sec: '3',
   live_poll_idle_interval_sec: '120',
   live_poll_active_max_duration_sec: '120',
+  rollup_preserve_time: '360',
 };
 
 let cachedPublicSettings: { value: PublicSettings; expiresAt: number } | null = null;
@@ -68,6 +70,7 @@ export function normalizePublicSettings(payload: unknown): PublicSettings | null
     live_poll_active_interval_sec: String(normalizeActivePollIntervalSec(record.live_poll_active_interval_sec)),
     live_poll_idle_interval_sec: secondsSetting(record.live_poll_idle_interval_sec, '120', 60, 3600),
     live_poll_active_max_duration_sec: secondsSetting(record.live_poll_active_max_duration_sec, '120', 10, 120),
+    rollup_preserve_time: secondsSetting(record.rollup_preserve_time, '360', 168, 750),
   };
 }
 

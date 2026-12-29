@@ -13,9 +13,9 @@ create table if not exists settings (
 );
 
 insert into settings (key, value) values
-  ('record_preserve_time', '168'),
-  ('ping_record_preserve_time', '168'),
-  ('rollup_preserve_time', '750')
+  ('record_preserve_time', '72'),
+  ('ping_record_preserve_time', '72'),
+  ('rollup_preserve_time', '360')
 on conflict (key) do nothing;
 
 create table if not exists records (

@@ -12,6 +12,8 @@ import PingYAxisTick from '../components/PingYAxisTick';
 import { useLiveData } from '../contexts/LiveDataContext';
 import { useAuth } from '../contexts/AuthContext';
 import { publicFetch } from '../utils/api';
+import { fetchPublicSettings } from '../utils/publicSettings';
+import { subscribePublicDataUpdated } from '../utils/publicDataEvents';
 import {
   normalizeMonitorMetricsRecords,
   type PublicMonitorRecord,
@@ -54,35 +56,33 @@ function formatIpSupport(supported?: boolean, sourceValue?: string) {
   return supported || Boolean(sourceValue) ? '支持' : '不支持';
 }
 
-type TimeRange = '4h' | '12h' | '24h' | '3d' | '7d' | '30d';
 type ViewTab = 'load' | 'ping';
 
-const timeRangeMs: Record<TimeRange, number> = {
-  '4h': 14400000,
-  '12h': 43200000,
-  '24h': 86400000,
-  '3d': 259200000,
-  '7d': 604800000,
-  '30d': 2592000000,
-};
+interface HistoryRange {
+  hours: number;
+  label: string;
+  points: number;
+}
 
-const timeRangeHours: Record<TimeRange, number> = {
-  '4h': 4,
-  '12h': 12,
-  '24h': 24,
-  '3d': 72,
-  '7d': 168,
-  '30d': 720,
-};
+const MONITOR_HISTORY_MAX_HOURS = 720;
+const DEFAULT_ROLLUP_PRESERVE_HOURS = 360;
+const BASE_HISTORY_RANGES: HistoryRange[] = [
+  { hours: 4, label: '4 小时', points: 360 },
+  { hours: 12, label: '12 小时', points: 720 },
+  { hours: 24, label: '1 天', points: 720 },
+  { hours: 72, label: '3 天', points: 1000 },
+  { hours: 168, label: '7 天', points: 400 },
+];
 
-const timeRangePointLimit: Record<TimeRange, number> = {
-  '4h': 360,
-  '12h': 720,
-  '24h': 720,
-  '3d': 1000,
-  '7d': 400,
-  '30d': 1500,
-};
+function formatHistoryRangeLabel(hours: number): string {
+  if (hours >= 24 && hours % 24 === 0) return `${hours / 24} 天`;
+  if (hours > 24) return `${Math.floor(hours / 24)} 天 ${hours % 24} 小时`;
+  return `${hours} 小时`;
+}
+
+function historyRangePoints(hours: number): number {
+  return BASE_HISTORY_RANGES.find((range) => range.hours === hours)?.points ?? 1500;
+}
 
 const pingChartMargin = { top: 14, right: 20, bottom: 4, left: 4 };
 const miniChartMargin = { top: 8, right: 10, bottom: 0, left: 0 };
@@ -92,10 +92,6 @@ const pingChartHeight = 400;
 const lpYAxisBase = { fontSize: 11, tickCount: 4, tickLine: false, axisLine: false, tickMargin: 4 } as const;
 const lpYAxis = { ...lpYAxisBase, width: 44 };
 const lpYAxisWide = { ...lpYAxisBase, width: 62 };
-
-const timeRangeLabel: Record<TimeRange, string> = {
-  '4h': '4 小时', '12h': '12 小时', '24h': '1 天', '3d': '3 天', '7d': '7 天', '30d': '30 天',
-};
 
 
 function historyQuery(params: Record<string, string | number | undefined>): string {
@@ -119,7 +115,8 @@ export default function Instance() {
   // 点「刷新」（档位 +1）会发新请求；缓存 5 分钟后失效，下次切回时自动重新拉取。
   const recordsCacheRef = useRef<HistoryCache<{ records: PublicMonitorRecord[]; endTs: number }>>(new Map());
   const [viewTab, setViewTab] = useState<ViewTab>('load');
-  const [timeRange, setTimeRange] = useState<TimeRange>('4h');
+  const [timeRange, setTimeRange] = useState(4);
+  const [maxHistoryHours, setMaxHistoryHours] = useState(DEFAULT_ROLLUP_PRESERVE_HOURS);
   const [recordsRangeEnd, setRecordsRangeEnd] = useState(() => Date.now());
   const [pingSeries, setPingSeries] = useState<PingTaskSeries[]>([]);
   // 任务卡片的统计由服务端对整个窗口的原始样本计算；取不到时卡片退回用前端的点估算。
@@ -175,15 +172,15 @@ export default function Instance() {
   }, [clients, liveView]);
 
   // Load history records
-  const loadRecords = useCallback(async (range: TimeRange, signal?: AbortSignal) => {
+  const loadRecords = useCallback(async (rangeHours: number, signal?: AbortSignal) => {
     if (!id || !isValidNumericId || authLoading) return;
     const requestId = ++recordsRequestRef.current;
     // 不清空 records：切换时间范围时页头的数值保持不动，只有图表区显示加载态。
     setRecordsLoading(true);
     setRecordsError(null);
     const endTs = Date.now();
-    const hours = timeRangeHours[range];
-    const points = timeRangePointLimit[range];
+    const hours = rangeHours;
+    const points = historyRangePoints(rangeHours);
     setRecordsRangeEnd(endTs);
 
     try {
@@ -215,6 +212,49 @@ export default function Instance() {
     recordsCacheRef.current.clear();
     pingCacheRef.current.clear();
   }, [id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadHistoryLimit = () => {
+      fetchPublicSettings()
+        .then((settings) => {
+          if (cancelled) return;
+          const rollupHours = Number.parseInt(settings.rollup_preserve_time, 10);
+          if (Number.isFinite(rollupHours)) {
+            setMaxHistoryHours(Math.min(MONITOR_HISTORY_MAX_HOURS, Math.max(168, rollupHours)));
+          }
+        })
+        .catch(() => undefined);
+    };
+    loadHistoryLimit();
+    const unsubscribe = subscribePublicDataUpdated(loadHistoryLimit);
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  const historyRanges = useMemo<HistoryRange[]>(() => {
+    const maxHours = Math.min(MONITOR_HISTORY_MAX_HOURS, Math.max(168, maxHistoryHours));
+    const ranges = BASE_HISTORY_RANGES.filter((range) => range.hours <= maxHours);
+    if (!ranges.some((range) => range.hours === maxHours)) {
+      ranges.push({
+        hours: maxHours,
+        label: formatHistoryRangeLabel(maxHours),
+        points: historyRangePoints(maxHours),
+      });
+    }
+    return ranges;
+  }, [maxHistoryHours]);
+  const activeRange = historyRanges.find((range) => range.hours === timeRange)
+    ?? historyRanges[historyRanges.length - 1]
+    ?? BASE_HISTORY_RANGES[0];
+
+  useEffect(() => {
+    if (!historyRanges.some((range) => range.hours === timeRange)) {
+      setTimeRange(historyRanges[historyRanges.length - 1].hours);
+    }
+  }, [historyRanges, timeRange]);
 
   useEffect(() => {
     // 只有「负载」页可见时才拉监控历史：停在 Ping 页不发 /nodes/:id/metrics。
@@ -288,7 +328,7 @@ export default function Instance() {
     fetchPingTaskWindow(id, {
       points: 1440,
       maxTasks: 8,
-      hours: timeRangeHours[timeRange],
+      hours: timeRange,
       signal: controller.signal,
     })
       .then(({ series, stats }) => {
@@ -312,9 +352,8 @@ export default function Instance() {
     return () => controller.abort();
   }, [shouldLoadPing, timeRange, id, isValidNumericId, authLoading, isAuthenticated, pingRefresh]);
 
-  const handleTimeRangeChange = (v: string) => {
-    const range = v as TimeRange;
-    setTimeRange(range);
+  const handleTimeRangeChange = (hours: number) => {
+    setTimeRange(hours);
     setRecordsLoading(true);
   };
 
@@ -329,7 +368,7 @@ export default function Instance() {
   const pingChartRows = useMemo(() => buildPingChartRows(visiblePingSeries), [visiblePingSeries]);
   const pingYAxis = useMemo(() => buildPingYAxis(getPingYAxisDomain(visiblePingSeries)), [visiblePingSeries]);
   const pingXAxisDomain = useMemo(
-    () => getPingTimeDomain(visiblePingSeries, timeRangeHours[timeRange]),
+    () => getPingTimeDomain(visiblePingSeries, timeRange),
     [visiblePingSeries, timeRange],
   );
   const recordsWithTotals = useMemo(
@@ -354,14 +393,14 @@ export default function Instance() {
     const dateInput = typeof value === 'string' || typeof value === 'number' || value instanceof Date ? value : '';
     const date = new Date(dateInput);
     if (Number.isNaN(date.getTime())) return '';
-    return timeRange !== '4h'
+    return timeRange !== 4
       ? date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
       : date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   };
 
   const chartData = buildMonitorChartData(recordsWithTotals);
-  const chartRenderData = getMonitorChartRenderData(chartData, timeRangeMs[timeRange], recordsRangeEnd);
-  const monitorXAxisDomain = [recordsRangeEnd - timeRangeMs[timeRange], recordsRangeEnd] as [number, number];
+  const chartRenderData = getMonitorChartRenderData(chartData, timeRange * 3600000, recordsRangeEnd);
+  const monitorXAxisDomain = [recordsRangeEnd - timeRange * 3600000, recordsRangeEnd] as [number, number];
   const lastPoint = chartData.length > 0 ? chartData[chartData.length - 1] : null;
   const hasDiskData = chartData.some((point) => point.disk !== null);
 
@@ -496,13 +535,13 @@ export default function Instance() {
         {/* 负载 | Ping 切换 + 时间档位 */}
         <div className="lp-controls">
           <div className="lp-seg" role="group" aria-label="图表类型">
-          <button type="button" data-active={viewTab === 'load'} aria-pressed={viewTab === 'load'} onClick={() => { setViewTab('load'); if (timeRange === '30d') setTimeRange('7d'); }}>负载</button>
+          <button type="button" data-active={viewTab === 'load'} aria-pressed={viewTab === 'load'} onClick={() => setViewTab('load')}>负载</button>
           <button type="button" data-active={viewTab === 'ping'} aria-pressed={viewTab === 'ping'} onClick={() => setViewTab('ping')}>Ping</button>
           </div>
           <div className="lp-seg is-scroll" role="group" aria-label="时间范围">
-            {(Object.keys(timeRangeLabel) as TimeRange[]).filter(range => viewTab === 'ping' || range !== '30d').map((range) => (
-              <button key={range} type="button" data-active={timeRange === range} aria-pressed={timeRange === range} onClick={() => handleTimeRangeChange(range)}>
-                {timeRangeLabel[range]}
+            {historyRanges.map((range) => (
+              <button key={range.hours} type="button" data-active={activeRange.hours === range.hours} aria-pressed={activeRange.hours === range.hours} onClick={() => handleTimeRangeChange(range.hours)}>
+                {range.label}
               </button>
             ))}
           </div>
@@ -513,7 +552,7 @@ export default function Instance() {
             <header className="lp-panel-head is-center">
               <h2 className="lp-panel-title">负载图表</h2>
               <div className="lp-head-meta">
-                <span className="lp-meta-chip">覆盖 <strong>{timeRangeLabel[timeRange]}</strong></span>
+                <span className="lp-meta-chip">覆盖 <strong>{activeRange.label}</strong></span>
                 <span className="lp-meta-chip">采样 <strong>{recordsLoading ? '…' : records.length}</strong> 个点</span>
                 <button type="button" className="lp-tool-btn" onClick={() => setRecordsRefresh((v) => v + 1)} disabled={recordsLoading} aria-busy={recordsLoading}>
                   <RefreshCw size={14} aria-hidden /> {recordsLoading ? '刷新中' : '刷新'}
@@ -587,9 +626,9 @@ export default function Instance() {
                 <div className="lp-panel-headings">
                   <h2 className="lp-panel-title">Ping 图表</h2>
                   <p className="lp-panel-desc">
-                    覆盖 {timeRangeLabel[timeRange]}
+                    覆盖 {activeRange.label}
                     {pingSeries.length > 0 && ` · ${pingSeriesWithRecords.length} / ${pingSeries.length} 个任务有记录`}
-                    {timeRangeMs[timeRange] > 12 * 3600000 && ' · 每点取该时段中位数'}
+                    {timeRange > 12 && ' · 每点取该时段中位数'}
                   </p>
                 </div>
                 <div className="lp-head-meta">

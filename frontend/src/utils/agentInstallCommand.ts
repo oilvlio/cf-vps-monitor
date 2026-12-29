@@ -1,4 +1,4 @@
-import { CF_MONITOR_AGENT_REPOSITORY } from './projectLinks';
+import { CF_MONITOR_AGENT_REPOSITORY } from './projectLinks.ts';
 
 export type AgentInstallPlatform = 'unix' | 'windows';
 
@@ -218,8 +218,11 @@ export function buildAgentInstallCommand({
       if (hostCpuCores) args.push('--host-cpu-cores', hostCpuCores);
       if (reportMode === 'http') args.push('--mode', 'http');
       if (enableGpu) args.push('--enable-gpu');
+      const proxyEnv = downloadProxy
+        ? `http_proxy=${shellQuote(downloadProxy)} https_proxy=${shellQuote(downloadProxy)} `
+        : '';
       return shPipe(
-        `wget -qO- ${shellQuote(cfMonitorAgentScriptUrl('install.sh', releaseTag, scriptRef))}`,
+        `${proxyEnv}wget -qO- ${shellQuote(cfMonitorAgentScriptUrl('install.sh', releaseTag, scriptRef))}`,
         args,
       );
     }
@@ -240,8 +243,9 @@ export function buildAgentInstallCommand({
       if (reportMode === 'http') args.push('-Mode', 'http');
       // 开关参数必须排在最后：下面按奇偶位置给取值加引号。
       if (enableGpu) args.push('-EnableGpu');
+      const proxyArg = downloadProxy ? ` -Proxy ${psQuote(downloadProxy)}` : '';
       return powershellCommand(
-        `iwr ${psQuote(cfMonitorAgentScriptUrl('install-windows.ps1', releaseTag, scriptRef))} -UseBasicParsing -OutFile 'install-windows.ps1'; & '.\\install-windows.ps1' ${args.map((arg, index) => index % 2 === 0 ? arg : psQuote(arg)).join(' ')}`,
+        `iwr ${psQuote(cfMonitorAgentScriptUrl('install-windows.ps1', releaseTag, scriptRef))}${proxyArg} -UseBasicParsing -OutFile 'install-windows.ps1'; & '.\\install-windows.ps1' ${args.map((arg, index) => index % 2 === 0 ? arg : psQuote(arg)).join(' ')}`,
       );
     }
     default:

@@ -36,9 +36,9 @@ async function getRawRetentionHours(database: QueryDatabase): Promise<{
   const parse = (raw: string | undefined, fallback: number) =>
     raw && /^\d+$/.test(raw) ? Number(raw) : fallback;
   return {
-    recordHours: parse(values.record_preserve_time, 168),
-    pingHours: parse(values.ping_record_preserve_time, 168),
-    rollupHours: parse(values.rollup_preserve_time, 750),
+    recordHours: parse(values.record_preserve_time, 72),
+    pingHours: parse(values.ping_record_preserve_time, 72),
+    rollupHours: parse(values.rollup_preserve_time, 360),
   };
 }
 

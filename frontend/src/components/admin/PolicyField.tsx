@@ -91,13 +91,13 @@ export function PolicyField({
             disabled={disabled}
             onChange={(e) => {
               const raw = e.target.value.trim();
-              if (meta.type === 'number') {
-                onChange(raw === '' ? '' : e.target.valueAsNumber);
+              if (!raw) {
+                onChange('');
                 return;
               }
-              if (!raw) return;
-              const num = Number(raw);
-              if (Number.isFinite(num)) onChange(Math.floor(num));
+              const num = e.target.valueAsNumber;
+              if (!Number.isFinite(num)) return;
+              onChange(meta.type === 'number' ? num : Math.floor(num));
             }}
           />
           {meta.unit && <span className="sa-input-suffix" aria-hidden="true">{meta.unit}</span>}

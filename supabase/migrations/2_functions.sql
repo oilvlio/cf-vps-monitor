@@ -26,10 +26,10 @@ CREATE OR REPLACE FUNCTION cfm_internal.retention_hours(input_key text)
 AS $function$
   select case
     when input_key = 'rollup_preserve_time'
-      then cfm_internal.setting_hours('rollup_preserve_time', 750, 168, 750)
+      then cfm_internal.setting_hours('rollup_preserve_time', 360, 168, 750)
     when input_key = 'ping_record_preserve_time'
-      then cfm_internal.setting_hours(input_key, 168, 48, 720)
-    else cfm_internal.setting_hours(coalesce(input_key, 'record_preserve_time'), 168, 48, 720)
+      then cfm_internal.setting_hours(input_key, 72, 48, 720)
+    else cfm_internal.setting_hours(coalesce(input_key, 'record_preserve_time'), 72, 48, 720)
   end;
 $function$;
 

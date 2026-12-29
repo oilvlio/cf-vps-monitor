@@ -560,7 +560,7 @@ async function runRecordCleanup(context: ScheduledRunContext, now: Date): Promis
     maintenanceHasMore = Boolean(step.has_more);
     if (!maintenanceHasMore) break;
   }
-  const auditHours = Math.min(750, Math.max(24, Number(settings['audit_log_preserve_time'] || 750)));
+  const auditHours = Math.min(750, Math.max(24, Number(settings['audit_log_preserve_time'] || 360)));
 
   const auditBefore = new Date(now.getTime() - auditHours * 60 * 60 * 1000).toISOString();
 

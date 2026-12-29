@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import { Info, Save } from 'lucide-react';
 import { useApi } from '../../contexts/AuthContext';
 import { Button, Card, CardHeader, Notice, Switch } from '../../components/ui/minimal';
+import { notifyPublicDataUpdated } from '../../utils/publicDataEvents';
 
 function HintIcon({ text }: { text: string }) {
   return (
@@ -58,11 +59,12 @@ export default function SiteDataPage() {
   };
 
   const handleSave = async () => {
-    const rawMax = Math.max(
-      Number(form.record_preserve_time || 720),
-      Number(form.ping_record_preserve_time || 168),
-    );
-    const rollupHours = Number(form.rollup_preserve_time || 750);
+    const recordPreserveTime = form.record_preserve_time?.trim() || '72';
+    const pingRecordPreserveTime = form.ping_record_preserve_time?.trim() || '72';
+    const rollupPreserveTime = form.rollup_preserve_time?.trim() || '360';
+    const auditLogPreserveTime = form.audit_log_preserve_time?.trim() || '360';
+    const rawMax = Math.max(Number(recordPreserveTime), Number(pingRecordPreserveTime));
+    const rollupHours = Number(rollupPreserveTime);
     if (rollupHours <= rawMax + 2) {
       toast.error(`汇总保留期必须大于原始保留期最大值加 2 小时（至少 ${rawMax + 3} 小时）`);
       return;
@@ -73,14 +75,15 @@ export default function SiteDataPage() {
         method: 'POST',
         body: JSON.stringify({
           record_enabled: form.record_enabled ?? 'true',
-          record_preserve_time: form.record_preserve_time ?? '720',
-          ping_record_preserve_time: form.ping_record_preserve_time ?? '168',
-          rollup_preserve_time: form.rollup_preserve_time ?? '750',
+          record_preserve_time: recordPreserveTime,
+          ping_record_preserve_time: pingRecordPreserveTime,
+          rollup_preserve_time: rollupPreserveTime,
           rollup_bucket_minutes: form.rollup_bucket_minutes ?? '6',
-          audit_log_preserve_time: form.audit_log_preserve_time ?? '750',
+          audit_log_preserve_time: auditLogPreserveTime,
         }),
       });
       toast.success('数据保留设置已保存');
+      notifyPublicDataUpdated({ force: true });
       await loadSettings();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '保存失败');
@@ -146,12 +149,12 @@ export default function SiteDataPage() {
           <div style={CELL_STYLE}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>主机监控原始记录 (record_preserve_time)</span>
-              <HintIcon text="48 ~ 720 小时，默认 720 小时（30 天）。" />
+              <HintIcon text="48 ~ 720 小时，默认 72 小时（3 天）。" />
             </div>
             <input
               type="number"
               className="sa-input"
-              value={form.record_preserve_time || '720'}
+              value={form.record_preserve_time ?? '72'}
               onChange={(e) => update('record_preserve_time', e.target.value)}
             />
           </div>
@@ -159,12 +162,12 @@ export default function SiteDataPage() {
           <div style={CELL_STYLE}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>延迟探测原始记录 (ping_record_preserve_time)</span>
-              <HintIcon text="48 ~ 720 小时，默认 168 小时（7 天）。" />
+              <HintIcon text="48 ~ 720 小时，默认 72 小时（3 天）。" />
             </div>
             <input
               type="number"
               className="sa-input"
-              value={form.ping_record_preserve_time || '168'}
+              value={form.ping_record_preserve_time ?? '72'}
               onChange={(e) => update('ping_record_preserve_time', e.target.value)}
             />
           </div>
@@ -172,12 +175,12 @@ export default function SiteDataPage() {
           <div style={CELL_STYLE}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>汇总数据保留 (rollup_preserve_time)</span>
-              <HintIcon text="168 ~ 750 小时，默认 750 小时。" />
+              <HintIcon text="168 ~ 750 小时，默认 360 小时。" />
             </div>
             <input
               type="number"
               className="sa-input"
-              value={form.rollup_preserve_time || '750'}
+              value={form.rollup_preserve_time ?? '360'}
               onChange={(e) => update('rollup_preserve_time', e.target.value)}
             />
           </div>
@@ -189,7 +192,7 @@ export default function SiteDataPage() {
             </div>
             <select
               className="sa-input"
-              value={form.rollup_bucket_minutes || '6'}
+              value={form.rollup_bucket_minutes ?? '6'}
               onChange={(e) => update('rollup_bucket_minutes', e.target.value)}
             >
               <option value="6">6 分钟（默认）</option>
@@ -202,12 +205,12 @@ export default function SiteDataPage() {
           <div style={CELL_STYLE}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500 }}>
               <span>审计日志保留 (audit_log_preserve_time)</span>
-              <HintIcon text="24 ~ 750 小时，默认 750 小时。" />
+              <HintIcon text="24 ~ 750 小时，默认 360 小时。" />
             </div>
             <input
               type="number"
               className="sa-input"
-              value={form.audit_log_preserve_time || '750'}
+              value={form.audit_log_preserve_time ?? '360'}
               onChange={(e) => update('audit_log_preserve_time', e.target.value)}
             />
           </div>

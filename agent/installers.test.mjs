@@ -126,3 +126,20 @@ test('R-A01 fresh installation cannot claim an unrelated config or state path', 
     });
   }
 });
+
+test('Windows enrollment never forwards an empty --token argument', () => {
+  const script = readFileSync(join(repo, 'agent', 'install-windows.ps1'), 'utf8');
+  assert.doesNotMatch(script, /--token\s+"\$Token"/, 'Windows PowerShell 5.1 drops empty arguments, which hides --enroll-only');
+  assert.match(script, /\$enrollArgs\s*=\s*@\('--server', \$Server, '--enrollment', \$Enrollment, '--credential-file', \$credentialPath, '--enroll-only'\)/);
+  assert.match(script, /if \(-not \[string\]::IsNullOrWhiteSpace\(\$Token\)\) \{\s*\$enrollArgs = @\('--server', \$Server, '--token', \$Token, '--enrollment'/);
+});
+
+test('--proxy applies to enrollment and the installed Agent runtime', () => {
+  const windows = readFileSync(join(repo, 'agent', 'install-windows.ps1'), 'utf8');
+  assert.match(windows, /\$env:HTTP_PROXY = \$Proxy\s*\r?\n\s*\$env:HTTPS_PROXY = \$Proxy/);
+  assert.match(windows, /\$proxyRunnerEnv = "`\$env:HTTP_PROXY = '\$proxyLiteral'`r`n`\$env:HTTPS_PROXY = '\$proxyLiteral'`r`n"/);
+
+  const unix = readFileSync(join(repo, 'agent', 'install.sh'), 'utf8');
+  assert.match(unix, /printf 'HTTP_PROXY=%s\\nHTTPS_PROXY=%s\\n'/);
+  assert.match(unix, /HTTP_PROXY="\$PROXY" HTTPS_PROXY="\$PROXY" "\$WORK_BIN"/);
+});

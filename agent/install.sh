@@ -81,7 +81,7 @@ Options:
   --repository OWNER/REPO  GitHub repository used for Agent downloads.
   --build-from-source       Build from GitHub source archive. Requires Go.
   --source-url URL          Source archive used with --build-from-source.
-  --proxy URL               Proxy used for binary downloads, for example http://127.0.0.1:10808.
+  --proxy URL               Proxy used for agent downloads, enrollment and runtime, for example http://127.0.0.1:10808.
   --mount-include LIST      Comma-separated mountpoint/device patterns included in disk totals.
   --mount-exclude LIST      Comma-separated mountpoint/device patterns excluded from disk totals.
   --nic-include LIST        Comma-separated network interface patterns included in traffic totals.
@@ -779,6 +779,9 @@ CF_MONITOR_LOG_LEVEL=$($env_quote "$LOG_LEVEL")
 CF_MONITOR_PUBLIC_IPV4_URLS=$($env_quote "$PUBLIC_IPV4_URLS")
 CF_MONITOR_PUBLIC_IPV6_URLS=$($env_quote "$PUBLIC_IPV6_URLS")
 EOF
+  if [ -n "$PROXY" ]; then
+    printf 'HTTP_PROXY=%s\nHTTPS_PROXY=%s\n' "$($env_quote "$PROXY")" "$($env_quote "$PROXY")"
+  fi
 }
 
 validate_common() {
@@ -951,6 +954,7 @@ start_pre() {
   export CF_MONITOR_INTERVAL CF_MONITOR_PING_INTERVAL CF_MONITOR_RECONNECT_INTERVAL
   export CF_MONITOR_ALLOW_HOST_LOAD CF_MONITOR_ENABLE_GPU CF_MONITOR_HOST_CPU_CORES CF_MONITOR_LOG_LEVEL
   export CF_MONITOR_PUBLIC_IPV4_URLS CF_MONITOR_PUBLIC_IPV6_URLS
+  export HTTP_PROXY HTTPS_PROXY
   _cf_log_path="\$output_log"
   while [ -n "\$_cf_log_path" ]; do
     if [ -L "\$_cf_log_path" ]; then
@@ -988,9 +992,16 @@ install_launchctl() {
   copy_binary_to "$WORK_BIN" "$INSTALL_DIR/cf-vps-monitor-agent"
   LAUNCHD_ENV_FILE="${INSTALL_DIR}/agent.env"
   write_file "$LAUNCHD_ENV_FILE" "600" "$(env_content)"
+  launchd_proxy_env=""
+  if [ -n "$PROXY" ]; then
+    launchd_proxy_env="HTTP_PROXY=$(shell_quote "$PROXY")
+HTTPS_PROXY=$(shell_quote "$PROXY")
+export HTTP_PROXY HTTPS_PROXY"
+  fi
   RUNNER_CONTENT=$(cat <<EOF
 #!/bin/sh
 set -eu
+${launchd_proxy_env}
 exec $(shell_quote "${INSTALL_DIR}/cf-vps-monitor-agent") --config $(shell_quote "$LAUNCHD_ENV_FILE")
 EOF
 )
@@ -1181,6 +1192,7 @@ export CF_MONITOR_MOUNT_INCLUDE CF_MONITOR_MOUNT_EXCLUDE CF_MONITOR_NIC_INCLUDE 
 export CF_MONITOR_INTERVAL CF_MONITOR_PING_INTERVAL CF_MONITOR_RECONNECT_INTERVAL
 export CF_MONITOR_ALLOW_HOST_LOAD CF_MONITOR_ENABLE_GPU CF_MONITOR_HOST_CPU_CORES CF_MONITOR_LOG_LEVEL
 export CF_MONITOR_PUBLIC_IPV4_URLS CF_MONITOR_PUBLIC_IPV6_URLS
+export HTTP_PROXY HTTPS_PROXY
 exec $(shell_quote "${INSTALL_DIR}/cf-vps-monitor-agent") --config $(shell_quote "$ENV_FILE")
 EOF
 )
@@ -1447,7 +1459,11 @@ if [ -n "$ENROLLMENT" ]; then
     mkdir -p "$INSTALL_DIR"
     if [ "$SERVICE_MODE" = user ]; then chmod 700 "$INSTALL_DIR"; else chmod 755 "$INSTALL_DIR"; fi
     agent_write_marker
-    TOKEN="$(CF_MONITOR_TOKEN="$TOKEN" "$WORK_BIN" --server "$SERVER" --enrollment "$ENROLLMENT" --credential-file "$INSTALL_DIR/runtime-token" --enroll-only)" || die 'Enrollment failed; generate a new installation command and retry.'
+    if [ -n "$PROXY" ]; then
+      TOKEN="$(CF_MONITOR_TOKEN="$TOKEN" HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" "$WORK_BIN" --server "$SERVER" --enrollment "$ENROLLMENT" --credential-file "$INSTALL_DIR/runtime-token" --enroll-only)" || die 'Enrollment failed; generate a new installation command and retry.'
+    else
+      TOKEN="$(CF_MONITOR_TOKEN="$TOKEN" "$WORK_BIN" --server "$SERVER" --enrollment "$ENROLLMENT" --credential-file "$INSTALL_DIR/runtime-token" --enroll-only)" || die 'Enrollment failed; generate a new installation command and retry.'
+    fi
   fi
 fi
 

@@ -677,6 +677,10 @@ Assert-HttpsUrl -Name "-BinaryBaseUrl" -Url $BinaryBaseUrl
 Assert-HttpsUrl -Name "-ChecksumUrl" -Url $ChecksumUrl
 Assert-HttpsUrl -Name "-SourceUrl" -Url $SourceUrl
 $Proxy = Normalize-HttpUrl -Name "-Proxy" -Url $Proxy -AllowPath $false
+if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
+  $env:HTTP_PROXY = $Proxy
+  $env:HTTPS_PROXY = $Proxy
+}
 
 if ($BinaryPath -eq "" -and $BinaryUrl -eq "" -and -not $BuildFromSource) {
   $BinaryUrl = Get-DefaultBinaryUrl
@@ -742,8 +746,18 @@ if ($DryRun) {
 if ($Enrollment) {
   New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
   Write-AgentInstallMarker
-  $Token = & $BinaryPath --server $Server --token "$Token" --enrollment $Enrollment --credential-file $credentialPath --enroll-only
+  Write-Host "Enrolling Agent with $Server..."
+  # Windows PowerShell 5.1 drops empty string arguments, which would make
+  # --token consume --enrollment and skip --enroll-only. Only add --token when set.
+  $enrollArgs = @('--server', $Server, '--enrollment', $Enrollment, '--credential-file', $credentialPath, '--enroll-only')
+  if (-not [string]::IsNullOrWhiteSpace($Token)) {
+    $enrollArgs = @('--server', $Server, '--token', $Token, '--enrollment', $Enrollment, '--credential-file', $credentialPath, '--enroll-only')
+  }
+  $enrollOutput = @(& $BinaryPath @enrollArgs)
   if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed; generate a new installation command and retry.' }
+  $Token = [string]($enrollOutput | Select-Object -Last 1)
+  if ([string]::IsNullOrWhiteSpace($Token)) { throw 'Enrollment did not return a local credential.' }
+  $Token = $Token.Trim()
 }
 
 $configContent = @"
@@ -766,13 +780,19 @@ CF_MONITOR_PUBLIC_IPV4_URLS=$(ConvertTo-EnvValue $PublicIpv4Urls)
 CF_MONITOR_PUBLIC_IPV6_URLS=$(ConvertTo-EnvValue $PublicIpv6Urls)
 "@
 
+$proxyRunnerEnv = ""
+if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
+  $proxyLiteral = $Proxy.Replace("'", "''")
+  $proxyRunnerEnv = "`$env:HTTP_PROXY = '$proxyLiteral'`r`n`$env:HTTPS_PROXY = '$proxyLiteral'`r`n"
+}
+
 $runnerContent = @"
 `$ErrorActionPreference = "Stop"
 `$logPath = Join-Path `$PSScriptRoot "state\agent.log"
 `$runnerLogPath = Join-Path `$PSScriptRoot "state\runner.log"
 `$configFile = Join-Path `$PSScriptRoot "agent.env"
 Set-Location `$PSScriptRoot
-
+$proxyRunnerEnv
 try {
   `$agentPath = Join-Path `$PSScriptRoot "cf-vps-monitor-agent.exe"
   `$command = '"' + `$agentPath + '" --config "' + `$configFile + '" >> "' + `$logPath + '" 2>&1'

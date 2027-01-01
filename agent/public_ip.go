@@ -98,6 +98,8 @@ func publicIPHTTPClient(network string) *http.Client {
 				return dialer.DialContext(ctx, network, addr)
 			},
 			TLSHandshakeTimeout: publicIPProbeTimeout,
+			// 探测间隔长且每次新建 Transport，连接无法复用，读完响应即关闭。
+			DisableKeepAlives: true,
 		},
 		Timeout: publicIPProbeTimeout,
 	}

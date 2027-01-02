@@ -46,12 +46,6 @@ export const HTTP_CLIENT_MIN_TTL_MS = 30_000;
 export const HTTP_CLIENT_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 export const HTTP_CLIENT_REPORT_MAX_BODY_BYTES = 512 * 1024;
 export const HTTP_CLIENT_META_MAX_BODY_BYTES = 16 * 1024;
-// 连续离线次数只用于告警去重，超过上限后继续累加没有意义。
-export const MAX_OFFLINE_STREAK = 100;
-export const OFFLINE_ALERT_RETRIES_KEY = 'offline:alert-retries:v1';
-export const OFFLINE_ALERT_RETRY_MS = 60_000;
-export const OFFLINE_ALERT_SEND_CONCURRENCY = 4;
-export type OfflineAlertRetry = { deadline: number; nextAt: number };
 // 单独保存服务端接收时间，不写指标；30 秒的规则不能依赖 60 秒前的检查点。
 export const CLIENT_LAST_SEEN_PREFIX = 'client-last-seen:';
 export const AGENT_ATTACHMENT_FLUSH_MS = 60_000;

@@ -1,10 +1,7 @@
 /** LiveDataDO 各模块共用的常量、类型和无状态函数。 */
 
 import { type MonitorReportPayload } from '../../utils/monitor-report';
-import * as db from '../../db/queries';
 import { type DatabaseProviderEnv } from '../../db/provider';
-import { PING_RAW_RETENTION_DEFAULT_HOURS } from '../../settings/schema';
-import { type TrafficSample } from '../../utils/traffic-samples';
 import { buildAgentPolicyWirePayload } from '../../policy/resolve';
 import { POLICY_DEFAULTS } from '../../policy/schema';
 
@@ -36,22 +33,6 @@ export interface ReportLifecycle {
   removalVersion: number;
 }
 
-export interface PendingClientPersist {
-  client: string;
-  records: db.MonitorRecord[];
-  recordTimesMs: number[];
-  pingRounds: db.PersistClientReportPingRound[];
-  trafficSamples: db.TrafficSamplePayload[];
-  trafficFrom: string | null;
-  trafficTo: string | null;
-}
-
-export const RECORD_PERSIST_INTERVAL_MS = 120_000;
-export const MIN_RECORD_PERSIST_INTERVAL_MS = 60_000;
-export const MAX_RECORD_PERSIST_INTERVAL_MS = 3_600_000;
-// 按用户配置的原始 Ping 保留期留一整天安全余量，避免接收超出保留边界的迟到样本。
-export const DEFAULT_PING_OBSERVED_MAX_AGE_MS = (PING_RAW_RETENTION_DEFAULT_HOURS - 24) * 60 * 60 * 1000;
-export const RECORD_SETTING_CACHE_MS = 10 * 60_000;
 export const POLICY_SETTING_CACHE_MS = 10 * 60_000;
 export const PING_TASK_CACHE_MS = 10 * 60_000;
 export const DO_MANUAL_NETWORK_OVERRIDES_KEY = 'do:manual-network-overrides:v1';
@@ -74,15 +55,6 @@ export type OfflineAlertRetry = { deadline: number; nextAt: number };
 // 单独保存服务端接收时间，不写指标；30 秒的规则不能依赖 60 秒前的检查点。
 export const CLIENT_LAST_SEEN_PREFIX = 'client-last-seen:';
 export const AGENT_ATTACHMENT_FLUSH_MS = 60_000;
-// 批量落库失败后的指数退避，避免数据库故障时持续打满连接。
-export const RECORD_PERSIST_BACKOFF_BASE_MS = 5_000;
-export const RECORD_PERSIST_BACKOFF_MAX_MS = 5 * 60_000;
-// DO 在内存中缓存多节点待落库数据，按窗口合并为单次批量 RPC，失败时在有上限的内存队列中退避重试。
-export const PERSIST_BATCH_COALESCE_MS = 10_000;
-export const PERSIST_BATCH_MAX_CLIENTS = 50;
-export const PERSIST_BATCH_MAX_RECORDS_PER_CLIENT = 60;
-export const PERSIST_BATCH_MAX_PING_ROUNDS_PER_CLIENT = 120;
-export const PERSIST_BATCH_MAX_TRAFFIC_SAMPLES_PER_CLIENT = 200;
 
 export const AGENT_WS_MAX_MESSAGE_BYTES = 512 * 1024;
 // Cloudflare permits 16,384 rows; leave room for structured-clone overhead.
@@ -222,20 +194,6 @@ export async function parseJsonRequestWithLimit(request: Request, maxBytes: numb
   }
 }
 
-export interface PingPersistenceResult {
-  taskId: number;
-  value: number;
-  intervalSec?: number;
-  /** Agent 记录的探测开始时间。 */
-  observedAtMs: number;
-}
-
-export interface PendingTrafficWrite {
-  samples: TrafficSample[];
-  periodStart: string;
-  dateKey: string;
-}
-
 export interface SessionAttachment {
   role: SessionRole;
   clientId: string;
@@ -271,4 +229,13 @@ export function normalizeViewerTtlMs(value: unknown): number {
   const ttlMs = Number(value);
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) return VIEWER_DEFAULT_TTL_MS;
   return Math.min(Math.max(ttlMs, VIEWER_MIN_TTL_MS), VIEWER_MAX_TTL_MS);
+}
+
+/** Agent 时钟不可信：时间戳缺失、为负或超前超过 60 秒时改用服务端时间。 */
+export function reportTimestamp(report: JsonObject, fallback: number): number {
+  const parsed = Number(report.timestamp);
+  const now = Date.now();
+  if (!Number.isFinite(parsed)) return fallback;
+  if (parsed < 0 || parsed > now + 60_000) return fallback;
+  return parsed;
 }

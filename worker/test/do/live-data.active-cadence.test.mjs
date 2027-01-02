@@ -50,7 +50,7 @@ for (const intervalMs of [1000, 1500]) {
     await object.sendMonitorFrame(viewer.ws);
     object.monitorFrameAt = now;
     assert.equal((await httpPolicy()).report_interval_ms, 120_000, 'HTTP-only agents still receive idle cadence');
-    assert.equal(object.recordPersistIntervalMs, 120_000);
+    assert.equal(object.persistence.recordPersistIntervalMs, 120_000);
 
     const agent = createSocket({ role: 'agent', clientId: 'node', clientName: 'Node' });
     object.registerSession(agent.ws, agent.ws.deserializeAttachment());
